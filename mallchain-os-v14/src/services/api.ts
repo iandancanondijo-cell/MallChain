@@ -37,6 +37,14 @@ export interface ApiResult<T = unknown> {
   data?: T;
   error?: string;
   code?: number;
+  /**
+   * The backend's own machine-readable error code (`{code: 'quote_stale'}`,
+   * `'wallet_locked'`, `'queued_liquidity'`, …) when a response carries one.
+   * `code` above is the HTTP status, which cannot tell two 409s apart —
+   * callers branching on a rejection reason need this instead of matching on
+   * message text.
+   */
+  serverCode?: string;
   /** Structured extra context on an error response (e.g. rule-specific fields on a 4xx) — see performRequest's errorResult below. */
   details?: unknown;
   /** Present when the server answered 429 — the parsed Retry-After header (seconds) plus the failure message, so callers can surface a real countdown instead of a generic error. Requires the backend CORS `exposedHeaders` to include Retry-After. */
@@ -268,6 +276,7 @@ class Api {
         // confirmed live on a Send broadcast failure.
         const rawError = (json as { error?: string | { message?: string } } | null)?.error;
         const errorMessage = typeof rawError === 'string' ? rawError : rawError?.message;
+        const serverCode = (json as { code?: unknown } | null)?.code;
         // 429: parse Retry-After (seconds form) so callers get the real
         // cool-down window instead of a failure-flavoured blob. The backend's
         // CORS config exposes the header (index.js exposedHeaders); when a
@@ -290,6 +299,7 @@ class Api {
           ok: false,
           code: res.status,
           error: errorMessage || `HTTP ${res.status}`,
+          ...(typeof serverCode === 'string' ? { serverCode } : {}),
           details: (json as { details?: unknown } | null)?.details,
           ...(rateLimit ? { rateLimit } : {}),
         };
@@ -298,6 +308,7 @@ class Api {
         console.warn(`[API Error] ${init?.method || 'GET'} ${path}`, {
           status: res.status,
           error: errorResult.error,
+          serverCode,
           details: errorResult.details,
         });
         

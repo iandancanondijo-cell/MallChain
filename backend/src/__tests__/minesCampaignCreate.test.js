@@ -9,6 +9,10 @@ jest.mock('../models/user', () => ({
   find: jest.fn(),
   findById: jest.fn(),
   findOneAndUpdate: jest.fn(),
+  // mines.js reads the actor's decrypted email for the campaign-creator
+  // authorization check and the audit entry; without this the handler threw
+  // "User.decryptUserPii is not a function" before reaching any assertion.
+  decryptUserPii: jest.fn((u) => u),
 }));
 jest.mock('../models/TaskSubmission', () => ({
   find: jest.fn(),
@@ -75,6 +79,33 @@ function chainable(resolvedValue) {
   };
   return node;
 }
+
+// The valid-task enforcement in /submissions reads the campaign creator as
+// `User.findById(campaign.creator_id).select('banned creator_level role').lean()`,
+// so the mock has to keep working whether a caller awaits the projection or
+// chains `.lean()` onto it. It also has to answer for the *submitter*'s id,
+// because requireAuth loads that row first — keying on the id keeps a "banned
+// campaign creator" fixture from tripping the login ban check instead.
+function creatorLookup(creatorRow, actorRow = { _id: 'user-1', role: 'user', banned: false }) {
+  User.findById.mockImplementation((id) => {
+    const row = String(id) === String(creatorRow._id) ? creatorRow : actorRow;
+    return {
+      select: jest.fn().mockReturnValue({
+        lean: jest.fn().mockResolvedValue(row),
+        then: (onFulfilled, onRejected) => Promise.resolve(row).then(onFulfilled, onRejected),
+        catch: (onRejected) => Promise.resolve(row).catch(onRejected),
+      }),
+      then: (onFulfilled, onRejected) => Promise.resolve(row).then(onFulfilled, onRejected),
+      catch: (onRejected) => Promise.resolve(row).catch(onRejected),
+    };
+  });
+}
+
+// The default creator every anti-abuse test inherits: an ordinary user who is
+// still authorized to run campaigns.
+const AUTHORIZED_CREATOR = {
+  _id: 'creator-1', email: 'creator@example.com', role: 'user', creator_level: 1, banned: false,
+};
 
 describe('POST /api/mines/campaigns/create', () => {
   let app;
@@ -169,15 +200,18 @@ describe('POST /api/mines/submissions — campaign anti-abuse limits', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    User.findById.mockReturnValue({
-      select: jest.fn().mockResolvedValue({ _id: 'user-1', email: 'test@example.com', role: 'user' }),
-    });
+    // /submissions now runs valid-task enforcement before the abuse check: it
+    // loads the campaign's creator and refuses campaigns whose owner is banned
+    // or has fallen below creator_level 1. The fixtures below carry
+    // creator_id: 'creator-1', so this is the row that lookup resolves to — an
+    // ordinary (non-admin) user who is still an authorized creator.
+    creatorLookup(AUTHORIZED_CREATOR);
   });
 
   test('rejects once the user hits max_completions_per_user for the campaign', async () => {
     Campaign.findById.mockReturnValue(chainable({
       _id: 'camp-1', status: 'active', budget_remaining: 50, max_completions_per_user: 1,
-      cooldown_seconds: 3600, rate_per_task: 5, platform: 'instagram',
+      cooldown_seconds: 3600, rate_per_task: 5, platform: 'instagram', creator_id: 'creator-1',
     }));
     TaskSubmission.find.mockReturnValue(chainable([{ _id: 'sub-1', created_at: new Date(), status: 'approved' }]));
 
@@ -194,7 +228,7 @@ describe('POST /api/mines/submissions — campaign anti-abuse limits', () => {
   test('rejects a resubmission before the cooldown elapses', async () => {
     Campaign.findById.mockReturnValue(chainable({
       _id: 'camp-1', status: 'active', budget_remaining: 50, max_completions_per_user: 5,
-      cooldown_seconds: 3600, rate_per_task: 5, platform: 'instagram',
+      cooldown_seconds: 3600, rate_per_task: 5, platform: 'instagram', creator_id: 'creator-1',
     }));
     TaskSubmission.find.mockReturnValue(chainable([{ _id: 'sub-1', created_at: new Date(), status: 'approved' }]));
 
@@ -210,7 +244,7 @@ describe('POST /api/mines/submissions — campaign anti-abuse limits', () => {
   test('allows a fresh submission to a campaign the user has never submitted to', async () => {
     Campaign.findById.mockReturnValue(chainable({
       _id: 'camp-1', status: 'active', budget_remaining: 50, max_completions_per_user: 1,
-      cooldown_seconds: 3600, rate_per_task: 5, platform: 'instagram',
+      cooldown_seconds: 3600, rate_per_task: 5, platform: 'instagram', creator_id: 'creator-1',
     }));
     TaskSubmission.find.mockReturnValue(chainable([]));
     TaskSubmission.aggregate = jest.fn().mockReturnValue(chainable([]));
@@ -228,16 +262,72 @@ describe('POST /api/mines/submissions — campaign anti-abuse limits', () => {
     );
   });
 
-  test('non-campaign submissions skip abuse checks entirely', async () => {
-    TaskSubmission.create.mockResolvedValue([{ _id: 'new-sub' }]);
-
+  test('refuses a submission that names no campaign', async () => {
+    // General Mines tasks predate the campaign model; /submissions now
+    // requires a campaign_id so every rewarded submission has a verifiable
+    // origin (active campaign + authorized creator) before the abuse check
+    // and the create ever run.
     const res = await request(app)
       .post('/api/mines/submissions')
       .set(authHeader())
       .send({ title: 'general mines task', proof_url: 'https://proof' });
 
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/campaign_id is required/);
     expect(Campaign.findById).not.toHaveBeenCalled();
+    expect(TaskSubmission.create).not.toHaveBeenCalled();
+  });
+
+  test('refuses a campaign whose creator is banned', async () => {
+    Campaign.findById.mockReturnValue(chainable({
+      _id: 'camp-1', status: 'active', budget_remaining: 50, max_completions_per_user: 5,
+      cooldown_seconds: 3600, rate_per_task: 5, platform: 'instagram', creator_id: 'creator-1',
+    }));
+    creatorLookup({ _id: 'creator-1', role: 'user', creator_level: 3, banned: true });
+
+    const res = await request(app)
+      .post('/api/mines/submissions')
+      .set(authHeader())
+      .send({ campaign_id: 'camp-1', proof_url: 'https://proof' });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/creator is banned/);
+    expect(TaskSubmission.create).not.toHaveBeenCalled();
+  });
+
+  test('refuses a campaign whose creator fell below creator_level 1', async () => {
+    Campaign.findById.mockReturnValue(chainable({
+      _id: 'camp-1', status: 'active', budget_remaining: 50, max_completions_per_user: 5,
+      cooldown_seconds: 3600, rate_per_task: 5, platform: 'instagram', creator_id: 'creator-1',
+    }));
+    creatorLookup({ _id: 'creator-1', role: 'user', creator_level: 0, banned: false });
+
+    const res = await request(app)
+      .post('/api/mines/submissions')
+      .set(authHeader())
+      .send({ campaign_id: 'camp-1', proof_url: 'https://proof' });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/no longer authorized/);
+    expect(TaskSubmission.create).not.toHaveBeenCalled();
+  });
+
+  test('admin-created campaigns skip the creator_level check', async () => {
+    Campaign.findById.mockReturnValue(chainable({
+      _id: 'camp-1', status: 'active', budget_remaining: 50, max_completions_per_user: 1,
+      cooldown_seconds: 3600, rate_per_task: 5, platform: 'instagram', creator_id: 'creator-1',
+    }));
+    creatorLookup({ _id: 'creator-1', role: 'admin', creator_level: 0, banned: false });
+    TaskSubmission.find.mockReturnValue(chainable([]));
+    TaskSubmission.aggregate = jest.fn().mockReturnValue(chainable([]));
+    TaskSubmission.create.mockResolvedValue([{ _id: 'new-sub', campaign_id: 'camp-1' }]);
+
+    const res = await request(app)
+      .post('/api/mines/submissions')
+      .set(authHeader())
+      .send({ campaign_id: 'camp-1', proof_url: 'https://proof' });
+
+    expect(res.status).toBe(200);
     expect(TaskSubmission.create).toHaveBeenCalled();
   });
 });

@@ -100,7 +100,17 @@ func (k Keeper) ExportGenesis(ctx context.Context) (*types.GenesisState, error) 
 	if err != nil {
 		return nil, err
 	}
-	if err := k.WalletBalance.Walk(ctx, nil, func(_ string, val types.WalletBalance) (stop bool, err error) {
+	if err := k.WalletBalance.Walk(ctx, nil, func(key string, val types.WalletBalance) (stop bool, err error) {
+		// InitGenesis re-inserts by elem.Index, so an export that leaves Index
+		// blank (most live wallets never set it) collapses every wallet onto the
+		// same key and destroys the state on restart. The store key IS the
+		// bech32 address, so carry it into the exported record.
+		if val.Index == "" {
+			val.Index = key
+		}
+		if val.Address == "" {
+			val.Address = key
+		}
 		genesis.WalletBalanceMap = append(genesis.WalletBalanceMap, val)
 		return false, nil
 	}); err != nil {

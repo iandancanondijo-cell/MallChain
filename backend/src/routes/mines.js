@@ -399,8 +399,14 @@ router.post('/upload', minesAuth, uploadProof.single('proof'), (req, res) => {
 
 // Look up an uploaded proof file. Same authorization model as KYC's
 // /document — owner can read their own, admin/superadmin can read any
-// for review purposes. Path-traversal hardening mirrors kycController.js
-// (only the basename may be served), and every read is logged.
+// for review purposes — plus assigned staked reviewers (see below).
+// Path-traversal hardening mirrors kycController.js
+// (only the basename may be served), and every cross-account read that is
+// denied — including a failed reviewer lookup — is logged.
+//
+// Deliberately NOT a static /uploads/proofs mount: an unauthenticated static
+// route would leak every proof to anyone holding the (guessable-by-pattern,
+// enumerable) filename, so every read stays auth-gated and per-file checked.
 router.get('/proof/:ref', minesAuth, async (req, res) => {
   const userId = req.userId;
   const isAdmin = req.user?.role === 'admin' || req.user?.role === 'superadmin';
@@ -411,7 +417,24 @@ router.get('/proof/:ref', minesAuth, async (req, res) => {
   // caller is admin. Without this, any logged-in user could request
   // another user's proof filename and read it.
   if (!isAdmin && !ref.startsWith(`${userId}-`)) {
-    return res.status(403).json({ ok: false, error: 'forbidden' });
+    // Not the owner and not an admin — allow the reviewer this file was
+    // actually assigned to. Reviewers have to SEE the proof to vote on it
+    // (MinesValidatorQueue renders it inline), so a user named in
+    // `assigned_validators` of a TaskSubmission whose `proof_url` is exactly
+    // this ref is authorized for this one file. The lookup is keyed on the
+    // submission record rather than on any client-supplied claim, so a
+    // stranger still gets 403; the query failing (DB down) also fails
+    // closed.
+    let isAssignedReviewer = false;
+    try {
+      isAssignedReviewer = !!(await TaskSubmission.exists({ proof_url: ref, assigned_validators: userId }));
+    } catch (err) {
+      logger.error('mines proof reviewer lookup failed', { error: err.message || err, ref, userId });
+      return res.status(403).json({ ok: false, error: 'forbidden' });
+    }
+    if (!isAssignedReviewer) {
+      return res.status(403).json({ ok: false, error: 'forbidden' });
+    }
   }
   res.sendFile(filePath, (err) => {
     if (err && !res.headersSent) res.status(404).json({ ok: false, error: 'not found' });
@@ -515,10 +538,21 @@ router.post('/submissions', minesAuth, async (req, res) => {
       const body = { ...pick(req.body, SUBMISSION_CREATE_FIELDS), miner_id: req.userId };
       [row] = await TaskSubmission.create([body], { session });
     });
-    // Randomly assign up to 6 staked reviewers; if none are eligible yet the
-    // submission is untouched and falls back to the admin manual-review queue.
+    // Randomly assign up to 6 staked reviewers. When nobody other than the
+    // submitter has an active reviewer stake, autoAssignReviewers marks the
+    // task 'no_reviewers' and it waits in the admin manual-review queue
+    // (status stays 'manual_review') — see minesReviewService.js.
     await autoAssignReviewers(row);
-    activityEvents.emitProofSubmitted(req.userId, { submissionId: row._id, campaignId: row.campaign_id, taskType: row.task_type }).catch(() => {});
+    // Template-required field names (campaign_name/submission_reference) —
+    // validateRequired in the notification engine rejects anything else, and
+    // a rejected dispatch is silent apart from this log line, so the old
+    // camelCase payload meant submitters never got "proof received".
+    activityEvents.emitProofSubmitted(req.userId, {
+      campaign_name: campaign.title || campaign.platform || 'Mining task',
+      submission_reference: String(row._id),
+      campaignId: row.campaign_id,
+      taskType: row.task_type,
+    }).catch(() => {});
     res.json(ok(row));
   } catch (e) {
     if (e.abuseCheck) return badRequest(res, e.message, 429);
@@ -652,7 +686,22 @@ router.post('/submissions/:id/reject', requireAdmin, async (req, res) => {
     ).lean();
     if (!row) return res.status(404).json(fail('submission not found'));
     if (row.miner_id) {
-      activityEvents.emitProofRejected(row.miner_id.toString(), { submissionId: req.params.id, note }).catch(() => {});
+      // Same catalogue contract as the approve path: mining.proof_rejected
+      // requires campaign_name + user_safe_reason, so the old
+      // {submissionId, note} payload never dispatched. userSafeReason is the
+      // engine's sanitizer for admin free-text (angle brackets, control
+      // characters, length) and supplies the generic-but-honest fallback when
+      // the admin left the note empty.
+      let campaignName = 'Mining task';
+      if (row.campaign_id) {
+        const camp = await Campaign.findById(row.campaign_id).select('title').lean().catch(() => null);
+        if (camp?.title) campaignName = camp.title;
+      }
+      activityEvents.emitProofRejected(row.miner_id.toString(), {
+        campaign_name: campaignName,
+        user_safe_reason: activityEvents.userSafeReason(note, 'The submission did not meet the campaign requirements'),
+        submission_reference: String(req.params.id),
+      }).catch(() => {});
     }
     chainMinesAudit(req, 'mines_submission_rejected', `submission:${req.params.id}`, { note: note || null });
     res.json(ok(row));

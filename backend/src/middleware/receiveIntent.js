@@ -17,6 +17,11 @@
  * noise in the UI can't create false mismatches.
  */
 const ReceiveIntent = require('../models/receiveIntent');
+// Required at module scope, not inside the catch: a lazy require in a
+// fail-open path can hand back an unfinished module (or nothing at all once
+// the caller's environment is gone), which turns "log and let the transfer
+// through" into a TypeError on the send route.
+const logger = require('../utils/logger');
 
 const ADDRESS_RE = /^mall1[a-z0-9]{38,58}$/;
 
@@ -73,7 +78,6 @@ function enforceReceiveIntent(req, res, next) {
       // Fail-open on infrastructure errors: a broken intent lookup must not
       // block ordinary wallet→wallet transfers. The intent stays untouched,
       // so a later retry can still be enforced.
-      const logger = require('../utils/logger');
       logger.warn('receiveIntent', 'intent enforcement skipped (lookup failed)', { error: err.message });
       return next();
     }

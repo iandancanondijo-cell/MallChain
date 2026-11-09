@@ -72,9 +72,18 @@ function shuffle(arr) {
 
 /**
  * Randomly assign up to REVIEWERS_PER_TASK eligible (staked & active) reviewers
- * to a freshly-submitted task, excluding the submitter. If zero reviewers are
- * eligible, leaves the task untouched — it falls back to the existing
- * admin manual-review queue (status stays 'manual_review').
+ * to a freshly-submitted task, excluding the submitter.
+ *
+ * If zero reviewers are eligible the task cannot be reviewed by anyone except
+ * its own submitter, so it is routed explicitly to the admin queue instead of
+ * being left at the schema defaults. Leaving it untouched meant a submission
+ * carried `votes_required: 6` (the schema default) with
+ * `assigned_validators: []` and `assignment_status: 'none'` — which reads as
+ * "6 reviewers pending" to every consumer of those fields, hides the fact
+ * that no reviewer pool exists at all, and makes the task invisible to any
+ * queue filtered on something more specific than status. Marking it
+ * 'no_reviewers' keeps the same admin fallback, but states the real reason
+ * and stops pretending a quorum of 6 is still outstanding.
  */
 async function autoAssignReviewers(task) {
   const pool = await MinesReviewer.find({
@@ -82,7 +91,16 @@ async function autoAssignReviewers(task) {
     validator_id: { $ne: task.miner_id },
   }).lean();
 
-  if (pool.length === 0) return task;
+  if (pool.length === 0) {
+    task.assigned_validators = [];
+    task.assignment_status = 'no_reviewers';
+    task.votes_required = 0;
+    task.votes_yes_weight = 0;
+    task.votes_no_weight = 0;
+    task.voting_deadline = undefined;
+    await task.save();
+    return task;
+  }
 
   const picked = shuffle(pool).slice(0, REVIEWERS_PER_TASK);
   const votingDeadline = new Date(Date.now() + VOTING_WINDOW_MS);

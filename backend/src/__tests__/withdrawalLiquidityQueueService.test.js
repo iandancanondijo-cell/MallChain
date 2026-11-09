@@ -1,5 +1,9 @@
 jest.mock('../models/WithdrawalRequest', () => ({
   find: jest.fn(),
+  // A static on the real model (models/WithdrawalRequest.js) — the queue
+  // release path reads the payout phone through it, so an automock leaves the
+  // service calling undefined.
+  decryptPhone: jest.fn(() => ({ phone: '254712345678' })),
 }));
 jest.mock('../models/MallcoinSale', () => ({
   findOne: jest.fn(),

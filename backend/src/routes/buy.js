@@ -45,6 +45,11 @@ const {
   userIdForAddress,
 } = require('../services/activityEvents');
 const { isPoolCapReached, getPoolCapStatus } = require('../services/liquidityPoolCapService');
+const {
+  buildWithdrawalBreakdown,
+  verifyQuote,
+  saveQuote,
+} = require('../services/withdrawalQuoteService');
 
 const {
   apiBaseUrl: SAFARICOM_API,
@@ -687,6 +692,43 @@ router.post('/payout/callback', verifyWebhookToken, validate(schemas.payoutCallb
 
 // Sell Mallcoins: accept client-signed txBytes that transfer MLCNS from seller to operator
 /**
+ * Refuse a cash-out whose arithmetic the chain cannot execute, before any
+ * record or weekly-limit slot is spent on it. MsgTransferMallcoin charges
+ * `fee = floor(amount * 97 / 10_000_000)` (0.00097%) ON TOP of the amount and
+ * rejects a wallet that still holds locked MLCNS outright
+ * (x/mlcoin/keeper/msg_server_transfer_mallcoin.go) — both used to surface
+ * only after the user had already signed.
+ *
+ * Returns null when the breakdown is fine to present.
+ */
+function cashoutRejection(breakdown) {
+  if (!breakdown) return null;
+  if (breakdown.wallet && breakdown.wallet.transferable === false) {
+    return {
+      status: 409,
+      body: {
+        ok: false,
+        code: 'wallet_locked',
+        error: 'This wallet still holds vesting-locked MLCNS, and the chain refuses every transfer out of a locked wallet — cash-out has to wait for the unlock.',
+        details: breakdown.wallet,
+      },
+    };
+  }
+  if (breakdown.exceedsBalance) {
+    return {
+      status: 400,
+      body: {
+        ok: false,
+        code: 'exceeds_available_balance',
+        error: `That amount plus its transfer fee is more than this wallet can send. The largest cash-out right now is ${breakdown.wallet?.maxSellableMlcns ?? 0} MLCNS.`,
+        details: breakdown.wallet,
+      },
+    };
+  }
+  return null;
+}
+
+/**
  * Runs the read-only version of every /sell gate (price -> minimum ->
  * weekly limit -> AML -> liquidity) so the frontend can show the user
  * exactly where they stand before they ever build or sign a transaction.
@@ -699,60 +741,61 @@ router.get('/sell/preview', async (req, res) => {
     if (error) {
       return res.status(400).json({ error: error.details?.[0]?.message || 'Invalid amount' });
     }
-    const amount = value;
     const sellerAddress = typeof req.query.sellerAddress === 'string' ? req.query.sellerAddress : null;
 
-    let marketPrice;
+    let breakdown;
     try {
-      marketPrice = await getMarketPrice();
+      breakdown = await buildWithdrawalBreakdown({ amount: value, sellerAddress });
     } catch (err) {
+      logger.warn('buy', { route: req.originalUrl, error: err.message || String(err) });
       return res.status(503).json({ error: 'Unable to verify the current market price right now. Please try again shortly.' });
     }
-    const estimatedKes = Number(amount) * Number(marketPrice?.sellPriceKes || 0);
-
-    const minimumCheck = checkMinimumWithdrawal(estimatedKes);
-    const rateLimitCheck = sellerAddress
-      ? await checkWeeklyWithdrawalLimit(sellerAddress)
-      : { ok: true, count: 0, limit: WEEKLY_WITHDRAWAL_LIMIT, nextAvailableAt: null };
-    const amlCheck = sellerAddress
-      ? await requireApprovedAmlReview(sellerAddress, estimatedKes)
-      : { ok: true, required: false, thresholdKes: AML_WITHDRAWAL_THRESHOLD_KES, reviewId: null, reviewStatus: 'none' };
-    const walletLinked = sellerAddress ? Boolean(await User.findOne({ walletAddress_blind: blindIndex(sellerAddress) }).select('_id').lean()) : false;
-    const liquidityCheck = await checkSellLiquidity(estimatedKes);
-
-    const burnPercentage = 30; // default applied burn rate — see burnCalculator.js, actual split confirmed at settlement time
-    const burnAmount = Math.floor(amount * (burnPercentage / 100));
-    const treasuryAmount = amount - burnAmount;
 
     return res.json({
-      ok: true,
-      amount,
-      estimatedKes,
-      sellPriceKes: marketPrice?.sellPriceKes || 0,
-      burnPercentage,
-      burnAmount,
-      treasuryAmount,
+      ...breakdown,
       payoutConfigured: isPayoutConfigured(),
       note: 'Estimate only — confirmed on submission.',
-      minimum: minimumCheck,
-      rateLimit: rateLimitCheck,
-      aml: {
-        required: amlCheck.required,
-        thresholdKes: amlCheck.thresholdKes,
-        walletLinked,
-        reviewStatus: amlCheck.reviewStatus,
-      },
-      liquidity: {
-        ok: liquidityCheck.ok,
-        reserveKes: liquidityCheck.reserveKes,
-        error: liquidityCheck.ok ? null : liquidityCheck.error,
-        wouldQueue: !liquidityCheck.ok,
-      },
-      // Deprecated top-level aliases — WalletWithdraw.tsx reads these
-      // directly today; kept for one release alongside the new `liquidity`
-      // object above rather than requiring a simultaneous two-file change.
-      liquidityOk: liquidityCheck.ok,
-      liquidityError: liquidityCheck.ok ? null : liquidityCheck.error,
+      // Deprecated top-level aliases — the deployed frontend reads these
+      // directly; kept for one release alongside the structured fields above
+      // rather than requiring a simultaneous two-file change.
+      estimatedKes: breakdown.grossKes,
+      liquidityOk: breakdown.liquidity.ok,
+      liquidityError: breakdown.liquidity.ok ? null : breakdown.liquidity.error,
+    });
+  } catch (e) {
+    logger.error('buy', { route: req.originalUrl, error: e.message || String(e) });
+    return res.status(500).json({ error: 'internal error' });
+  }
+});
+
+/**
+ * POST /sell/quote — the calculation the user must review before accepting a
+ * cash-out. Same arithmetic as the preview, but bound to a short-lived
+ * quoteId that POST /sell re-checks, so what gets accepted cannot silently
+ * differ from what was shown when the price ticks or the pool moves.
+ */
+router.post('/sell/quote', limiters.financial, validate(schemas.sellQuote), async (req, res) => {
+  try {
+    const { sellerAddress, amount } = req.validatedBody;
+
+    let breakdown;
+    try {
+      breakdown = await buildWithdrawalBreakdown({ amount, sellerAddress });
+    } catch (err) {
+      logger.warn('buy', { route: req.originalUrl, error: err.message || String(err) });
+      return res.status(503).json({ error: 'Unable to verify the current market price right now. Please try again shortly.' });
+    }
+
+    // Refuse to quote an arithmetic the chain would reject.
+    const rejection = cashoutRejection(breakdown);
+    if (rejection) return res.status(rejection.status).json(rejection.body);
+
+    const issued = await saveQuote(breakdown).catch(() => null);
+    return res.json({
+      ...breakdown,
+      quoteId: issued?.quoteId || null,
+      quoteExpiresInSeconds: issued?.expiresIn || null,
+      payoutConfigured: isPayoutConfigured(),
     });
   } catch (e) {
     logger.error('buy', { route: req.originalUrl, error: e.message || String(e) });
@@ -762,10 +805,32 @@ router.get('/sell/preview', async (req, res) => {
 
 router.post('/sell', limiters.financial, validate(schemas.sell), async (req, res) => {
   try {
-    const { sellerAddress, amount, txBytes, phone } = req.validatedBody;
+    const { sellerAddress, amount, txBytes, phone, quoteId } = req.validatedBody;
 
     if (!isPayoutConfigured()) {
       return res.status(503).json({ error: 'Safaricom cash-out is not configured yet' });
+    }
+
+    // "Enable vivid calculations before accepting": the signed tx must match
+    // the arithmetic the user was shown. When the client brings a quote from
+    // POST /sell/quote, the numbers are re-checked here and a mismatch is a
+    // rejection, not a surprise settlement.
+    const quoteCheck = await verifyQuote({ quoteId, amount, sellerAddress });
+    if (!quoteCheck.ok) {
+      return res.status(quoteCheck.code === 'quote_stale' ? 409 : 400).json({
+        ok: false,
+        code: quoteCheck.code,
+        error: quoteCheck.error,
+        current: quoteCheck.current || null,
+      });
+    }
+
+    // A client that skipped the quote step still cannot spend a sale record
+    // and a weekly-limit slot on a cash-out the chain would refuse.
+    if (!quoteCheck.presented) {
+      const preflight = await buildWithdrawalBreakdown({ amount, sellerAddress }).catch(() => null);
+      const rejection = cashoutRejection(preflight);
+      if (rejection) return res.status(rejection.status).json(rejection.body);
     }
 
     // A failed price fetch must not silently become "this sale is worth

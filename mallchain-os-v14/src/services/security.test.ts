@@ -52,8 +52,16 @@ describe('security.ts', () => {
       expect(result.error).toContain('8');
     });
 
-    it('should reject a PIN with non-digit characters', async () => {
-      const result = await hashPin('12a4');
+    it('should accept a mixed-character cipher (Cipher Wall secret)', async () => {
+      // Digits-only is just one allowed shape now; a glyph sequence that
+      // mixes characters is the primary Cipher Wall form and must hash.
+      const result = await hashPin('12α☉');
+      expect(result.success).toBe(true);
+      expect(result.hash).toBeTruthy();
+    });
+
+    it('should reject a cipher longer than 12 glyphs', async () => {
+      const result = await hashPin('α'.repeat(13));
       expect(result.success).toBe(false);
     });
 
@@ -125,8 +133,14 @@ describe('security.ts', () => {
       expect(result.error).toBeTruthy();
     });
 
-    it('should reject an invalid PIN format', async () => {
-      const result = await encryptMnemonic(mnemonic, '12a4');
+    it('should accept a Cipher Wall glyph sequence as the secret', async () => {
+      // '12α☉' is a valid 4-glyph cipher, so it must encrypt.
+      const result = await encryptMnemonic(mnemonic, '12α☉');
+      expect(result.success).toBe(true);
+    });
+
+    it('should reject a secret that is too short to be a cipher', async () => {
+      const result = await encryptMnemonic(mnemonic, '12α');
       expect(result.success).toBe(false);
     });
 

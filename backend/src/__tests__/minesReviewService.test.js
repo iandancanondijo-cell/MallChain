@@ -10,7 +10,9 @@ jest.mock('../models/MinesReviewer', () => ({
   updateMany: jest.fn(),
 }));
 jest.mock('../models/user', () => ({
+  findById: jest.fn(),
   findByIdAndUpdate: jest.fn(),
+  decryptUserPii: jest.fn((u) => u),
 }));
 jest.mock('../models/WalletTransaction', () => ({
   create: jest.fn(),
@@ -21,6 +23,21 @@ jest.mock('../models/Campaign', () => ({
 }));
 jest.mock('../services/notify', () => ({
   notify: jest.fn(),
+}));
+// GATE 61/61.1: settle() credits balances through the MallPointAccount ledger
+// and refuses any reward whose account has no linked wallet. Both are stubbed
+// here so these tests stay about the review/vote/payout maths rather than
+// reaching for a real Mongo connection.
+jest.mock('../services/mallpointsService', () => ({
+  syncMallPointAccount: jest.fn().mockResolvedValue({}),
+  requireWalletAddress: jest.fn((user) => {
+    if (!user || !user.walletAddress) {
+      const err = new Error('wallet_not_linked');
+      err.code = 'wallet_not_linked';
+      throw err;
+    }
+    return user;
+  }),
 }));
 
 const mongoose = require('mongoose');
@@ -79,6 +96,14 @@ beforeEach(() => {
   Campaign.findById.mockReturnValue({ lean: jest.fn().mockResolvedValue(null) });
   Campaign.findByIdAndUpdate.mockReturnValue(chainable({}));
   WalletTransaction.create.mockResolvedValue([{}]);
+  // Every settle() credit goes through a wallet-linked account (GATE 61.1),
+  // so the default fake user carries one; individual tests override it with
+  // chainable(null) when they want the not-found path.
+  User.findById.mockReturnValue(chainable({
+    _id: 'submitter1',
+    walletAddress: 'mall1qtestwalletaddress',
+    mlpts_balance: 0,
+  }));
   User.findByIdAndUpdate.mockReturnValue(chainable({}));
   MinesReviewer.findOneAndUpdate.mockImplementation(async (query) => ({ validator_id: query.validator_id }));
   MinesReviewer.findOne.mockReturnValue(chainable(null));
@@ -131,14 +156,19 @@ describe('autoAssignReviewers', () => {
     expect(task.votes_required).toBe(2);
   });
 
-  test('leaves the task untouched (falls back to admin manual review) when no reviewers are eligible', async () => {
+  test('marks the task as having no reviewers available when the pool is empty', async () => {
     MinesReviewer.find.mockReturnValue({ lean: jest.fn().mockResolvedValue([]) });
 
-    const task = fakeTask({ assignment_status: 'none', save: jest.fn() });
+    const task = fakeTask({ assignment_status: 'none', votes_required: 6, save: jest.fn().mockResolvedValue() });
     await autoAssignReviewers(task);
 
-    expect(task.save).not.toHaveBeenCalled();
-    expect(task.assignment_status).toBe('none');
+    // It must still land in the admin queue (status stays manual_review —
+    // fakeTask's status is unchanged here), but it can no longer claim a
+    // 6-reviewer quorum is outstanding when nobody exists to vote.
+    expect(task.save).toHaveBeenCalled();
+    expect(task.assignment_status).toBe('no_reviewers');
+    expect(task.votes_required).toBe(0);
+    expect(task.assigned_validators).toEqual([]);
   });
 });
 

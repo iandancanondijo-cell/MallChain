@@ -5,6 +5,10 @@ const jwt = require('jsonwebtoken');
 jest.mock('../models/user', () => ({
   findById: jest.fn(),
   find: jest.fn(),
+  // requireAdmin loads the actor with User.findById(...).select(...), and the
+  // audit-log lines read the actor's email through decryptUserPii — without
+  // this the assign/vote handlers 500 before reaching any assertion.
+  decryptUserPii: jest.fn((u) => u),
 }));
 
 jest.mock('../models/TaskSubmission', () => ({
@@ -105,19 +109,30 @@ describe('Task Assignment Routes', () => {
   });
 
   describe('POST /tasks/:id/assign', () => {
-    test('requires exactly 6 validators', async () => {
+    test('rejects more than 6 validators', async () => {
       const res = await request(app)
         .post('/api/task-assignment/tasks/task-1/assign')
         .set(authHeader())
-        .send({ validator_ids: ['v1', 'v2'] });
+        .send({ validator_ids: ['v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'v7'] });
 
       expect(res.status).toBe(400);
-      expect(res.body.error).toMatch(/6 validators/);
+      expect(res.body.error).toMatch(/1 and 6 validators/);
+    });
+
+    test('rejects an empty assignment list', async () => {
+      const res = await request(app)
+        .post('/api/task-assignment/tasks/task-1/assign')
+        .set(authHeader())
+        .send({ validator_ids: [] });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/1 and 6 validators/);
     });
 
     test('assigns validators successfully', async () => {
       const mockTask = {
         _id: 'task-1',
+        miner_id: 'miner-1',
         assignment_status: 'none',
         save: jest.fn().mockResolvedValue(true),
       };
@@ -133,6 +148,53 @@ describe('Task Assignment Routes', () => {
       expect(res.status).toBe(200);
       expect(mockTask.assignment_status).toBe('assigned');
       expect(mockTask.assigned_validators).toEqual(validatorIds);
+      expect(mockTask.votes_required).toBe(6);
+    });
+
+    test('accepts a single reviewer and sets quorum to the number assigned', async () => {
+      // The realistic case on a young chain: only one account has staked to
+      // review. Auto-assignment already supports small pools; demanding
+      // exactly 6 here made it impossible to route a task to them.
+      const mockTask = {
+        _id: 'task-1',
+        miner_id: 'miner-1',
+        assignment_status: 'no_reviewers',
+        save: jest.fn().mockResolvedValue(true),
+      };
+      TaskSubmission.findById.mockResolvedValue(mockTask);
+      MinesReviewer.findOneAndUpdate.mockResolvedValue({});
+
+      const res = await request(app)
+        .post('/api/task-assignment/tasks/task-1/assign')
+        .set(authHeader())
+        .send({ validator_ids: ['v1'] });
+
+      expect(res.status).toBe(200);
+      expect(mockTask.assignment_status).toBe('assigned');
+      expect(mockTask.votes_required).toBe(1);
+      expect(mockTask.assigned_validators).toEqual(['v1']);
+    });
+
+    test('refuses to let the submitter review their own task', async () => {
+      // assigned_validators doubles as the authorization key for
+      // GET /api/mines/proof/:ref, so assigning the miner would grant them
+      // reviewer access to their own upload.
+      const mockTask = {
+        _id: 'task-1',
+        miner_id: 'miner-1',
+        assignment_status: 'no_reviewers',
+        save: jest.fn().mockResolvedValue(true),
+      };
+      TaskSubmission.findById.mockResolvedValue(mockTask);
+
+      const res = await request(app)
+        .post('/api/task-assignment/tasks/task-1/assign')
+        .set(authHeader())
+        .send({ validator_ids: ['miner-1'] });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/own task/);
+      expect(mockTask.save).not.toHaveBeenCalled();
     });
   });
 

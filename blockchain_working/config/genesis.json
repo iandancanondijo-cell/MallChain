@@ -3,11 +3,9 @@
   "app_version": "",
   "genesis_time": "2026-05-28T04:06:10.181913343Z",
   "chain_id": "mallchain-1",
-  "initial_height": 1,
+  "initial_height": 291544,
   "app_hash": null,
   "app_state": {
-    "06-solomachine": null,
-    "07-tendermint": null,
     "auth": {
       "params": {
         "max_memo_characters": "256",
@@ -19,9 +17,117 @@
       "accounts": [
         {
           "@type": "/cosmos.auth.v1beta1.BaseAccount",
-          "address": "mall130ec9f903l5ylmztxzwzawpywy2s43xrfwfplu",
+          "address": "mall1q5tjfvfs4tpuz8kqkrvlxupfgzn0nu0ttt20tf",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "A85b+iAmsNvRayGCkvSWOcQDhadBkGslNc4/Sqc1zHRK"
+          },
+          "account_number": "45",
+          "sequence": "1"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1pdksjcjqhdwuyu8l5rzj6m9zugrrfyfwsuk24x",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "As8VqaWlc2fAs7ldcvjCdVaAAkWIMGEsq7sOju6WvJfI"
+          },
+          "account_number": "48",
+          "sequence": "1"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1p5a055x5zn9ek6wdysm6ckne223zrtq2y9arqa",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "A+2SWmqMq0RX9cF5Br083nb0rN2cmcup2R+8qtw1mZzO"
+          },
+          "account_number": "34",
+          "sequence": "1"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1p67mpgccp2tde3nmyg22v9xvsv325tctu0cn3c",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "Az7hm7hqZgJk/rAt3noGCf0+a+x134eBY7qQMbMF+VjO"
+          },
+          "account_number": "31",
+          "sequence": "1"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1zjdj0uz8wwrfd8ve2jde0nn6k0jx3lul6sem8r",
           "pub_key": null,
-          "account_number": "0",
+          "account_number": "46",
+          "sequence": "0"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1raffr4d33as8gmz9vwpfypvsxwqpc8770uwv7r",
+          "pub_key": null,
+          "account_number": "41",
+          "sequence": "0"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall198h9saq46c4243r0zg88ma62a55xvsttnf7z3y",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "AiSMdudmgC4g9pr8kY+wWaTneZn3eU3cxB5MAAwofGg+"
+          },
+          "account_number": "6",
+          "sequence": "5"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall19sdmzgvg8acynkk82ehmug4s2y5kh4zj3uqe3u",
+          "pub_key": null,
+          "account_number": "33",
+          "sequence": "0"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1x9vewxjw4k748lc5sd4vgy273tka3thdyvvxm6",
+          "pub_key": null,
+          "account_number": "25",
+          "sequence": "0"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1xt5tx95hy7tmh8r3fw6530zujvj84jj6c6pupq",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "A5caRgYxSpUS/dnzRVbpiJ2KnV4kquNbtRmXcpanga+o"
+          },
+          "account_number": "23",
+          "sequence": "1"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall18n0al88vldtdy7clw4hn48sst7fs26j8rt4l4h",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "A2pOyvBX85nirU/5VivZfCuWKoEorFShJeidwb8Xh779"
+          },
+          "account_number": "44",
+          "sequence": "1"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall18ez4rk2n7r80hrhxra9geqscdr6wc0fm6qhq42",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "Ai9hzr/RzOb6mjqhHxuilgwmZiAy7qMqs0IC68sEPust"
+          },
+          "account_number": "24",
+          "sequence": "1"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall187yxazcnn0pw6f5vzfv786d5eysw8gyz9m330g",
+          "pub_key": null,
+          "account_number": "19",
           "sequence": "0"
         },
         {
@@ -29,7 +135,7 @@
           "base_account": {
             "address": "mall1fl48vsnmsdzcv85q5d2q4z5ajdha8yu37gu5ml",
             "pub_key": null,
-            "account_number": "0",
+            "account_number": "1",
             "sequence": "0"
           },
           "name": "bonded_tokens_pool",
@@ -39,11 +145,21 @@
           ]
         },
         {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1tzc4u7yzqw86z2wgrg9fhgg5sf2ph5wdv3ndxt",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "AwIITlp/m5mv8luKd+tLl9NFsSd1i8HPQf3EFPn8ZEgL"
+          },
+          "account_number": "21",
+          "sequence": "11"
+        },
+        {
           "@type": "/cosmos.auth.v1beta1.ModuleAccount",
           "base_account": {
             "address": "mall1tygms3xhhs3yv487phx3dw4a95jn7t7l2gq9dt",
             "pub_key": null,
-            "account_number": "0",
+            "account_number": "2",
             "sequence": "0"
           },
           "name": "not_bonded_tokens_pool",
@@ -54,31 +170,312 @@
         },
         {
           "@type": "/cosmos.auth.v1beta1.BaseAccount",
-          "address": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "address": "mall1vmafl8f3s6uuzwnxkqz0eza47v6ecn0tznkrak",
           "pub_key": null,
-          "account_number": "5",
+          "account_number": "18",
           "sequence": "0"
         },
         {
           "@type": "/cosmos.auth.v1beta1.BaseAccount",
-          "address": "mall198h9saq46c4243r0zg88ma62a55xvsttnf7z3y",
+          "address": "mall1d5y85x8vudewarq7eedrsf05qtzwrcc9w5fw83",
           "pub_key": null,
-          "account_number": "6",
+          "account_number": "40",
+          "sequence": "0"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1wtafqztxf7qacnel92qfel6aecr7sxjjejq8n7",
+          "pub_key": null,
+          "account_number": "35",
+          "sequence": "0"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall10v344vk27p8hn2xf0srz2eh43nadl8awrgyqvf",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "A8szaF/gsio8NMC2Rxe98VUswWvymc+DTUfUBOeUs7qe"
+          },
+          "account_number": "16",
+          "sequence": "3"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.ModuleAccount",
+          "base_account": {
+            "address": "mall10d07y265gmmuvt4z0w9aw880jnsr700j33x75m",
+            "pub_key": null,
+            "account_number": "11",
+            "sequence": "0"
+          },
+          "name": "gov",
+          "permissions": [
+            "burner"
+          ]
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1sv59mhnfzc7yn567n2hpkkz8rl9c0syx8qgvp9",
+          "pub_key": null,
+          "account_number": "39",
+          "sequence": "0"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall130ec9f903l5ylmztxzwzawpywy2s43xrfwfplu",
+          "pub_key": null,
+          "account_number": "0",
+          "sequence": "0"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall13ajr9kyyyewhtcd797xjte7jsptar49j0nlwe2",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "A4wXkQPEiUbh4lAIS6EhCZ+tV/5rPx6W05J2N0EvtseH"
+          },
+          "account_number": "28",
+          "sequence": "2"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1jr9kaf0aae2ph62tenfhdna29h2w4yx8dl07p5",
+          "pub_key": null,
+          "account_number": "30",
+          "sequence": "0"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.ModuleAccount",
+          "base_account": {
+            "address": "mall1jv65s3grqf6v6jl3dp4t6c9t9rk99cd8vv38th",
+            "pub_key": null,
+            "account_number": "10",
+            "sequence": "0"
+          },
+          "name": "distribution",
+          "permissions": []
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1jd0cj8lw4hf8dxkpm24rp6sy5qegkryddfl0d4",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "AoUjkxr9Ci7pR7huq2NejSqryXKpgTVqVVmtORsrxS3D"
+          },
+          "account_number": "37",
+          "sequence": "1"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1jamwtkw0mqf3r2k7eaqc0m5xucyy0jnas4umm4",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "AzP2ZvRN54hgigECuCWJmKPi/UUSQVf/7359NeEzy+OC"
+          },
+          "account_number": "42",
+          "sequence": "1"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1nma8m9jl3e5mscr0rrn93hq43thw7ve6xfee4f",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "A9ptnqScWEep4Kz8auEEbV2ZedSTO5jAfOTuYXm88yBe"
+          },
+          "account_number": "13",
+          "sequence": "2"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall152pwrt9hpt52vp6wp4p593rp5xtew3v3yn0aen",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "A3I0Uiwx+LUo3803LfTcxSOqZmuiFM8UQcA6PZ7o41ga"
+          },
+          "account_number": "22",
+          "sequence": "1"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1558q3ffxhqrc90pl23gzpn3fzh37j3dyqx0tze",
+          "pub_key": null,
+          "account_number": "20",
+          "sequence": "0"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall149e2r9lkdu7tpuwax4dt6q6nt2nxgpmvxxmtpj",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "ApP3faeiOeqkRN7KYc3aJkQlThcM2I5hmKLfPE0C5y2H"
+          },
+          "account_number": "50",
+          "sequence": "1"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1kzkfc7ehk4rwr98mdue9mn97qeuacdvk2wephr",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "AtQNYfkB/WSS2Pyz46cWVKlD0ON0pCjK08+fAQIKsUK3"
+          },
+          "account_number": "47",
+          "sequence": "1"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1k47uc3ct4wjc2pr4k36cjm05h3qes6cm9uux2n",
+          "pub_key": null,
+          "account_number": "27",
+          "sequence": "0"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1hp4x5ekzgmcwdpa2s2hzn03py8j88xdhyqtduu",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "Azg1K71E1eF/aJ/uNX+b8I5QqDXfBCJDYY9c+wti49dE"
+          },
+          "account_number": "43",
+          "sequence": "1"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1cqqw9aarq7x20krpx60g5yny2n4va592n0t99t",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "A3GdUBZPGzS336zcgt7S7D7otpJDR9io/XifVE688Q+K"
+          },
+          "account_number": "49",
+          "sequence": "1"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1crev3upyllw4pzf9unnpvv9ucpskk96rjwshuw",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "AoHNLu+tcJWZLhKeXgvlO8aOY5Tdo+EXF3u0Vel6nyaP"
+          },
+          "account_number": "38",
+          "sequence": "1"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1cysrtvfwvs25j8cg5xxr7hjlgnq087vq0xpnkt",
+          "pub_key": null,
+          "account_number": "32",
           "sequence": "0"
         },
         {
           "@type": "/cosmos.auth.v1beta1.BaseAccount",
           "address": "mall1ezs4gg35npymrcsje96tm8ctqsjzrca9ap0hfc",
-          "pub_key": null,
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "ApHahnZ0PSOCU4URfldtKwGwpuzV4qIVaiZJcabRNc2u"
+          },
           "account_number": "7",
+          "sequence": "3"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1e3v6mxpsdgpulr9emspwkmr2p480txr850k9dn",
+          "pub_key": null,
+          "account_number": "26",
+          "sequence": "0"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.ModuleAccount",
+          "base_account": {
+            "address": "mall1mv4gw27wx2ac4x8uks8jyvfsugszza577usjmq",
+            "pub_key": null,
+            "account_number": "17",
+            "sequence": "0"
+          },
+          "name": "mlcoin",
+          "permissions": [
+            "minter",
+            "burner"
+          ]
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1msqlke9c8vvx27nzwupjw7tf8p4w4ygrytgzwx",
+          "pub_key": null,
+          "account_number": "36",
           "sequence": "0"
         },
         {
           "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "A5JU/VQMERknNooW76aW6+zyrYN4KkWzNqa5VhGhVPHW"
+          },
+          "account_number": "5",
+          "sequence": "106"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.ModuleAccount",
+          "base_account": {
+            "address": "mall1m3h30wlvsf8llruxtpukdvsy0km2kum8rzjr9g",
+            "pub_key": null,
+            "account_number": "12",
+            "sequence": "0"
+          },
+          "name": "mint",
+          "permissions": [
+            "minter"
+          ]
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1u9mqkl02w3g744va90ak338e80zlp3p4ehlwjp",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "AsRSD+vh0PCIEYQyR1tmXD0n4NrTDDQmWBaf9ioRyQJ5"
+          },
+          "account_number": "29",
+          "sequence": "3"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1ufnkfwda5pqv7ypzy59ju22y7sk922yhap3wf0",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "A863FORUswDoQMs27jqzWkHxodHR6uJsYVOvvssIDnRH"
+          },
+          "account_number": "15",
+          "sequence": "1"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
           "address": "mall17q95wy3grw0uajhsq62gdrwycurktz4gg36ldc",
-          "pub_key": null,
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "A94p6MSR65QcW340UXledHz1KT91PtAtprIbcN51QuEP"
+          },
           "account_number": "8",
-          "sequence": "0"
+          "sequence": "11"
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.ModuleAccount",
+          "base_account": {
+            "address": "mall17xpfvakm2amg962yls6f84z3kell8c5lm2kmf4",
+            "pub_key": null,
+            "account_number": "9",
+            "sequence": "0"
+          },
+          "name": "fee_collector",
+          "permissions": []
+        },
+        {
+          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+          "address": "mall1l8nmcy8p3nmlz72u2k80639k6f6hpvmnj4wul9",
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "AxdaVM831gVRv7BXtGpMZ/vDb7S2GPAr8tvwZn3bOe/i"
+          },
+          "account_number": "14",
+          "sequence": "2"
         }
       ]
     },
@@ -86,7 +483,9 @@
       "authorization": []
     },
     "badge": {
-      "params": {},
+      "params": {
+        "badge_issuer": ""
+      },
       "user_badge_map": []
     },
     "bank": {
@@ -96,11 +495,110 @@
       },
       "balances": [
         {
-          "address": "mall130ec9f903l5ylmztxzwzawpywy2s43xrfwfplu",
+          "address": "mall1q5tjfvfs4tpuz8kqkrvlxupfgzn0nu0ttt20tf",
           "coins": [
             {
               "denom": "stake",
-              "amount": "1000000000"
+              "amount": "5998800"
+            }
+          ]
+        },
+        {
+          "address": "mall1pdksjcjqhdwuyu8l5rzj6m9zugrrfyfwsuk24x",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "198987"
+            }
+          ]
+        },
+        {
+          "address": "mall1p5a055x5zn9ek6wdysm6ckne223zrtq2y9arqa",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "99998988"
+            }
+          ]
+        },
+        {
+          "address": "mall1p67mpgccp2tde3nmyg22v9xvsv325tctu0cn3c",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "99998988"
+            }
+          ]
+        },
+        {
+          "address": "mall1zjdj0uz8wwrfd8ve2jde0nn6k0jx3lul6sem8r",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "4000000"
+            }
+          ]
+        },
+        {
+          "address": "mall1raffr4d33as8gmz9vwpfypvsxwqpc8770uwv7r",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "50000000"
+            }
+          ]
+        },
+        {
+          "address": "mall19sdmzgvg8acynkk82ehmug4s2y5kh4zj3uqe3u",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "100000000"
+            }
+          ]
+        },
+        {
+          "address": "mall1x9vewxjw4k748lc5sd4vgy273tka3thdyvvxm6",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "100000"
+            }
+          ]
+        },
+        {
+          "address": "mall1xt5tx95hy7tmh8r3fw6530zujvj84jj6c6pupq",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "4997477"
+            }
+          ]
+        },
+        {
+          "address": "mall18n0al88vldtdy7clw4hn48sst7fs26j8rt4l4h",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "9998988"
+            }
+          ]
+        },
+        {
+          "address": "mall18ez4rk2n7r80hrhxra9geqscdr6wc0fm6qhq42",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "99998973"
+            }
+          ]
+        },
+        {
+          "address": "mall187yxazcnn0pw6f5vzfv786d5eysw8gyz9m330g",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "100000000"
             }
           ]
         },
@@ -114,25 +612,25 @@
           ]
         },
         {
-          "address": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "address": "mall1tzc4u7yzqw86z2wgrg9fhgg5sf2ph5wdv3ndxt",
           "coins": [
             {
               "denom": "stake",
-              "amount": "2000000000"
+              "amount": "89990483"
             }
           ]
         },
         {
-          "address": "mall198h9saq46c4243r0zg88ma62a55xvsttnf7z3y",
+          "address": "mall1vmafl8f3s6uuzwnxkqz0eza47v6ecn0tznkrak",
           "coins": [
             {
-              "denom": "stake",
-              "amount": "1000000000"
+              "denom": "mlcoin",
+              "amount": "470835"
             }
           ]
         },
         {
-          "address": "mall1ezs4gg35npymrcsje96tm8ctqsjzrca9ap0hfc",
+          "address": "mall1d5y85x8vudewarq7eedrsf05qtzwrcc9w5fw83",
           "coins": [
             {
               "denom": "stake",
@@ -141,16 +639,254 @@
           ]
         },
         {
+          "address": "mall1wtafqztxf7qacnel92qfel6aecr7sxjjejq8n7",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "100000000"
+            }
+          ]
+        },
+        {
+          "address": "mall10v344vk27p8hn2xf0srz2eh43nadl8awrgyqvf",
+          "coins": [
+            {
+              "denom": "mlcoin",
+              "amount": "470831"
+            },
+            {
+              "denom": "stake",
+              "amount": "99992500"
+            }
+          ]
+        },
+        {
+          "address": "mall1sv59mhnfzc7yn567n2hpkkz8rl9c0syx8qgvp9",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "100000000"
+            }
+          ]
+        },
+        {
+          "address": "mall130ec9f903l5ylmztxzwzawpywy2s43xrfwfplu",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "1000000000"
+            }
+          ]
+        },
+        {
+          "address": "mall13ajr9kyyyewhtcd797xjte7jsptar49j0nlwe2",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "5003351"
+            }
+          ]
+        },
+        {
+          "address": "mall1jr9kaf0aae2ph62tenfhdna29h2w4yx8dl07p5",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "100000000"
+            }
+          ]
+        },
+        {
+          "address": "mall1jv65s3grqf6v6jl3dp4t6c9t9rk99cd8vv38th",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "34564407"
+            }
+          ]
+        },
+        {
+          "address": "mall1jd0cj8lw4hf8dxkpm24rp6sy5qegkryddfl0d4",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "99998988"
+            }
+          ]
+        },
+        {
+          "address": "mall1jamwtkw0mqf3r2k7eaqc0m5xucyy0jnas4umm4",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "9998988"
+            }
+          ]
+        },
+        {
+          "address": "mall1nma8m9jl3e5mscr0rrn93hq43thw7ve6xfee4f",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "99998111"
+            }
+          ]
+        },
+        {
+          "address": "mall152pwrt9hpt52vp6wp4p593rp5xtew3v3yn0aen",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "4997477"
+            }
+          ]
+        },
+        {
+          "address": "mall1558q3ffxhqrc90pl23gzpn3fzh37j3dyqx0tze",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "100000000"
+            }
+          ]
+        },
+        {
+          "address": "mall149e2r9lkdu7tpuwax4dt6q6nt2nxgpmvxxmtpj",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "9998966"
+            }
+          ]
+        },
+        {
+          "address": "mall1kzkfc7ehk4rwr98mdue9mn97qeuacdvk2wephr",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "198987"
+            }
+          ]
+        },
+        {
+          "address": "mall1k47uc3ct4wjc2pr4k36cjm05h3qes6cm9uux2n",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "100000000"
+            }
+          ]
+        },
+        {
+          "address": "mall1hp4x5ekzgmcwdpa2s2hzn03py8j88xdhyqtduu",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "9998988"
+            }
+          ]
+        },
+        {
+          "address": "mall1cqqw9aarq7x20krpx60g5yny2n4va592n0t99t",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "198986"
+            }
+          ]
+        },
+        {
+          "address": "mall1crev3upyllw4pzf9unnpvv9ucpskk96rjwshuw",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "99998988"
+            }
+          ]
+        },
+        {
+          "address": "mall1cysrtvfwvs25j8cg5xxr7hjlgnq087vq0xpnkt",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "100000000"
+            }
+          ]
+        },
+        {
+          "address": "mall1e3v6mxpsdgpulr9emspwkmr2p480txr850k9dn",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "100000000"
+            }
+          ]
+        },
+        {
+          "address": "mall1msqlke9c8vvx27nzwupjw7tf8p4w4ygrytgzwx",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "100000000"
+            }
+          ]
+        },
+        {
+          "address": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "439951537"
+            }
+          ]
+        },
+        {
+          "address": "mall1u9mqkl02w3g744va90ak338e80zlp3p4ehlwjp",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "1151997846"
+            }
+          ]
+        },
+        {
+          "address": "mall1ufnkfwda5pqv7ypzy59ju22y7sk922yhap3wf0",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "975000"
+            }
+          ]
+        },
+        {
           "address": "mall17q95wy3grw0uajhsq62gdrwycurktz4gg36ldc",
           "coins": [
             {
               "denom": "stake",
-              "amount": "500000000"
+              "amount": "45000"
+            }
+          ]
+        },
+        {
+          "address": "mall1l8nmcy8p3nmlz72u2k80639k6f6hpvmnj4wul9",
+          "coins": [
+            {
+              "denom": "stake",
+              "amount": "950000"
             }
           ]
         }
       ],
-      "supply": [],
+      "supply": [
+        {
+          "denom": "mlcoin",
+          "amount": "941666"
+        },
+        {
+          "denom": "stake",
+          "amount": "5634149804"
+        }
+      ],
       "denom_metadata": [],
       "send_enabled": []
     },
@@ -158,7 +894,37 @@
       "account_permissions": [],
       "disabled_type_urls": []
     },
-    "consensus": null,
+    "crosschain": {
+      "params": {
+        "admin_address": "",
+        "supported_chains": [],
+        "min_transfer_amount": "0",
+        "max_transfer_amount": "0",
+        "transfer_timeout_blocks": "0"
+      },
+      "bridge_state": {
+        "next_transfer_id": "1",
+        "pending_transfers": [],
+        "completed_transfers": [],
+        "chain_balances": {}
+      },
+      "bridge_transfers": [],
+      "chain_routes": [],
+      "transfer_meta": []
+    },
+    "dex": {
+      "params": {
+        "default_fee": "0.003",
+        "min_liquidity": "1000",
+        "max_fee": "0.01",
+        "min_fee": "0.001",
+        "max_pool_drain_percent": 20,
+        "paused": false
+      },
+      "pools": [],
+      "next_pool_id": "1",
+      "pool_liquidity": []
+    },
     "distribution": {
       "params": {
         "community_tax": "0.020000000000000000",
@@ -167,54 +933,117 @@
         "withdraw_addr_enabled": true
       },
       "fee_pool": {
-        "community_pool": []
+        "community_pool": [
+          {
+            "denom": "stake",
+            "amount": "691404.760000000000000000"
+          }
+        ]
       },
       "delegator_withdraw_infos": [],
-      "previous_proposer": "",
-      "outstanding_rewards": [],
-      "validator_accumulated_commissions": [],
-      "validator_historical_rewards": [],
-      "validator_current_rewards": [],
-      "delegator_starting_infos": [],
+      "previous_proposer": "mallvalcons137s3z486unk0kd9vlf72mzc8ss04h4nkm7vvf3",
+      "outstanding_rewards": [
+        {
+          "validator_address": "mallvaloper130ec9f903l5ylmztxzwzawpywy2s43xr5j6h0s",
+          "outstanding_rewards": [
+            {
+              "denom": "stake",
+              "amount": "33873002.240000000000000000"
+            }
+          ]
+        }
+      ],
+      "validator_accumulated_commissions": [
+        {
+          "validator_address": "mallvaloper130ec9f903l5ylmztxzwzawpywy2s43xr5j6h0s",
+          "accumulated": {
+            "commission": [
+              {
+                "denom": "stake",
+                "amount": "3387300.224000000000000000"
+              }
+            ]
+          }
+        }
+      ],
+      "validator_historical_rewards": [
+        {
+          "validator_address": "mallvaloper130ec9f903l5ylmztxzwzawpywy2s43xr5j6h0s",
+          "period": "1",
+          "rewards": {
+            "cumulative_reward_ratio": [],
+            "reference_count": 2
+          }
+        }
+      ],
+      "validator_current_rewards": [
+        {
+          "validator_address": "mallvaloper130ec9f903l5ylmztxzwzawpywy2s43xr5j6h0s",
+          "rewards": {
+            "rewards": [
+              {
+                "denom": "stake",
+                "amount": "30485702.016000000000000000"
+              }
+            ],
+            "period": "2"
+          }
+        }
+      ],
+      "delegator_starting_infos": [
+        {
+          "delegator_address": "mall130ec9f903l5ylmztxzwzawpywy2s43xrfwfplu",
+          "validator_address": "mallvaloper130ec9f903l5ylmztxzwzawpywy2s43xr5j6h0s",
+          "starting_info": {
+            "previous_period": "1",
+            "stake": "1000000000.000000000000000000",
+            "height": "0"
+          }
+        }
+      ],
       "validator_slash_events": []
+    },
+    "edu": {
+      "params": {},
+      "document_record_map": []
     },
     "epochs": {
       "epochs": [
         {
           "identifier": "day",
-          "start_time": "0001-01-01T00:00:00Z",
+          "start_time": "2026-05-28T04:06:10.181913343Z",
           "duration": "86400s",
-          "current_epoch": "0",
-          "current_epoch_start_time": "0001-01-01T00:00:00Z",
-          "epoch_counting_started": false,
-          "current_epoch_start_height": "0"
+          "current_epoch": "165",
+          "current_epoch_start_time": "2026-11-08T04:06:10.181913343Z",
+          "epoch_counting_started": true,
+          "current_epoch_start_height": "282967"
         },
         {
           "identifier": "hour",
-          "start_time": "0001-01-01T00:00:00Z",
+          "start_time": "2026-05-28T04:06:10.181913343Z",
           "duration": "3600s",
-          "current_epoch": "0",
-          "current_epoch_start_time": "0001-01-01T00:00:00Z",
-          "epoch_counting_started": false,
-          "current_epoch_start_height": "0"
+          "current_epoch": "3954",
+          "current_epoch_start_time": "2026-11-08T21:06:10.181913343Z",
+          "epoch_counting_started": true,
+          "current_epoch_start_height": "291384"
         },
         {
           "identifier": "minute",
-          "start_time": "0001-01-01T00:00:00Z",
+          "start_time": "2026-05-28T04:06:10.181913343Z",
           "duration": "60s",
-          "current_epoch": "0",
-          "current_epoch_start_time": "0001-01-01T00:00:00Z",
-          "epoch_counting_started": false,
-          "current_epoch_start_height": "0"
+          "current_epoch": "237195",
+          "current_epoch_start_time": "2026-11-08T21:20:10.181913343Z",
+          "epoch_counting_started": true,
+          "current_epoch_start_height": "291536"
         },
         {
           "identifier": "week",
-          "start_time": "0001-01-01T00:00:00Z",
+          "start_time": "2026-05-28T04:06:10.181913343Z",
           "duration": "604800s",
-          "current_epoch": "0",
-          "current_epoch_start_time": "0001-01-01T00:00:00Z",
-          "epoch_counting_started": false,
-          "current_epoch_start_height": "0"
+          "current_epoch": "24",
+          "current_epoch_start_time": "2026-11-05T04:06:10.181913343Z",
+          "epoch_counting_started": true,
+          "current_epoch_start_height": "236705"
         }
       ]
     },
@@ -265,6 +1094,25 @@
       },
       "constitution": ""
     },
+    "governance": {
+      "starting_proposal_id": "0",
+      "deposits": [],
+      "votes": [],
+      "proposals": [],
+      "params": {
+        "min_deposit": [
+          {
+            "denom": "stake",
+            "amount": "1000"
+          }
+        ],
+        "voting_period": "604800s",
+        "threshold": "0.500000000000000000",
+        "veto_threshold": "0.334000000000000000",
+        "quorum": "0.334000000000000000"
+      },
+      "constitution": ""
+    },
     "group": {
       "group_seq": "0",
       "groups": [],
@@ -289,7 +1137,30 @@
         "next_client_sequence": "0"
       },
       "connection_genesis": {
-        "connections": [],
+        "connections": [
+          {
+            "id": "connection-localhost",
+            "client_id": "09-localhost",
+            "versions": [
+              {
+                "identifier": "1",
+                "features": [
+                  "ORDER_ORDERED",
+                  "ORDER_UNORDERED"
+                ]
+              }
+            ],
+            "state": "STATE_OPEN",
+            "counterparty": {
+              "client_id": "09-localhost",
+              "connection_id": "connection-localhost",
+              "prefix": {
+                "key_prefix": "aWJj"
+              }
+            },
+            "delay_period": "0"
+          }
+        ],
         "client_connection_paths": [],
         "next_connection_sequence": "0",
         "params": {
@@ -344,18 +1215,22 @@
       }
     },
     "mallpoints": {
-      "params": {},
+      "params": {
+        "points_issuer": ""
+      },
       "user_points_map": [],
       "conversion_window": {
         "is_open": true,
         "current_month": "1",
         "next_opening": "0"
-      }
+      },
+      "monthly_points_issued": []
     },
+    "marketplace": {},
     "mint": {
       "minter": {
-        "inflation": "0.130000000000000000",
-        "annual_provisions": "0.000000000000000000"
+        "inflation": "0.134409338712168008",
+        "annual_provisions": "757282333.366219687940277480"
       },
       "params": {
         "mint_denom": "stake",
@@ -369,60 +1244,51 @@
     "mlcoin": {
       "params": {
         "burn_wallet": "",
-        "mlpts_per_mlcns": "3200000",
         "min_stake_amount": "18250",
-        "min_conversion_rate": 1000,
-        "max_conversion_rate": 100000000
+        "mlpts_per_mlcns": "3200000",
+        "min_conversion_rate": "1000",
+        "max_conversion_rate": "100000000"
       },
       "wallet_balance_map": [
         {
-          "index": "mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg",
-          "address": "mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg",
-          "balance": "160000000000000",
-          "locked": "160000000000000"
-        },
-        {
-          "index": "mall1x9vewxjw4k748lc5sd4vgy273tka3thdyvvxm6",
-          "address": "mall1x9vewxjw4k748lc5sd4vgy273tka3thdyvvxm6",
-          "balance": "1500000000000",
-          "locked": "0"
-        },
-        {
-          "index": "mall1nma8m9jl3e5mscr0rrn93hq43thw7ve6xfee4f",
-          "address": "mall1nma8m9jl3e5mscr0rrn93hq43thw7ve6xfee4f",
-          "balance": "3000000000000",
-          "locked": "0"
+          "index": "mall1e3v6mxpsdgpulr9emspwkmr2p480txr850k9dn",
+          "address": "mall1e3v6mxpsdgpulr9emspwkmr2p480txr850k9dn",
+          "balance": "101500000",
+          "locked": "0",
+          "unlock_time": "0"
         },
         {
           "index": "mall1fgfc4hdtsdy59jqgswu3d4jpvnx6cn8zxewqa5",
           "address": "mall1fgfc4hdtsdy59jqgswu3d4jpvnx6cn8zxewqa5",
           "balance": "90000000000000",
-          "locked": "0"
+          "locked": "0",
+          "unlock_time": "0"
         },
         {
           "index": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
           "address": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
-          "balance": "100000000000",
-          "locked": "0"
-        },
-        {
-          "index": "mall198h9saq46c4243r0zg88ma62a55xvsttnf7z3y",
-          "address": "mall198h9saq46c4243r0zg88ma62a55xvsttnf7z3y",
-          "balance": "10000000000",
+          "balance": "81583130139",
           "locked": "0",
           "unlock_time": "0"
         },
         {
-          "index": "mall1ezs4gg35npymrcsje96tm8ctqsjzrca9ap0hfc",
-          "address": "mall1ezs4gg35npymrcsje96tm8ctqsjzrca9ap0hfc",
-          "balance": "10000000000",
+          "index": "mall1nma8m9jl3e5mscr0rrn93hq43thw7ve6xfee4f",
+          "address": "mall1nma8m9jl3e5mscr0rrn93hq43thw7ve6xfee4f",
+          "balance": "3000032999977",
           "locked": "0",
           "unlock_time": "0"
         },
         {
-          "index": "mall17q95wy3grw0uajhsq62gdrwycurktz4gg36ldc",
-          "address": "mall17q95wy3grw0uajhsq62gdrwycurktz4gg36ldc",
-          "balance": "50000000000",
+          "index": "mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg",
+          "address": "mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg",
+          "balance": "160077137106734",
+          "locked": "160000000000000",
+          "unlock_time": "0"
+        },
+        {
+          "index": "mall1x9vewxjw4k748lc5sd4vgy273tka3thdyvvxm6",
+          "address": "mall1x9vewxjw4k748lc5sd4vgy273tka3thdyvvxm6",
+          "balance": "1500000000000",
           "locked": "0",
           "unlock_time": "0"
         }
@@ -431,22 +1297,847 @@
         "total_supply": "670000000000000",
         "circulating": "4500000000000",
         "monthly_cap": "250000000000",
-        "daily_limit": "8333333333",
-        "current_month": "1",
-        "current_day": "1"
+        "daily_limit": "100000",
+        "current_month": "3",
+        "current_day": "1",
+        "emitted_total": "0",
+        "burned_total": "0",
+        "burn_wallet": "",
+        "burn_rate_bps": "0"
       },
-      "transaction_map": [],
-      "transaction_count": "0",
-      "market_price": null,
+      "transaction_map": [
+        {
+          "tx_id": "TX-0",
+          "from": "mall198h9saq46c4243r0zg88ma62a55xvsttnf7z3y",
+          "to": "mall1ezs4gg35npymrcsje96tm8ctqsjzrca9ap0hfc",
+          "amount": "100000000",
+          "tx_type": "transfer",
+          "timestamp": "1790652201",
+          "block_height": "51",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-1",
+          "from": "mall198h9saq46c4243r0zg88ma62a55xvsttnf7z3y",
+          "to": "mall1ezs4gg35npymrcsje96tm8ctqsjzrca9ap0hfc",
+          "amount": "100000000",
+          "tx_type": "transfer",
+          "timestamp": "1790652261",
+          "block_height": "59",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-10",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1558q3ffxhqrc90pl23gzpn3fzh37j3dyqx0tze",
+          "amount": "535714275",
+          "tx_type": "transfer",
+          "timestamp": "1790821727",
+          "block_height": "16267",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-11",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1tzc4u7yzqw86z2wgrg9fhgg5sf2ph5wdv3ndxt",
+          "amount": "1428571400",
+          "tx_type": "transfer",
+          "timestamp": "1790822942",
+          "block_height": "16492",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-12",
+          "from": "mall1tzc4u7yzqw86z2wgrg9fhgg5sf2ph5wdv3ndxt",
+          "to": "mall1jpepcztplafhw786fdv944swquxev8v0ejnjv0",
+          "amount": "10000000",
+          "tx_type": "transfer",
+          "timestamp": "1790822964",
+          "block_height": "16496",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-13",
+          "from": "mall1tzc4u7yzqw86z2wgrg9fhgg5sf2ph5wdv3ndxt",
+          "to": "mall13wfju5wws7arwpccw2z4f8eg8gh9tdl235cttz",
+          "amount": "50000000",
+          "tx_type": "transfer",
+          "timestamp": "1790823174",
+          "block_height": "16535",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-14",
+          "from": "mall1tzc4u7yzqw86z2wgrg9fhgg5sf2ph5wdv3ndxt",
+          "to": "mall1u2stwhw6tgv9n8nh66r5ny03h3p5jm64rtxs4d",
+          "amount": "5000000",
+          "tx_type": "transfer",
+          "timestamp": "1790823179",
+          "block_height": "16536",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-15",
+          "from": "mall1tzc4u7yzqw86z2wgrg9fhgg5sf2ph5wdv3ndxt",
+          "to": "mall1uqfp66564ya0enz75dk0qn9jv9v59kfn7pnrs6",
+          "amount": "50000000",
+          "tx_type": "transfer",
+          "timestamp": "1790823238",
+          "block_height": "16547",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-16",
+          "from": "mall1tzc4u7yzqw86z2wgrg9fhgg5sf2ph5wdv3ndxt",
+          "to": "mall152pwrt9hpt52vp6wp4p593rp5xtew3v3yn0aen",
+          "amount": "5000000",
+          "tx_type": "transfer",
+          "timestamp": "1790823249",
+          "block_height": "16549",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-17",
+          "from": "mall152pwrt9hpt52vp6wp4p593rp5xtew3v3yn0aen",
+          "to": "mall1jpepcztplafhw786fdv944swquxev8v0ejnjv0",
+          "amount": "1000000",
+          "tx_type": "transfer",
+          "timestamp": "1790823255",
+          "block_height": "16550",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-18",
+          "from": "mall1tzc4u7yzqw86z2wgrg9fhgg5sf2ph5wdv3ndxt",
+          "to": "mall1jpepcztplafhw786fdv944swquxev8v0ejnjv0",
+          "amount": "0",
+          "tx_type": "transfer",
+          "timestamp": "1790823260",
+          "block_height": "16551",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-19",
+          "from": "mall1tzc4u7yzqw86z2wgrg9fhgg5sf2ph5wdv3ndxt",
+          "to": "mall1543d770ruz9k7kusjp33jtevgwq97q66nx7ev3",
+          "amount": "50000000",
+          "tx_type": "transfer",
+          "timestamp": "1790823292",
+          "block_height": "16557",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-2",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall198h9saq46c4243r0zg88ma62a55xvsttnf7z3y",
+          "amount": "7142857000",
+          "tx_type": "transfer",
+          "timestamp": "1790653533",
+          "block_height": "220",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-20",
+          "from": "mall1tzc4u7yzqw86z2wgrg9fhgg5sf2ph5wdv3ndxt",
+          "to": "mall1xt5tx95hy7tmh8r3fw6530zujvj84jj6c6pupq",
+          "amount": "5000000",
+          "tx_type": "transfer",
+          "timestamp": "1790823303",
+          "block_height": "16559",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-21",
+          "from": "mall1xt5tx95hy7tmh8r3fw6530zujvj84jj6c6pupq",
+          "to": "mall1jpepcztplafhw786fdv944swquxev8v0ejnjv0",
+          "amount": "1000000",
+          "tx_type": "transfer",
+          "timestamp": "1790823308",
+          "block_height": "16560",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-22",
+          "from": "mall1tzc4u7yzqw86z2wgrg9fhgg5sf2ph5wdv3ndxt",
+          "to": "mall1jpepcztplafhw786fdv944swquxev8v0ejnjv0",
+          "amount": "0",
+          "tx_type": "transfer",
+          "timestamp": "1790823314",
+          "block_height": "16561",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-23",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall18ez4rk2n7r80hrhxra9geqscdr6wc0fm6qhq42",
+          "amount": "714285700",
+          "tx_type": "transfer",
+          "timestamp": "1790826662",
+          "block_height": "17178",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-24",
+          "from": "mall18ez4rk2n7r80hrhxra9geqscdr6wc0fm6qhq42",
+          "to": "mall1cekaeps8s5etp2a6sv4x7jxhkedzg034fvkrze",
+          "amount": "357000000",
+          "tx_type": "transfer",
+          "timestamp": "1790826706",
+          "block_height": "17186",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-25",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1e3v6mxpsdgpulr9emspwkmr2p480txr850k9dn",
+          "amount": "100000000",
+          "tx_type": "transfer",
+          "timestamp": "1792399374",
+          "block_height": "181278",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-26",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1k47uc3ct4wjc2pr4k36cjm05h3qes6cm9uux2n",
+          "amount": "33333329",
+          "tx_type": "transfer",
+          "timestamp": "1793456815",
+          "block_height": "187560",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-27",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1k47uc3ct4wjc2pr4k36cjm05h3qes6cm9uux2n",
+          "amount": "33333329",
+          "tx_type": "transfer",
+          "timestamp": "1793456965",
+          "block_height": "187588",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-28",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1k47uc3ct4wjc2pr4k36cjm05h3qes6cm9uux2n",
+          "amount": "33333329",
+          "tx_type": "transfer",
+          "timestamp": "1793457141",
+          "block_height": "187620",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-29",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1k47uc3ct4wjc2pr4k36cjm05h3qes6cm9uux2n",
+          "amount": "33333329",
+          "tx_type": "transfer",
+          "timestamp": "1793457240",
+          "block_height": "187635",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-3",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1nma8m9jl3e5mscr0rrn93hq43thw7ve6xfee4f",
+          "amount": "35500000",
+          "tx_type": "transfer",
+          "timestamp": "1790701854",
+          "block_height": "6519",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-30",
+          "from": "mall1nma8m9jl3e5mscr0rrn93hq43thw7ve6xfee4f",
+          "to": "mall1e3v6mxpsdgpulr9emspwkmr2p480txr850k9dn",
+          "amount": "1500000",
+          "tx_type": "transfer",
+          "timestamp": "1793533702",
+          "block_height": "190182",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-31",
+          "from": "mall1nma8m9jl3e5mscr0rrn93hq43thw7ve6xfee4f",
+          "to": "mall1wlenrkxhwpzcvr4n5uxyqqwytze9zsq22m24xx",
+          "amount": "1000000",
+          "tx_type": "transfer",
+          "timestamp": "1793534148",
+          "block_height": "190262",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-32",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1jr9kaf0aae2ph62tenfhdna29h2w4yx8dl07p5",
+          "amount": "500000000",
+          "tx_type": "transfer",
+          "timestamp": "1794053304",
+          "block_height": "273728",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-33",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1p67mpgccp2tde3nmyg22v9xvsv325tctu0cn3c",
+          "amount": "500000000",
+          "tx_type": "transfer",
+          "timestamp": "1794053486",
+          "block_height": "273760",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-34",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1cysrtvfwvs25j8cg5xxr7hjlgnq087vq0xpnkt",
+          "amount": "10000000",
+          "tx_type": "transfer",
+          "timestamp": "1794053497",
+          "block_height": "273762",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-35",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall19sdmzgvg8acynkk82ehmug4s2y5kh4zj3uqe3u",
+          "amount": "10000000",
+          "tx_type": "transfer",
+          "timestamp": "1794053508",
+          "block_height": "273764",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-36",
+          "from": "mall1p67mpgccp2tde3nmyg22v9xvsv325tctu0cn3c",
+          "to": "mall1cysrtvfwvs25j8cg5xxr7hjlgnq087vq0xpnkt",
+          "amount": "120000000",
+          "tx_type": "transfer",
+          "timestamp": "1794053520",
+          "block_height": "273766",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-37",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1p5a055x5zn9ek6wdysm6ckne223zrtq2y9arqa",
+          "amount": "500000000",
+          "tx_type": "transfer",
+          "timestamp": "1794053635",
+          "block_height": "273787",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-38",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1wtafqztxf7qacnel92qfel6aecr7sxjjejq8n7",
+          "amount": "10000000",
+          "tx_type": "transfer",
+          "timestamp": "1794053645",
+          "block_height": "273789",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-39",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1msqlke9c8vvx27nzwupjw7tf8p4w4ygrytgzwx",
+          "amount": "10000000",
+          "tx_type": "transfer",
+          "timestamp": "1794053656",
+          "block_height": "273791",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-4",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1ufnkfwda5pqv7ypzy59ju22y7sk922yhap3wf0",
+          "amount": "200",
+          "tx_type": "transfer_from",
+          "timestamp": "1790742617",
+          "block_height": "9570",
+          "memo": "Allowed transfer"
+        },
+        {
+          "tx_id": "TX-40",
+          "from": "mall1p5a055x5zn9ek6wdysm6ckne223zrtq2y9arqa",
+          "to": "mall1wtafqztxf7qacnel92qfel6aecr7sxjjejq8n7",
+          "amount": "120000000",
+          "tx_type": "transfer",
+          "timestamp": "1794053667",
+          "block_height": "273793",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-41",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1jd0cj8lw4hf8dxkpm24rp6sy5qegkryddfl0d4",
+          "amount": "500000000",
+          "tx_type": "transfer",
+          "timestamp": "1794053810",
+          "block_height": "273819",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-42",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1crev3upyllw4pzf9unnpvv9ucpskk96rjwshuw",
+          "amount": "10000000",
+          "tx_type": "transfer",
+          "timestamp": "1794053820",
+          "block_height": "273821",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-43",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1sv59mhnfzc7yn567n2hpkkz8rl9c0syx8qgvp9",
+          "amount": "10000000",
+          "tx_type": "transfer",
+          "timestamp": "1794053831",
+          "block_height": "273823",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-44",
+          "from": "mall1jd0cj8lw4hf8dxkpm24rp6sy5qegkryddfl0d4",
+          "to": "mall1crev3upyllw4pzf9unnpvv9ucpskk96rjwshuw",
+          "amount": "120000000",
+          "tx_type": "transfer",
+          "timestamp": "1794053842",
+          "block_height": "273825",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-45",
+          "from": "mall1crev3upyllw4pzf9unnpvv9ucpskk96rjwshuw",
+          "to": "mall1sv59mhnfzc7yn567n2hpkkz8rl9c0syx8qgvp9",
+          "amount": "45000000",
+          "tx_type": "transfer",
+          "timestamp": "1794053864",
+          "block_height": "273829",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-46",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1d5y85x8vudewarq7eedrsf05qtzwrcc9w5fw83",
+          "amount": "500000000",
+          "tx_type": "transfer",
+          "timestamp": "1794054177",
+          "block_height": "273886",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-47",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall126pj4amy49ljwffmwg7ek5h9xnc8652euyfz9d",
+          "amount": "10000000",
+          "tx_type": "transfer",
+          "timestamp": "1794054189",
+          "block_height": "273888",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-48",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1nz0ryzhdkdr82r6vamxmv3tuwy52z2knrvf45y",
+          "amount": "10000000",
+          "tx_type": "transfer",
+          "timestamp": "1794054200",
+          "block_height": "273890",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-49",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1raffr4d33as8gmz9vwpfypvsxwqpc8770uwv7r",
+          "amount": "5000000",
+          "tx_type": "transfer",
+          "timestamp": "1794054423",
+          "block_height": "273931",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-5",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall10v344vk27p8hn2xf0srz2eh43nadl8awrgyqvf",
+          "amount": "100000000",
+          "tx_type": "transfer",
+          "timestamp": "1790746793",
+          "block_height": "10327",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-50",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1jamwtkw0mqf3r2k7eaqc0m5xucyy0jnas4umm4",
+          "amount": "500000000",
+          "tx_type": "transfer",
+          "timestamp": "1794054641",
+          "block_height": "273971",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-51",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1hp4x5ekzgmcwdpa2s2hzn03py8j88xdhyqtduu",
+          "amount": "10000000",
+          "tx_type": "transfer",
+          "timestamp": "1794054652",
+          "block_height": "273973",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-52",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall18n0al88vldtdy7clw4hn48sst7fs26j8rt4l4h",
+          "amount": "10000000",
+          "tx_type": "transfer",
+          "timestamp": "1794054663",
+          "block_height": "273975",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-53",
+          "from": "mall1jamwtkw0mqf3r2k7eaqc0m5xucyy0jnas4umm4",
+          "to": "mall1hp4x5ekzgmcwdpa2s2hzn03py8j88xdhyqtduu",
+          "amount": "120000000",
+          "tx_type": "transfer",
+          "timestamp": "1794054673",
+          "block_height": "273977",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-54",
+          "from": "mall1hp4x5ekzgmcwdpa2s2hzn03py8j88xdhyqtduu",
+          "to": "mall18n0al88vldtdy7clw4hn48sst7fs26j8rt4l4h",
+          "amount": "45000000",
+          "tx_type": "transfer",
+          "timestamp": "1794054690",
+          "block_height": "273980",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-55",
+          "from": "mall18n0al88vldtdy7clw4hn48sst7fs26j8rt4l4h",
+          "to": "mall1jamwtkw0mqf3r2k7eaqc0m5xucyy0jnas4umm4",
+          "amount": "20000000",
+          "tx_type": "transfer",
+          "timestamp": "1794054706",
+          "block_height": "273983",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-56",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1perwugvpz8x53vf3reg9tq4t8aha55cplyerez",
+          "amount": "500000000",
+          "tx_type": "transfer",
+          "timestamp": "1794054907",
+          "block_height": "274020",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-57",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1q5tjfvfs4tpuz8kqkrvlxupfgzn0nu0ttt20tf",
+          "amount": "500000000",
+          "tx_type": "transfer",
+          "timestamp": "1794055217",
+          "block_height": "274074",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-58",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall14u0wdedvpx36yhsgma9w5nr6uwzal5jkulwtu4",
+          "amount": "500000000",
+          "tx_type": "transfer",
+          "timestamp": "1794055250",
+          "block_height": "274080",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-59",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1rdj6hj0dngf9gp6knlxudtzrq8wxcfwppsmvfz",
+          "amount": "500000000",
+          "tx_type": "transfer",
+          "timestamp": "1794055349",
+          "block_height": "274098",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-6",
+          "from": "mall10v344vk27p8hn2xf0srz2eh43nadl8awrgyqvf",
+          "to": "mall1rfljkgq7j8gzha8p94a5fx40l47edkpde2pk7l",
+          "amount": "10000000",
+          "tx_type": "transfer",
+          "timestamp": "1790750038",
+          "block_height": "10920",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-60",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1kzkfc7ehk4rwr98mdue9mn97qeuacdvk2wephr",
+          "amount": "500000000",
+          "tx_type": "transfer",
+          "timestamp": "1794055398",
+          "block_height": "274107",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-61",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1pdksjcjqhdwuyu8l5rzj6m9zugrrfyfwsuk24x",
+          "amount": "20000000",
+          "tx_type": "transfer",
+          "timestamp": "1794055408",
+          "block_height": "274109",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-62",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1cqqw9aarq7x20krpx60g5yny2n4va592n0t99t",
+          "amount": "20000000",
+          "tx_type": "transfer",
+          "timestamp": "1794055425",
+          "block_height": "274112",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-63",
+          "from": "mall1kzkfc7ehk4rwr98mdue9mn97qeuacdvk2wephr",
+          "to": "mall1pdksjcjqhdwuyu8l5rzj6m9zugrrfyfwsuk24x",
+          "amount": "120000000",
+          "tx_type": "transfer",
+          "timestamp": "1794055436",
+          "block_height": "274114",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-64",
+          "from": "mall1pdksjcjqhdwuyu8l5rzj6m9zugrrfyfwsuk24x",
+          "to": "mall1cqqw9aarq7x20krpx60g5yny2n4va592n0t99t",
+          "amount": "45000000",
+          "tx_type": "transfer",
+          "timestamp": "1794055441",
+          "block_height": "274115",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-65",
+          "from": "mall1cqqw9aarq7x20krpx60g5yny2n4va592n0t99t",
+          "to": "mall1kzkfc7ehk4rwr98mdue9mn97qeuacdvk2wephr",
+          "amount": "20000000",
+          "tx_type": "transfer",
+          "timestamp": "1794055447",
+          "block_height": "274116",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-66",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall149e2r9lkdu7tpuwax4dt6q6nt2nxgpmvxxmtpj",
+          "amount": "1000000000",
+          "tx_type": "transfer",
+          "timestamp": "1794062747",
+          "block_height": "275218",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-67",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall149e2r9lkdu7tpuwax4dt6q6nt2nxgpmvxxmtpj",
+          "amount": "1000000000",
+          "tx_type": "transfer",
+          "timestamp": "1794063172",
+          "block_height": "275292",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-68",
+          "from": "mall149e2r9lkdu7tpuwax4dt6q6nt2nxgpmvxxmtpj",
+          "to": "mall17q95wy3grw0uajhsq62gdrwycurktz4gg36ldc",
+          "amount": "5000000",
+          "tx_type": "transfer",
+          "timestamp": "1794063351",
+          "block_height": "275323",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-69",
+          "from": "mall17q95wy3grw0uajhsq62gdrwycurktz4gg36ldc",
+          "to": "mall149e2r9lkdu7tpuwax4dt6q6nt2nxgpmvxxmtpj",
+          "amount": "10000000",
+          "tx_type": "transfer",
+          "timestamp": "1794063846",
+          "block_height": "275414",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-7",
+          "from": "mall10v344vk27p8hn2xf0srz2eh43nadl8awrgyqvf",
+          "to": "staking",
+          "amount": "1000000",
+          "tx_type": "stake",
+          "timestamp": "1790751345",
+          "block_height": "11159",
+          "memo": "Staked for rewards"
+        },
+        {
+          "tx_id": "TX-70",
+          "from": "mall198h9saq46c4243r0zg88ma62a55xvsttnf7z3y",
+          "to": "mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg",
+          "amount": "16942690716",
+          "tx_type": "transfer",
+          "timestamp": "1794126270",
+          "block_height": "284527",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-71",
+          "from": "mall1ezs4gg35npymrcsje96tm8ctqsjzrca9ap0hfc",
+          "to": "mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg",
+          "amount": "10199901061",
+          "tx_type": "transfer",
+          "timestamp": "1794126275",
+          "block_height": "284528",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-72",
+          "from": "mall17q95wy3grw0uajhsq62gdrwycurktz4gg36ldc",
+          "to": "mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg",
+          "amount": "49994514957",
+          "tx_type": "transfer",
+          "timestamp": "1794126281",
+          "block_height": "284529",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-73",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall1pkzx7nleumq9a8kpes7wglg5manq2vplnwry54",
+          "amount": "10000000",
+          "tx_type": "transfer",
+          "timestamp": "1794168361",
+          "block_height": "290729",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-74",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall17q95wy3grw0uajhsq62gdrwycurktz4gg36ldc",
+          "amount": "10000000",
+          "tx_type": "transfer",
+          "timestamp": "1794168527",
+          "block_height": "290760",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-75",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall17q95wy3grw0uajhsq62gdrwycurktz4gg36ldc",
+          "amount": "10000000",
+          "tx_type": "transfer",
+          "timestamp": "1794168629",
+          "block_height": "290779",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-76",
+          "from": "mall17q95wy3grw0uajhsq62gdrwycurktz4gg36ldc",
+          "to": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "amount": "19999807",
+          "tx_type": "transfer",
+          "timestamp": "1794168650",
+          "block_height": "290783",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-77",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall17q95wy3grw0uajhsq62gdrwycurktz4gg36ldc",
+          "amount": "10000000",
+          "tx_type": "transfer",
+          "timestamp": "1794168773",
+          "block_height": "290806",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-78",
+          "from": "mall17q95wy3grw0uajhsq62gdrwycurktz4gg36ldc",
+          "to": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "amount": "9999904",
+          "tx_type": "transfer",
+          "timestamp": "1794168795",
+          "block_height": "290810",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-79",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall17q95wy3grw0uajhsq62gdrwycurktz4gg36ldc",
+          "amount": "10000000",
+          "tx_type": "transfer",
+          "timestamp": "1794168876",
+          "block_height": "290825",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-8",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall10v344vk27p8hn2xf0srz2eh43nadl8awrgyqvf",
+          "amount": "214285710",
+          "tx_type": "transfer",
+          "timestamp": "1790768438",
+          "block_height": "14276",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-80",
+          "from": "mall17q95wy3grw0uajhsq62gdrwycurktz4gg36ldc",
+          "to": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "amount": "9999904",
+          "tx_type": "transfer",
+          "timestamp": "1794168897",
+          "block_height": "290829",
+          "memo": "P2P transfer"
+        },
+        {
+          "tx_id": "TX-9",
+          "from": "mall1msa4wcpvw20x4x60faywnfqws0v95plq6nsyp0",
+          "to": "mall187yxazcnn0pw6f5vzfv786d5eysw8gyz9m330g",
+          "amount": "357142850",
+          "tx_type": "transfer",
+          "timestamp": "1790821463",
+          "block_height": "16218",
+          "memo": "P2P transfer"
+        }
+      ],
+      "transaction_count": "81",
+      "market_price": {
+        "buy_price": "62",
+        "sell_price": "58",
+        "total_buy_volume": "0",
+        "total_sell_volume": "0",
+        "last_update_height": "291500"
+      },
       "kes_balance_map": [],
-      "trade_history": []
+      "trade_history": [],
+      "fees_accumulated": {
+        "transaction_fees": "870",
+        "trading_fees": "0",
+        "conversion_fees": "0",
+        "last_distribution_time": "0"
+      }
     },
     "nft": {
       "classes": [],
       "entries": []
     },
-    "params": null,
-    "runtime": null,
     "slashing": {
       "params": {
         "signed_blocks_window": "100",
@@ -461,14 +2152,19 @@
           "validator_signing_info": {
             "address": "mallvalcons137s3z486unk0kd9vlf72mzc8ss04h4nkm7vvf3",
             "start_height": "0",
-            "index_offset": "0",
+            "index_offset": "291541",
             "jailed_until": "1970-01-01T00:00:00Z",
             "tombstoned": false,
             "missed_blocks_counter": "0"
           }
         }
       ],
-      "missed_blocks": []
+      "missed_blocks": [
+        {
+          "address": "mallvalcons137s3z486unk0kd9vlf72mzc8ss04h4nkm7vvf3",
+          "missed_blocks": []
+        }
+      ]
     },
     "staking": {
       "params": {
@@ -479,11 +2175,11 @@
         "bond_denom": "stake",
         "min_commission_rate": "0.000000000000000000"
       },
-      "last_total_power": "1",
+      "last_total_power": "1000",
       "last_validator_powers": [
         {
           "address": "mallvaloper130ec9f903l5ylmztxzwzawpywy2s43xr5j6h0s",
-          "power": "1"
+          "power": "1000"
         }
       ],
       "validators": [
@@ -514,7 +2210,9 @@
             },
             "update_time": "2024-01-01T00:00:00Z"
           },
-          "min_self_delegation": "1"
+          "min_self_delegation": "1",
+          "unbonding_on_hold_ref_count": "0",
+          "unbonding_ids": []
         }
       ],
       "delegations": [
@@ -526,7 +2224,7 @@
       ],
       "unbonding_delegations": [],
       "redelegations": [],
-      "exported": false
+      "exported": true
     },
     "transfer": {
       "port_id": "transfer",
@@ -538,9 +2236,21 @@
       "total_escrowed": []
     },
     "upgrade": {},
+    "vault": {},
     "vesting": {}
   },
   "consensus": {
+    "validators": [
+      {
+        "address": "8FA11154FAE4ECFB34ACFA7CAD8B07841F5BD676",
+        "pub_key": {
+          "type": "tendermint/PubKeyEd25519",
+          "value": "N8pZavyOJM/rhoRf92wTWlBO0lSGwFC/pE/Ri3vKZQw="
+        },
+        "power": "1000",
+        "name": "validator1"
+      }
+    ],
     "params": {
       "block": {
         "max_bytes": "22020096",
@@ -563,16 +2273,5 @@
         "vote_extensions_enable_height": "0"
       }
     }
-  },
-  "validators": [
-    {
-      "address": "8FA11154FAE4ECFB34ACFA7CAD8B07841F5BD676",
-      "pub_key": {
-        "type": "tendermint/PubKeyEd25519",
-        "value": "N8pZavyOJM/rhoRf92wTWlBO0lSGwFC/pE/Ri3vKZQw="
-      },
-      "power": "1",
-      "name": "validator1"
-    }
-  ]
+  }
 }

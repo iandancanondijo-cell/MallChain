@@ -18,7 +18,11 @@ const TaskSubmissionSchema = new Schema({
   assigned_at: { type: Date },
   assignment_status: {
     type: String,
-    enum: ['none', 'pending_assignment', 'assigned', 'voting', 'vote_complete', 'admin_review', 'approved', 'rejected'],
+    // 'no_reviewers' is set by autoAssignReviewers when no staked reviewer
+    // other than the submitter exists. It replaces the old silent `none`
+    // fallback so the admin queue can say WHY the task is sitting there
+    // instead of showing a task with votes_required=6 and nobody assigned.
+    enum: ['none', 'pending_assignment', 'assigned', 'voting', 'vote_complete', 'admin_review', 'approved', 'rejected', 'no_reviewers'],
     default: 'none'
   },
 

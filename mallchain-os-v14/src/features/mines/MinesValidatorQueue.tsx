@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useStoreVersion, fmtNum, toast } from '../../components/ui';
 import { minesApi, type AssignedTask, type ReviewerProfile } from '../../services/minesApi';
+import { ProofView } from './ProofView';
 
 /**
  * Proof Reviewer queue — real content-review game: submissions are randomly
- * assigned to 6 staked reviewers, votes are reputation-weighted, and the
- * submitter is rewarded once the weighted threshold resolves. See
- * backend/src/services/minesReviewService.js.
+ * assigned to up to 6 staked reviewers (fewer when the pool is smaller, and
+ * straight to the admin queue when the only active reviewer is the submitter),
+ * votes are reputation-weighted, and the submitter is rewarded once the
+ * weighted threshold resolves. See backend/src/services/minesReviewService.js.
  */
 export default function MinesValidatorQueue() {
   useStoreVersion();
@@ -97,7 +99,7 @@ export default function MinesValidatorQueue() {
               <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginTop: 5 }}>
                 <span className="chip">Votes: <b>{t.votes_yes + t.votes_no} / {t.votes_required}</b></span>
                 {t.voting_deadline && <span className="chip">Deadline: {new Date(t.voting_deadline).toLocaleString()}</span>}
-                {t.proof_url && <a className="chip" href={t.proof_url} target="_blank" rel="noreferrer">View proof ↗</a>}
+                {t.proof_url && <ProofView proofUrl={t.proof_url} />}
               </div>
             </div>
             <div style={{ textAlign: 'right' }}>

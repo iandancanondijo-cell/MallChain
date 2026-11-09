@@ -56,6 +56,9 @@ router.get('/tasks/pending-assignment', requireAdmin, async (_req, res) => {
       $or: [
         { assignment_status: 'none', status: 'manual_review' },
         { assignment_status: 'pending_assignment', status: 'manual_review' },
+        // No staked reviewer other than the submitter existed, so
+        // autoAssignReviewers routed it straight here (see minesReviewService).
+        { assignment_status: 'no_reviewers', status: 'manual_review' },
       ]
     }).sort({ created_at: -1 }).limit(100).lean();
     return res.json(ok(tasks));
@@ -152,15 +155,32 @@ router.get('/validators/active', requireAdmin, async (_req, res) => {
 router.post('/tasks/:id/assign', requireAdmin, async (req, res) => {
   try {
     const { validator_ids } = req.body;
-    if (!Array.isArray(validator_ids) || validator_ids.length !== 6) {
-      return res.status(400).json(fail('Exactly 6 validators must be assigned'));
+    // Auto-assignment happily works with fewer than REVIEWERS_PER_TASK
+    // reviewers (votes_required tracks the number actually picked), so the
+    // manual route has to accept the same range. Demanding exactly 6 made it
+    // impossible to route a task to the one or two reviewers who exist, which
+    // left 'no_reviewers' tasks stuck in the admin queue with no way to hand
+    // them to a reviewer through the UI.
+    if (!Array.isArray(validator_ids) || validator_ids.length === 0 || validator_ids.length > 6) {
+      return res.status(400).json(fail('Between 1 and 6 validators must be assigned'));
     }
 
     const task = await TaskSubmission.findById(req.params.id);
     if (!task) return res.status(404).json(fail('task not found'));
 
-    if (task.assignment_status !== 'none' && task.assignment_status !== 'pending_assignment') {
+    if (task.assignment_status !== 'none' && task.assignment_status !== 'pending_assignment'
+      && task.assignment_status !== 'no_reviewers') {
       return res.status(400).json(fail(`task is already in status: ${task.assignment_status}`));
+    }
+
+    // A submitter must not review their own proof: assigned_validators is
+    // also the authorization key for GET /api/mines/proof/:ref, so leaving
+    // the miner in this list would hand them read access to their own upload
+    // through the reviewer path and let their vote count toward quorum.
+    const minerIds = new Set([String(task.miner_id)]);
+    const selfReview = validator_ids.filter((v) => minerIds.has(String(v)));
+    if (selfReview.length) {
+      return res.status(400).json(fail('The submitter cannot be assigned as a reviewer of their own task'));
     }
 
     // Set voting deadline: 48 hours from now
@@ -170,7 +190,9 @@ router.post('/tasks/:id/assign', requireAdmin, async (req, res) => {
     task.assigned_validators = validator_ids;
     task.assigned_at = new Date();
     task.assignment_status = 'assigned';
-    task.votes_required = 6;
+    task.votes_required = validator_ids.length;
+    task.votes_yes_weight = 0;
+    task.votes_no_weight = 0;
     task.voting_deadline = votingDeadline;
     task.validator_votes = {};
 

@@ -13,11 +13,31 @@
 #
 # CRITICAL MongoDB rule: mongod MUST use --dbpath /home/elle_bryson/mongodb-data
 # (persistent). NEVER /tmp — tmpfs wipes the whole database on power loss.
+#
+# SINGLE INSTANCE: this runs from three places now (@reboot, a */10 system cron,
+# and the Qoder watchdog automation). Two overlapping passes could each decide a
+# service is down and start it twice — worst case a second `marketplaced` node on
+# the same home dir, which wedges the chain. An exclusive lock makes any second
+# invocation exit immediately instead of racing the first.
 set -u
 
 REPO=/home/elle_bryson/Documents/MarketplaceBlockchain-Mallchain
 MONGO_DBPATH=/home/elle_bryson/mongodb-data
 STATUS=0
+
+LOCK=/tmp/health-guard.lock
+exec 9>"$LOCK" || exit 0
+if ! flock -n 9; then
+  echo "OK guard (another health-guard pass holds $LOCK; skipping this run)"
+  exit 0
+fi
+
+# Cold-boot patience (2026-11-09): after a power loss the node has to replay
+# blocks before :26657 answers, and systemd takes a minute to bring the tunnel
+# up. The old fixed 40s chain wait / instant cloudflared check declared both
+# FAILED on the 06:34 boot while they were still legitimately starting — which
+# made a normal boot look like an outage. BOOT_WAIT multiplies those budgets.
+BOOT_WAIT=${BOOT_WAIT:-1}
 
 say() { echo "$@"; }
 
@@ -79,7 +99,7 @@ check_chain() {
         --home "$REPO/blockchain_working" --minimum-gas-prices "0.01stake" \
         > /tmp/chain.log 2>&1 &
     }
-    for i in $(seq 1 20); do h1=$(chain_height); [ -n "$h1" ] && break; sleep 2; done
+    for i in $(seq 1 $((20 * BOOT_WAIT))); do h1=$(chain_height); [ -n "$h1" ] && break; sleep 2; done
     if [ -z "$h1" ]; then
       say "FAILED chain — no RPC response on :26657; check /tmp/chain.log"
       STATUS=1
@@ -193,11 +213,20 @@ check_devserver() {
 
 # -------------------------------------------------- Tunnel connector (root)
 check_cloudflared() {
+  # systemd owns this process (unit is enabled, runs as root with
+  # /etc/cloudflared/token) and it can take the first minute of boot to
+  # register, so poll before declaring it missing. Still never started from
+  # here — it needs sudo, and the standing rule is to report rather than
+  # sudo-start the tunnel.
+  for i in $(seq 1 $((1 + 4 * BOOT_WAIT))); do
+    pgrep -f "cloudflared.*tunnel run" >/dev/null && break
+    sleep 15
+  done
   if pgrep -f "cloudflared.*tunnel run" >/dev/null; then
     say "OK cloudflared (api.mallchain.network tunnel process alive)"
   else
     # Runs as root with /etc/cloudflared/token — cannot auto-start unprivileged.
-    say "FAILED cloudflared — tunnel process not running; needs: sudo /home/elle_bryson/.local/bin/cloudflared --no-autoupdate tunnel run --token-file /etc/cloudflared/token & "
+    say "FAILED cloudflared — tunnel process not running; needs: sudo systemctl restart cloudflared (or: sudo /home/elle_bryson/.local/bin/cloudflared --no-autoupdate tunnel run --token-file /etc/cloudflared/token &)"
     STATUS=1
   fi
 }

@@ -3,11 +3,24 @@ const express = require('express');
 
 jest.mock('../models/user', () => ({
   find: jest.fn(),
+  // /leaderboard decrypts each row's PII before mapping it (username/email are
+  // encrypted at rest), so without this the handler threw into its own
+  // fail-open catch and returned an empty board.
+  decryptUserPii: jest.fn((u) => u),
 }));
 jest.mock('../models/TaskSubmission', () => ({ find: jest.fn(), findById: jest.fn(), create: jest.fn() }));
 jest.mock('../models/Campaign', () => ({ find: jest.fn(), findById: jest.fn(), create: jest.fn(), findByIdAndUpdate: jest.fn() }));
 jest.mock('../models/WalletTransaction', () => ({ find: jest.fn(), create: jest.fn() }));
 jest.mock('../services/minesReviewService', () => ({ autoAssignReviewers: jest.fn() }));
+// routes/mines pulls in the auth middleware, whose real auth cache and token
+// denylist open a persistent Redis client. That handle outlives the last test
+// and the suite never exits (jest sits at "Ran all test suites" forever), so
+// stub them — this route needs neither for the leaderboard.
+jest.mock('../middleware/authCache', () => ({
+  getCachedUser: jest.fn().mockResolvedValue(null),
+  setCachedUser: jest.fn().mockResolvedValue(undefined),
+}));
+jest.mock('../middleware/tokenDenylist', () => ({ isRevoked: jest.fn().mockResolvedValue(false) }));
 
 const User = require('../models/user');
 const minesRouter = require('../routes/mines');

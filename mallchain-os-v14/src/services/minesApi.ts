@@ -213,6 +213,24 @@ class MinesApi {
     return unwrap(api.post('/api/mines/submissions', payload));
   }
 
+  /**
+   * Upload an image proof (PNG or JPG, max 8 MB — the backend's multer
+   * allowlist/limit in middleware/upload.js enforces both) so reviewers get a
+   * visual of what the submitter actually did. Multipart like
+   * adminApi.uploadAdminProof / kycApi.uploadDocument: `api.upload` posts the
+   * FormData as-is and lets the browser set the boundary Content-Type.
+   *
+   * The returned `documentRef` is the on-disk filename; pass it back as
+   * `proof_url` to submitTask (POST /submissions only accepts refs that were
+   * genuinely uploaded by this account, or a real http(s) URL). Reviewers read
+   * the image through /api/mines/proof/:ref.
+   */
+  async uploadProof(file: File): Promise<ApiResult<{ documentRef: string }>> {
+    const fd = new FormData();
+    fd.append('proof', file);
+    return unwrap(api.upload<Envelope<{ documentRef: string }>>('/api/mines/upload', fd));
+  }
+
   async campaignLeaderboard(): Promise<ApiResult<ParticipantLeaderboardEntry[]>> {
     return unwrap(api.get('/api/mines/leaderboard'));
   }

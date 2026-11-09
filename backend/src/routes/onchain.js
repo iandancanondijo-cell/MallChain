@@ -3,6 +3,7 @@ const router = express.Router();
 const logger = require('../utils/logger')
 const axios = require('axios');
 const requireAuth = require('../middleware/requireAuth');
+const mallcoinService = require('../services/mallcoinService');
 
 const CHAIN_RPC = process.env.CHAIN_RPC || 'http://localhost:26657';
 const CHAIN_REST = process.env.CHAIN_REST || 'http://localhost:1317';
@@ -94,23 +95,41 @@ router.get('/wallet/:address/balance', async (req, res) => {
       return res.status(400).json({ error: 'Address required' });
     }
 
-    const url = `${CHAIN_REST.replace(/\/$/, '')}/cosmos/bank/v1beta1/balances/${address}`;
-    const response = await axios.get(url, { timeout: 3000 });
-    const data = response.data || {};
+    // MLCNS is NOT a bank denom — the mlcoin module keeps its own
+    // wallet_balance store (x/mlcoin keeper), and cosmos/bank/v1beta1/balances
+    // for a normal user answers with only stake/MLC. Reading bank here and
+    // picking `denom === 'mlcoin'` therefore reported balance 0 for a wallet
+    // that really holds 3,000,032 MLCNS while still answering
+    // `success: true, source: 'blockchain'` — a silent wrong number rather
+    // than an error. Query the module that actually holds the asset, and keep
+    // the bank call only as an supplementary field for anyone who wants the
+    // spendable coin-denom balance.
+    const mlcoin = await mallcoinService.getWalletBalance(address);
 
-    let mlcBalance = 0;
-    const balances = data.balances || [];
-    const mlcBalObj = balances.find(b => b.denom === 'mlcoin');
-    if (mlcBalObj) {
-      mlcBalance = Number(mlcBalObj.amount);
+    let bankCoins = [];
+    try {
+      const bankUrl = `${CHAIN_REST.replace(/\/$/, '')}/cosmos/bank/v1beta1/balances/${address}`;
+      const bankRes = await axios.get(bankUrl, { timeout: 3000 });
+      bankCoins = bankRes.data?.balances || [];
+    } catch (bankErr) {
+      // Bank denoms are secondary information; the mlcoin figure above is the
+      // answer this endpoint exists to give, so a bank failure is not fatal.
     }
 
     return res.json({
       success: true,
       address,
-      balance: mlcBalance,
-      denom: 'mlcoin',
-      source: 'blockchain'
+      // base-unit (1e6 = 1 MLCNS) strings straight from the mlcoin store, plus
+      // the human-readable form so no caller has to guess the scaling.
+      balance: mlcoin.balance,
+      balanceMlcns: mlcoin.balanceDisplay,
+      locked: mlcoin.locked,
+      available: mlcoin.available,
+      availableMlcns: mlcoin.availableDisplay,
+      unlockTime: mlcoin.unlockTime,
+      denom: 'MLCNS',
+      source: 'blockchain',
+      bankCoins,
     });
   } catch (e) {
     logger.error('onchain', { route: req.originalUrl, error: e.message || String(e) });
@@ -118,7 +137,7 @@ router.get('/wallet/:address/balance', async (req, res) => {
       success: true,
       address: req.params.address,
       balance: 0,
-      denom: 'mlcoin',
+      denom: 'MLCNS',
       source: 'fallback',
       error: 'internal error'
     });

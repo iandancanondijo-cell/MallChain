@@ -44,6 +44,16 @@ jest.mock('../utils/activityTracker', () => ({
 jest.mock('../services/liquidityActivityService', () => ({
   recordTransferActivity: jest.fn(),
 }));
+// Both broadcast relays (/mallcoins and /mlcns/transfer) run the
+// ReceiveIntent anti-cheat middleware before the controller. Its model is not
+// mocked by default, so the findOne buffered on a Mongo connection that never
+// exists in tests and every send request died at the 5s test timeout. No
+// active intent = the classic any-amount path.
+jest.mock('../models/receiveIntent', () => ({
+  findActive: jest.fn().mockResolvedValue(null),
+  toMicro: (mlcns) => Math.round(Number(mlcns) * 1e6),
+  updateOne: jest.fn().mockResolvedValue({}),
+}));
 
 const axios = require('axios');
 const mallcoinService = require('../services/mallcoinService');

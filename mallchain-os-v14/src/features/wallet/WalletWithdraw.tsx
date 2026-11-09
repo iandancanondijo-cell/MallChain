@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
-import { Building2, Phone, Coins, CheckCircle2, Loader2, Shield, FileText, AlertTriangle, ArrowRight, Flame, Landmark, Clock, Upload } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Building2, Phone, Coins, CheckCircle2, Loader2, Shield, FileText, AlertTriangle, ArrowRight, Flame, Landmark, Clock, Upload, Lock } from 'lucide-react';
 import { store } from '../../store/store';
 import { useStoreVersion, toast } from '../../components/ui';
-import { buyApi, type BuyConfig, type SellPreview, type SellResult, type SellStatus } from '../../services/buyApi';
+import { buyApi, type BuyConfig, type SellQuote, type SellResult, type SellStatus, type WalletCapacity } from '../../services/buyApi';
 import { withdrawalAmlApi, NATIVE_EARNINGS_SOURCES, type FundsSource } from '../../services/withdrawalAmlApi';
 import { buildSignedTxBytes, MallcoinTxError } from '../../services/mallcoinTx';
 import { requestMnemonic } from '../../services/mnemonicAccess';
@@ -10,6 +10,15 @@ import { Tooltip } from '../../components/Tooltip';
 import { useLivePrice } from '../../hooks/useLivePrice';
 
 type Step = 'form' | 'aml-declare' | 'confirm' | 'processing' | 'done';
+
+/**
+ * Any valid amount works for reading the wallet's cash-out capacity: the
+ * `wallet` block of a breakdown (balance / locked / max sellable) is derived
+ * from chain state alone, not from the amount requested. The read-only preview
+ * route is used rather than the quote route so this doesn't mint a throwaway
+ * quote or get refused for sitting under the minimum.
+ */
+const CAPACITY_PROBE_MLCNS = 1;
 
 const STEP_META: { label: string; icon: typeof Building2 }[] = [
   { label: 'Amount', icon: Coins },
@@ -43,7 +52,12 @@ export default function WalletWithdraw() {
   const [amount, setAmount] = useState('');
   const [phone, setPhone] = useState('');
   const [step, setStep] = useState<Step>('form');
-  const [preview, setPreview] = useState<SellPreview | null>(null);
+  const [preview, setPreview] = useState<SellQuote | null>(null);
+  const [capacity, setCapacity] = useState<WalletCapacity | null>(null);
+  /** The user must tick this on the review screen before the sign button opens — the whole point of showing the arithmetic. */
+  const [reviewed, setReviewed] = useState(false);
+  /** Seconds left on `preview.quoteId`; hits 0 → the numbers must be recomputed. */
+  const [quoteSecondsLeft, setQuoteSecondsLeft] = useState(0);
   const [result, setResult] = useState<SellResult | null>(null);
   const [status, setStatus] = useState<SellStatus | null>(null);
   const [busy, setBusy] = useState(false);
@@ -58,11 +72,13 @@ export default function WalletWithdraw() {
   const isNativeEarnings = NATIVE_EARNINGS_SOURCES.includes(fundsSource);
 
   const { sellKes } = useLivePrice();
-  // Selling/cash-out is disabled for now (buy-only phase); this rate is display
-  // only and now comes from the same live source as the rest of the platform
-  // rather than a hardcoded 0.58 that could disagree with the real price.
+  // Display-only rate on the amount step. The number a cash-out is actually
+  // priced at comes from the server breakdown (preview.sellPriceKes), read from
+  // the chain, so this can disagree harmlessly — it's labelled an estimate.
   const sellRateKes = config?.rates?.sellPriceKes ?? sellKes ?? 0;
   const payoutConfigured = config?.configured?.b2cPayout ?? false;
+  /** Locked wallet: the mlcoin module refuses every transfer out, so cash-out is genuinely unavailable, not just inconvenient. */
+  const walletLocked = capacity ? capacity.transferable === false : false;
 
   useEffect(() => {
     buyApi.getConfig().then((r) => {
@@ -72,6 +88,30 @@ export default function WalletWithdraw() {
       if (pollRef.current) clearInterval(pollRef.current);
     };
   }, []);
+
+  // Read the wallet's cash-out capacity: this is what powers the "Max" button
+  // and the locked-funds warning, and it has to come from the chain (the
+  // client store keeps a balance, but not the vesting/locked state the module
+  // enforces on every transfer).
+  const refreshCapacity = useCallback(async () => {
+    if (!address) return;
+    const r = await buyApi.sellPreview(CAPACITY_PROBE_MLCNS, address);
+    if (r.ok && r.data?.wallet) setCapacity(r.data.wallet);
+  }, [address]);
+
+  useEffect(() => {
+    void refreshCapacity();
+  }, [refreshCapacity]);
+
+  // Tick the quote down so the review screen can say out loud when its numbers
+  // stop being valid, instead of letting the submit fail with a 409. The
+  // countdown itself is seeded wherever a quote is stored (goToConfirm/requote)
+  // — doing it here too would mean one render where fresh numbers look expired.
+  useEffect(() => {
+    if (!preview?.quoteId) return;
+    const id = setInterval(() => setQuoteSecondsLeft((s) => (s > 0 ? s - 1 : 0)), 1000);
+    return () => clearInterval(id);
+  }, [preview]);
 
   const goToConfirm = async () => {
     setErr('');
@@ -83,9 +123,30 @@ export default function WalletWithdraw() {
     if (!config?.chainSettlement?.cashoutReceiverAddress) { toast('Cash-out receiving address is not configured — try again later.', false); return; }
 
     setBusy(true);
-    const res = await buyApi.sellPreview(mlcns, address);
+    const res = await buyApi.sellQuote(mlcns, address);
     setBusy(false);
-    if (!res.ok || !res.data) { toast(res.error || 'Failed to preview this cash-out', false); return; }
+    if (!res.ok || !res.data) {
+      // The two arithmetic rejections are worth more than a toast: they say
+      // exactly what the chain would have rejected after the user signed, and
+      // the "over-balance" one carries the real maximum (amount + its fee
+      // transfer fee must both fit).
+      if (res.serverCode === 'wallet_locked') {
+        const w = res.details as WalletCapacity | undefined;
+        if (w) setCapacity(w);
+        setErr(w?.transferable === false
+          ? `This wallet holds ${w.lockedMlcns.toFixed(2)} MLCNS under vesting, and the chain refuses every transfer out of a locked wallet until ${w.unlockTime ? new Date(w.unlockTime).toLocaleString() : 'the unlock passes'}.`
+          : res.error || 'This wallet cannot send right now.');
+        return;
+      }
+      if (res.serverCode === 'exceeds_available_balance') {
+        const w = res.details as WalletCapacity | undefined;
+        if (w) setCapacity(w);
+        setErr(`${res.error}${w ? ` Enter ${w.maxSellableMlcns.toFixed(6)} or less, or tap Max.` : ''}`);
+        return;
+      }
+      setErr(res.error || 'Failed to calculate this cash-out');
+      return;
+    }
     const p = res.data;
 
     if (!p.minimum.ok) { toast(`Minimum withdrawal is ${p.minimum.minimumKes} KES-equivalent — you're short by ${p.minimum.shortfallKes} KES.`, false); return; }
@@ -96,6 +157,9 @@ export default function WalletWithdraw() {
     }
 
     setPreview(p);
+    setQuoteSecondsLeft(p.quoteId ? (p.quoteExpiresInSeconds ?? 0) : 0);
+    if (p.wallet) setCapacity(p.wallet);
+    setReviewed(false);
 
     if (p.aml.required && p.aml.reviewStatus !== 'approved') {
       if (!p.aml.walletLinked) {
@@ -108,6 +172,24 @@ export default function WalletWithdraw() {
     }
 
     setStep('confirm');
+  };
+
+  /**
+   * The on-chain price ticks every 100 blocks and the pool moves with it, so a
+   * reviewed quote can go stale while the user reads the screen. Rather than
+   * letting that surface as a rejection after signing, recompute and put the
+   * fresh numbers back in front of them with the acknowledgment cleared.
+   */
+  const requote = async (opts: { note?: string } = {}) => {
+    if (!preview) return;
+    setBusy(true);
+    const res = await buyApi.sellQuote(preview.amount, address);
+    setBusy(false);
+    if (!res.ok || !res.data) { toast(res.error || 'Failed to recalculate this cash-out', false); return; }
+    setPreview(res.data);
+    setQuoteSecondsLeft(res.data.quoteId ? (res.data.quoteExpiresInSeconds ?? 0) : 0);
+    setReviewed(false);
+    if (opts.note) toast(opts.note);
   };
 
   const submitAmlDeclaration = async () => {
@@ -148,6 +230,13 @@ export default function WalletWithdraw() {
 
   const confirmAndSell = async () => {
     if (!preview || !config?.chainSettlement?.cashoutReceiverAddress) return;
+    // Belt and braces over the disabled button: the numbers on screen are only
+    // an accepted quote while the server still holds them.
+    if (!reviewed) { toast('Tick the box to confirm you\'ve reviewed the calculation above.', false); return; }
+    if (preview.quoteId && quoteSecondsLeft <= 0) {
+      await requote({ note: 'That calculation expired — review the fresh numbers and sign again.' });
+      return;
+    }
     setBusy(true);
     setErr('');
     try {
@@ -161,9 +250,21 @@ export default function WalletWithdraw() {
 
       setStep('processing');
 
-      const sellRes = await buyApi.sell({ sellerAddress: address, amount: preview.amount, txBytes, phone });
+      const sellRes = await buyApi.sell({
+        sellerAddress: address, amount: preview.amount, txBytes, phone,
+        // Binds this submission to the exact arithmetic that was just reviewed.
+        quoteId: preview.quoteId,
+      });
 
       if (!sellRes.ok || !sellRes.data) {
+        // A moved price/moved pool is recoverable — show the new numbers
+        // instead of dropping the user back on a stale screen.
+        if (sellRes.serverCode === 'quote_stale' || sellRes.serverCode === 'quote_expired') {
+          setStep('confirm');
+          setBusy(false);
+          await requote({ note: 'The on-chain price or pool moved — review the new calculation before signing.' });
+          return;
+        }
         toast(sellRes.error || 'Cash-out failed', false);
         setStep('confirm');
         setBusy(false);
@@ -223,7 +324,17 @@ export default function WalletWithdraw() {
   const reset = () => {
     if (pollRef.current) clearInterval(pollRef.current);
     setAmount(''); setPhone(''); setPreview(null); setResult(null); setStatus(null);
+    setReviewed(false); setQuoteSecondsLeft(0);
     setErr(''); setNarrative(''); setDocumentFile(null); setAmlReviewStatus('none'); setStep('form');
+    void refreshCapacity();
+  };
+
+  /** Fill the amount with the largest cash-out the chain can actually execute. */
+  const useMax = () => {
+    if (!capacity) { toast('Still reading this wallet\'s capacity from the chain…', false); return; }
+    if (capacity.maxSellableMlcns <= 0) { toast('This wallet has no MLCNS it can send right now.', false); return; }
+    setAmount(String(capacity.maxSellableMlcns));
+    setErr('');
   };
 
   if (!address) {
@@ -291,6 +402,21 @@ export default function WalletWithdraw() {
         </div>
       )}
 
+      {/* ── locked-funds warning: a vesting wallet can't send at all ── */}
+      {walletLocked && capacity && (
+        <div className="wo-card wo-info--warning" style={{ maxWidth: 520, marginBottom: 12 }}>
+          <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
+            <Lock size={16} style={{ color: 'var(--gold)', flexShrink: 0, marginTop: 1 }} />
+            <div style={{ fontSize: 12.5, color: 'var(--txt-2)', lineHeight: 1.5 }}>
+              This wallet holds <b>{capacity.lockedMlcns.toFixed(2)} MLCNS</b> under a vesting schedule, and the mlcoin
+              module refuses <b>every</b> transfer out of a wallet with any locked balance — not just the locked part.
+              Cash-out unlocks {capacity.unlockTime ? new Date(capacity.unlockTime).toLocaleString() : 'when the schedule releases'}
+              {capacity.availableMlcns > 0 ? ` — ${capacity.availableMlcns.toFixed(2)} MLCNS is otherwise free to move.` : '.'}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ── main card ── */}
       <div className="wo-card card-glow bg-gradient-card" style={{ maxWidth: 520 }}>
         {/* ── Step: form ── */}
@@ -301,9 +427,26 @@ export default function WalletWithdraw() {
                 <Coins size={13} style={{ color: 'var(--gold)' }} /> Amount (MLCNS)
                 <span className="tiny muted" style={{ marginLeft: 'auto', fontWeight: 400 }}>Balance: {balance.toFixed(2)}</span>
               </label>
-              <input className="input" inputMode="decimal" placeholder="0.00" value={amount} onChange={(e) => setAmount(e.target.value)} disabled={busy} />
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input className="input" inputMode="decimal" placeholder="0.00" value={amount} onChange={(e) => setAmount(e.target.value)} disabled={busy} />
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={useMax}
+                  disabled={busy || !capacity || capacity.maxSellableMlcns <= 0}
+                  style={{ flexShrink: 0, padding: '0 14px', fontSize: 12 }}
+                  title={capacity ? `Largest amount whose value plus the on-chain transfer fee still fits in this wallet: ${capacity.maxSellableMlcns.toFixed(6)} MLCNS` : 'Reading this wallet from the chain…'}
+                >
+                  Max
+                </button>
+              </div>
               <div className="hint" style={{ fontSize: 11.5, color: 'var(--txt-3)', marginTop: 4 }}>
-                Rate ≈ {sellRateKes.toFixed(2)} KES / MLCNS (estimate, confirmed on next step)
+                Rate ≈ {sellRateKes.toFixed(2)} KES / MLCNS — the exact arithmetic, including the chain's transfer fee, is shown before you sign.
+                {capacity && capacity.maxSellableMlcns > 0 && capacity.maxSellableMlcns < capacity.balanceMlcns && (
+                  <span style={{ display: 'block', marginTop: 2 }}>
+                    This wallet can send up to {capacity.maxSellableMlcns.toFixed(6)} MLCNS{capacity.lockedMlcns > 0 ? ` (${capacity.lockedMlcns.toFixed(2)} is vesting-locked)` : ''}.
+                  </span>
+                )}
               </div>
             </div>
 
@@ -316,9 +459,12 @@ export default function WalletWithdraw() {
 
             {err && <div className="wo-card wo-card--error" style={{ padding: 12, marginBottom: 12 }}>{err}</div>}
 
-            <button className="btn btn-primary btn-block" onClick={goToConfirm} disabled={busy} style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
-              {busy ? <><span className="wo-spinner" /> Processing…</> : <><ArrowRight size={14} /> Review cash-out</>}
+            <button className="btn btn-primary btn-block" onClick={goToConfirm} disabled={busy || walletLocked} style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+              {busy ? <><span className="wo-spinner" /> Calculating…</> : <><ArrowRight size={14} /> Calculate cash-out</>}
             </button>
+            <div className="hint" style={{ fontSize: 11, color: 'var(--txt-3)', marginTop: 8, textAlign: 'center' }}>
+              Nothing is signed or sent on this step — the next screen shows the full arithmetic for you to confirm.
+            </div>
           </>
         )}
 
@@ -414,47 +560,49 @@ export default function WalletWithdraw() {
           </>
         )}
 
-        {/* ── Step: confirm ── */}
+        {/* ── Step: confirm — the full arithmetic, then an explicit acknowledgment ── */}
         {step === 'confirm' && preview && (
           <>
             <div className="wo-amount-display" style={{ marginBottom: 16 }}>
-              <div className="wo-amount-label">You send</div>
+              <div className="wo-amount-label">You sell</div>
               <div className="wo-amount-num" style={{ color: 'var(--purple)' }}>{preview.amount}</div>
-              <div className="wo-amount-unit">MLCNS</div>
+              <div className="wo-amount-unit">MLCNS → {preview.netKes.toFixed(2)} KES</div>
             </div>
 
-            <div className="wo-summary" style={{ marginBottom: 16 }}>
-              <div className="wo-summary-row total">
-                <span className="wo-summary-label">You receive (est.)</span>
-                <span className="wo-summary-value" style={{ color: 'var(--green-2)', fontWeight: 700 }}>{preview.estimatedKes.toFixed(2)} KES</span>
-              </div>
-              <div className="wo-summary-row">
-                <span className="wo-summary-label"><Phone size={11} style={{ marginRight: 4, verticalAlign: -1 }} /> To</span>
-                <span className="wo-summary-value mono">{phone}</span>
-              </div>
-              <div className="wo-summary-row">
-                <span className="wo-summary-label">Rate</span>
-                <span className="wo-summary-value">{preview.sellPriceKes.toFixed(2)} KES / MLCNS</span>
-              </div>
+            {/*
+              Rows come straight from withdrawalQuoteService.js, so the numbers
+              on this screen are the numbers POST /sell re-checks against the
+              quote — including the on-chain transfer fee, which is charged on
+              TOP of the amount and used to be invisible until the tx failed.
+            */}
+            <div className="wo-summary" style={{ marginBottom: 12 }}>
+              {preview.breakdown.map((row) => (
+                <div key={row.key} className={`wo-summary-row${row.emphasise ? ' total' : ''}`}>
+                  <span className="wo-summary-label">
+                    {row.key === 'net' ? <Landmark size={11} style={{ marginRight: 4, verticalAlign: -1 }} /> : null}
+                    {row.key === 'burn' ? <Flame size={11} style={{ marginRight: 4, verticalAlign: -1, color: 'var(--red-2)' }} /> : null}
+                    {row.label}
+                    {row.note ? <Tooltip text={row.note} /> : null}
+                  </span>
+                  <span
+                    className={`wo-summary-value${row.key === 'net' || row.key === 'debited' ? '' : ' mono'}`}
+                    style={row.key === 'net' ? { color: 'var(--green-2)', fontWeight: 700 } : row.key === 'debited' ? { fontWeight: 700 } : undefined}
+                  >
+                    {row.value}
+                  </span>
+                </div>
+              ))}
             </div>
 
-            {/* Burn / treasury detail */}
-            <div className="wo-card" style={{ padding: 12, marginBottom: 12, background: 'var(--bg-2)' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                <span style={{ fontSize: 11, color: 'var(--txt-3)' }}>Network detail</span>
-                <Tooltip text="Mallchain's tokenomics burn a share of every MLCNS sold for cash (deflationary) and route the rest to the protocol treasury. This is separate from — and doesn't reduce — the KES you receive." />
-                <span style={{ fontSize: 11, color: 'var(--txt-3)' }}>— doesn't reduce your payout</span>
-              </div>
-              <div style={{ display: 'flex', gap: 16, fontSize: 12 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                  <Flame size={12} style={{ color: 'var(--red-2)' }} />
-                  <span style={{ color: 'var(--txt-2)' }}>{preview.burnPercentage}% ({preview.burnAmount}) burned</span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                  <Landmark size={12} style={{ color: 'var(--purple)' }} />
-                  <span style={{ color: 'var(--txt-2)' }}>{preview.treasuryAmount} to treasury</span>
-                </div>
-              </div>
+            <div className="wo-summary-row" style={{ marginBottom: 12, fontSize: 11.5, color: 'var(--txt-3)', display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+              <span>Paid to <span className="mono">{phone}</span></span>
+              <span style={{ whiteSpace: 'nowrap' }}>
+                {preview.quoteId
+                  ? quoteSecondsLeft > 0
+                    ? <>Numbers held for <b style={{ color: quoteSecondsLeft <= 30 ? 'var(--gold)' : 'var(--txt-2)' }}>{Math.floor(quoteSecondsLeft / 60)}:{String(quoteSecondsLeft % 60).padStart(2, '0')}</b></>
+                    : <span style={{ color: 'var(--gold)' }}>This calculation has expired</span>
+                  : 'Quote unavailable — numbers are re-checked at submission'}
+              </span>
             </div>
 
             {preview.liquidity.wouldQueue && (
@@ -462,7 +610,9 @@ export default function WalletWithdraw() {
                 <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
                   <Clock size={14} style={{ color: 'var(--gold)', flexShrink: 0, marginTop: 1 }} />
                   <div style={{ fontSize: 12, color: 'var(--txt-2)', lineHeight: 1.5 }}>
-                    Pool liquidity is temporarily insufficient — this withdrawal will be queued and processed automatically once it recovers. Your MLCNS stays in your wallet until then.
+                    <b>{preview.settlement.label}.</b> The pool holds {preview.liquidity.reserveKes ?? 0} KES against a{' '}
+                    {preview.netKes.toFixed(2)} KES payout, so this withdrawal will be queued and processed automatically
+                    once it recovers. Your MLCNS stays in your wallet until then.
                   </div>
                 </div>
               </div>
@@ -470,11 +620,32 @@ export default function WalletWithdraw() {
 
             {err && <div className="wo-card wo-card--error" style={{ padding: 12, marginBottom: 12 }}>{err}</div>}
 
+            <label className="field mb" style={{ display: 'flex', gap: 8, alignItems: 'flex-start', cursor: 'pointer', fontSize: 12, color: 'var(--txt-2)', lineHeight: 1.5 }}>
+              <input
+                type="checkbox"
+                checked={reviewed}
+                onChange={(e) => setReviewed(e.target.checked)}
+                disabled={busy || !preview.quoteId || quoteSecondsLeft <= 0}
+                style={{ marginTop: 2, flexShrink: 0 }}
+              />
+              <span>
+                I've checked the figures above — sending <b>{preview.totalMlcnsDebited.toFixed(6)} MLCNS</b> from my wallet
+                ({preview.amount} sold plus {preview.transferFeeMlcns.toFixed(6)} transfer fee) pays me{' '}
+                <b>{preview.netKes.toFixed(2)} KES</b> at {preview.sellPriceKes.toFixed(2)} KES / MLCNS.
+              </span>
+            </label>
+
             <div style={{ display: 'flex', gap: 8 }}>
               <button className="btn btn-secondary" onClick={() => setStep('form')} disabled={busy}>Back</button>
-              <button className="btn btn-primary btn-block" onClick={confirmAndSell} disabled={busy} style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
-                {busy ? <><span className="wo-spinner" /> Signing…</> : <><Shield size={14} /> Sign & submit cash-out</>}
-              </button>
+              {(!preview.quoteId || quoteSecondsLeft <= 0) ? (
+                <button className="btn btn-primary btn-block" onClick={() => void requote()} disabled={busy} style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+                  {busy ? <><span className="wo-spinner" /> Recalculating…</> : <><ArrowRight size={14} /> Recalculate</>}
+                </button>
+              ) : (
+                <button className="btn btn-primary btn-block" onClick={confirmAndSell} disabled={busy || !reviewed} style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+                  {busy ? <><span className="wo-spinner" /> Signing…</> : <><Shield size={14} /> Sign & submit cash-out</>}
+                </button>
+              )}
             </div>
           </>
         )}

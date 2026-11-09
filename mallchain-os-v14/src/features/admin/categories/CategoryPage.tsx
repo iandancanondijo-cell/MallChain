@@ -48,6 +48,7 @@ import { fmtNum, Modal, toast } from '../../../components/ui';
 import { store } from '../../../store/store';
 import { config } from '../../../services/config';
 import { AdminErrorBanner, collectErrors, amlAmountLabel, displayPii } from '../adminShared';
+import { ProofView } from '../../mines/ProofView';
 import ReportsAdmin from './ReportsAdmin';
 
 export type Category =
@@ -77,6 +78,30 @@ function timeAgo(iso: string): string {
   if (s < 3600) return `${Math.round(s / 60)}m ago`;
   if (s < 86400) return `${Math.round(s / 3600)}h ago`;
   return `${Math.round(s / 86400)}d ago`;
+}
+
+/**
+ * One-line explanation of where a pending Mines submission actually is in the
+ * review pipeline, for the admin queue. `assignment_status` is set by
+ * minesReviewService.autoAssignReviewers on submission:
+ *   'no_reviewers' — nobody but the submitter has staked to review, so this
+ *       task is waiting on the admin alone and will stay here until decided.
+ *   'assigned'/'voting' — reviewers hold the proof and are voting.
+ * Anything else predates auto-assignment and is also admin-decided.
+ */
+function reviewState(s: AdminSubmission): string {
+  const votes = (s.votes_yes || 0) + (s.votes_no || 0);
+  switch (s.assignment_status) {
+    case 'no_reviewers':
+      return 'No staked reviewer available — awaiting your decision';
+    case 'assigned':
+    case 'voting':
+      return `${votes}/${s.votes_required ?? s.assigned_validators?.length ?? 0} reviewer votes in`;
+    case 'vote_complete':
+      return `Reviewer vote complete (${votes} votes) — awaiting your decision`;
+    default:
+      return 'Awaiting reviewer assignment — or decide it here';
+  }
 }
 
 function formatKes(n: number): string {
@@ -1337,10 +1362,13 @@ function MiningAdmin() {
                 <div className="t">{s.title || 'Submission'}</div>
                 <div className="m tiny">{s.description}</div>
                 {s.proof_url && (
-                  <div className="tiny mono" style={{ marginTop: 4 }}>
-                    <a href={s.proof_url.startsWith('http') ? s.proof_url : `/api/mines/proof/${encodeURIComponent(s.proof_url)}`} target="_blank" rel="noreferrer">proof</a>
+                  <div style={{ marginTop: 6 }}>
+                    <ProofView proofUrl={s.proof_url} size={96} />
                   </div>
                 )}
+                <div className="tiny" style={{ marginTop: 4, color: 'var(--txt-3)' }}>
+                  {reviewState(s)}
+                </div>
               </div>
               <span className="chip gold">pending</span>
             </div>

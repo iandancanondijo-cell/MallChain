@@ -140,6 +140,16 @@ export interface AdminSubmission {
   campaign_id?: string;
   status: string;
   created_at: string;
+  // Review routing — see backend/src/services/minesReviewService.js.
+  // 'no_reviewers' means nobody eligible could be assigned (no staked
+  // reviewer besides the submitter), so the task is waiting on this admin
+  // queue rather than on a vote.
+  assignment_status?: string;
+  assigned_validators?: string[];
+  votes_required?: number;
+  votes_yes?: number;
+  votes_no?: number;
+  voting_deadline?: string;
 }
 
 export interface AdminBadgePurchase {
