@@ -13,9 +13,9 @@ pkill -TERM -f "vite"               2>/dev/null && echo "  Stopping frontend..."
 # The backend needs a replica set (transactions require it), so it runs its
 # own mongod on a dedicated port/dbpath (see START_ALL.sh) rather than the
 # system package's plain instance — this script never stopped that one, so
-# port 27018 stayed bound and the next START_ALL had to reuse a stale
+# port 27020 stayed bound and the next START_ALL had to reuse a stale
 # instance instead of starting fresh.
-pkill -TERM -f "mongod.*27018"      2>/dev/null && echo "  Stopping MongoDB..."    || true
+pkill -TERM -f "mongod.*27020"      2>/dev/null && echo "  Stopping MongoDB..."    || true
 
 # Also handle npm-wrapped processes in mallchain-frontend directory
 pkill -TERM -f "npm start"          2>/dev/null || true
@@ -30,14 +30,14 @@ pkill -9 -f "node src/index.js"  2>/dev/null || true
 pkill -9 -f "vite"               2>/dev/null || true
 pkill -9 -f "npm start"          2>/dev/null || true
 pkill -9 -f "npm run dev"        2>/dev/null || true
-pkill -9 -f "mongod.*27018"      2>/dev/null || true
+pkill -9 -f "mongod.*27020"      2>/dev/null || true
 
 # --- Release ports ---
-# 27018 = the dedicated replica-set mongod; 6379 = Redis (started manually
+# 27020 = the dedicated replica-set mongod; 6379 = Redis (started manually
 # via `redis-server --daemonize yes` in START_ALL.sh, not tracked by any of
 # the pkill patterns above since it doesn't run under a project-specific
 # command line).
-for port in 4000 5173 5174 26657 26656 1317 9090 27018 6379; do
+for port in 4000 5173 5174 26657 26656 1317 9090 27020 6379; do
     fuser -k "${port}/tcp" 2>/dev/null && echo "  Released port ${port}" || true
 done
 

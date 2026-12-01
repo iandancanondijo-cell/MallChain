@@ -5,9 +5,22 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The chain and genesis live in this repository, while the maintained backend
+# and frontend live in the sibling active tree. Fall back to this repository
+# only when that sibling checkout is absent.
+if [[ -d "${REPO_DIR}/../mallchain-main-56caea3e/backend" ]]; then
+    DEFAULT_SERVICES_ROOT="$(cd "${REPO_DIR}/../mallchain-main-56caea3e" && pwd)"
+else
+    DEFAULT_SERVICES_ROOT="$REPO_DIR"
+fi
+SERVICES_ROOT="${SERVICES_ROOT:-$DEFAULT_SERVICES_ROOT}"
 BINARY="${REPO_DIR}/marketplaced"
 CHAIN_HOME="${REPO_DIR}/blockchain_working"
 GO_BIN="${GO_BIN:-/usr/local/go/bin/go}"
+MONGO_DBPATH="${MONGO_DBPATH:-${HOME}/mongodb-data}"
+MONGO_LOGPATH="${MONGO_LOGPATH:-/tmp/mongo-rs.log}"
+MONGO_REPLSET="${MONGO_REPLSET:-mallchain}"
+BACKEND_STARTUP_TIMEOUT="${BACKEND_STARTUP_TIMEOUT:-120}"
 
 echo "=== MALLCHAIN STARTUP ==="
 echo ""
@@ -70,30 +83,56 @@ echo "✅ Genesis validated."
 # can't tell those two apart — it matches whichever is running — so we
 # check the actual port from backend/.env's MONGO_URI instead.
 # ──────────────────────────────────────────────────────────────────────────────
-MONGO_HOME="${HOME}/.local/mallchain-mongo"
-MONGO_URI_VAL="$(grep -m1 '^MONGO_URI=' "${REPO_DIR}/backend/.env" 2>/dev/null | cut -d'=' -f2-)"
-MONGO_PORT=27017
+MONGO_URI_VAL="$(grep -m1 '^MONGO_URI=' "${SERVICES_ROOT}/backend/.env" 2>/dev/null | cut -d'=' -f2-)"
+MONGO_PORT=27020
 if [[ "$MONGO_URI_VAL" =~ :([0-9]+)/ ]]; then
     MONGO_PORT="${BASH_REMATCH[1]}"
 fi
 
-if ! nc -z localhost "$MONGO_PORT" 2>/dev/null; then
-    echo "⚠️  MongoDB (replica set rs0, port ${MONGO_PORT}) not running. Starting..."
-    mkdir -p "${MONGO_HOME}/data" "${MONGO_HOME}/logs"
-    nohup mongod --bind_ip 127.0.0.1 --port "$MONGO_PORT" --replSet rs0 \
-      --dbpath "${MONGO_HOME}/data" --logpath "${MONGO_HOME}/logs/mongod.log" \
-      > /dev/null 2>&1 &
-    disown
+# Never silently reuse a mongod backed by a different dbpath. The persistent
+# application data lives in ${HOME}/mongodb-data; an older script used a stale
+# .local/mallchain-mongo copy, which made a successful boot serve old accounts.
+if nc -z 127.0.0.1 "$MONGO_PORT" 2>/dev/null; then
+    MONGO_RUNNING_PID="$(pgrep -f "mongod .*--port ${MONGO_PORT}" | head -1 || true)"
+    if [[ -n "$MONGO_RUNNING_PID" ]]; then
+        MONGO_CMDLINE="$(ps -p "$MONGO_RUNNING_PID" -o args= || true)"
+        if [[ "$MONGO_CMDLINE" != *"--dbpath ${MONGO_DBPATH}"* && "$MONGO_CMDLINE" != *"--dbpath=${MONGO_DBPATH}"* ]]; then
+            echo "⚠️  MongoDB on :${MONGO_PORT} uses a different dbpath. Restarting with ${MONGO_DBPATH}..."
+            kill -TERM "$MONGO_RUNNING_PID" 2>/dev/null || true
+            for _ in {1..15}; do
+                kill -0 "$MONGO_RUNNING_PID" 2>/dev/null || break
+                sleep 1
+            done
+            if kill -0 "$MONGO_RUNNING_PID" 2>/dev/null; then
+                kill -KILL "$MONGO_RUNNING_PID" 2>/dev/null || true
+            fi
+        fi
+    fi
+fi
 
-    for i in {1..20}; do
-        nc -z localhost "$MONGO_PORT" 2>/dev/null && break
+if ! nc -z 127.0.0.1 "$MONGO_PORT" 2>/dev/null; then
+    echo "⚠️  MongoDB (replica set ${MONGO_REPLSET}, port ${MONGO_PORT}) not running. Starting..."
+    mkdir -p "$MONGO_DBPATH" "$(dirname "$MONGO_LOGPATH")"
+    mongod --bind_ip 127.0.0.1 --port "$MONGO_PORT" --replSet "$MONGO_REPLSET" \
+      --dbpath "$MONGO_DBPATH" --logpath "$MONGO_LOGPATH" --fork
+
+    for _ in {1..30}; do
+        nc -z 127.0.0.1 "$MONGO_PORT" 2>/dev/null && break
         sleep 1
     done
 fi
 
+RS_STATE="$(mongosh --host 127.0.0.1 --port "$MONGO_PORT" --quiet --eval "try { const s = rs.status(); print(s.set === '${MONGO_REPLSET}' && s.ok === 1 && s.members.some(m => m.stateStr === 'PRIMARY') ? 'PRIMARY' : 'WRONG_SET') } catch (e) { print('noRS') }" 2>/dev/null | tail -1)"
+if [[ "$RS_STATE" == "noRS" ]]; then
+    echo "Initializing replica set ${MONGO_REPLSET}..."
+    mongosh --host 127.0.0.1 --port "$MONGO_PORT" --quiet --eval \
+      "rs.initiate({_id: '${MONGO_REPLSET}', members: [{_id: 0, host: '127.0.0.1:${MONGO_PORT}'}]})" > /dev/null 2>&1 || true
+fi
+
 MONGO_READY=0
-for i in {1..15}; do
-    if mongosh --port "$MONGO_PORT" --quiet --eval 'db.runCommand({ping:1}).ok' 2>/dev/null | grep -q '^1$'; then
+for _ in {1..30}; do
+    RS_STATE="$(mongosh --host 127.0.0.1 --port "$MONGO_PORT" --quiet --eval "try { const s = rs.status(); print(s.set === '${MONGO_REPLSET}' && s.ok === 1 && s.members.some(m => m.stateStr === 'PRIMARY') ? 'PRIMARY' : 'WAIT') } catch (e) { print('WAIT') }" 2>/dev/null | tail -1)"
+    if [[ "$RS_STATE" == "PRIMARY" ]]; then
         MONGO_READY=1
         break
     fi
@@ -101,32 +140,27 @@ for i in {1..15}; do
 done
 
 if [[ $MONGO_READY -eq 1 ]]; then
-    # Fresh dbpath (e.g. first run on a new machine) won't have a replica
-    # set initiated yet — self-heal that the same way genesis is repaired.
-    RS_STATE="$(mongosh --port "$MONGO_PORT" --quiet --eval 'try { rs.status().ok } catch (e) { print("noRS") }' 2>/dev/null | tail -1)"
-    if [[ "$RS_STATE" == "noRS" ]]; then
-        echo "Initializing replica set rs0..."
-        mongosh --port "$MONGO_PORT" --quiet --eval 'rs.initiate()' > /dev/null 2>&1 || true
-        sleep 2
-    fi
-    echo "✅ MongoDB responding on :${MONGO_PORT} (rs0)"
+    echo "✅ MongoDB responding on :${MONGO_PORT} (${MONGO_REPLSET}, dbpath ${MONGO_DBPATH})"
 else
-    echo "❌ MongoDB failed to start on :${MONGO_PORT}. Backend will run in degraded mode."
+    echo "❌ MongoDB replica set ${MONGO_REPLSET} failed to become PRIMARY on :${MONGO_PORT}."
+    tail -30 "$MONGO_LOGPATH" 2>/dev/null || true
+    exit 1
 fi
 
 # ──────────────────────────────────────────────────────────────────────────────
 # STEP 3.5: Check and start Redis
 # ──────────────────────────────────────────────────────────────────────────────
-if ! pgrep -x redis-server > /dev/null; then
+if ! redis-cli -h 127.0.0.1 -p 6379 ping 2>/dev/null | grep -q '^PONG$'; then
     echo "⚠️  Redis not running. Starting..."
-    sudo systemctl start redis 2>/dev/null || sudo systemctl start redis-server 2>/dev/null || true
-    sleep 3
+    redis-server --daemonize yes > /dev/null 2>&1
 fi
 
-# Verify Redis is actually responding
+# Verify Redis is actually responding. Do not invoke sudo here: this script is
+# used interactively on machines where sudo requires a password, which turned a
+# recoverable fallback into a blocking prompt.
 REDIS_READY=0
-for i in {1..10}; do
-    if redis-cli ping > /dev/null 2>&1; then
+for _ in {1..15}; do
+    if redis-cli -h 127.0.0.1 -p 6379 ping 2>/dev/null | grep -q '^PONG$'; then
         REDIS_READY=1
         echo "✅ Redis responding"
         break
@@ -135,14 +169,8 @@ for i in {1..10}; do
 done
 
 if [[ $REDIS_READY -eq 0 ]]; then
-    echo "❌ Redis failed to respond. Starting manually..."
-    redis-server --daemonize yes > /dev/null 2>&1
-    sleep 2
-    if redis-cli ping > /dev/null 2>&1; then
-        echo "✅ Redis responding (manual start)"
-    else
-        echo "❌ Redis failed to start. Backend may not work properly."
-    fi
+    echo "❌ Redis failed to start on :6379."
+    exit 1
 fi
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -160,8 +188,8 @@ echo "Starting blockchain (RPC :26657, REST :1317)..."
 BLOCKCHAIN_PID=$!
 
 BLOCKCHAIN_READY=0
-for i in {1..60}; do
-    if curl -sf http://localhost:26657/status > /dev/null 2>&1; then
+for _ in {1..60}; do
+    if curl --noproxy '*' -sf --max-time 3 http://127.0.0.1:26657/status > /dev/null 2>&1; then
         BLOCKCHAIN_READY=1
         break
     fi
@@ -176,8 +204,8 @@ fi
 echo "✅ Blockchain running (PID: $BLOCKCHAIN_PID)"
 
 # Wait for REST API
-for i in {1..15}; do
-    if curl -sf "http://localhost:1317/cosmos/base/tendermint/v1beta1/blocks/latest" > /dev/null 2>&1; then
+for _ in {1..30}; do
+    if curl --noproxy '*' -sf --max-time 3 "http://127.0.0.1:1317/cosmos/base/tendermint/v1beta1/blocks/latest" > /dev/null 2>&1; then
         echo "✅ Blockchain REST API available"
         break
     fi
@@ -185,8 +213,8 @@ for i in {1..15}; do
 done
 
 # Wait for P2P port to be listening
-for i in {1..15}; do
-    if nc -z localhost 26656 2>/dev/null; then
+for _ in {1..15}; do
+    if nc -z 127.0.0.1 26656 2>/dev/null; then
         echo "✅ Blockchain P2P port (26656) listening"
         break
     fi
@@ -199,17 +227,24 @@ done
 # workspace separately can remove binaries required by another workspace.
 # ──────────────────────────────────────────────────────────────────────────────
 echo "Installing workspace dependencies..."
-cd "$REPO_DIR"
+cd "$SERVICES_ROOT"
 npm ci --prefer-offline > /tmp/workspace-install.log 2>&1
 
 echo "Starting backend (:4000)..."
-cd "${REPO_DIR}/backend"
+cd "${SERVICES_ROOT}/backend"
 node src/index.js > /tmp/backend.log 2>&1 &
 BACKEND_PID=$!
 
 BACKEND_READY=0
-for i in {1..20}; do
-    if curl -sf http://localhost:4000/api/health > /dev/null 2>&1; then
+for ((i=1; i<=BACKEND_STARTUP_TIMEOUT; i++)); do
+    if ! kill -0 "$BACKEND_PID" 2>/dev/null; then
+        break
+    fi
+    # /api/live proves the HTTP process is up; /api/health additionally waits
+    # for Mongo, Redis, and a fresh chain block. A newly restarted chain can be
+    # briefly degraded, so do not mistake that settling period for a crash.
+    if curl --noproxy '*' -sf --max-time 3 http://127.0.0.1:4000/api/live > /dev/null 2>&1 \
+       && curl --noproxy '*' -sf --max-time 12 http://127.0.0.1:4000/api/health > /dev/null 2>&1; then
         BACKEND_READY=1
         break
     fi
@@ -217,8 +252,8 @@ for i in {1..20}; do
 done
 
 if [[ $BACKEND_READY -eq 0 ]]; then
-    echo "❌ Backend failed to start. Check /tmp/backend.log:"
-    tail -20 /tmp/backend.log
+    echo "❌ Backend failed to become healthy within ${BACKEND_STARTUP_TIMEOUT}s. Check /tmp/backend.log:"
+    tail -40 /tmp/backend.log
     exit 1
 fi
 echo "✅ Backend running (PID: $BACKEND_PID)"
@@ -227,13 +262,13 @@ echo "✅ Backend running (PID: $BACKEND_PID)"
 # STEP 6: Start frontend
 # ──────────────────────────────────────────────────────────────────────────────
 echo "Starting frontend (:5173)..."
-cd "${REPO_DIR}/mallchain-os-v14"
+cd "${SERVICES_ROOT}/mallchain-os-v14"
 npm run dev -- --host 127.0.0.1 --port 5173 > /tmp/frontend.log 2>&1 &
 FRONTEND_PID=$!
 
 FRONTEND_READY=0
-for i in {1..20}; do
-    if curl -sf http://localhost:5173 > /dev/null 2>&1; then
+for _ in {1..45}; do
+    if curl --noproxy '*' -sf --max-time 3 http://127.0.0.1:5173 > /dev/null 2>&1; then
         FRONTEND_READY=1
         break
     fi
