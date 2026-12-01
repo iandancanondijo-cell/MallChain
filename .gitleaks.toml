@@ -18,6 +18,10 @@ paths = [
   # anyway), never a private key. Confirmed by inspecting the actual flagged
   # lines before adding this — see the commit that added this entry.
   '''blockchain_working/config/genesis\.json$''',
+  # Tendermint addrbook: the top-level "key" is a locally-generated salt used
+  # to bucket secret peer addresses, not an authentication credential, and the
+  # current file lists zero peers. Inspected before adding this entry.
+  '''blockchain_working/config/addrbook\.json$''',
 ]
 regexes = [
   # .env.example's placeholders — never real secrets, just instructive names.

@@ -3,7 +3,7 @@
   "app_version": "",
   "genesis_time": "2026-05-28T04:06:10.181913343Z",
   "chain_id": "mallchain-1",
-  "initial_height": 291544,
+  "initial_height": 1,
   "app_hash": null,
   "app_state": {
     "auth": {
@@ -877,16 +877,7 @@
           ]
         }
       ],
-      "supply": [
-        {
-          "denom": "mlcoin",
-          "amount": "941666"
-        },
-        {
-          "denom": "stake",
-          "amount": "5634149804"
-        }
-      ],
+      "supply": [],
       "denom_metadata": [],
       "send_enabled": []
     },
@@ -2273,5 +2264,16 @@
         "vote_extensions_enable_height": "0"
       }
     }
-  }
+  },
+  "validators": [
+    {
+      "address": "8FA11154FAE4ECFB34ACFA7CAD8B07841F5BD676",
+      "pub_key": {
+        "type": "tendermint/PubKeyEd25519",
+        "value": "N8pZavyOJM/rhoRf92wTWlBO0lSGwFC/pE/Ri3vKZQw="
+      },
+      "power": "1",
+      "name": "validator1"
+    }
+  ]
 }
