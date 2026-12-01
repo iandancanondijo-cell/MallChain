@@ -14,7 +14,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ChangeEvent, ReactNode } from 'react';
 import { AlertTriangle, Check, Shield } from 'lucide-react';
-import { kycApi } from '../../services/kycApi';
+import { kycApi, buildKycSubmissionPayload } from '../../services/kycApi';
 import { api } from '../../services/api';
 import CameraCapture from '../../components/CameraCapture';
 import '../auth/KycWizard.css';
@@ -140,16 +140,10 @@ export default function KycSession({ navigate }: { navigate: (p: string) => void
   const [submittedAt, setSubmittedAt] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState('');
-  // Per-slot upload state — front and back are independent, so a
-  // network error on one should not visually fail the other's preview.
+  // Per-slot upload state — front and back are independent, and Continue is
+  // blocked until both in-flight requests settle.
   const [uploadingFront, setUploadingFront] = useState(false);
   const [uploadingBack, setUploadingBack] = useState(false);
-  const [errorFront, setErrorFront] = useState('');
-  const [errorBack, setErrorBack] = useState('');
-  // Camera capture produces a Blob we hand back to CameraCapture's preview;
-  // it lives in the parent so a side-switch or autosave doesn't drop it.
-  const [frontCaptureBlob, setFrontCaptureBlob] = useState<Blob | null>(null);
-  const [backCaptureBlob, setBackCaptureBlob] = useState<Blob | null>(null);
 
   /* Load current status + any saved draft. Status decides the phase;
      pending/review/approved users land on a result screen instead of the
@@ -227,97 +221,45 @@ export default function KycSession({ navigate }: { navigate: (p: string) => void
     goTo(stepIndex + 1);
   };
 
-  const acceptFile = useCallback(async (file: File | undefined | null, side: 'front' | 'back') => {
-    if (!file) return;
-    const setError = side === 'front' ? setErrorFront : setErrorBack;
-    const setUploadingFlag = side === 'front' ? setUploadingFront : setUploadingBack;
-    setError('');
-    if (!['image/png', 'image/jpeg', 'application/pdf'].includes(file.type)) {
-      setError('Unsupported format — upload a PNG, JPG, or PDF.');
-      return;
-    }
-    if (file.size > 10 * 1024 * 1024) {
-      setError('That file is larger than 10 MB — try a smaller copy.');
-      return;
-    }
-    setUploadingFlag(true);
-    const res = await kycApi.uploadDocument(file, side);
-    setUploadingFlag(false);
-    if (!res.ok || !res.data?.documentRef) {
-      setError(res.error ?? 'Upload failed — please try again.');
-      return;
-    }
-    if (side === 'front') {
-      setForm((f) => ({ ...f, idFrontUrl: res.data!.documentRef, idFrontName: file.name }));
-    } else {
-      setForm((f) => ({ ...f, idBackUrl: res.data!.documentRef, idBackName: file.name }));
-    }
+  const onFrontUploaded = useCallback((documentRef: string, name: string) => {
+    setForm((f) => ({ ...f, idFrontUrl: documentRef, idFrontName: name }));
   }, []);
 
-  const onFrontCaptured = useCallback((blob: Blob, fileName: string) => {
-    setFrontCaptureBlob(blob);
-    setErrorFront('');
-    const file = new File([blob], fileName, { type: blob.type || 'image/png' });
-    void acceptFile(file, 'front');
-  }, [acceptFile]);
-
-  const onBackCaptured = useCallback((blob: Blob, fileName: string) => {
-    setBackCaptureBlob(blob);
-    setErrorBack('');
-    const file = new File([blob], fileName, { type: blob.type || 'image/png' });
-    void acceptFile(file, 'back');
-  }, [acceptFile]);
+  const onBackUploaded = useCallback((documentRef: string, name: string) => {
+    setForm((f) => ({ ...f, idBackUrl: documentRef, idBackName: name }));
+  }, []);
 
   const clearFront = useCallback(() => {
-    setFrontCaptureBlob(null);
     setForm((f) => ({ ...f, idFrontUrl: '', idFrontName: '' }));
-    setErrorFront('');
   }, []);
 
   const clearBack = useCallback(() => {
-    setBackCaptureBlob(null);
     setForm((f) => ({ ...f, idBackUrl: '', idBackName: '' }));
-    setErrorBack('');
   }, []);
 
   const submit = async () => {
-    if (submitting) return;
+    if (submitting || uploadingFront || uploadingBack) return;
     setSubmitError('');
-    
-    // Validate both front and back required
+
     if (!form.idFrontUrl || !form.idBackUrl) {
       setSubmitError('Both front and back of your ID are required');
       return;
     }
-    
+
     setSubmitting(true);
-    const res = await kycApi.submit({
-      firstName: form.firstName.trim(),
-      lastName: form.lastName.trim(),
-      dateOfBirth: form.dateOfBirth,
-      nationality: form.nationality,
-      address: form.address.trim(),
-      city: form.city.trim(),
-      country: form.country,
-      postalCode: form.postalCode.trim(),
-      phoneNumber: form.phoneNumber.trim(),
-      idType: form.idType,
-      idNumber: form.idNumber.trim(),
-      idExpiry: form.idExpiry,
-      idFrontUrl: form.idFrontUrl,
-      idBackUrl: form.idBackUrl,
-      occupation: form.occupation.trim(),
-      sourceOfFunds: form.sourceOfFunds,
-      annualIncome: form.annualIncome,
-      politicalExposure: form.politicalExposure,
-    });
-    setSubmitting(false);
-    if (!res.ok) {
-      setSubmitError(res.error ?? 'Submission failed — please try again.');
-      return;
+    try {
+      const res = await kycApi.submit(buildKycSubmissionPayload(form));
+      if (!res.ok) {
+        setSubmitError(res.error ?? 'Submission failed — please try again.');
+        return;
+      }
+      api.delete('/api/kyc/draft');
+      setPhase('success');
+    } catch {
+      setSubmitError('Submission failed — check your connection and try again.');
+    } finally {
+      setSubmitting(false);
     }
-    api.delete('/api/kyc/draft');
-    setPhase('success');
   };
 
   if (phase === 'loading') {
@@ -594,27 +536,23 @@ export default function KycSession({ navigate }: { navigate: (p: string) => void
                 <div className="kyc-id-grid">
                   <CameraCapture
                     side="front"
-                    file={null}
-                    capturedBlob={frontCaptureBlob}
-                    uploading={uploadingFront}
-                    error={errorFront || (bad('idFrontUrl') ? 'Front of ID is required' : '')}
+                    documentRef={form.idFrontUrl}
+                    error={bad('idFrontUrl') ? 'Front of ID is required' : ''}
                     hint="Hold your ID steady in good light. Make sure all four corners are visible and any text is sharp."
                     fileName={form.idFrontName || undefined}
-                    onCapture={onFrontCaptured}
-                    onFile={(f) => void acceptFile(f, 'front')}
+                    onUploaded={onFrontUploaded}
                     onClear={clearFront}
+                    onUploadingChange={setUploadingFront}
                   />
                   <CameraCapture
                     side="back"
-                    file={null}
-                    capturedBlob={backCaptureBlob}
-                    uploading={uploadingBack}
-                    error={errorBack || (bad('idBackUrl') ? 'Back of ID is required' : '')}
+                    documentRef={form.idBackUrl}
+                    error={bad('idBackUrl') ? 'Back of ID is required' : ''}
                     hint="Flip your ID over and capture the back the same way. Make sure all four corners are visible."
                     fileName={form.idBackName || undefined}
-                    onCapture={onBackCaptured}
-                    onFile={(f) => void acceptFile(f, 'back')}
+                    onUploaded={onBackUploaded}
                     onClear={clearBack}
+                    onUploadingChange={setUploadingBack}
                   />
                 </div>
 
@@ -707,7 +645,7 @@ export default function KycSession({ navigate }: { navigate: (p: string) => void
               </button>
             )}
             {stepIndex < STEPS.length - 1 && (
-              <button type="button" className="kyc-btn kyc-btn-primary" onClick={next}>
+              <button type="button" className="kyc-btn kyc-btn-primary" onClick={next} disabled={uploadingFront || uploadingBack}>
                 Continue
               </button>
             )}

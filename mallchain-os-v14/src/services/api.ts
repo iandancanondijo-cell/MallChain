@@ -135,12 +135,18 @@ class Api {
    * - Success responses (2xx)
    */
   private async request<T>(path: string, init?: RequestInit): Promise<ApiResult<T>> {
-    // Task 2.5: Check if this request is already in flight (deduplication)
+    // Multipart uploads must never be deduplicated: two concurrent KYC sides
+    // (or two replacements) share a path but carry different files. Returning
+    // the first promise would upload one document twice and give both slots the
+    // same reference.
+    const isFormData = typeof FormData !== 'undefined' && init?.body instanceof FormData;
     const cacheKey = this.getCacheKey(path, init);
-    const pending = this.pendingRequests.get(cacheKey) as Promise<ApiResult<T>> | undefined;
-    if (pending) {
-      // Return existing promise instead of making duplicate request
-      return pending;
+    if (!isFormData) {
+      const pending = this.pendingRequests.get(cacheKey) as Promise<ApiResult<T>> | undefined;
+      if (pending) {
+        // Return existing promise instead of making duplicate request
+        return pending;
+      }
     }
 
     const base = config.apiBaseUrl.replace(/\/$/, '');
@@ -148,13 +154,15 @@ class Api {
     // Create the promise and store it before awaiting
     // This ensures the promise is in the map before it resolves
     const promise = this.performRequest<T>(path, base, init);
-    this.pendingRequests.set(cacheKey, promise);
+    if (!isFormData) this.pendingRequests.set(cacheKey, promise);
 
     // Remove from cache when done (success or error)
     // This allows new requests after this one completes
-    promise.finally(() => {
-      this.pendingRequests.delete(cacheKey);
-    });
+    if (!isFormData) {
+      promise.finally(() => {
+        this.pendingRequests.delete(cacheKey);
+      });
+    }
 
     return promise;
   }

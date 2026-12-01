@@ -1,8 +1,10 @@
 const path = require('path');
+const fs = require('fs/promises');
+const { randomUUID } = require('crypto');
 const KYC = require('../models/kyc');
 const User = require('../models/user');
 const AuditLog = require('../models/AuditLog');
-const { KYC_UPLOAD_DIR } = require('../middleware/upload');
+const { KYC_UPLOAD_DIR, KYC_MAX_BYTES, KYC_ALLOWED_MIME_TYPES } = require('../middleware/upload');
 const { screenAml } = require('../services/amlProvider');
 const { AppError, ErrorCodes, asyncHandler } = require('../utils/errorHandler');
 const logger = require('../utils/logger');
@@ -14,37 +16,97 @@ const activityEvents = require('../services/activityEvents');
 // sendFile() would 404.
 const { decryptField } = require('../utils/fieldEncryption');
 
+const KYC_DOCUMENT_EXTENSIONS = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'application/pdf': 'pdf',
+};
+
+/** Detect the real document type from bytes; never trust the client MIME or extension. */
+function detectKycDocumentType(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) return null;
+  const isPng = buffer.length >= 8 &&
+    buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  const isJpeg = buffer.length >= 3 &&
+    buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  const isPdf = buffer.length >= 5 && buffer.subarray(0, 5).toString('ascii') === '%PDF-';
+  if (isPng) return 'image/png';
+  if (isJpeg) return 'image/jpeg';
+  if (isPdf) return 'application/pdf';
+  return null;
+}
+
+function safeDocumentBaseName(originalName) {
+  const withoutPath = path.basename(String(originalName || 'document'));
+  const withoutExtension = path.parse(withoutPath).name;
+  return String(withoutExtension || 'document')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/^\.+/, '')
+    .slice(0, 80) || 'document';
+}
+
 exports.uploadDocument = asyncHandler(async (req, res) => {
   if (!req.file) {
     throw new AppError(ErrorCodes.MISSING_REQUIRED_FIELD, 'No document uploaded', 400);
   }
-  
-  // P1 ISSUE #2 WORKAROUND: Add file corruption detection
-  // Verify PNG/JPEG headers to ensure file integrity
-  const buffer = req.file.buffer || Buffer.alloc(0);
-  
-  if (buffer.length > 0) {
-    // PNG magic bytes: 89 50 4E 47
-    const isPng = buffer.length >= 4 && 
-      buffer[0] === 0x89 && buffer[1] === 0x50 && 
-      buffer[2] === 0x4E && buffer[3] === 0x47;
-    
-    // JPEG magic bytes: FF D8
-    const isJpeg = buffer.length >= 2 && 
-      buffer[0] === 0xFF && buffer[1] === 0xD8;
-    
-    if (!isPng && !isJpeg) {
-      throw new AppError(
-        ErrorCodes.INVALID_INPUT,
-        'File appears corrupted or is not a valid PNG/JPEG image',
-        400
-      );
-    }
+
+  const userId = req.user?._id || req.user?.id || req.user?.userId;
+  if (!userId) {
+    throw new AppError(ErrorCodes.UNAUTHORIZED, 'Authentication required', 401);
   }
-  
+
+  const side = req.body?.side;
+  if (side !== undefined && !['front', 'back', 'document'].includes(side)) {
+    throw new AppError(ErrorCodes.INVALID_REQUEST_FORMAT, 'Document side must be front, back, or document', 400);
+  }
+
+  const buffer = req.file.buffer;
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    throw new AppError(ErrorCodes.INVALID_REQUEST_FORMAT, 'The selected file is empty. Choose a PNG, JPG, or PDF file.', 400);
+  }
+  if (buffer.length > KYC_MAX_BYTES) {
+    throw new AppError(ErrorCodes.INVALID_REQUEST_FORMAT, 'The document is larger than the 10 MB upload limit. Choose a smaller file.', 413);
+  }
+  if (!KYC_ALLOWED_MIME_TYPES.includes(req.file.mimetype)) {
+    throw new AppError(ErrorCodes.INVALID_REQUEST_FORMAT, 'Unsupported format. Only PNG, JPG, or PDF files are accepted.', 400);
+  }
+
+  const detectedType = detectKycDocumentType(buffer);
+  if (!detectedType) {
+    throw new AppError(
+      ErrorCodes.INVALID_REQUEST_FORMAT,
+      'The file contents are not a valid PNG, JPG, or PDF document. Export or scan the ID again.',
+      400
+    );
+  }
+  if (detectedType !== req.file.mimetype) {
+    const expected = KYC_DOCUMENT_EXTENSIONS[req.file.mimetype].toUpperCase();
+    throw new AppError(
+      ErrorCodes.INVALID_REQUEST_FORMAT,
+      `The file contents do not match the declared ${expected} format. Choose the correct file and try again.`,
+      400
+    );
+  }
+
+  // A UUID prevents same-second collisions, the owner prefix enforces the
+  // submit/get ownership convention, and the extension comes from the detected
+  // bytes rather than the untrusted original filename.
+  const filename = `${userId}-${Date.now()}-${randomUUID()}-${safeDocumentBaseName(req.file.originalname)}.${KYC_DOCUMENT_EXTENSIONS[detectedType]}`;
+  const filePath = path.join(KYC_UPLOAD_DIR, filename);
+  try {
+    await fs.writeFile(filePath, buffer, { flag: 'wx', mode: 0o600 });
+  } catch (err) {
+    // Never delete a pre-existing file on an EEXIST collision. For any other
+    // failure, remove a possible partial write before returning a safe error.
+    if (err.code !== 'EEXIST') {
+      await fs.unlink(filePath).catch(() => {});
+    }
+    throw new AppError(ErrorCodes.INTERNAL_ERROR, 'The document could not be saved. Please try again.', 500);
+  }
+
   // The ref is just the on-disk filename — resolved back to a path only by
   // getDocument below, and never exposed as a public URL.
-  res.json({ ok: true, documentRef: req.file.filename });
+  res.json({ ok: true, documentRef: filename });
 });
 
 exports.getDocument = asyncHandler(async (req, res) => {
@@ -165,27 +227,44 @@ const performAMLCheck = async (kycData) => {
   }
 };
 
+function isOwnedDocumentRef(ref, userId) {
+  if (typeof ref !== 'string' || ref.length > 255) return false;
+  const prefix = `${userId}-`;
+  return ref.startsWith(prefix) &&
+    ref.length > prefix.length &&
+    ref !== '.' && ref !== '..' &&
+    !ref.includes('/') && !ref.includes('\\') && !ref.includes('\0') &&
+    path.basename(ref) === ref;
+}
+
+async function assertOwnedDocumentExists(ref, userId, label) {
+  if (!isOwnedDocumentRef(ref, userId)) {
+    throw new AppError(ErrorCodes.INSUFFICIENT_PERMISSIONS, `${label} was not uploaded by this account`, 403);
+  }
+  try {
+    await fs.access(path.join(KYC_UPLOAD_DIR, ref));
+  } catch {
+    throw new AppError(ErrorCodes.INVALID_REQUEST_FORMAT, `${label} could not be found. Upload it again before submitting.`, 400);
+  }
+}
+
 exports.submitKYC = asyncHandler(async (req, res) => {
   const userId = req.user?._id || req.user?.id || req.user?.userId;
   if (!userId) {
     throw new AppError(ErrorCodes.UNAUTHORIZED, 'Unauthorized', 401);
   }
 
-  const kycData = req.body;
+  // validateInput strips unknown fields and stores the authoritative result
+  // here. Reading req.body directly would allow unvalidated/unsanitized fields
+  // to reach persistence and the AML provider.
+  const kycData = req.validatedBody || req.body;
 
-  // idDocumentUrl is a client-supplied string (Joi only checks it's
-  // non-empty) that getDocument later trusts to stream a file back to
-  // whoever owns *this* KYC record — without this check, submitting
-  // Validate document ownership: idDocumentUrl, idFrontUrl, idBackUrl must start with userId
-  if (kycData.idDocumentUrl && !kycData.idDocumentUrl.startsWith(`${userId}-`)) {
-    throw new AppError(ErrorCodes.INSUFFICIENT_PERMISSIONS, 'Document was not uploaded by this account', 403);
-  }
-  if (kycData.idFrontUrl && !kycData.idFrontUrl.startsWith(`${userId}-`)) {
-    throw new AppError(ErrorCodes.INSUFFICIENT_PERMISSIONS, 'Front document was not uploaded by this account', 403);
-  }
-  if (kycData.idBackUrl && !kycData.idBackUrl.startsWith(`${userId}-`)) {
-    throw new AppError(ErrorCodes.INSUFFICIENT_PERMISSIONS, 'Back document was not uploaded by this account', 403);
-  }
+  // Reject traversal and cross-account refs, then confirm the referenced file
+  // actually exists in the KYC directory. Ownership prefixes alone are not
+  // proof that a caller uploaded a file.
+  if (kycData.idDocumentUrl) await assertOwnedDocumentExists(kycData.idDocumentUrl, userId, 'Document');
+  if (kycData.idFrontUrl) await assertOwnedDocumentExists(kycData.idFrontUrl, userId, 'Front document');
+  if (kycData.idBackUrl) await assertOwnedDocumentExists(kycData.idBackUrl, userId, 'Back document');
 
   // Validate at least one document format provided
   const hasSingleDoc = !!kycData.idDocumentUrl;
@@ -251,14 +330,15 @@ exports.submitKYC = asyncHandler(async (req, res) => {
     }
   } catch (err) {
     // A raw DB error can contain field values (this record holds ID
-    // numbers, addresses, financial details) — never forward err.message
-    // to the client, unlike errorHandler.js's generic fallback.
-    console.error('KYC submission error:', err);
+    // numbers, addresses, financial details) — never forward or log its
+    // message/payload. Keep only non-content diagnostics.
+    logger.error('kycController', 'KYC submission failed', { code: err?.code, name: err?.name });
     throw new AppError(ErrorCodes.DATABASE_ERROR, 'Failed to submit KYC', 500);
   }
 
   activityEvents.emitKycSubmitted(userId, { kycId: kyc._id, riskLevel }).catch(() => {});
   res.json({
+    ok: true,
     success: true,
     kycId: kyc._id,
     riskLevel,

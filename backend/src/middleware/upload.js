@@ -2,7 +2,12 @@ const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
 
-const KYC_UPLOAD_DIR = path.join(__dirname, '..', '..', 'uploads', 'kyc');
+// KYC files are validated from their bytes before they are written. Keeping
+// this directory overridable also lets the focused upload tests use an isolated
+// temporary directory instead of touching a developer's real uploads.
+const KYC_UPLOAD_DIR = process.env.KYC_UPLOAD_DIR
+  ? path.resolve(process.env.KYC_UPLOAD_DIR)
+  : path.join(__dirname, '..', '..', 'uploads', 'kyc');
 fs.mkdirSync(KYC_UPLOAD_DIR, { recursive: true });
 
 const AML_UPLOAD_DIR = path.join(__dirname, '..', '..', 'uploads', 'aml');
@@ -13,20 +18,19 @@ function sanitizeFilename(name) {
 }
 
 const ALLOWED_MIME_TYPES = ['image/jpeg', 'image/png', 'application/pdf'];
+const KYC_MAX_BYTES = 10 * 1024 * 1024;
+const KYC_ALLOWED_MIME_TYPES = ALLOWED_MIME_TYPES;
 
-const kycStorage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, KYC_UPLOAD_DIR),
-  filename: (req, file, cb) => {
-    const userId = req.user?.id || req.user?._id || 'unknown';
-    cb(null, `${userId}-${Date.now()}-${sanitizeFilename(file.originalname)}`);
-  },
-});
-
+// Memory storage is intentional for KYC: the controller must inspect the
+// actual PNG/JPEG/PDF signature before anything reaches disk. The previous
+// diskStorage configuration left req.file.buffer empty, so every byte-level
+// check was silently skipped. AML/EDU/badge/proof uploads below are unrelated
+// and keep their existing storage behavior.
 const uploadKycDocument = multer({
-  storage: kycStorage,
-  limits: { fileSize: 10 * 1024 * 1024 },
+  storage: multer.memoryStorage(),
+  limits: { fileSize: KYC_MAX_BYTES, files: 1 },
   fileFilter: (_req, file, cb) => {
-    if (!ALLOWED_MIME_TYPES.includes(file.mimetype)) {
+    if (!KYC_ALLOWED_MIME_TYPES.includes(file.mimetype)) {
       return cb(new Error('Only PNG, JPG, or PDF files are accepted'));
     }
     cb(null, true);
@@ -152,7 +156,7 @@ const uploadProof = multer({
 });
 
 module.exports = {
-  uploadKycDocument, KYC_UPLOAD_DIR,
+  uploadKycDocument, KYC_UPLOAD_DIR, KYC_MAX_BYTES, KYC_ALLOWED_MIME_TYPES,
   uploadAmlDocument, AML_UPLOAD_DIR,
   uploadEduResource, EDU_UPLOAD_DIR,
   uploadBadgeImage, BADGE_UPLOAD_DIR,
