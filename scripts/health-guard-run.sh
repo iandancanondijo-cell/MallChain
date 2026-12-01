@@ -22,6 +22,15 @@ set -u
 
 REPO=/home/elle_bryson/Documents/MarketplaceBlockchain-Mallchain
 GUARD="$REPO/scripts/health-guard.sh"
+
+# Which checkout the API and the frontend are restarted from. This is the one
+# line to change when the working branch moves: the two worktrees in this repo
+# are not ancestors of each other, so a guard that keeps starting :4000 from the
+# older snapshot serves code without the newer routes and every fresh feature
+# looks broken (`Cannot GET /api/...`) while health still reports 200.
+# See the CHAIN_ROOT/SERVICES_ROOT header in health-guard.sh — the chain binary
+# and its data home deliberately stay at $REPO.
+export SERVICES_ROOT=${SERVICES_ROOT:-/home/elle_bryson/Documents/mallchain-main-56caea3e}
 MODE=${1:-cron}
 LOG=/tmp/health-guard-$MODE.log
 MAX_BYTES=2000000
@@ -36,7 +45,10 @@ pass() {
   local label=$1 wait=$2
   {
     echo "=== $(date -u '+%Y-%m-%d %H:%M:%SZ') health-guard $label (BOOT_WAIT=$wait) ==="
-    BOOT_WAIT=$wait bash "$GUARD" 2>&1
+    # --foreground: on timeout only the guard shell is signalled. Without it
+    # timeout kills the whole process group, which includes the nohup'd services
+    # this pass just started. 900s is far above the worst boot pass (~6 min).
+    BOOT_WAIT=$wait timeout --foreground -k 30 900 bash "$GUARD" 2>&1
     echo "--- exit $? ---"
   } >> "$LOG"
 }
