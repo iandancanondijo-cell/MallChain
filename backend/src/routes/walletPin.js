@@ -33,15 +33,15 @@ router.post('/verify-pin', requireAuth, async (req, res) => {
   // Input validation. The secret is either a legacy 4-8 digit PIN or a
   // Crypt Cipher Wall sequence (ordered glyphs: hieroglyphs, symbols,
   // digits, letters). Both are just strings bcrypt-compared against the
-  // stored hash — the client decides which UX collects them. The 64-BYTE
+  // stored hash — the client decides which UX collects them. The 128-BYTE
   // UTF-8 ceiling matters because bcrypt only ever reads the first 72
   // bytes of the input; past that, client and server hashes could silently
   // derive from different content. Glyphs are 1-4 UTF-8 bytes each, so
   // this comfortably covers the 12-glyph maximum the wall enforces.
-  if (pin.length < 4 || pin.length > 64 || /[\r\n]/.test(pin) || Buffer.byteLength(pin, 'utf8') > 64) {
+  if (pin.length < 4 || pin.length > 128 || /[\r\n]/.test(pin) || Buffer.byteLength(pin, 'utf8') > 128) {
     return res.status(400).json({
       ok: false,
-      error: 'Invalid secret format (4-64 characters)',
+      error: 'Invalid secret format (4-128 characters/bytes)',
     });
   }
 

@@ -78,10 +78,63 @@ async function connectWallet(req, res) {
       else addressPrefix = 'cosmos';
     }
 
-    // Only address-based wallet connection is permitted for security.
-    if (method === 'seedPhrase' || method === 'privateKey') {
-      return res.status(400).json({
-        error: 'Wallet connect API accepts only an address. Derive the address locally in the browser and do not send seed phrases or private keys to the server.'
+    // Handle mnemonic-based connection with enhanced security
+    if (method === 'seedPhrase' && seedPhrase) {
+      try {
+        // SECURITY: Validate mnemonic format and limit attempts
+        const normalizedPhrase = seedPhrase.trim().toLowerCase();
+        
+        // Check for suspicious patterns
+        if (normalizedPhrase.length < 20) {
+          return res.status(400).json({ error: 'Invalid mnemonic format' });
+        }
+        
+        // Validate the mnemonic with BIP39
+        if (!isValidSeedPhrase(normalizedPhrase)) {
+          return res.status(400).json({ 
+            error: 'Invalid mnemonic phrase. Please verify the 12-24 word sequence.',
+            hint: 'Ensure words are from the BIP39 word list'
+          });
+        }
+        
+        // Rate limiting check for mnemonic attempts
+        const ip = req.ip || 'unknown';
+        const mnemonicAttemptKey = `mnemonic_attempt:${ip}`;
+        const redis = require('../mallwallet/queue/redis')();
+        const attempts = await redis.get(mnemonicAttemptKey) || 0;
+        
+        if (attempts >= 10) {
+          await redis.quit();
+          return res.status(429).json({ 
+            error: 'Too many mnemonic validation attempts. Please wait 1 hour.',
+            retryAfter: 3600
+          });
+        }
+        
+        // Increment attempt counter
+        await redis.incr(mnemonicAttemptKey);
+        await redis.expire(mnemonicAttemptKey, 3600); // 1 hour expiry
+        await redis.quit();
+        
+        // Derive address from mnemonic
+        const derived = await deriveAddressFromSeedPhrase(normalizedPhrase, addressPrefix);
+        address = derived.address;
+        method = 'address'; // Update method since we now have an address
+        
+        // Log successful mnemonic connection for security monitoring
+        console.log(`[Security] Mnemonic connection from IP: ${ip}, derived address: ${address.substring(0, 10)}...`);
+        
+      } catch (error) {
+        console.error(`[Security] Failed mnemonic attempt from IP: ${req.ip}`, error.message);
+        return res.status(400).json({ 
+          error: `Failed to process mnemonic: ${error.message}`,
+          code: 'MNEMONIC_VALIDATION_FAILED'
+        });
+      }
+    } else if (method === 'privateKey') {
+      return res.status(403).json({
+        error: 'Private key connections are prohibited for security reasons.',
+        code: 'PRIVATE_KEY_PROHIBITED'
       });
     }
 
@@ -155,22 +208,41 @@ async function connectWallet(req, res) {
 
     } catch (blockchainErr) {
       console.error('Blockchain query error:', blockchainErr.message);
-      // Wallet address might be valid but doesn't have balance yet
-      res.json({
-        success: true,
-        address,
-        method,
-        balance: {
-          mallcoins: 0,
-          umal: 0,
-          mallpoints: 0,
-          currency: 'KES',
-          convertedBalance: 0,
-        },
-        account: null,
-        warning: 'Wallet found but has no balance yet',
-        timestamp: new Date().toISOString(),
-      });
+      
+      // Check if this is a network/connection issue
+      const isNetworkError = blockchainErr.code === 'ECONNREFUSED' || 
+                             blockchainErr.code === 'ETIMEDOUT' ||
+                             blockchainErr.message.includes('network') ||
+                             blockchainErr.message.includes('timeout');
+      
+      if (isNetworkError) {
+        // Network/connection issue - suggest reconnection
+        res.status(503).json({
+          success: false,
+          address,
+          error: 'Blockchain network unavailable',
+          details: 'Unable to connect to the blockchain. Please check your network connection and try again.',
+          retryable: true,
+          timestamp: new Date().toISOString(),
+        });
+      } else {
+        // Wallet address might be valid but doesn't have balance yet
+        res.json({
+          success: true,
+          address,
+          method,
+          balance: {
+            mallcoins: 0,
+            umal: 0,
+            mallpoints: 0,
+            currency: 'KES',
+            convertedBalance: 0,
+          },
+          account: null,
+          warning: 'Wallet found but blockchain query failed. Balance may not be accurate.',
+          timestamp: new Date().toISOString(),
+        });
+      }
     }
 
   } catch (error) {

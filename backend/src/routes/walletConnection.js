@@ -10,6 +10,13 @@ const walletCtrl = require('../controllers/walletConnectionController');
 router.post('/connect', walletCtrl.connectWallet);
 
 /**
+ * POST /api/wallet/reconnect
+ * Reconnect to a previously connected wallet (handles session issues)
+ * Body: { address }
+ */
+router.post('/reconnect', walletCtrl.connectWallet); // Same as connect but with better messaging
+
+/**
  * POST /api/wallet/validate
  * Validate a wallet address without full connection
  * Body: { address }

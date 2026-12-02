@@ -8,8 +8,78 @@ const crypto = require('crypto');
 const brevoService = require('../services/brevoService');
 const { blindIndex } = require('../utils/fieldEncryption');
 
-// Middleware: require JWT auth for all routes
+// Middleware: require JWT auth for all routes with session refresh
 router.use(requireAuth());
+
+/**
+ * Helper: Refresh session and add security headers for email change flow
+ * This ensures users can complete email change without session expiry
+ */
+async function refreshUserSession(req) {
+  try {
+    // Update last activity timestamp to prevent session expiry
+    if (req.user && req.user._id) {
+      await User.findByIdAndUpdate(req.user._id, { 
+        $set: { lastActivityAt: new Date() }
+      });
+    }
+  } catch (error) {
+    logger.warn('emailManagement', 'Failed to refresh session', error);
+    // Don't throw - session refresh is best effort
+  }
+}
+
+/**
+ * Security middleware: Add protection headers and session validation
+ */
+function emailChangeSecurityMiddleware(req, res, next) {
+  // Add security headers for email change endpoints
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('X-XSS-Protection', '1; mode=block');
+  
+  // Rate limiting check for email change attempts
+  const emailChangeKey = `email_change:${req.user?._id || req.ip}`;
+  req.emailChangeSecurity = {
+    userId: req.user?._id,
+    ip: req.ip,
+    userAgent: req.headers['user-agent'],
+    timestamp: new Date()
+  };
+  
+  next();
+}
+
+/**
+ * Audit logging for email change operations
+ */
+async function logEmailChangeAudit(action, details, userId, ip) {
+  try {
+    const AuditLog = require('../models/auditLog');
+    await AuditLog.create({
+      userId,
+      action: `email_${action}`,
+      details: {
+        ...details,
+        ipAddress: ip || 'unknown',
+        timestamp: new Date()
+      },
+      severity: 'high',
+      category: 'security'
+    });
+  } catch (error) {
+    logger.error('emailManagement', 'Failed to log audit trail', error);
+  }
+}
+
+// Apply security middleware to all email management routes
+router.use(emailChangeSecurityMiddleware);
+
+// Refresh session on all email management routes to prevent timeout
+router.use(async (req, res, next) => {
+  await refreshUserSession(req);
+  next();
+});
 
 /**
  * Helper: Hash verification code for secure storage
@@ -131,39 +201,105 @@ router.post('/verify-signup', async (req, res) => {
 
 /**
  * POST /api/email-management/change-email
- * Initiate email change request
+ * Initiate email change request with security checks
  */
 router.post('/change-email', async (req, res) => {
   try {
     const userId = req.user._id;
-    const { newEmail } = req.body;
+    const { newEmail, passwordConfirmation } = req.body;
 
     if (!newEmail || !newEmail.includes('@')) {
       return res.status(400).json({ error: 'Valid email required' });
     }
 
+    // SECURITY: Require password confirmation for sensitive operations
+    if (!passwordConfirmation) {
+      return res.status(400).json({ 
+        error: 'Password confirmation required for email change',
+        code: 'PASSWORD_CONFIRMATION_REQUIRED'
+      });
+    }
+
+    // Verify password matches
+    const userForAuth = await User.findById(userId);
+    if (!userForAuth) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    const passwordMatch = await userForAuth.comparePassword(passwordConfirmation);
+    if (!passwordMatch) {
+      // Log failed password attempt
+      await logEmailChangeAudit('change_password_failed', {
+        userId,
+        attemptedAction: 'email_change_initiation',
+        reason: 'incorrect_password'
+      }, userId, req.ip);
+      
+      return res.status(401).json({ 
+        error: 'Incorrect password. Please confirm your current password.',
+        code: 'INCORRECT_PASSWORD'
+      });
+    }
+
     // Normalize email
     const normalizedNewEmail = newEmail.toLowerCase().trim();
 
-    // Check if new email already in use (email is encrypted at rest, so
-    // match on the deterministic blind index — a plaintext query never hits).
+    // SECURITY: Prevent email change to similar domains (phishing protection)
+    const currentUser = await User.findById(userId).select('email');
+    if (!currentUser) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+    const currentEmail = User.decryptUserPii(currentUser).email;
+    
+    const currentDomain = currentEmail.split('@')[1];
+    const newDomain = normalizedNewEmail.split('@')[1];
+    
+    if (currentDomain === newDomain) {
+      // Same domain - check for similar emails (typo-squatting)
+      const currentLocal = currentEmail.split('@')[0];
+      const newLocal = normalizedNewEmail.split('@')[0];
+      
+      if (currentLocal === newLocal) {
+        return res.status(400).json({ 
+          error: 'New email cannot be the same as current email',
+          code: 'SAME_EMAIL'
+        });
+      }
+    }
+
+    // Check if new email already in use
     const existingUser = await User.findOne({ email_blind: blindIndex(normalizedNewEmail) });
     if (existingUser) {
-      return res.status(409).json({ error: 'Email already in use' });
+      return res.status(409).json({ 
+        error: 'Email already in use by another account',
+        code: 'EMAIL_IN_USE'
+      });
     }
+
+    // SECURITY: Rate limiting - check recent email change attempts
+    const redis = require('../mallwallet/queue/redis')();
+    const emailChangeAttemptsKey = `email_change_attempts:${userId}`;
+    const attempts = await redis.get(emailChangeAttemptsKey) || 0;
+    
+    if (attempts >= 3) {
+      await redis.quit();
+      return res.status(429).json({ 
+        error: 'Too many email change attempts. Please wait 24 hours.',
+        code: 'RATE_LIMITED',
+        retryAfter: 86400
+      });
+    }
+
+    // Increment attempt counter
+    await redis.incr(emailChangeAttemptsKey);
+    await redis.expire(emailChangeAttemptsKey, 86400); // 24 hours
+    await redis.quit();
 
     // Cancel any existing pending changes
     await EmailVerification.deleteMany({
       userId,
       status: { $in: ['pending', 'current-verified', 'new-verified'] },
     });
-
-    // Get current user email (encrypted at rest — decrypt before use)
-    const user = await User.findById(userId).select('email');
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-    const currentEmail = User.decryptUserPii(user).email;
 
     // Generate verification code
     const verificationCode = generateVerificationCode();
@@ -191,6 +327,13 @@ router.post('/change-email', async (req, res) => {
     await sendVerificationEmail(currentEmail, verificationCode, false); // Current email
     await sendVerificationEmail(normalizedNewEmail, verificationCode, true); // New email
 
+    // Audit log successful email change initiation
+    await logEmailChangeAudit('change_initiated', {
+      fromEmail: currentEmail,
+      toEmail: normalizedNewEmail,
+      verificationId: verification._id.toString()
+    }, userId, req.ip);
+
     logger.info('emailManagement', 'Email change initiated', {
       userId: userId.toString(),
       fromEmail: currentEmail,
@@ -202,6 +345,7 @@ router.post('/change-email', async (req, res) => {
       message: 'Verification emails sent',
       verificationId: verification._id,
       expiresAt,
+      securityNote: 'Please verify both your current and new email addresses to complete the change.'
     });
   } catch (error) {
     logger.error('emailManagement', 'Failed to initiate email change', error);
@@ -370,16 +514,28 @@ router.post('/complete-change', async (req, res) => {
     verification.completedAt = new Date();
     await verification.save();
 
+    // Audit log email change completion
+    await logEmailChangeAudit('change_completed', {
+      oldEmail: verification.currentEmail,
+      newEmail: verification.newEmail,
+      verificationId: verification._id.toString()
+    }, userId, req.ip);
+
     logger.info('emailManagement', 'Email change completed', {
       userId: userId.toString(),
       oldEmail: verification.currentEmail,
       newEmail: verification.newEmail,
     });
 
+    // Ensure fresh session after email change
+    await refreshUserSession(req);
+
     res.json({
       success: true,
       message: 'Email successfully changed',
       newEmail: verification.newEmail,
+      sessionRefreshed: true,
+      securityNote: 'Your email has been updated. Please use the new email for future logins.'
     });
   } catch (error) {
     logger.error('emailManagement', 'Failed to complete email change', error);

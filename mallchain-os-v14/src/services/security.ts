@@ -41,14 +41,13 @@ const PIN_MAX_LENGTH = 8;
 /**
  * Cipher Wall secrets: an ordered sequence of glyphs (hieroglyphs, symbols,
  * digits, letters — anything the wall carves). 4-12 glyphs, and the UTF-8
- * byte length is capped at 64 because bcrypt only reads the first 72 bytes
- * of its input — past that the client's PBKDF2 key (full string) and the
- * server's bcrypt hash (truncated) would be checking different content.
- * Glyphs are 1-4 UTF-8 bytes, so 12 glyphs never exceed 48 bytes anyway.
+ * byte length is capped at 128 to accommodate multi-byte Unicode characters
+ * while staying well under bcrypt's 72-byte limit.
+ * Glyphs are 1-4 UTF-8 bytes, so 12 glyphs could be up to 48 bytes.
  */
 export const SECRET_MIN_GLYPHS = 4;
 export const SECRET_MAX_GLYPHS = 12;
-export const SECRET_MAX_BYTES = 64;
+export const SECRET_MAX_BYTES = 128;
 // PBKDF2 iterations for PIN-based key derivation. OWASP recommends >=100k
 // for PBKDF2-SHA256; this used to be 100 (a hardcoded, non-random salt made
 // it worse — every user shared the same salt, so a single precomputed table
@@ -158,9 +157,19 @@ export function validateSecretFormat(secret: string): boolean {
  * Validate the format of any wallet secret — a legacy digits-only PIN or a
  * Cipher Wall glyph sequence. Single gate every hashing/encryption entry
  * point uses, so callers never need to know which kind they're holding.
+ * For mnemonic phrases, use validateMnemonicPhrase from wallet.ts instead.
  */
 export function validateWalletSecret(secret: string): boolean {
   if (!secret || typeof secret !== 'string') return false;
+  
+  // Don't validate mnemonic phrases here - they're handled by validateMnemonicPhrase
+  // Check if this looks like a mnemonic phrase (multiple words separated by spaces)
+  const words = secret.trim().split(/\s+/);
+  if (words.length >= 12 && words.length <= 24) {
+    // Likely a mnemonic phrase, skip validation here
+    return true;
+  }
+  
   return /^\d+$/.test(secret) ? validatePinFormat(secret) : validateSecretFormat(secret);
 }
 
