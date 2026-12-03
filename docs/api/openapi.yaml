@@ -4,15 +4,20 @@ info:
   version: '1.0'
   description: |
     Covers the core public/self-service surface: health checks, auth, GDPR
-    data-subject rights, maintenance status, and the M-Pesa buy/withdraw
-    flows. **Not exhaustive** — the admin panel (`/api/admin/*`), messaging,
-    mines/validators, and several other route groups aren't modeled here
-    yet. Extend this file route-group by route-group, checking the actual
+    data-subject rights, maintenance status, the M-Pesa buy/withdraw flows, and
+    the whole **marketplace** surface (catalog, services taxonomy, chain codes,
+    receipts, escrow). **Not exhaustive** — the admin panel (`/api/admin/*`),
+    messaging, mines/validators, and several other route groups aren't modeled
+    here yet. Extend this file route-group by route-group, checking the actual
     Joi schema in `backend/src/middleware/validation.js` (or
     `utils/validationSchemas.js`) against what's written here rather than
     assuming this file is current — request bodies here were hand-written
     against the schemas as of when this was created, and will drift as
     those schemas change.
+
+    For the marketplace specifically, read `docs/integrations/marketplace-attach.md`
+    alongside this file: it carries the response shapes that differ route-to-route,
+    the on-chain code grammar, and what an outside origin still cannot call.
 servers:
   - url: http://localhost:4000
     description: Local dev
@@ -226,6 +231,8 @@ paths:
     get:
       summary: Check a buy payment's status
       tags: [Buy]
+      description: Accepts an optional JWT. Without one — or with one whose wallet/phone does not match the record — `walletAddress` and `phone` are returned as null; the status fields are always present.
+      security: [{ bearerAuth: [] }, {}]
       parameters:
         - { name: paymentId, in: path, required: true, schema: { type: string } }
       responses:
@@ -268,11 +275,313 @@ paths:
     get:
       summary: Check a withdrawal's status
       tags: [Withdraw]
+      description: Accepts an optional JWT. Without a matching owner, `walletAddress` and `phone` are returned as null; the status fields are always present.
+      security: [{ bearerAuth: [] }, {}]
       parameters:
         - { name: withdrawalId, in: path, required: true, schema: { type: string } }
       responses:
         '200': { description: Withdrawal status }
         '404': { description: Not found }
+
+  /api/marketplace/catalog:
+    get:
+      summary: Browse active listings — products and services
+      description: |
+        Public by design, like the storefront it feeds. Unknown query values are
+        ignored rather than rejected, so a stale client cannot 400 a browse.
+        Full field-by-field contract, including the exact wire names of a listing
+        row and the five response shapes on this mount:
+        `docs/integrations/marketplace-attach.md` §2.
+      tags: [Marketplace]
+      parameters:
+        - { name: page, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50 } }
+        - name: category
+          in: query
+          schema:
+            type: string
+            enum: [food, fashion, home, tech, agriculture, health, services, other]
+        - name: kind
+          in: query
+          description: '"product" matches rows whose kind is not "service", incl. rows predating the field.'
+          schema: { type: string, enum: [product, service] }
+        - name: service
+          in: query
+          description: One job from the taxonomy, by slug. Literal match only.
+          schema: { type: string, pattern: '^[a-z0-9_]{1,40}$' }
+        - { name: anchored, in: query, description: 'Only listings whose code the chain minted.', schema: { type: string, enum: ['true'] } }
+        - { name: seller, in: query, description: 'Exact bech32 address; never a substring.', schema: { type: string } }
+        - { name: sellerId, in: query, description: 'Exact account ObjectId.', schema: { type: string } }
+        - name: q
+          in: query
+          description: 'Code-shaped input is an exact chain-code lookup; anything else is a literal title/description match.'
+          schema: { type: string, maxLength: 80 }
+        - name: sort
+          in: query
+          schema: { type: string, enum: [new, oldest, price_asc, price_desc], default: new }
+      responses:
+        '200':
+          description: 'A page of listings + pagination, category/condition/kind vocabularies, per-kind census, currency'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  listings:
+                    type: array
+                    items: { $ref: '#/components/schemas/CatalogListing' }
+                  pagination:
+                    type: object
+                    properties:
+                      page: { type: integer }
+                      limit: { type: integer }
+                      total: { type: integer }
+                      pages: { type: integer }
+                  categories: { type: array, items: { type: string } }
+                  conditions: { type: array, items: { type: string } }
+                  kinds: { type: array, items: { type: string } }
+                  kind_counts:
+                    type: object
+                    description: 'Census over the other filters, minus kind itself.'
+                    properties:
+                      product: { type: integer }
+                      service: { type: integer }
+                  currency: { $ref: '#/components/schemas/Currency' }
+        '429': { description: 'Rate limited — read RateLimit-Reset and back off' }
+    post:
+      summary: Publish a listing
+      description: 'Requires a session. A `chain` block in the body is not honoured — the codes come from the chain (§ /api/marketplace/catalog/{id}/chain-code).'
+      tags: [Marketplace]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: 'Created' }
+        '400': { description: 'Schema validation failed; the message names the field' }
+        '401': { description: 'No session' }
+
+  /api/marketplace/catalog/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      summary: One listing
+      tags: [Marketplace]
+      responses:
+        '200': { description: '`{ ok, listing }`' }
+        '404': { description: 'Not found or removed' }
+    patch:
+      summary: Edit a listing (seller, or a marketplace-scoped admin)
+      tags: [Marketplace]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: 'Updated' }
+        '403': { description: 'Not the seller and not a marketplace moderator' }
+    delete:
+      summary: 'Soft-remove a listing (`status: removed`)'
+      tags: [Marketplace]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: '`{ ok, id, status: "removed" }`' }
+
+  /api/marketplace/catalog/mine:
+    get:
+      summary: The signed-in seller's own listings, paused ones included, plus their shop
+      tags: [Marketplace]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: '`{ ok, listings[], shop|null }`' }
+
+  /api/marketplace/catalog/manage:
+    get:
+      summary: Moderation view — every status, filterable by status/category/kind/chain state
+      description: 'Marketplace-category admin or superadmin only. The public browse cannot stand in for it: it hard-filters to active.'
+      tags: [Marketplace]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: 'Rows + counts' }
+        '403': { description: 'Not a marketplace moderator' }
+
+  /api/marketplace/catalog/store:
+    get:
+      summary: The caller's own shop record
+      tags: [Marketplace]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: '`{ ok, shop|null, sellerAddress|null }` — a null sellerAddress means no wallet is linked, so no shop can be saved' }
+    put:
+      summary: Create or update the caller's shop
+      tags: [Marketplace]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: '`{ ok, shop }`' }
+        '400': { description: 'Rejected — including when the account has no linked wallet' }
+
+  /api/marketplace/catalog/store/{address}:
+    get:
+      summary: One shop's public page
+      tags: [Marketplace]
+      parameters:
+        - { name: address, in: path, required: true, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, maximum: 50 } }
+      responses:
+        '200': { description: '`{ ok, shop, sellerAddress, seller, listings[], pagination, currency }`' }
+
+  /api/marketplace/catalog/service-taxonomy:
+    get:
+      summary: 'The service vocabulary the write schema is built from, plus a live census'
+      description: 'Returns `units, scheduling, locations, recurrence, types[] (each with a live `listings` count), counts{slug→n}, unlisted[]`. Build a sell form from this response; a form that hardcodes its own list drifts into a 400.'
+      tags: [Marketplace]
+      responses:
+        '200': { description: 'Taxonomy + counts' }
+
+  /api/marketplace/catalog/chain-status:
+    get:
+      summary: 'Is the on-chain registry answering, and how many codes has it minted'
+      description: |
+        The only way to tell "nothing registered yet" apart from "the node is down".
+        Answers 503 `{ ok: false, reachable: false, error, hint }` itself rather than
+        throwing, because unreachable is data the caller needs. As of 2026-12-03 the
+        running node returns Not Implemented — see the contract doc §1.1.
+      tags: [Marketplace]
+      responses:
+        '200':
+          description: 'Registry reachable'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, enum: [true] }
+                  reachable: { type: boolean, enum: [true] }
+                  codes_minted: { type: integer }
+                  listings_in_catalog:
+                    type: object
+                    properties:
+                      chain_anchored: { type: integer }
+                      not_anchored: { type: integer }
+        '503': { description: 'Node did not answer the listing query — do not cache this as an empty registry' }
+
+  /api/marketplace/catalog/code/{code}:
+    get:
+      summary: 'Resolve a chain-issued code (MLCL-, MLCP- or MLCS-) back to its listing'
+      description: 'The node is asked, not the catalog, so a code that exists only on chain still resolves with `listing: null`. Either half of a pair finds the same record.'
+      tags: [Marketplace]
+      parameters:
+        - { name: code, in: path, required: true, schema: { type: string, pattern: '^[A-Za-z0-9-]{6,40}$' } }
+      responses:
+        '200': { description: '`{ ok, code, chain, listing|null }`' }
+        '400': { description: 'Not a code-shaped string' }
+        '404': { description: 'The chain has no such code' }
+        '503': { description: 'Node unreachable' }
+
+  /api/marketplace/catalog/{id}/chain-code:
+    post:
+      summary: Record the chain's codes for a listing after reading them back from a node
+      description: |
+        Seller-only. The client broadcasts MsgRegisterListing itself and posts the minted
+        codes here; nothing is stored on the caller's word — the route re-resolves the code
+        on a node and refuses a record naming a different seller, kind, category segment or
+        title.
+      tags: [Marketplace]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: 'Codes attached and verified' }
+        '403': { description: 'Not the seller, or the chain record does not match this listing' }
+
+  /api/marketplace/orders:
+    get:
+      summary: The caller's receipts
+      tags: [Marketplace]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [processing, shipped, transit, delivered, cancelled, disputed] }
+        - { name: limit, in: query, schema: { type: integer, maximum: 50 } }
+      responses:
+        '200': { description: '`{ ok, orders[], total, limit, statuses[], currency }`' }
+    post:
+      summary: Record a purchase whose escrow already confirmed
+      description: |
+        Idempotent three ways — by `createTxHash`, by `escrowId`, then by receipt fingerprint
+        inside a 10-minute window — so a double-click or a reload between broadcast and record
+        writes one receipt (`created: false` on a repeat). `buyerAddress` must equal the wallet
+        linked to the session account, or 403. `total` must equal Σ price×qty in 6-decimal
+        base units, exactly.
+      tags: [Marketplace]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: '`{ ok, created: true, order }`' }
+        '200': { description: 'Deduped — the existing order is returned as-is' }
+        '400': { description: 'Amount mismatch or malformed address' }
+        '403': { description: 'No wallet linked to the account, or a foreign escrow id' }
+
+  /api/marketplace/orders/{id}:
+    parameters:
+      - { name: id, in: path, required: true, description: 'Server-issued order number (MLC-YYMMDD-XXXXXXXX)', schema: { type: string } }
+    get:
+      summary: One receipt
+      description: 'A stranger''s order number answers 404, not 403, so this is not an existence oracle.'
+      tags: [Marketplace]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: '`{ ok, order }`' }
+        '404': { description: 'Not found, or not yours' }
+    patch:
+      summary: Move the order along the transition map
+      description: |
+        processing → shipped | disputed · shipped → transit | disputed ·
+        transit → delivered | disputed · disputed → delivered | cancelled ·
+        delivered and cancelled are terminal.
+      tags: [Marketplace]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: 'Updated' }
+        '409': { description: 'Transition not allowed from the current status' }
+
+  /api/marketplace/orders/manage:
+    get:
+      summary: Every buyer's order, for the marketplace admin window
+      description: 'Must be routed above `/{id}`; a whole-ledger status census (`counts`) rides on it so stat cards cannot disagree with a filtered view.'
+      tags: [Marketplace]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: '`{ ok, orders[], total, limit, counts }`' }
+        '403': { description: 'Not a marketplace moderator' }
+
+  /api/marketplace/escrow:
+    get:
+      summary: Escrows from the chain
+      description: 'Note the different envelope: this controller answers `success`, not `ok`.'
+      tags: [Marketplace]
+      parameters:
+        - { name: buyer, in: query, schema: { type: string } }
+        - { name: seller, in: query, schema: { type: string } }
+      responses:
+        '200': { description: '`{ success: true, escrows[] }`' }
+        '503': { description: 'Node unreachable — `{ success: false, error: "<string>" }`' }
+
+  /api/marketplace/escrow/{id}:
+    get:
+      summary: One escrow, read from the chain
+      tags: [Marketplace]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: '`{ success: true, escrow }`' }
+        '404': { description: 'No such escrow on chain' }
+        '503': { description: 'Node unreachable' }
+
+  /api/marketplace/escrow/broadcast:
+    post:
+      summary: Broadcast a marketplace transaction the client already signed
+      description: 'The backend never holds a mnemonic; the buyer''s or seller''s own client signs MsgCreateEscrow / MsgMarkFulfilled / MsgReleaseFunds / MsgOpenDispute and posts it here.'
+      tags: [Marketplace]
+      responses:
+        '200': { description: '`{ success: true, txHash, txResponse }`' }
+        '400': { description: 'Rejected — `error` carries the chain''s raw_log' }
+        '500': { description: 'Broadcast failed' }
 
 components:
   securitySchemes:
@@ -280,3 +589,82 @@ components:
       type: http
       scheme: bearer
       bearerFormat: JWT
+  schemas:
+    Currency:
+      type: object
+      description: 'Sent with every catalog/orders response so no client hardcodes one of the three alone.'
+      properties:
+        denom: { type: string, example: stake }
+        display: { type: string, example: MALL }
+        decimals: { type: integer, example: 6 }
+    ChainAnchor:
+      type: object
+      description: 'A cache of a fact read back from a node — never a field a client writes. snake_case on the wire.'
+      properties:
+        listing_id: { type: string, example: MLCL-000042-7Q }
+        sku: { type: string, example: MLCP-FOO-000008-2M }
+        kind: { type: string, enum: [product, service, ''] }
+        state: { type: string, enum: [unregistered, pending, active], default: unregistered }
+        content_hash: { type: string, description: 'What was anchored (64 hex).' }
+        current_hash: { type: string, description: 'What this copy hashes to right now.' }
+        chain_category: { type: string, description: 'Product category, or the service job slug, fed into the 3-letter code segment.' }
+        register_tx: { type: string }
+        retire_tx: { type: string }
+        verified_at: { type: integer, format: int64, description: 'Last moment a node was actually read to confirm this.' }
+        hash_matches: { type: boolean, description: 'content_hash === current_hash. A stale anchor is reported, not hidden.' }
+    CatalogListing:
+      type: object
+      description: |
+        `toPublicListing` output, verified against the running backend 2026-12-03.
+        Names are not uniform in case — see the contract doc §2.1 before coding a parser.
+        There is deliberately no `rating` field: nothing in the platform produces one.
+      properties:
+        id: { type: string }
+        name: { type: string, description: 'The listing title.' }
+        kind: { type: string, enum: [product, service] }
+        description: { type: string }
+        seller: { type: string, description: 'Best available display name; "" when none.' }
+        sellerAddress: { type: string, description: 'bech32 — the escrow counterparty.' }
+        price: { type: number }
+        quantity: { type: integer, description: 'Not part of the anchored promise; editing it does not stale a hash.' }
+        img: { type: string, description: 'Photo URL or a default glyph.' }
+        cat: { type: string }
+        status: { type: string, enum: [active, paused, removed] }
+        createdAt: { type: string, nullable: true }
+        updatedAt: { type: string, nullable: true }
+        media: { type: array, items: { type: string } }
+        primaryImage: { type: string, nullable: true }
+        sku: { type: string, description: 'The seller’s own shelf reference; "" when unused. Never the chain code.' }
+        brand: { type: string }
+        condition: { type: string, enum: ['', new, open_box, used, refurbished, for_parts] }
+        tags: { type: array, items: { type: string } }
+        attributes: { type: array, items: { type: object } }
+        service:
+          nullable: true
+          description: 'Object for a job, null for a product.'
+          type: object
+          properties:
+            type: { type: string }
+            label: { type: string, description: 'Catalogue label, falling back to the raw slug.' }
+            unit: { type: string, enum: [fixed, hour, day, visit, trip, item, session, room, sqm] }
+            durationMinutes: { type: integer }
+            scheduling: { type: string, enum: [on_demand, by_appointment, booked_date] }
+            location: { type: string, enum: [onsite, remote, at_seller, pickup_delivery] }
+            recurrence: { type: string, enum: [one_off, daily, weekly, monthly, on_call] }
+            leadTimeHours: { type: integer }
+            deliverables: { type: array, items: { type: string } }
+            area: { type: string }
+            glyph: { type: string, nullable: true }
+        chain: { $ref: '#/components/schemas/ChainAnchor' }
+        shop:
+          type: object
+          nullable: true
+          properties:
+            shopName: { type: string }
+            tagline: { type: string }
+            location: { type: string }
+            logoUrl: { type: string }
+        sellerProfile:
+          type: object
+          nullable: true
+          description: 'Null when hidden via profileVisibility or the account is gone. Name and picture only — never email, phone, KYC state or balance.'
