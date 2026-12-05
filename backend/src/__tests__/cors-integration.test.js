@@ -266,41 +266,43 @@ describe('CORS Integration Tests (Task 3.3)', () => {
 
   /**
    * Task 3.4: Test CORS with requests from disallowed origin
-   * These tests verify that backend properly rejects requests from non-allowed origins
-   * The current implementation returns 500 errors for disallowed origins (via callback error)
+   * These tests verify that backend properly refuses requests from non-allowed
+   * origins. Refusal is a 403 (`cors_origin_denied`), not a 500: a foreign
+   * Origin is the caller's mistake, and reporting it as a server fault made
+   * every bot probe look like a backend crash on the ops dashboards.
    */
   describe('Requests from disallowed origins (Task 3.4)', () => {
-    it('should reject requests from disallowed origin with 500 error', async () => {
+    it('should reject requests from disallowed origin with 403', async () => {
       const response = await request(app)
         .get('/api/health')
         .set('Origin', 'http://malicious-site.com')
-        .expect(500); // CORS middleware returns error for disallowed origin
+        .expect(403);
       
       // Verify CORS header is NOT present - browser would block if it were 200
       expect(response.headers['access-control-allow-origin']).toBeUndefined();
     });
 
-    it('should reject requests from unknown HTTPS origin with 500 error', async () => {
+    it('should reject requests from unknown HTTPS origin with 403', async () => {
       const response = await request(app)
         .get('/api/test')
         .set('Origin', 'https://evil.example.com')
-        .expect(500);
+        .expect(403);
       
       // CORS header should not be set for disallowed origin
       expect(response.headers['access-control-allow-origin']).toBeUndefined();
     });
 
-    it('should reject requests from unauthorized origin with 500 error', async () => {
+    it('should reject requests from unauthorized origin with 403', async () => {
       const response = await request(app)
         .get('/api/health')
         .set('Origin', 'http://unauthorized-app.com')
-        .expect(500);
+        .expect(403);
       
       // Verify neither CORS origin nor credentials headers are present
       expect(response.headers['access-control-allow-origin']).toBeUndefined();
     });
 
-    it('should reject random origin in production mode with 500 error', async () => {
+    it('should reject random origin in production mode with 403', async () => {
       // Reconfigure for production mode (stricter CORS)
       jest.resetModules();
       
@@ -332,7 +334,7 @@ describe('CORS Integration Tests (Task 3.3)', () => {
       const response = await request(app)
         .get('/api/test')
         .set('Origin', 'http://localhost:3000')
-        .expect(500);
+        .expect(403);
       
       // In production mode, localhost:3000 should be rejected (not in allowlist)
       expect(response.headers['access-control-allow-origin']).toBeUndefined();
@@ -344,13 +346,13 @@ describe('CORS Integration Tests (Task 3.3)', () => {
         .set('Origin', 'http://attacker.com')
         .set('Access-Control-Request-Method', 'GET')
         .set('Access-Control-Request-Headers', 'Authorization')
-        .expect(500);
+        .expect(403);
       
       // Preflight rejected with error - no CORS headers
       expect(response.headers['access-control-allow-origin']).toBeUndefined();
     });
 
-    it('should reject POST request from disallowed origin with 500 error', async () => {
+    it('should reject POST request from disallowed origin with 403', async () => {
       app.post('/api/data', (req, res) => {
         res.json({ received: req.body });
       });
@@ -360,7 +362,7 @@ describe('CORS Integration Tests (Task 3.3)', () => {
         .set('Origin', 'http://phishing-site.com')
         .set('Content-Type', 'application/json')
         .send({ data: 'test' })
-        .expect(500); // CORS middleware rejects before reaching route handler
+        .expect(403); // CORS middleware rejects before reaching route handler
       
       // Request is blocked at CORS level, no CORS header set
       expect(response.headers['access-control-allow-origin']).toBeUndefined();
@@ -378,7 +380,7 @@ describe('CORS Integration Tests (Task 3.3)', () => {
         const response = await request(app)
           .get('/api/health')
           .set('Origin', origin)
-          .expect(500);
+          .expect(403);
         
         // None of the disallowed origins should get CORS headers
         expect(response.headers['access-control-allow-origin']).toBeUndefined();
@@ -395,11 +397,11 @@ describe('CORS Integration Tests (Task 3.3)', () => {
       expect(allowedResponse.headers['access-control-allow-origin']).toBe('http://localhost:5173');
       expect(allowedResponse.headers['access-control-allow-credentials']).toBe('true');
 
-      // Second request from disallowed origin - should be rejected with 500
+      // Second request from disallowed origin - should be rejected with 403
       const disallowedResponse = await request(app)
         .get('/api/test')
         .set('Origin', 'http://malicious-site.com')
-        .expect(500);
+        .expect(403);
       
       // Disallowed origin should not get CORS header
       expect(disallowedResponse.headers['access-control-allow-origin']).toBeUndefined();

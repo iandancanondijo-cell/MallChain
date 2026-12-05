@@ -15,6 +15,7 @@ const CampaignImpression = require('../models/CampaignImpression');
 const WalletTransaction = require('../models/WalletTransaction');
 const MallPointAccount = require('../models/MallPointAccount');
 const { autoAssignReviewers, checkAndResolve } = require('../services/minesReviewService');
+const campaignLifecycle = require('../services/campaignLifecycle');
 const { PLATFORMS, DEFAULT_DAILY_CAP_MLPTS, getDailyCapMlpts } = require('../config/socialRewardRates');
 const { computeCampaignRate, clampMultiplier, MIN_CAMPAIGN_MULTIPLIER, MAX_CAMPAIGN_MULTIPLIER } = require('../services/rewardEngineService');
 const { markActiveToday } = require('../utils/activityTracker');
@@ -22,6 +23,7 @@ const { syncMallPointAccount, requireWalletAddress } = require('../services/mall
 const { uploadProof, PROOFS_UPLOAD_DIR } = require('../middleware/upload');
 const { appendAuditEvent } = require('../services/auditChainService');
 const linkPolicy = require('../utils/linkPolicy');
+const { privacyByAccount, isDiscoverable, isActivityShown } = require('../utils/profileVisibility');
 const fs = require('fs');
 const path = require('path');
 const { respondFailure } = require('../utils/respondFailure');
@@ -97,6 +99,19 @@ function badRequest(res, message, status = 400) {
   return res.status(status).json({ ok: false, error: message });
 }
 
+// A read that could not complete is reported as a read that could not complete.
+// `fail()` above deliberately genericizes every message to "Invalid request" so
+// a real error never leaks driver internals — correct for a 4xx the caller
+// caused, wrong for a 5xx whose only remedy is to ask again. "Invalid request"
+// on GET /leaderboard tells a reader their screen is broken when the database
+// is, and the frontend has nothing honest left to show. Same
+// `{ok:false, error, code}` shape respondFailure's 4xx branch produces, with
+// the real cause kept in the log.
+function failRead(err, context = {}) {
+  logger.error('API error', { error: err?.message || err, stack: err?.stack, ...context });
+  return { ok: false, error: 'The leaderboard could not be read right now.', code: 'leaderboard_unavailable' };
+}
+
 // Public: the base reward-rate table campaign creators pick from, and what
 // participants see so they know what a given action is worth before doing it.
 router.get('/reward-rates', (_req, res) => {
@@ -111,7 +126,10 @@ router.get('/reward-rates', (_req, res) => {
 // Public endpoints (no auth required) - return empty array if DB unavailable
 router.get('/campaigns/active', async (_req, res) => {
   try {
-    const q = { status: 'active', budget_remaining: { $gt: 0 } };
+    // Budget, not status alone, decides whether a campaign is still a task:
+    // see services/campaignLifecycle for why "budget_remaining > 0" was the
+    // wrong test (it advertised campaigns that could not pay one reward).
+    const q = campaignLifecycle.fundableFilter();
     const rows = await Campaign.find(q).sort({ rate_per_task: -1 }).limit(50).lean();
     // `content_link` is deliberately not part of the list. A campaign link is
     // worth a reward, so it may only be handed out by POST
@@ -193,7 +211,7 @@ router.get('/campaigns/available', minesAuth, async (req, res) => {
   try {
     const userId = String(req.userId);
     const [rows, opened, submitted] = await Promise.all([
-      Campaign.find({ status: 'active', budget_remaining: { $gt: 0 } })
+      Campaign.find(campaignLifecycle.fundableFilter())
         .sort({ rate_per_task: -1 }).limit(200).lean(),
       CampaignOpen.distinct('campaign_id', { user_id: req.userId }),
       TaskSubmission.distinct('campaign_id', { miner_id: req.userId }),
@@ -258,8 +276,49 @@ router.get('/opens/pending', minesAuth, async (req, res) => {
         platform: c?.platform || '',
         rate_per_task: c?.rate_per_task ?? null,
         campaign_status: c?.status || 'unknown',
+        // Whether a screenshot filed now could actually be paid. A campaign
+        // whose budget can no longer cover one reward still leaves this open
+        // in the list; the participant has to be told to close it rather than
+        // to keep chasing a screenshot that would be refused.
+        campaign_fundable: c ? campaignLifecycle.isFundable(c) : false,
+        budget_remaining: c?.budget_remaining ?? null,
       };
     })));
+  } catch (e) { respondFailure(res, e, fail); }
+});
+
+/**
+ * Close an open attempt without a screenshot.
+ *
+ * The attempt is already spent — Discover will not offer the campaign again —
+ * but until now nothing could retire the pending open, so Participation kept
+ * asking for a screenshot even when the participant had abandoned the task or
+ * the campaign's budget could no longer pay for it. Forfeiting is explicit,
+ * one-way and pays nothing: it makes "this slot earns nothing" a state the
+ * participant chose instead of a prompt they keep dismissing.
+ */
+router.post('/opens/:id/forfeit', minesAuth, async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return badRequest(res, 'invalid open id', 400);
+    const open = await CampaignOpen.findOne({ _id: req.params.id, user_id: req.userId }).lean();
+    if (!open) return res.status(404).json(fail('open not found'));
+    if (open.status === 'proof_submitted') {
+      return badRequest(res, 'this open already has a screenshot filed — it is with review, not yours to close', 409);
+    }
+    // The status filter makes the close a claim: a submission racing this
+    // forfeit either wins the open first (and the forfeit answers 409) or
+    // loses to it, and never files proof against a forfeited slot.
+    const row = await CampaignOpen.findOneAndUpdate(
+      { _id: open._id, user_id: req.userId, status: 'awaiting_proof' },
+      { $set: { status: 'forfeited', forfeited_at: new Date() } },
+      { new: true }
+    ).lean();
+    if (!row) return badRequest(res, 'this open was filed or closed moments ago', 409);
+    chainMinesAudit(req, 'mines_campaign_open_forfeited', `campaign:${open.campaign_id}`, {
+      openId: String(open._id),
+      slot: row.slot,
+    });
+    res.json(ok({ forfeited: true, open_id: String(row._id), slot: row.slot }));
   } catch (e) { respondFailure(res, e, fail); }
 });
 
@@ -335,6 +394,14 @@ router.get('/campaigns/:id/task', minesAuth, async (req, res) => {
         funded: Number.isFinite(campaign.budget_total) ? campaign.budget_total : null,
         remaining: Number(campaign.budget_remaining) || 0,
         completions: Number(campaign.completions_count) || 0,
+        // Remaining divided by rate — what the campaign can still pay for.
+        // Null when there is no rate to divide by. A campaign that is out of
+        // budget reports 0 and `accepting: false`; the screen must not offer
+        // a link it knows cannot be paid.
+        rewards_left: Number(campaign.rate_per_task) > 0
+          ? Math.floor(Math.max(0, Number(campaign.budget_remaining) || 0) / Number(campaign.rate_per_task))
+          : null,
+        accepting: campaignLifecycle.isFundable(campaign),
       },
       rules: {
         max_completions_per_user: allowance,
@@ -388,8 +455,14 @@ router.post('/campaigns/:id/open', minesAuth, async (req, res) => {
   try {
     const campaign = await Campaign.findById(req.params.id).lean();
     if (!campaign) return res.status(404).json(fail('campaign not found'));
-    if (campaign.status !== 'active' || !(Number(campaign.budget_remaining) > 0)) {
-      return badRequest(res, `campaign is ${campaign.status} or out of budget — no task links are being issued`);
+    if (!campaignLifecycle.isFundable(campaign)) {
+      // "out of budget" here means the remaining budget cannot cover one more
+      // reward, not merely that it is zero — see services/campaignLifecycle.
+      // Issuing a link the approval step could not pay would burn the
+      // participant's single open on a task that can never be rewarded.
+      return badRequest(res, campaign.status !== 'active'
+        ? `campaign is ${campaign.status} — no task links are being issued`
+        : 'campaign budget can no longer cover one reward — no task links are being issued');
     }
     if (!linkPolicy.isSafeExternalUrl(campaign.content_link)) {
       return badRequest(res, 'this campaign published no openable task link — the owner must fix the address before it can be attempted');
@@ -465,7 +538,16 @@ router.get('/campaigns/creator/:creatorId', async (req, res) => {
   try {
     const { creatorId } = req.params;
     const rows = await Campaign.find({ creator_id: creatorId }).sort({ created_at: -1 }).limit(100).lean();
-    res.json(ok(rows));
+    // The owner's own list has to say what participants can see: a campaign
+    // that ran out of budget still reads 'active' in this collection (budget,
+    // not status, decides availability), so `fundable` and the performance
+    // figures are what keep an owner from wondering why a live-looking
+    // campaign is no longer offered anywhere.
+    res.json(ok(rows.map((c) => ({
+      ...c,
+      fundable: campaignLifecycle.isFundable(c),
+      performance: campaignLifecycle.performanceSummary(c),
+    }))));
   } catch (e) { respondFailure(res, e, fail); }
 });
 
@@ -479,38 +561,187 @@ router.get('/campaigns/creator/:creatorId', async (req, res) => {
 // piece of a PII field on an unauthenticated endpoint.
 // Now: sum the settled rewards on this user's approved submissions, show a
 // username or an anonymous handle, and skip banned accounts.
+//
+// How many rows the board displays. It is a display limit and nothing else,
+// which is why it is applied LAST — see rankedParticipants().
+const BOARD_LIMIT = 50;
+
+/**
+ * The accounts behind a set of grouped miner ids, in ONE read, keyed by the
+ * same string the grouping produced.
+ *
+ * miner_id is Mixed and is written as `req.userId` — a string — while
+ * users._id is an ObjectId, so the two cannot be joined by value directly.
+ * This used to be a `$lookup` inside the aggregation that projected
+ * `idStr: {$toString:'$_id'}` and matched with `$expr $eq`: an expression
+ * match the `_id` index cannot serve, so every row on the board paid for a
+ * full scan of the users collection. Converting the ids here and issuing one
+ * `_id: {$in: [...]}` read uses the index instead, and is the same shape
+ * /opens/pending and /campaigns/available already use.
+ *
+ * Ids that are not valid ObjectIds resolve to no account and are therefore
+ * dropped by the caller as "user row gone" — which is what they are.
+ */
+async function accountsByIdStrings(idStrings) {
+  const objectIds = [...new Set(idStrings)]
+    .filter((id) => mongoose.isValidObjectId(id))
+    .map((id) => new mongoose.Types.ObjectId(id));
+  if (!objectIds.length) return new Map();
+  const rows = await User.find({ _id: { $in: objectIds } })
+    .select('username banned rank_points avatarUrl')
+    .lean();
+  return new Map(rows.map((u) => [String(u._id), u]));
+}
+
+/**
+ * EVERY rankable participant, in rank order — not "the top 50".
+ *
+ * Both halves of that sentence matter:
+ *  - the board limit is applied by the caller, after banned and deleted
+ *    accounts are dropped. Doing it the other way round (limit, then filter)
+ *    is what made the board show 43 rows and renumber everybody under a
+ *    dropped account, so "top 50" silently meant "top 50 minus whoever the
+ *    users collection would not vouch for";
+ *  - the full set is what makes a rank a fact about the participant pool
+ *    rather than about a page. /leaderboard/me needs it to state "57th of
+ *    120", and any rank a caller could not see in the rows would otherwise be
+ *    a guess.
+ *
+ * The rules themselves are deliberately kept in this one function so the
+ * public board and a person's own rank can never disagree about who is
+ * rankable or in what order.
+ *
+ * Each row also carries what the account's own privacy switches allow others
+ * to see about it, because this route is unauthenticated:
+ *  - `identified` (from profileVisibility) gates the NAME and the PROFILE
+ *    PICTURE. Without it the board was publishing a face next to what was
+ *    meant to be an anonymous `participant xxxxxx` handle — a picture that
+ *    undoes the anonymity the handle exists to provide. When the settings
+ *    read itself fails this fails CLOSED: an anonymous-looking row is a
+ *    modestly less informative row, not a false claim.
+ *  - `activityVisible` (from showActivity, which Profile & Settings promises
+ *    controls "mining streaks and completed tasks in the leaderboard views")
+ *    gates whether the row is LISTED at all — see listableParticipants().
+ *    This one fails OPEN, because the schema default is visible and dropping
+ *    every row during a Mongo blip would answer "nobody has earned anything",
+ *    which the file's own tests treat as a lie.
+ *
+ * Rank, earned and tasks stay computed over the whole pool either way: a
+ * privacy switch changes what a reader is shown, not who is in the ranking.
+ */
+async function rankedParticipants() {
+  const groups = await TaskSubmission.aggregate([
+    { $match: { status: { $in: ['auto_approved', 'approved'] }, miner_id: { $ne: null } } },
+    { $group: { _id: { $toString: '$miner_id' }, earnedMlpts: { $sum: '$reward_amount' }, tasks: { $sum: 1 } } },
+    // `_id` closes the ordering: two accounts with the same Mallpoints AND the
+    // same task count used to fall through to whatever order the aggregation
+    // happened to return, which could shuffle between two page loads and show
+    // the same person at 12th and then 13th for no reason they could see.
+    { $sort: { earnedMlpts: -1, tasks: -1, _id: 1 } },
+  ]);
+
+  const accounts = await accountsByIdStrings(groups.map((g) => g._id));
+  const privacy = await privacyByAccount([...accounts.keys()]);
+
+  return groups
+    .filter((g) => {
+      const u = accounts.get(g._id);
+      // No account, or a banned one: not rankable. A submission whose user row
+      // is gone cannot be shown as a name, and a banned account must not be
+      // advertised as a winner.
+      return Boolean(u) && u.banned !== true;
+    })
+    .map((g, i) => {
+      const u = accounts.get(g._id);
+      // Username or an anonymous handle built from the id — never an email
+      // local-part, which is what this line used to fall back to. The handle
+      // is also what an account that has hidden its profile is shown as, so
+      // hiding costs a name and not a place.
+      const anonymous = `participant ${String(g._id).slice(-6)}`;
+      const identified = isDiscoverable(privacy, g._id);
+      return {
+        id: g._id,
+        name: identified && u.username ? u.username : anonymous,
+        identified,
+        activityVisible: isActivityShown(privacy, g._id),
+        earned: g.earnedMlpts || 0,
+        tasks: g.tasks || 0,
+        rankPoints: u.rank_points || 0,
+        avatarUrl: identified ? (u.avatarUrl || null) : null,
+        position: i + 1,
+      };
+    });
+}
+
+/**
+ * The rows a public board may list, taken out of the FULL ranking.
+ *
+ * A participant who has hidden their activity keeps their place: `position`
+ * is a fact about the whole pool, and being #4 with the third row missing is
+ * the truth, whereas renumbering everyone below a hidden account would make
+ * the visible rows disagree with /leaderboard/me. What disappears is the row
+ * itself, and the count of what disappeared travels with the answer so the
+ * page can state "2 ranked participants are not listed" instead of leaving a
+ * gap for a reader to interpret as a bug.
+ */
+function listableParticipants(ranked) {
+  const entries = ranked.filter((r) => r.activityVisible !== false);
+  return { entries, notListed: ranked.length - entries.length };
+}
+
 router.get('/leaderboard', async (_req, res) => {
   try {
-    const ranked = await TaskSubmission.aggregate([
-      { $match: { status: { $in: ['auto_approved', 'approved'] }, miner_id: { $ne: null } } },
-      { $group: { _id: { $toString: '$miner_id' }, earnedMlpts: { $sum: '$reward_amount' }, tasks: { $sum: 1 } } },
-      { $sort: { earnedMlpts: -1, tasks: -1 } },
-      { $limit: 50 },
-      { $lookup: {
-        from: 'users',
-        let: { uid: '$_id' },
-        pipeline: [
-          { $project: { idStr: { $toString: '$_id' }, username: 1, banned: 1, rank_points: 1 } },
-          { $match: { $expr: { $eq: ['$idStr', '$$uid'] } } },
-        ],
-        as: 'user',
-      } },
-      { $unwind: { path: '$user', preserveNullAndEmptyArrays: true } },
-    ]);
-
-    const leaderboard = ranked
-      .filter((r) => r.user && r.user.banned !== true)
-      .map((r, i) => ({
-        id: r._id,
-        name: r.user.username || `participant ${String(r._id).slice(-6)}`,
-        earned: r.earnedMlpts || 0,
-        tasks: r.tasks || 0,
-        rankPoints: r.user.rank_points || 0,
-        position: i + 1,
-      }));
-    res.json(ok(leaderboard));
+    const { entries, notListed } = listableParticipants(await rankedParticipants());
+    res.json(ok({
+      entries: entries.slice(0, BOARD_LIMIT),
+      // Without totalParticipants a 50-row board is indistinguishable from a
+      // 50-participant platform, and "ranked 50th" reads as "there is nobody
+      // better anywhere".
+      meta: {
+        totalParticipants: entries.length + notListed,
+        boardLimit: BOARD_LIMIT,
+        // How many ranked participants this list does not show because they
+        // hid their activity. Without it the rows below the hidden one are
+        // numbered strangely with no explanation, and "top 50 of 52" cannot
+        // be distinguished from "top 50 of 50, two of which vanished".
+        activityHidden: notListed,
+      },
+    }));
   } catch (e) {
-    res.json(ok([]));
+    // A failure to READ is not an empty board. Answering `ok([])` here rendered
+    // "No participants yet" during a Mongo outage — a lie that also told the
+    // reader there was nothing to retry.
+    respondFailure(res, e, failRead, { route: 'mines_leaderboard' });
+  }
+});
+
+/**
+ * The signed-in account's true position, over the whole rankable pool rather
+ * than the 50 rows the public board happens to display.
+ *
+ * Before this existed the frontend found "your rank" by searching the top-50
+ * array, so anyone ranked 51st was told nothing at all — including the people
+ * most likely to care, who had earned rewards and could not see where they
+ * counted. Same rankedParticipants() rules, so this and /leaderboard cannot
+ * disagree about the ordering or about who is rankable.
+ */
+router.get('/leaderboard/me', minesAuth, async (req, res) => {
+  try {
+    const ranked = await rankedParticipants();
+    const me = ranked.find((r) => r.id === String(req.userId)) || null;
+    res.json(ok({
+      // Not a 404 and not a zero: having nothing approved yet is a real state
+      // of the account, and `rank: null` with the count beside it says exactly
+      // that instead of implying the server does not know.
+      ranked: Boolean(me),
+      rank: me ? me.position : null,
+      earned: me ? me.earned : 0,
+      tasks: me ? me.tasks : 0,
+      totalParticipants: ranked.length,
+      boardLimit: BOARD_LIMIT,
+    }));
+  } catch (e) {
+    respondFailure(res, e, failRead, { route: 'mines_leaderboard_me' });
   }
 });
 
@@ -910,7 +1141,10 @@ async function checkCampaignAbuseLimits(userId, campaignId, session) {
 
   const campaign = await Campaign.findById(campaignId).session(session).lean();
   if (!campaign) return { ok: false, error: 'campaign not found' };
-  if (campaign.status !== 'active' || campaign.budget_remaining <= 0) {
+  // Not merely "budget_remaining > 0": a remainder that cannot cover one
+  // reward will fail at the approval debit, so accepting the proof would take
+  // the screenshot for a task that cannot be paid — see campaignLifecycle.
+  if (!campaignLifecycle.isFundable(campaign)) {
     return { ok: false, error: 'campaign is no longer accepting submissions' };
   }
 
@@ -1040,6 +1274,19 @@ router.post('/submissions', minesAuth, async (req, res) => {
   }
   if (String(campaign.creator_id || '') === String(req.userId)) {
     return badRequest(res, 'this campaign is yours — you cannot submit proof for your own task', 403);
+  }
+  // Same "can this campaign still pay" test the lists and POST /open use, and
+  // checked before the proof is validated: the budget, not the screenshot,
+  // is the thing that decides whether this task can be rewarded, and the
+  // remedy ("close the open, pick a funded campaign") is the useful answer.
+  // Only for an active campaign — a paused/completed one is refused below
+  // with its own message.
+  if (campaign.status === 'active' && !campaignLifecycle.isFundable(campaign)) {
+    return badRequest(
+      res,
+      'this campaign can no longer pay a reward — its remaining budget is under one task. Close the open from My Participation and pick a campaign that is still funded.',
+      409
+    );
   }
 
   // proof_url must be EITHER a local screenshot ref produced by /upload
@@ -1259,6 +1506,7 @@ router.post('/submissions/:id/approve', requireAdmin, idempotency({ required: tr
     // back too, so the submission stays reviewable and the retry is honest.
     const session = await mongoose.startSession();
     let updated;
+    let exhaustedCampaign = null;
     try {
       await session.withTransaction(async () => {
         // Atomic claim: the status filter is part of the update itself, so two
@@ -1317,6 +1565,10 @@ router.post('/submissions/:id/approve', requireAdmin, idempotency({ required: tr
               ? { completions_count: 1, budget_remaining: -finalReward }
               : { completions_count: 1 },
           }).session(session);
+          // This debit is what can make a campaign unfundable. The claimant
+          // is collected here and told after the transaction commits — a
+          // notification is never part of the money movement.
+          exhaustedCampaign = await campaignLifecycle.completeIfExhausted(sub.campaign_id, session);
         }
       });
     } catch (e) {
@@ -1326,6 +1578,12 @@ router.post('/submissions/:id/approve', requireAdmin, idempotency({ required: tr
       throw e;
     } finally {
       session.endSession();
+    }
+    // The campaign just stopped being fundable: tell its owner once, with how
+    // it performed against what they funded. Fire-and-forget — the payout
+    // already committed, and a failed notice must not look like a failed pay.
+    if (exhaustedCampaign) {
+      campaignLifecycle.announceExhaustion(exhaustedCampaign).catch(() => {});
     }
     const minerId = sub.miner_id.toString();
     // Template-required field names (campaign_name/reward_amount/
@@ -1356,12 +1614,27 @@ router.post('/submissions/:id/approve', requireAdmin, idempotency({ required: tr
 router.post('/submissions/:id/reject', requireAdmin, async (req, res) => {
   try {
     const { note } = req.body || {};
-    const row = await TaskSubmission.findByIdAndUpdate(
-      req.params.id,
-      { $set: { status: 'rejected', rejection_note: note || null } },
+    const existing = await TaskSubmission.findById(req.params.id).select('status').lean();
+    if (!existing) return res.status(404).json(fail('submission not found'));
+    if (TERMINAL_STATUSES.includes(existing.status)) {
+      return badRequest(res, `submission is already ${existing.status} — nothing to reject`, 409);
+    }
+
+    // Same two guards as adminPanel's reject route, because both are admin
+    // doors onto the same row:
+    //  - the terminal-status filter keeps a decision from being overwritten,
+    //    so an already-paid submission cannot be re-labelled 'rejected' (or
+    //    the reverse) and leave the ledger disagreeing with the review record;
+    //  - setting assignment_status closes the reviewer voting state. Left at
+    //    'assigned'/'voting', the next reviewer vote reached
+    //    minesReviewService.checkAndResolve() -> settle(), which flipped the
+    //    rejected row to 'auto_approved' and paid a task an admin had refused.
+    const row = await TaskSubmission.findOneAndUpdate(
+      { _id: req.params.id, status: { $nin: TERMINAL_STATUSES } },
+      { $set: { status: 'rejected', assignment_status: 'rejected', rejection_note: note || null } },
       { new: true }
     ).lean();
-    if (!row) return res.status(404).json(fail('submission not found'));
+    if (!row) return badRequest(res, 'submission is already settled — nothing to reject', 409);
     if (row.miner_id) {
       activityEvents.emitProofRejected(row.miner_id.toString(), { submissionId: req.params.id, note }).catch(() => {});
     }

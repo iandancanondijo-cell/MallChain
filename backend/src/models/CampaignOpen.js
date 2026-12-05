@@ -28,7 +28,11 @@ const CampaignOpenSchema = new mongoose.Schema({
 
   status: {
     type: String,
-    enum: ['awaiting_proof', 'proof_submitted'],
+    // 'forfeited' is a closed attempt the participant ended on purpose,
+    // without a screenshot. It pays nothing and is not re-openable, but it is
+    // distinct from 'proof_submitted' so Participation can retire the row
+    // instead of asking forever for a screenshot that is never coming.
+    enum: ['awaiting_proof', 'proof_submitted', 'forfeited'],
     default: 'awaiting_proof',
     index: true,
   },
@@ -36,6 +40,7 @@ const CampaignOpenSchema = new mongoose.Schema({
 
   opened_at: { type: Date, default: Date.now },
   proof_submitted_at: { type: Date },
+  forfeited_at: { type: Date },
 });
 
 CampaignOpenSchema.index({ user_id: 1, campaign_id: 1, slot: 1 }, { unique: true });

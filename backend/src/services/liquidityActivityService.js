@@ -2,12 +2,17 @@
 /* global require, module */
 const LiquidityPoolActivity = require('../models/LiquidityPoolActivity');
 const { liquidityActivityTotal } = require('../utils/metrics');
-// Required lazily inside the publish step would avoid a load-time cycle, but
-// neither module reaches back here, so a plain require is safe and easier to
-// read. Both are observability paths: nothing in the ledger write depends on
-// them.
-const { publishMarketEvent, toTradeEvent, TRADE_FLOWS } = require('./marketActivityFeed');
-const { publish: publishWalletUpdate } = require('./walletSync');
+// Every component that has to hear about a value movement is registered in
+// services/flowSyncService.js and run from here. This is that call site.
+//
+// It lives here rather than in each route because this function is the choke
+// point every movement already passes through: writing the journal row and
+// syncing the components then cannot drift apart, and a new flow gets component
+// sync the moment it starts writing rows. Previously the pool-cache drop, the
+// market feed and the wallet push were inlined below, and everything else
+// either re-implemented its own invalidation at its own call site or was never
+// told at all — see the header comment of flowSyncService.js.
+const { syncFlow } = require('./flowSyncService');
 
 function compactObject(value) {
   return Object.fromEntries(
@@ -31,10 +36,12 @@ async function recordLiquidityActivity(entry) {
   const payload = compactObject({
     flow: entry.flow,
     // See the RESERVE SEMANTICS comment in models/LiquidityPoolActivity.js:
-    // reserve-moving flows (buy/withdraw/reconciliation settlements) pass
-    // affectsReserves: true; informational flows (reward/transfer/faucet/
-    // refund/mallpoints_purchase) leave it false so pool reserve accounting
-    // is never confused by ledger rows that don't move fiat.
+    // reserve-moving flows (buy / withdraw / mallpoints_purchase /
+    // reconciliation settlements) pass affectsReserves: true; informational
+    // flows (reward/transfer/faucet/refund) leave it false so pool reserve
+    // accounting is never confused by ledger rows that don't move fiat.
+    // Writing a true here also drops the pool ledger cache — see the require
+    // above — so the movement is visible to the next gate check immediately.
     affectsReserves: entry.affectsReserves ?? false,
     userId: entry.userId,
     stage: entry.stage,
@@ -66,29 +73,25 @@ async function recordLiquidityActivity(entry) {
   const created = await LiquidityPoolActivity.create(payload);
   liquidityActivityTotal.inc({ flow: payload.flow, stage: payload.stage, status: payload.status });
 
-  // Realtime fan-out. Every value movement in the economy passes through this
-  // function, which makes it the only place that can promise a socket update is
-  // as true as the ledger row it describes: the market feed publishes the event
-  // (never the identity or the fiat amount — see services/marketActivityFeed.js)
-  // and the wallet room gets a freshly-read balance instead of a delta guess.
+  // Component sync — pool ledger, buy gate, market feed, wallet room, chain
+  // position mirror. Deliberately not awaited: the row is written and the money
+  // has already moved, so a component that is slow or down must never turn a
+  // settled purchase into a 500 or add its latency to the response. syncFlow
+  // never rejects, and each component's failure is recorded as an incident
+  // inside it rather than thrown back here.
   //
-  // Both are fire-and-forget and failure-isolated. A row this honest has
-  // already been written and the money has already moved; a dead websocket must
-  // never turn a settled purchase into a 500.
-  if (payload.status === 'success') {
-    setImmediate(() => {
-      try {
-        if (TRADE_FLOWS.includes(payload.flow)) {
-          publishMarketEvent(toTradeEvent(created.toObject ? created.toObject({ virtuals: false }) : created));
-        }
-        if (payload.walletAddress) {
-          Promise.resolve(publishWalletUpdate(payload.walletAddress)).catch(() => {});
-        }
-      } catch {
-        /* observability only */
-      }
-    });
-  }
+  // The synchronous part of it (the pool-cache and buy-gate invalidations, which
+  // are cheap and must land before the next request reads the pool) still
+  // happens before this function returns, because syncFlow starts every handler
+  // in its own synchronous prefix.
+  syncFlow({
+    ...payload,
+    // The hydrated row, for the components that publish the trade itself: the
+    // market feed reads the same document the ledger just recorded, so the two
+    // can never disagree.
+    row: created?.toObject ? created.toObject({ virtuals: false }) : created,
+    source: 'journal',
+  });
 
   return created;
 }
@@ -157,13 +160,18 @@ async function recordWithdrawLiquidityActivity(stage, source, overrides = {}) {
 // user-facing flow).
 // ---------------------------------------------------------------------------
 
-// MLPTS bought with real M-Pesa fiat. The fiat lands but Mallpoints
-// purchases live in Redis (10-min TTL), so they never appear in the
-// credited-MallcoinPurchase reserve aggregation — recorded as informational.
+// MLPTS bought with real M-Pesa fiat. The fiat lands in the same till the
+// MLCNS buys land in, so it is pool liquidity and is counted as such:
+// Mallpoints purchases have no durable purchase document (they live in Redis
+// with a 10-minute TTL), which makes these journal rows the ONLY persistent
+// record of that money — which is exactly why services/poolReserveService.js
+// reads its Mallpoints inflow from here rather than from a collection.
+// affectsReserves: true is therefore load-bearing, not decorative: a row that
+// failed to set it would silently understate the pool.
 async function recordMallpointsPurchaseActivity(stage, purchase, overrides = {}) {
   return recordLiquidityActivity({
     flow: 'mallpoints_purchase',
-    affectsReserves: false,
+    affectsReserves: overrides.affectsReserves ?? true,
     stage,
     status: overrides.status || 'success',
     quoteId: overrides.quoteId ?? purchase?.quoteId,

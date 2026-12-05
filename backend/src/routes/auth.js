@@ -24,6 +24,15 @@ const { limiters } = require('../middleware/rateLimiter');
 const { asyncHandler } = require('../utils/errorHandler');
 const { requireVerifiedKyc, kycVerdict } = require('../middleware/requireKyc');
 const oauthState = require('../utils/oauthState');
+const { googleCallbackUrl } = require('../utils/googleCallback');
+const deviceIdentity = require('../middleware/deviceIdentity');
+
+// Mint the stable device cookie (utils/deviceCookie.js) on any auth request
+// that does not carry one. Every route below issues or inspects a session, and
+// the cookie is what lets GET /api/sessions show one row per device instead of
+// one per rotated token. Harmless on routes that do not issue a token: the
+// cookie carries no authority, it is only a label.
+router.use(deviceIdentity);
 
 /**
  * Task 4.1: POST /api/auth/register
@@ -92,6 +101,35 @@ router.post('/login',
   validateInput(schemas.auth.login),
   limiters.auth,
   asyncHandler(authCtrl.login)
+);
+
+/**
+ * POST /api/auth/forgot-password
+ * Sends a single-use reset code. Always answers with the same generic message
+ * (see authController.forgotPassword), so it cannot be used to enumerate
+ * registered addresses. limiters.auth runs after validation so only
+ * well-formed requests draw from the auth budget.
+ */
+router.post('/forgot-password',
+  limitPayloadSize(0.1),
+  sanitizeInputs,
+  validateInput(schemas.auth.forgotPassword),
+  limiters.auth,
+  asyncHandler(authCtrl.forgotPassword)
+);
+
+/**
+ * POST /api/auth/reset-password
+ * Completes a reset with the emailed code + a new password. Wrong codes answer
+ * 400 with details.code = 'invalid_reset' (never 401, which the SPA treats as
+ * session death).
+ */
+router.post('/reset-password',
+  limitPayloadSize(0.1),
+  sanitizeInputs,
+  validateInput(schemas.auth.resetPassword),
+  limiters.auth,
+  asyncHandler(authCtrl.resetPassword)
 );
 
 /**
@@ -263,7 +301,14 @@ router.get('/google', requireGoogleConfigured, (req, res, next) => {
   // code rides along in the signed cookie the nonce is verified against, so
   // it survives Google's round-trip without making state attacker-chosen.
   const state = oauthState.issue(req, res, req.query.ref);
-  passport.authenticate('google', { scope: ['profile', 'email'], state })(req, res, next);
+  passport.authenticate('google', {
+    scope: ['profile', 'email'],
+    state,
+    // Same value must be used on the way back for the code exchange; both
+    // routes derive it from the request so a public deployment gets its own
+    // registered origin instead of the localhost fallback.
+    callbackURL: googleCallbackUrl(req),
+  })(req, res, next);
 });
 
 // Runs before passport.authenticate: an invalid state must reject the attempt
@@ -280,6 +325,12 @@ function requireOAuthState(req, res, next) {
   next();
 }
 
-router.get('/google/callback', requireGoogleConfigured, requireOAuthState, passport.authenticate('google', { session: false, failureRedirect: '/' }), asyncHandler(authCtrl.googleCallback));
+router.get('/google/callback', requireGoogleConfigured, requireOAuthState, (req, res, next) => {
+  passport.authenticate('google', {
+    session: false,
+    failureRedirect: '/',
+    callbackURL: googleCallbackUrl(req),
+  })(req, res, next);
+}, asyncHandler(authCtrl.googleCallback));
 
 module.exports = router;

@@ -473,6 +473,7 @@ module.exports = {
   signAndBroadcastTransfer,
   buildUnsignedTransferBase64,
   broadcastSignedTx,
+  pollTxConfirmation,
   transferFromMnemonic,
   transferFromPrivateKey,
   fundStakeFromMnemonic,

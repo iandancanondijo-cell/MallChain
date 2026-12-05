@@ -5,7 +5,9 @@ const User = require('../models/user');
 const WalletTransaction = require('../models/WalletTransaction');
 const Campaign = require('../models/Campaign');
 const { notify } = require('./notify');
+const campaignLifecycle = require('./campaignLifecycle');
 const { syncMallPointAccount, requireWalletAddress } = require('./mallpointsService');
+const { getMallpointPriceKes } = require('./economyConstants');
 const validatorEligibility = require('./validatorEligibility');
 
 /**
@@ -19,12 +21,23 @@ const validatorEligibility = require('./validatorEligibility');
  * cut — tune via env vars once real usage data exists.
  */
 const MIN_REVIEWER_STAKE = Number(process.env.MINES_REVIEWER_MIN_STAKE || 50); // MLPTS
-const VOTE_REWARD = Number(process.env.MINES_REVIEWER_VOTE_REWARD || 0.5); // MLPTS per majority-matching vote
+// The reviewer earns a KES-denominated reward: every vote that matches the
+// weighted majority pays VOTE_REWARD_KES worth of Mallpoints. Wallets hold
+// MLPTS, so the KES promise converts through the fiat peg (services/economyConstants)
+// at settlement time, not at module load — a deployment that moves
+// MALLPOINT_PRICE_KES changes what a vote pays without a restart.
+const VOTE_REWARD_KES = Number(process.env.MINES_REVIEWER_VOTE_REWARD_KES || 0.49);
 const APPROVAL_THRESHOLD = Number(process.env.MINES_REVIEWER_THRESHOLD || 0.6); // weighted-yes ratio needed to approve
 const MISSED_VOTE_PENALTY = 5; // reputation points deducted for a no-show
 const SUSPEND_AFTER_MISSES = 3; // consecutive no-shows before stake is suspended
 const REVIEWERS_PER_TASK = 6;
 const VOTING_WINDOW_MS = 48 * 60 * 60 * 1000; // matches the existing manual-assign convention
+
+function voteRewardMlpts() {
+  const priceKes = getMallpointPriceKes();
+  if (!(priceKes > 0)) return 0;
+  return Math.round((VOTE_REWARD_KES / priceKes) * 1000) / 1000;
+}
 
 /** Reputation (0-100) -> vote weight, floored so a brand-new reviewer (default 50) still counts meaningfully. */
 function computeWeight(reviewer) {
@@ -124,6 +137,45 @@ async function autoAssignReviewers(task) {
 }
 
 /**
+ * The pool only exists after the first task has already fallen back to manual
+ * review: autoAssignReviewers() runs once at submission time, so a task
+ * submitted before anyone staked stayed unassigned forever even once
+ * reviewers appeared. This sweep re-runs assignment over that fallback queue.
+ * Each task is claimed atomically before reviewers are picked, so two
+ * triggers firing together (a reviewer opening their queue while another
+ * stakes) hand out one assignment, not two.
+ */
+async function assignPendingTasks(limit = 10) {
+  let assigned = 0;
+  for (let i = 0; i < limit; i += 1) {
+    const claimed = await TaskSubmission.findOneAndUpdate(
+      {
+        status: 'manual_review',
+        assignment_status: { $in: ['none', 'pending_assignment'] },
+      },
+      { $set: { assignment_status: 'pending_assignment' } },
+      { sort: { created_at: -1 }, new: true }
+    ).catch(() => null);
+    if (!claimed) break;
+
+    const result = await autoAssignReviewers(claimed);
+    if ((result.assigned_validators || []).length > 0) {
+      assigned += 1;
+    } else {
+      // Pool empty or the allow-list was unreadable: give the task back to
+      // the fallback queue and stop — every remaining task would fail the
+      // same way this one just did.
+      await TaskSubmission.updateOne(
+        { _id: claimed._id },
+        { $set: { assignment_status: 'none' } }
+      ).catch(() => {});
+      break;
+    }
+  }
+  return assigned;
+}
+
+/**
  * Credit the submitter and settle every assigned reviewer's reward/penalty,
  * then mark the task resolved. Assumes the caller has already decided
  * `approved` (see checkAndResolve for the normal weighted-threshold path).
@@ -158,6 +210,8 @@ async function settle(task, { approved, reason }) {
   };
   if (!approved && reason) terminalFields.rejection_note = reason;
   let claimLost = false;
+  // The campaign a payout just drained — told to its owner after the commit.
+  let exhaustedCampaign = null;
 
   try {
     await session.withTransaction(async () => {
@@ -202,6 +256,7 @@ async function settle(task, { approved, reason }) {
         await Campaign.findByIdAndUpdate(task.campaign_id, {
           $inc: { completions_count: 1, budget_remaining: -finalReward },
         }).session(session);
+        exhaustedCampaign = await campaignLifecycle.completeIfExhausted(task.campaign_id, session);
       }
 
       pendingNotifications.push({
@@ -237,9 +292,10 @@ async function settle(task, { approved, reason }) {
 
         const matchedMajority = (cast === 'yes') === approved;
         if (matchedMajority) {
+          const rewardMlpts = voteRewardMlpts();
           const reviewer = await MinesReviewer.findOneAndUpdate(
             { validator_id: reviewerId },
-            { $inc: { total_earnings: VOTE_REWARD }, $set: { missedVoteStreak: 0 } },
+            { $inc: { total_earnings: rewardMlpts }, $set: { missedVoteStreak: 0 } },
             { session, new: true }
           );
           if (reviewer) {
@@ -247,8 +303,8 @@ async function settle(task, { approved, reason }) {
             const reviewerUser = await User.findById(reviewerId).session(session);
             // GATE 61.1: Wallet-first enforcement — reject reward if no wallet linked
             requireWalletAddress(reviewerUser, { userId: reviewerId, flow: 'mines_reviewer_vote_reward' });
-            await User.findByIdAndUpdate(reviewerId, { $inc: { mlpts_balance: VOTE_REWARD } }).session(session);
-            await syncMallPointAccount(User.decryptUserPii(reviewerUser).walletAddress, VOTE_REWARD, session, {
+            await User.findByIdAndUpdate(reviewerId, { $inc: { mlpts_balance: rewardMlpts } }).session(session);
+            await syncMallPointAccount(User.decryptUserPii(reviewerUser).walletAddress, rewardMlpts, session, {
               userId: reviewerId,
               flow: 'mines_reviewer_vote_reward',
             });
@@ -260,7 +316,7 @@ async function settle(task, { approved, reason }) {
                 {
                   user_id: reviewerId,
                   type: 'credit',
-                  amount: VOTE_REWARD,
+                  amount: rewardMlpts,
                   currency: 'MLPTS',
                   description: 'Mines review reward — vote matched the weighted majority',
                 },
@@ -271,7 +327,7 @@ async function settle(task, { approved, reason }) {
               userId: reviewerId,
               kind: 'mines',
               title: 'Review reward',
-              body: `Your vote matched the weighted majority — +${VOTE_REWARD} MLPTS`,
+              body: `Your vote matched the weighted majority — +${rewardMlpts} MLPTS (KSh ${VOTE_REWARD_KES})`,
             });
           }
         } else {
@@ -297,6 +353,13 @@ async function settle(task, { approved, reason }) {
 
   for (const n of pendingNotifications) {
     notify(n.userId, n);
+  }
+
+  // The debit above may have been the one that took the campaign under a
+  // single reward's worth of budget. Its owner hears about it once, after the
+  // money has committed; a failed notice never undoes a payout.
+  if (exhaustedCampaign) {
+    campaignLifecycle.announceExhaustion(exhaustedCampaign).catch(() => {});
   }
 
   return task;
@@ -340,7 +403,8 @@ async function checkAndResolve(task) {
 
 module.exports = {
   MIN_REVIEWER_STAKE,
-  VOTE_REWARD,
+  VOTE_REWARD_KES,
+  voteRewardMlpts,
   APPROVAL_THRESHOLD,
   MISSED_VOTE_PENALTY,
   SUSPEND_AFTER_MISSES,
@@ -351,6 +415,7 @@ module.exports = {
   refreshReviewerStats,
   shuffle,
   autoAssignReviewers,
+  assignPendingTasks,
   checkAndResolve,
   settle,
 };

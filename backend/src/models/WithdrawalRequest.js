@@ -39,10 +39,35 @@ const WithdrawalRequestSchema = new mongoose.Schema({
   // queue position reflects when the user first joined the queue, not when
   // their last (re-)signed transaction happened to arrive.
   queuedAt: { type: Date },
+  // --- the 72-hour payment ceiling (services/withdrawalSlaService.js) ------
+  // A user's payment may not sit in any of the platform's holding states for
+  // more than WITHDRAWAL_MAX_DELAY_HOURS (72 by default). This is the deadline
+  // computed from when the wait started (queuedAt, else createdAt), stored so
+  // the queue depth, the wallet screen and the admin panel all count down the
+  // same instant instead of each re-deriving it.
+  slaDeadlineAt: { type: Date },
+  slaBreachedAt: { type: Date },
+  // What the breach sweep actually did about it. One-shot per withdrawal:
+  // 'settled' paid it under the deeper SLA floor, 'payout_retried' re-issued a
+  // stalled M-Pesa payout, 'cancelled_fund_returned' ended a wait that could
+  // not be paid (the MLCNS never left the user's wallet), 'escalated' means
+  // the sweep could not resolve it and told a human.
+  slaResolution: {
+    type: String,
+    enum: ['settled', 'payout_retried', 'cancelled_fund_returned', 'escalated'],
+  },
+  slaResolvedAt: { type: Date },
+  // Bounds re-attempts for a resolution that failed, so a broken payout is
+  // retried on a schedule rather than on every 60-second scan.
+  slaLastAttemptAt: { type: Date },
   amlReviewId: { type: mongoose.Schema.Types.ObjectId, ref: 'WithdrawalAmlReview' },
 }, {
   timestamps: true,
 });
+
+// Index for the SLA sweep: "held withdrawals whose deadline has passed",
+// oldest first (withdrawalSlaService.js runs every scan).
+WithdrawalRequestSchema.index({ status: 1, slaDeadlineAt: 1 })
 
 // Add indexes for common query patterns
 WithdrawalRequestSchema.index({ walletAddress: 1 })

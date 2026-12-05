@@ -24,6 +24,13 @@ const CampaignSchema = new mongoose.Schema({
   budget_remaining: { type: Number, required: true, min: 0 },
   status: { type: String, enum: ['active', 'paused', 'completed'], default: 'active' },
   completions_count: { type: Number, default: 0 },
+  // Set the first time the remaining budget can no longer cover one reward.
+  // Availability is decided from the budget itself (see
+  // services/campaignLifecycle), so this is only the owner-notice latch: it
+  // keeps the "your campaign ran out" message to exactly one per exhaustion.
+  // Status stays 'active' — funded-out is not the same as completed, and a
+  // later top-up should list the campaign again without a status change.
+  exhausted_notified_at: { type: Date, default: null },
   // Anti-abuse: how many times one user may be rewarded for this campaign,
   // and the minimum gap between their submissions to it.
   max_completions_per_user: { type: Number, default: 1, min: 1 },

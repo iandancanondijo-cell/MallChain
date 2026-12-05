@@ -4,6 +4,7 @@ const txCtrl = require('../controllers/txController');
 const auth = require('../middleware/auth');
 const { preventNoSQLInjection, sanitizeInputs, limitPayloadSize, validateQuery, schemas } = require('../middleware/inputValidation');
 const { classifyMessage, txTypeCatalogue } = require('../services/txTypes');
+const { getWalletBalanceAtHeight } = require('../services/mallcoinService');
 const Joi = require('joi');
 
 /**
@@ -233,9 +234,43 @@ router.get('/history',
     const total = filtered.length;
     const paginated = filtered.slice(offset, offset + limitNum);
 
+    // Balance before and after, straight from the chain's own state at the
+    // row's block. `?height=` is not usable on this node's LCD, so this reads
+    // the store over the RPC (see mallcoinService.getWalletBalanceAtHeight).
+    //
+    // The pair is the wallet's state at the block boundaries, which is the
+    // finest granularity the ledger actually offers: two rows in the same block
+    // legitimately report the same before/after, because the state the node
+    // holds is per block, not per message. A height the node has pruned, or a
+    // wallet that did not exist yet, yields null rather than a fabricated 0.
+    const heights = [...new Set(paginated.filter((t) => t.block > 0).flatMap((t) => [t.block - 1, t.block]))];
+    const stateAt = new Map();
+    for (let i = 0; i < heights.length; i += 10) {
+      const batch = await Promise.all(
+        heights.slice(i, i + 10).map(async (h) => [h, await getWalletBalanceAtHeight(address, h)]),
+      );
+      batch.forEach(([h, v]) => stateAt.set(h, v));
+    }
+    const transactions = paginated.map((t) => {
+      const after = t.block > 0 ? stateAt.get(t.block) : null;
+      const before = t.block > 0 ? stateAt.get(t.block - 1) : null;
+      if (!after) return { ...t, balance: null };
+      return {
+        ...t,
+        balance: {
+          denom: 'MLCNS',
+          atBlock: t.block,
+          before: before ? before.balance : null,
+          after: after.balance,
+          beforeDisplay: before ? before.balanceDisplay : null,
+          afterDisplay: after.balanceDisplay,
+        },
+      };
+    });
+
     res.json({
       success: true,
-      transactions: paginated,
+      transactions,
       total,
       page: pageNum,
       limit: limitNum,
@@ -301,6 +336,25 @@ router.get('/:id', auth, preventNoSQLInjection, async (req, res, next) => {
     const chainRest = process.env.CHAIN_REST || process.env.MALL_CHAIN_REST || 'http://127.0.0.1:1317';
     const row = await shapeChainTx({ axios, chainRest, hash: req.params.id, address });
     if (!row) return res.status(404).json({ success: false, error: 'transaction_not_found' });
+    // The detail view is where the before/after matters most, and it is only
+    // meaningful for a named wallet — without `address` there is no "whose
+    // balance", so the field stays absent rather than defaulting to the sender.
+    if (address && row.block > 0) {
+      const [before, after] = await Promise.all([
+        getWalletBalanceAtHeight(address, row.block - 1),
+        getWalletBalanceAtHeight(address, row.block),
+      ]);
+      if (after) {
+        row.balance = {
+          denom: 'MLCNS',
+          atBlock: row.block,
+          before: before ? before.balance : null,
+          after: after.balance,
+          beforeDisplay: before ? before.balanceDisplay : null,
+          afterDisplay: after.balanceDisplay,
+        };
+      }
+    }
     return res.json({ success: true, transaction: row });
   } catch (e) {
     // A node that cannot be reached is not a transaction that does not exist.

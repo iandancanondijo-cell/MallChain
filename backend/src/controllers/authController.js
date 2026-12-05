@@ -11,6 +11,8 @@ const getRedis = require('../mallwallet/queue/redis');
 const { blindIndex, decryptField } = require('../utils/fieldEncryption');
 const { normalizePhone } = require('../utils/phone');
 const activityEvents = require('../services/activityEvents');
+const EmailVerification = require('../models/emailVerification');
+const brevoService = require('../services/brevoService');
 const logger = require('../utils/logger');
 const { effectiveSessionTtlMinutes } = require('../utils/sessionPolicy');
 const {
@@ -99,13 +101,25 @@ async function checkTwoFactor(userId, otp) {
   if (totp.verifyToken(settings.security.twoFactorSecret, otp)) return { mfaUsed: true };
 
   const hashes = settings.security.twoFactorBackupCodeHashes || [];
-  for (let i = 0; i < hashes.length; i++) {
-    if (await bcrypt.compare(String(otp).trim().toUpperCase(), hashes[i])) {
-      // Backup codes are single-use — remove this one so it can't be replayed.
-      hashes.splice(i, 1);
-      settings.security.twoFactorBackupCodeHashes = hashes;
-      await settings.save();
-      return { mfaUsed: true };
+  // Backup codes are lower-case letters+digits, but people retype them in
+  // whatever case their keyboard suggests and paste spacing along with them.
+  // Try every legitimate comparison form rather than rejecting a code that is
+  // right on paper; the upper-case form also keeps codes issued before the
+  // lower-case switch working.
+  const candidates = totp.backupCodeCandidates(otp);
+  for (const hash of hashes) {
+    for (const candidate of candidates) {
+      if (!(await bcrypt.compare(candidate, hash))) continue;
+      // Backup codes are single-use and expire at first use. Consuming the
+      // hash with a filtered $pull (rather than save()-ing a spliced array)
+      // is what makes that true under concurrency: two sign-ins racing with
+      // the same code both match the bcrypt compare, but only one update
+      // matches the stored hash, so the loser is rejected as invalid.
+      const consumed = await UserSettings.updateOne(
+        { _id: settings._id, 'security.twoFactorBackupCodeHashes': hash },
+        { $pull: { 'security.twoFactorBackupCodeHashes': hash } }
+      );
+      if (consumed.modifiedCount === 1) return { mfaUsed: true };
     }
   }
 
@@ -118,7 +132,7 @@ function getJwtSecret() {
   return secret;
 }
 
-async function signToken(user, req, { loginMethod = 'password', recordLogin = false, mfaUsed = false } = {}) {
+async function signToken(user, req, { loginMethod = 'password', recordLogin = false, mfaUsed, deviceKey } = {}) {
   // Task 4.1: Generate JWT with correct payload: {userId, username, exp}
   // exp is set automatically by jsonwebtoken with expiresIn option
   // jti is a per-token id: logout revokes by jti (see routes/auth.js's
@@ -142,12 +156,18 @@ async function signToken(user, req, { loginMethod = 'password', recordLogin = fa
   if (clamped) {
     logger.warn('auth', 'SESSION_TTL_MIN clamped to safe bounds', { requested, clamped: ttlMinutes });
   }
+  // A rotation (refresh) presented no credential, so it must not claim the
+  // account has never used a second factor: `mfaUsed` is left undefined by
+  // that caller and the `mfa` claim on the token being replaced answers here.
+  // Explicit sign-ins pass a boolean and always win.
+  const effectiveMfa = mfaUsed !== undefined ? Boolean(mfaUsed) : Boolean(req?.tokenPayload?.mfa);
   const jti = crypto.randomUUID();
   const token = jwt.sign(
     {
       userId: String(user._id),
       username: user.username || user.email,
       jti,
+      ...(effectiveMfa ? { mfa: true } : {}),
     },
     getJwtSecret(),
     { expiresIn: `${ttlMinutes}m` }
@@ -171,7 +191,11 @@ async function signToken(user, req, { loginMethod = 'password', recordLogin = fa
     req,
     loginMethod,
     recordLogin,
-    mfaUsed,
+    mfaUsed: effectiveMfa,
+    // Digest of the browser's device cookie (middleware/deviceIdentity), so
+    // this token groups with the same browser's previous ones instead of
+    // appearing as another device in Active Sessions.
+    deviceKey: deviceKey || req?.deviceKey || null,
   });
   return { token, sessionTtlMin: ttlMinutes, expiresAt, jti };
 }
@@ -265,23 +289,125 @@ function normalizeEmail(email) {
   return String(email || '').trim().toLowerCase();
 }
 
+// Misspelled free-mail domains we saw real signups land in (2026-12-01:
+// fabianmartin395@gmaip.com — a parked domain whose MX is a parking server,
+// so every verification email disappeared). Registration only: an account
+// that already exists on one of these domains must still be able to log in.
+const EMAIL_DOMAIN_TYPOS = {
+  'gmaip.com': 'gmail.com',
+  'gmial.com': 'gmail.com',
+  'gmai.com': 'gmail.com',
+  'gmal.com': 'gmail.com',
+  'gmil.com': 'gmail.com',
+  'gmaiil.com': 'gmail.com',
+  'gmail.con': 'gmail.com',
+  'gmail.comm': 'gmail.com',
+  'gmail.comn': 'gmail.com',
+  'gmail.cim': 'gmail.com',
+  'gmailco.com': 'gmail.com',
+  'hotmial.com': 'hotmail.com',
+  'hotmai.com': 'hotmail.com',
+  'hotmal.com': 'hotmail.com',
+  'homail.com': 'hotmail.com',
+  'hotmail.con': 'hotmail.com',
+  'yaho.com': 'yahoo.com',
+  'yahooo.com': 'yahoo.com',
+  'yhoo.com': 'yahoo.com',
+  'yahool.com': 'yahoo.com',
+  'yahoo.con': 'yahoo.com',
+  'outlok.com': 'outlook.com',
+  'outloo.com': 'outlook.com',
+  'outllok.com': 'outlook.com',
+  'outook.com': 'outlook.com',
+  'outlook.con': 'outlook.com',
+  'iclould.com': 'icloud.com',
+  'icoud.com': 'icloud.com',
+  'icloud.con': 'icloud.com',
+  'protnmail.com': 'protonmail.com',
+  'protonmai.com': 'protonmail.com',
+  'protonmail.con': 'protonmail.com',
+};
+
+function emailTypoSuggestion(email) {
+  const at = email.lastIndexOf('@');
+  if (at < 0) return null;
+  const corrected = EMAIL_DOMAIN_TYPOS[email.slice(at + 1)];
+  return corrected ? `${email.slice(0, at + 1)}${corrected}` : null;
+}
+
+/**
+ * Issue and send the signup verification code from the server.
+ *
+ * The routed signup wizard used to end at "check your email" without asking
+ * the backend for a code (emailverifications stayed empty for every signup),
+ * so delivery depended on which client build a person happened to install.
+ * Doing it here makes the email independent of the client. Best effort by
+ * design: a Brevo hiccup must not stop an account from being created — the
+ * user can resend from Settings, and the route reports real delivery status.
+ */
+async function sendSignupVerification(userId, email, req) {
+  try {
+    const EmailVerification = require('../models/emailVerification');
+    const { sendEmail } = require('../services/brevoService');
+    const code = String(crypto.randomInt(100000, 1000000));
+    const html = `
+      <div style="font-family: sans-serif; max-width: 480px; margin: 0 auto;">
+        <h2 style="color: #06b6d4;">Verify Your Email</h2>
+        <p>Confirm this address to finish setting up your Mallchain account.</p>
+        <p>Your verification code:</p>
+        <div style="background: #f0f9ff; border: 1px solid #06b6d4; border-radius: 8px; padding: 16px; text-align: center; margin: 20px 0;">
+          <code style="font-size: 22px; letter-spacing: 4px; color: #0e7490;">${code}</code>
+        </div>
+        <p style="color: #666; font-size: 13px;">This code expires in 24 hours and works only once. If you didn't request it, you can safely ignore this email.</p>
+      </div>
+    `;
+    const result = await sendEmail(email, 'Verify your email for Mallchain', html);
+    if (!result.success) {
+      logger.warn('auth', 'signup verification email not delivered', {
+        userId: String(userId),
+        reason: result.error || 'unknown',
+      });
+      return false;
+    }
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    await EmailVerification.create({
+      userId,
+      purpose: 'signup',
+      currentEmail: email,
+      newEmail: email,
+      newCodeHash: crypto.createHash('sha256').update(code).digest('hex'),
+      codeExpiry: expiresAt,
+      status: 'pending',
+      expiresAt,
+      ipAddress: req.ip || 'unknown',
+      userAgent: req.headers['user-agent'] || 'unknown',
+    });
+    logger.info('auth', 'signup verification code sent', { userId: String(userId) });
+    return true;
+  } catch (error) {
+    logger.warn('auth', 'signup verification issue failed', {
+      userId: String(userId),
+      error: error.message,
+    });
+    return false;
+  }
+}
+
 function makeSyntheticEmail(username) {
   return `${username}@mines.mallchain.local`;
 }
-
-// Flat MLPTS bonus credited to a referrer when someone signs up with their code.
-const REFERRAL_SIGNUP_BONUS = 10;
 
 /**
  * Signup records WHO introduced this account, and nothing more.
  *
  * It used to also mint the new user's own referral code and pay the referrer on
- * the spot. Both of those moved to wallet linkage — see
- * {@link activateReferralCode} — because the product rule (owner, 2026-11-09)
- * is that a code is earned by connecting a wallet, and because the reward had
- * nowhere to land before one existed: mlpts balances and every claim path are
- * keyed to `User.walletAddress` (routes/referrals.js refuses a claim without
- * it), so a signup-only bonus was a number nobody could spend.
+ * the spot. The code moved to wallet linkage — see {@link activateReferralCode}
+ * — because the product rule (owner, 2026-11-09) is that a code is earned by
+ * connecting a wallet. The referrer's payout moved further still, to the
+ * referred account's KYC approval (services/referralRewards.js), because the
+ * owner's rule (2026-12-02) is that a commission is only worth paying once the
+ * referred account has actually been verified — an unverified signup should
+ * never mint a reward.
  *
  * The code that is entered here is still looked up in the database rather than
  * trusted, for the reason that created this function in the first place: the
@@ -299,14 +425,15 @@ async function recordReferralAttribution(user, referralCodeInput) {
 }
 
 /**
- * A connected wallet is what makes an account rewardable, so that is the moment
- * it gets a code of its own. Callers must save the user afterwards — the code
- * is set here, not written, so the address and the code land in one document
- * write rather than two that can disagree.
+ * A connected wallet is what makes an account able to earn and claim, so that
+ * is the moment it gets a code of its own. Callers must save the user
+ * afterwards — the code is set here, not written, so the address and the code
+ * land in one document write rather than two that can disagree.
  *
  * Returns `newlyAssigned: false` (and the existing code) for an account that
  * already has one, which is what keeps a re-link — a new device, a rotated
- * wallet — from crediting the referrer a second time.
+ * wallet — from minting a second code. Paying the referrer is a separate,
+ * later event: services/referralRewards.js does that once KYC is approved.
  *
  * The code is the WHOLE id, not a slice: referralCode carries a unique index
  * (models/user.js:100). An 8-hex-character tail is 32 bits, so once 100,000
@@ -323,26 +450,17 @@ function activateReferralCode(user) {
   return { code: user.referralCode, newlyAssigned: true };
 }
 
-/**
- * The one referrer credit, paid after the referred account's wallet (and code)
- * are on disk. Best-effort on purpose: a failed credit must not undo a wallet
- * link the person proved with their signature, and the strike is logged.
- */
-async function creditSignupReferrer(referrerId) {
-  if (!referrerId) return;
-  try {
-    await User.findByIdAndUpdate(referrerId, {
-      $inc: { referralCount: 1, referralEarnings: REFERRAL_SIGNUP_BONUS },
-    });
-  } catch (error) {
-    require('../utils/logger').error('auth', 'referral credit failed after a wallet was connected', error, { referrerId: String(referrerId) });
-  }
-}
-
 exports.register = async (req, res) => {
   const { password, referralCode } = req.body;
   const email = normalizeEmail(req.body.email);
   if (!email || !password) return res.status(400).json({ error: 'email and password required' });
+  const suggestion = emailTypoSuggestion(email);
+  if (suggestion) {
+    return res.status(400).json({
+      error: `That email domain looks like a typo — did you mean ${suggestion}?`,
+      details: { code: 'email_domain_typo', suggestion },
+    });
+  }
   const existing = await User.findOne({ email_blind: blindIndex(email) });
   if (existing) return res.status(400).json({ error: 'email exists' });
   const hash = await bcrypt.hash(password, 10);
@@ -356,6 +474,11 @@ exports.register = async (req, res) => {
 
   const u = await User.create({ email, password: hash, ...(phone ? { phone } : {}) });
   await recordReferralAttribution(u, referralCode);
+
+  // Registration itself emails the code, so clients that never call
+  // /api/email-management/send-signup-code (every build before 2026-12-01)
+  // still deliver. Failures are logged, never raised.
+  await sendSignupVerification(u._id, email, req);
 
   // Signing up is not signing in: the session row is recorded (so the Active
   // Sessions panel shows this device) but no Login Activity row is, because
@@ -427,11 +550,10 @@ exports.login = async (req, res) => {
 
   const { token, sessionTtlMin, expiresAt } = await signToken(u, req, { recordLogin: true, mfaUsed: twoFactorResult.mfaUsed });
   setAuthCookie(res, token, sessionTtlMin);
-  activityEvents.emitNewLogin(u._id.toString(), {
-    event_time: new Date().toISOString(),
-    device_name: req.get('user-agent') || 'Unknown device',
-    ip: req.ip,
-  }).catch(() => {});
+  // signToken(recordLogin) already wrote the device Session (Active Sessions)
+  // and LoginActivity (Login Activity) rows. A per-login notification on top of
+  // that spammed users with a "new sign-in" email on every routine login, so the
+  // record is the signal — no notification is emitted here.
   res.json({ expiresAt, user: toPublicUser(u) });
 };
 
@@ -644,14 +766,20 @@ exports.linkWallet = async (req, res) => {
   const previousAddress = user.walletAddress ? decryptField(user.walletAddress) : null;
   user.walletAddress = address;
   if (previousAddress !== address) user.walletLinkedAt = new Date();
-  // This is the moment the account becomes rewardable, so it is the moment it
+  // This is the moment the account can earn and claim, so it is the moment it
   // earns a referral code (see activateReferralCode). Set before the save so
-  // the address and the code go to disk in one write, and credit the referrer
-  // only after it succeeds — a credit for a link that did not land would be
-  // paid twice on the retry.
+  // the address and the code go to disk in one write. The REFERRER is not paid
+  // here: services/referralRewards.js pays them once this account passes KYC,
+  // not merely when it connects a wallet.
   const referral = activateReferralCode(user);
   await user.save();
-  if (referral.newlyAssigned) await creditSignupReferrer(user.referredBy);
+  // req.user is served from the 120s Redis auth cache, and the superadmin
+  // presence mirror keeps refreshing that entry's TTL, so a stale cached copy
+  // would outlive the link indefinitely — routes that read the linked wallet
+  // straight off req.user (e.g. POST /api/receive/code's account fallback)
+  // would never see it.
+  const { invalidateCachedUser } = require('../middleware/authCache');
+  await invalidateCachedUser(String(userId));
 
   // `referralActivated` is the difference between "here is your code again" and
   // "you just earned one" — the frontend celebrates only the latter, so it must
@@ -764,3 +892,237 @@ exports.logoutEverywhere = async (req, res) => {
   clearAuthCookie(res);
   return res.json({ ok: true });
 };
+
+// Password reset (forgot password). Deliberately reuses the EmailVerification
+// collection with purpose 'reset': the code is a single-use, hashed-at-rest,
+// TTL'd challenge exactly like the signup/backup ones, so there is no second
+// secret store to keep honest. Two differences from those flows, both
+// deliberate:
+//   - TTL is 15 minutes, not 24 hours. A reset code is enough to take over an
+//     account, so the window is the shortest in the system.
+//   - The response is ALWAYS the same generic message, whether or not the
+//     address has an account and whether or not the email actually left. That
+//     stops this endpoint from being an account-existence oracle.
+const RESET_CODE_TTL_MS = 15 * 60 * 1000;
+const RESET_MAX_ATTEMPTS = 5;
+const RESET_RESEND_WINDOW_MS = 60 * 1000;
+const RESET_GENERIC_MESSAGE = 'If an account exists for that address, a reset code is on its way.';
+
+function hashResetCode(code) {
+  return crypto.createHash('sha256').update(String(code)).digest('hex');
+}
+
+function resetCodesMatch(candidate, storedHash) {
+  if (!storedHash || typeof candidate !== 'string') return false;
+  const a = Buffer.from(hashResetCode(candidate), 'hex');
+  let b;
+  try {
+    b = Buffer.from(String(storedHash), 'hex');
+  } catch (_) {
+    return false;
+  }
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function generateResetCode() {
+  // crypto.randomInt, not Math.random: this six-digit value is the only thing
+  // between an attacker and an account takeover.
+  return String(crypto.randomInt(100000, 1000000));
+}
+
+async function deliverResetCode(email, code) {
+  const html = `
+    <div style="font-family: sans-serif; max-width: 480px; margin: 0 auto;">
+      <h2 style="color: #06b6d4;">Reset Your Mallchain Password</h2>
+      <p>Someone asked to reset the password on your Mallchain account. Enter this code to choose a new one:</p>
+      <div style="background: #f0f9ff; border: 1px solid #06b6d4; border-radius: 8px; padding: 16px; text-align: center; margin: 20px 0;">
+        <code style="font-size: 22px; letter-spacing: 4px; color: #0e7490;">${code}</code>
+      </div>
+      <p style="color: #666; font-size: 13px;">This code expires in 15 minutes and works only once. If you didn't ask for a reset, you can ignore this email — your password stays as it is.</p>
+    </div>
+  `;
+  const result = await brevoService.sendEmail(email, 'Reset your Mallchain password', html);
+  return !!(result && result.success);
+}
+
+/**
+ * POST /api/auth/forgot-password
+ * Issues a single-use reset code to the account's verified address. Answers
+ * with the same generic message for known and unknown addresses alike, and
+ * whether or not delivery succeeded, so it cannot be used to probe which
+ * emails are registered.
+ */
+exports.forgotPassword = async (req, res) => {
+  const body = req.validatedBody || req.body || {};
+  const email = normalizeEmail(body.email);
+  const generic = { success: true, message: RESET_GENERIC_MESSAGE };
+  try {
+    if (!email) return res.json(generic);
+
+    const user = await User.findOne({ email_blind: blindIndex(email) }).select('_id email').lean();
+    if (!user) return res.json(generic);
+
+    const recipient = User.decryptUserPii(user).email;
+    if (!recipient) return res.json(generic);
+
+    // One resend per minute: a double-clicked "Send code" must not deliver a
+    // second email whose code silently invalidates the one already in the
+    // user's inbox.
+    const recent = await EmailVerification.findOne({
+      userId: user._id,
+      purpose: 'reset',
+      status: 'pending',
+      createdAt: { $gte: new Date(Date.now() - RESET_RESEND_WINDOW_MS) },
+    }).lean();
+    if (recent) return res.json(generic);
+
+    const code = generateResetCode();
+    await EmailVerification.updateMany(
+      { userId: user._id, purpose: 'reset', status: 'pending' },
+      { $set: { status: 'expired' } }
+    );
+
+    const delivered = await deliverResetCode(recipient, code);
+    if (!delivered) {
+      // Log without the address: whether a given account exists is exactly
+      // what this endpoint is built not to reveal.
+      logger.warn('auth', 'password reset code was not delivered', { userId: String(user._id) });
+      return res.json(generic);
+    }
+
+    await EmailVerification.create({
+      userId: user._id,
+      purpose: 'reset',
+      currentEmail: recipient,
+      newEmail: recipient,
+      newCodeHash: hashResetCode(code),
+      codeExpiry: new Date(Date.now() + RESET_CODE_TTL_MS),
+      status: 'pending',
+      expiresAt: new Date(Date.now() + RESET_CODE_TTL_MS),
+      ipAddress: req.ip || 'unknown',
+      userAgent: req.headers['user-agent'] || 'unknown',
+    });
+
+    logger.info('auth', 'password reset code sent', { userId: String(user._id) });
+    return res.json(generic);
+  } catch (error) {
+    logger.error('auth', 'forgot-password failed', error);
+    // Still generic: a 500 here would tell an attacker the address is special.
+    return res.json(generic);
+  }
+};
+
+/**
+ * POST /api/auth/reset-password
+ * Completes a reset: proves the code, stores the new password, and ends every
+ * existing session. Wrong codes answer 400 with `details.code` = 'invalid_reset'
+ * rather than 401 — a 401 would trip the SPA's session-expiry handler and log
+ * the (already signed-out) user out of a flow they are mid-way through.
+ */
+exports.resetPassword = async (req, res) => {
+  const body = req.validatedBody || req.body || {};
+  const email = normalizeEmail(body.email);
+  const code = String(body.code || '');
+  const newPassword = body.newPassword;
+
+  const invalid = () => res.status(400).json({
+    error: 'This reset code is invalid or has expired. Request a new one.',
+    details: { code: 'invalid_reset' },
+  });
+
+  try {
+    const user = await User.findOne({ email_blind: blindIndex(email) }).select('_id');
+    if (!user) return invalid();
+
+    const challenge = await EmailVerification.findOne({
+      userId: user._id,
+      purpose: 'reset',
+      status: 'pending',
+    }).select('+newCodeHash').sort('-createdAt').lean();
+    if (!challenge) return invalid();
+
+    if (new Date(challenge.codeExpiry).getTime() < Date.now()) {
+      await EmailVerification.updateOne({ _id: challenge._id }, { $set: { status: 'expired' } });
+      return res.status(410).json({
+        error: 'This code has expired. Request a new one.',
+        details: { code: 'code_expired' },
+      });
+    }
+
+    const attempts = Number(challenge.attempts?.newEmailAttempts) || 0;
+    if (attempts >= RESET_MAX_ATTEMPTS) {
+      await EmailVerification.updateOne({ _id: challenge._id }, { $set: { status: 'expired' } });
+      return res.status(429).json({
+        error: 'Too many incorrect attempts. Request a new code.',
+        details: { code: 'too_many_attempts' },
+      });
+    }
+
+    if (!resetCodesMatch(code, challenge.newCodeHash)) {
+      const next = attempts + 1;
+      const exhausted = next >= RESET_MAX_ATTEMPTS;
+      await EmailVerification.updateOne(
+        { _id: challenge._id },
+        exhausted ? { $set: { status: 'expired' } } : { $inc: { 'attempts.newEmailAttempts': 1 } }
+      );
+      return res.status(exhausted ? 429 : 400).json({
+        error: exhausted
+          ? 'Too many incorrect attempts. Request a new code.'
+          : 'This reset code is not correct.',
+        details: {
+          code: exhausted ? 'too_many_attempts' : 'invalid_reset',
+          attemptsRemaining: Math.max(0, RESET_MAX_ATTEMPTS - next),
+        },
+      });
+    }
+
+    // updateOne, not save(): the pre-save hook re-encrypts modified PII, and
+    // this write only touches the (already-bcrypt'd) password field.
+    const passwordHash = await bcrypt.hash(newPassword, 10);
+    await User.updateOne({ _id: user._id }, { $set: { password: passwordHash } });
+    await EmailVerification.updateOne(
+      { _id: challenge._id },
+      { $set: { status: 'completed', newEmailVerifiedAt: new Date(), completedAt: new Date() } }
+    );
+
+    // A password reset must end every existing session: any device still
+    // holding a token for the old password is exactly what the owner is
+    // trying to evict (lost/stolen device, compromised credentials).
+    await revokeAllUserTokens(String(user._id));
+    await endAllSessions(user._id);
+    await clearFailedLogins(email);
+
+    // Clear the sign-in cooldown too, or the owner could reset the password
+    // and still be refused at login for the remaining cooldown window.
+    const redis = getRedis();
+    try {
+      await redis.del(`login_cooldown:user:${user._id}`);
+    } catch (_) {
+      /* best-effort: login still works once the cooldown elapses */
+    } finally {
+      redis.quit().catch(() => {});
+    }
+
+    logger.info('auth', 'password reset completed', { userId: String(user._id) });
+    return res.json({
+      success: true,
+      message: 'Your password has been reset. Sign in with your new password.',
+    });
+  } catch (error) {
+    logger.error('auth', 'reset-password failed', error);
+    return res.status(500).json({ error: 'We could not reset your password right now. Please try again.' });
+  }
+};
+
+// Shared with routes/webauthn.js. A passkey sign-in is an alternative way to
+// prove the same account, so it must issue exactly the same session row,
+// cookie and token claims as a password sign-in — duplicating signToken()
+// there is how the two paths would drift (wrong TTL, missing jti, a session
+// the Active Sessions panel cannot see).
+exports.issuePasswordlessSession = signToken;
+exports.setSessionCookie = setAuthCookie;
+exports.toPublicUser = toPublicUser;
+// Exported for the regression tests that pin the single-use backup-code
+// contract (two sign-ins racing the same code: exactly one succeeds). It is
+// not called from anywhere else.
+exports.checkTwoFactor = checkTwoFactor;

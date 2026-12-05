@@ -193,6 +193,46 @@ const authSchemas = {
   // me route has no body, but declare a schema so validateInput can reject
   // any unexpected fields an attacker tries to POST/GET with.
   me: Joi.object({}).unknown(false),
+
+  // Forgot password: request a reset code by email. The controller answers a
+  // generic message whether or not the address exists (no account enumeration),
+  // so the only thing validated here is that the input is a plausible address.
+  forgotPassword: Joi.object({
+    email: Joi.string()
+      .email(emailOptions())
+      .lowercase()
+      .trim()
+      .max(255)
+      .required(),
+  }),
+
+  // Reset password: the code emailed by forgot-password plus the new password.
+  // The password rules match register exactly, so an account cannot be reset
+  // into a weaker password than it could have been created with.
+  resetPassword: Joi.object({
+    email: Joi.string()
+      .email(emailOptions())
+      .lowercase()
+      .trim()
+      .max(255)
+      .required(),
+    code: Joi.string()
+      .trim()
+      .pattern(/^\d{6}$/)
+      .required()
+      .messages({ 'string.pattern.base': 'Enter the 6-digit code from your email' }),
+    newPassword: Joi.string()
+      .min(8)
+      .max(128)
+      .pattern(/[A-Z]/)
+      .pattern(/[a-z]/)
+      .pattern(/[0-9]/)
+      .required()
+      .messages({
+        'string.min': 'Password must be at least 8 characters',
+        'string.pattern.base': 'Password must contain uppercase, lowercase, and numbers',
+      }),
+  }),
 };
 
 /**

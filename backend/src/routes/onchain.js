@@ -3,6 +3,7 @@ const router = express.Router();
 const logger = require('../utils/logger')
 const axios = require('axios');
 const requireAuth = require('../middleware/requireAuth');
+const { initialMarketPrice, marketPriceFromCents, marketPricePayload } = require('../services/marketPriceContract');
 
 const CHAIN_RPC = process.env.CHAIN_RPC || 'http://localhost:26657';
 const CHAIN_REST = process.env.CHAIN_REST || 'http://localhost:1317';
@@ -18,17 +19,14 @@ router.get('/market/price', async (req, res) => {
     const data = response.data || {};
     const mp = data.market_price || {};
 
-    // On-chain prices are scaled by 100 (e.g., 39 = 0.39 KES)
-    const buyPrice = Number(mp.buy_price) / 100;
-    const sellPrice = Number(mp.sell_price) / 100;
-    const midPrice = (buyPrice + sellPrice) / 2;
+    // On-chain prices are integer KES cents. Normalize at the API boundary so
+    // a legacy node still cannot publish below-floor or above-ceiling quotes.
+    const quote = marketPriceFromCents(mp);
 
     return res.json({
       success: true,
       market_price: {
-        buy_price: buyPrice,
-        sell_price: sellPrice,
-        mid: midPrice,
+        ...marketPricePayload(quote),
         total_buy_volume: Number(mp.total_buy_volume || 0),
         total_sell_volume: Number(mp.total_sell_volume || 0)
       },
@@ -36,13 +34,12 @@ router.get('/market/price', async (req, res) => {
     });
   } catch (e) {
     logger.error('onchain', { route: req.originalUrl, error: e.message || String(e) });
-    // Fallback prices
+    // Fallback uses the same canonical initial quote as the chain and the
+    // economy service, never a separate hardcoded spread.
     return res.json({
       success: true,
       market_price: {
-        buy_price: 0.40,
-        sell_price: 0.38,
-        mid: 0.39,
+        ...marketPricePayload(initialMarketPrice()),
         total_buy_volume: 0,
         total_sell_volume: 0
       },

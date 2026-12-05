@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const crypto = require('crypto');
+const { marketplaceTokenBaseUnits } = require('../utils/marketplaceAmount');
 
 /**
  * A buyer's order — the account-side record of a purchase that settled
@@ -74,15 +75,37 @@ const MarketplaceOrderSchema = new mongoose.Schema({
     listingId: { type: String, default: '' },
     name: { type: String, required: true, trim: true, maxlength: 120 },
     qty: { type: Number, required: true, min: 1, max: 999 },
-    // Unit price in MAL, copied from the listing at checkout.
-    price: { type: Number, required: true, min: 0, max: 1e9 },
+    // Unit price in MALL, copied from the listing at checkout. The validator is
+    // the same exact six-decimal rule the route and checkout enforce.
+    price: {
+      type: Number,
+      required: true,
+      min: 0,
+      max: 1e9,
+      validate: {
+        validator: (value) => marketplaceTokenBaseUnits(value) !== null,
+        message: 'price must be a positive MALL amount with no more than six decimal places',
+      },
+    },
   }],
 
-  // Settled amount in MAL (the chain's native `stake`, 6 decimals) — the same
+  // Settled amount in MALL (the chain's native `stake`, 6 decimals) — the same
   // unit MsgCreateEscrow holds. `amountBaseUnits` keeps the exact integer the
   // chain reported so no display rounding is ever mistaken for the truth.
-  total: { type: Number, required: true, min: 0 },
-  amountBaseUnits: { type: String, required: true },
+  total: {
+    type: Number,
+    required: true,
+    min: 0,
+    validate: {
+      validator: (value) => marketplaceTokenBaseUnits(value) !== null,
+      message: 'total must be a positive MALL amount with no more than six decimal places',
+    },
+  },
+  amountBaseUnits: {
+    type: String,
+    required: true,
+    match: /^[1-9][0-9]*$/,
+  },
   denom: { type: String, default: 'stake' },
 
   // The shipping stage is an off-chain UI concern; custody is the escrow.

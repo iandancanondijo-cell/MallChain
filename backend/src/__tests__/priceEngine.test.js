@@ -30,10 +30,12 @@ const CHAIN_PRICE = {
   buyPriceKes: 0.62,
   sellPriceKes: 0.58,
   midPriceKes: 0.6,
+  fallback: false,
+  source: 'onchain',
 }
 
 function chainUp() {
-  getMarketPrice.mockResolvedValue({ ...CHAIN_PRICE, fallback: false })
+  getMarketPrice.mockResolvedValue({ ...CHAIN_PRICE })
 }
 
 function fxUp() {
@@ -91,12 +93,24 @@ describe('buildSnapshot', () => {
     // What mallcoinService returns when the node is unreachable: the configured
     // buy/sell spread and fallback: true. Not zeros.
     getMarketPrice.mockResolvedValue({
-      buyPriceKes: 0.62, sellPriceKes: 0.58, midPriceKes: 0.6, fallback: true,
+      buyPriceKes: 0.62, sellPriceKes: 0.58, midPriceKes: 0.6,
+      fallback: true, source: 'fallback',
     })
 
     const snap = await buildSnapshot([])
 
     expect(snap.source).toBe('configured-default')
+    expect(snap.midPriceKes).toBe(0.6)
+  })
+
+  test('marks a provenance-less legacy quote as unverified instead of chain data', async () => {
+    getMarketPrice.mockResolvedValue({
+      buyPriceKes: 0.62, sellPriceKes: 0.58, midPriceKes: 0.6,
+    })
+
+    const snap = await buildSnapshot([])
+
+    expect(snap.source).toBe('unverified')
     expect(snap.midPriceKes).toBe(0.6)
   })
 
@@ -216,7 +230,10 @@ describe('createPriceFeed', () => {
     await flush()
     const before = io.emitted.length
 
-    getMarketPrice.mockResolvedValue({ buyPriceKes: 0.66, sellPriceKes: 0.62, midPriceKes: 0.64 })
+    getMarketPrice.mockResolvedValue({
+      buyPriceKes: 0.66, sellPriceKes: 0.62, midPriceKes: 0.64,
+      fallback: false, source: 'onchain',
+    })
     await feed.pollOnce()
 
     expect(io.emitted).toHaveLength(before + 1)

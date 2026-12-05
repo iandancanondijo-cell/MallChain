@@ -1,17 +1,16 @@
 /* eslint-env node */
 /* global require, module, process */
-// Extracted verbatim from routes/buy.js's POST /sell handler so the exact
-// same broadcast -> burn -> payout sequence is callable from two places:
-// the synchronous /sell request (when liquidity+AML are already clear) and
-// withdrawalLiquidityQueueService.js's queue-release path (when a held
-// withdrawal's turn comes up). Behavior is unchanged from the original
-// inline code — only extracted into a function returning { status, body }
-// instead of writing directly to `res`, so both callers can reuse it.
+// Extracted from routes/buy.js's POST /sell handler so the exact same
+// broadcast -> burn -> payout sequence is callable from two places: the
+// synchronous /sell request and the liquidity queue release path. The final
+// verified-price preflight runs before any mutation or signature consumption.
 const axios = require('axios');
 const logger = require('../utils/logger');
 const { config } = require('../config');
 const { executeSellBurnWorkflow } = require('./sellBurnService');
 const { initiateB2CPayout } = require('./b2cPayoutService');
+const { getMarketPrice } = require('./mallcoinService');
+const { requireVerifiedMarketPrice } = require('./marketPriceContract');
 const B2CPayout = require('../models/B2CPayout');
 const { recordWithdrawLiquidityActivity } = require('./liquidityActivityService');
 const { emitWithdrawalCompleted, emitWithdrawalFailed, userIdForAddress } = require('./activityEvents');
@@ -70,6 +69,23 @@ async function broadcastSignedTx(txBytes) {
  * queue-release path, which has no HTTP response to send).
  */
 async function executeSellSettlement({ sale, withdrawal, txBytes, amount, phone, sellerAddress, saleId, withdrawalId, estimatedKes, saleSummary }) {
+  // This is the last server-side gate before a signed sale can be broadcast and
+  // burned. It deliberately runs before any record mutation or held-signature
+  // consumption so a temporary chain-price outage leaves the withdrawal intact
+  // and retryable.
+  try {
+    requireVerifiedMarketPrice(await getMarketPrice());
+  } catch (err) {
+    return {
+      status: 503,
+      body: {
+        error: 'Unable to verify the current market price right now. Please try again shortly.',
+        code: 'market_price_unverified',
+        retryable: true,
+      },
+    };
+  }
+
   // Wallet-age withdrawal rule, re-checked here rather than only at the
   // submission endpoint: this function is what actually moves value, and it
   // has callers beyond POST /api/buy/sell — the liquidity queue release
@@ -102,6 +118,14 @@ async function executeSellSettlement({ sale, withdrawal, txBytes, amount, phone,
     });
     await sale.save();
     return { status: 400, body: { error: 'txBytes must be provided as base64 string' } };
+  }
+
+  // Consume a queued signature only after every pre-broadcast gate has passed.
+  // If price verification or wallet-age validation fails above, the encrypted
+  // pendingTxBytes remain on the sale for the next queue scan.
+  if (sale.pendingTxBytes) {
+    sale.pendingTxBytes = null;
+    sale.pendingTxBytesSetAt = null;
   }
 
   const broadcastResult = await broadcastSignedTx(txBytes);
@@ -171,33 +195,48 @@ async function executeSellSettlement({ sale, withdrawal, txBytes, amount, phone,
     reference_id: txHash || withdrawalId,
   });
 
-  const OPERATOR_MNEMONIC = process.env.OPERATOR_MNEMONIC;
+  // No key is handed in: sellBurnService resolves the operator signing key
+  // through utils/signingKeys — Vault first, environment fallback only outside
+  // production. Reading `process.env.OPERATOR_MNEMONIC` here is what made a
+  // Vault-backed deployment unable to burn at all.
   const burnResult = await executeSellBurnWorkflow({
     saleId,
     amount,
     txHash,
-    operatorMnemonic: OPERATOR_MNEMONIC,
     sale,
   });
 
   await sale.save();
   withdrawal.burnTxHash = burnResult.burnTxHash || withdrawal.burnTxHash;
-  withdrawal.notes = 'Sell broadcast succeeded and burn workflow completed.';
+  // The payout is not gated on the burn (the holder has been paid from the
+  // pool either way), but the note and the activity row must not claim the
+  // burn happened when it did not — until MsgBurnMallcoin existed this always
+  // claimed success. See sellBurnService.js.
+  withdrawal.notes = burnResult.burnExecuted
+    ? 'Sell broadcast succeeded and the burn share was destroyed on-chain.'
+    : `Sell broadcast succeeded; the burn share did NOT execute${
+        burnResult.burnError ? ` (${burnResult.burnError})` : ''
+      }. The treasury still holds it — see the sale's burnStatus.`;
   await withdrawal.save();
-  await recordWithdrawLiquidityActivity('burn_recorded', withdrawal, {
-    status: 'success',
+  await recordWithdrawLiquidityActivity(burnResult.burnExecuted ? 'burn_recorded' : 'burn_failed', withdrawal, {
+    status: burnResult.burnExecuted ? 'success' : 'failed',
     saleId,
     sellTxHash: txHash,
     burnTxHash: burnResult.burnTxHash,
-    note: 'Cash-out burn and treasury split recorded.',
+    note: burnResult.burnExecuted
+      ? 'Cash-out burn and treasury split recorded.'
+      : `Cash-out burn did not execute on-chain: ${burnResult.burnError || 'unknown reason'}. Treasury share recorded as unburned.`,
     metadata: {
       burnAmount: burnResult.burnAmount,
       treasuryAmount: burnResult.treasuryAmount,
       burnPercentage: burnResult.burnPercentage,
+      burnExecuted: burnResult.burnExecuted,
+      burnedTotalAfter: burnResult.burnedTotalAfter,
     },
   });
 
   let payoutRef = null;
+  let payoutPending = false;
   try {
     const payoutResult = await initiateB2CPayout({ sellerPhone: phone, mlcnsAmount: amount, saleId });
 
@@ -230,15 +269,17 @@ async function executeSellSettlement({ sale, withdrawal, txBytes, amount, phone,
         note: 'Safaricom payout has been initiated for the withdrawal.',
       });
     } else {
-      logger.warn('buy', 'B2C payout initiation failed', { error: payoutResult.error, requiresApproval: payoutResult.requiresApproval });
-      withdrawal.status = payoutResult.requiresApproval ? 'pending_review' : 'failed';
+      logger.warn('buy', 'B2C payout initiation failed', { error: payoutResult.error, requiresApproval: payoutResult.requiresApproval, retryable: payoutResult.retryable });
+      const heldForRetry = Boolean(payoutResult.requiresApproval || payoutResult.retryable);
+      payoutPending = heldForRetry;
+      withdrawal.status = heldForRetry ? 'pending_review' : 'failed';
       withdrawal.notes = payoutResult.error || 'Safaricom payout initiation failed.';
       await withdrawal.save();
       await recordWithdrawLiquidityActivity(
-        payoutResult.requiresApproval ? 'payout_requires_review' : 'payout_initiation_failed',
+        heldForRetry ? 'payout_requires_review' : 'payout_initiation_failed',
         withdrawal,
         {
-          status: payoutResult.requiresApproval ? 'pending' : 'failed',
+          status: heldForRetry ? 'pending' : 'failed',
           saleId,
           sellTxHash: txHash,
           burnTxHash: burnResult.burnTxHash,
@@ -247,7 +288,7 @@ async function executeSellSettlement({ sale, withdrawal, txBytes, amount, phone,
           reason: payoutResult.error,
         }
       );
-      if (!payoutResult.requiresApproval) {
+      if (!heldForRetry) {
         notifySeller(sellerAddress, emitWithdrawalFailed, {
           amount: Number(amount),
           asset: 'MLCNS',
@@ -286,6 +327,7 @@ async function executeSellSettlement({ sale, withdrawal, txBytes, amount, phone,
       withdrawalId,
       txHash,
       payoutRef,
+      payoutPending,
       burnAmount: burnResult.burnAmount,
       treasuryAmount: burnResult.treasuryAmount,
       burnPercentage: burnResult.burnPercentage,

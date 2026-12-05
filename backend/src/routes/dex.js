@@ -10,6 +10,7 @@ const { preventNoSQLInjection, limitPayloadSize } = require('../middleware/input
 // former "not available yet" stub).
 const txLimiter = createLimiter({ windowMs: 60 * 1000, max: 30 });
 
+router.get('/params', preventNoSQLInjection, dexCtrl.getParams);
 router.get('/pools', preventNoSQLInjection, dexCtrl.listPools);
 router.get('/pools/:poolId', preventNoSQLInjection, dexCtrl.getPool);
 router.get('/pools/:poolId/liquidity/:address', preventNoSQLInjection, dexCtrl.getPoolLiquidity);

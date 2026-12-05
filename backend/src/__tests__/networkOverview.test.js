@@ -78,6 +78,8 @@ function healthyFeeds() {
     buyPriceKes: 1.36,
     sellPriceKes: 1.3,
     midPriceKes: 1.33,
+    fallback: false,
+    source: 'onchain',
   });
   economyConstants.getMallpointPriceKes.mockReturnValue(2);
 }
@@ -119,7 +121,7 @@ describe('GET /api/blockchain/overview', () => {
       totalTxs: 4211,
     });
     expect(res.body.explorer).toMatchObject({ ok: true, recentBlockCount: 2 });
-    expect(res.body.price).toMatchObject({ ok: true, midKes: 1.33, source: 'onchain' });
+    expect(res.body.price).toMatchObject({ ok: true, midKes: 0.9, buyKes: 0.93, sellKes: 0.87, source: 'onchain' });
     expect(res.body.restEndpoint).toBe('http://localhost:1317');
     expect(typeof res.body.generatedAt).toBe('string');
   });
@@ -185,6 +187,7 @@ describe('GET /api/blockchain/overview', () => {
       sellPriceKes: 0.58,
       midPriceKes: 0.6,
       fallback: true,
+      source: 'fallback',
     });
 
     const res = await request(buildApp()).get('/api/blockchain/overview');
@@ -197,6 +200,19 @@ describe('GET /api/blockchain/overview', () => {
     expect(res.body.price.buyKes).toBeNull();
     // MLPTS is a peg, not a measurement, so it stays displayed.
     expect(res.body.price.pointPriceKes).toBe(2);
+  });
+
+  test('withholds a provenance-less legacy quote instead of calling it on-chain', async () => {
+    mallcoinService.getMarketPrice.mockResolvedValue({
+      buyPriceKes: 0.62,
+      sellPriceKes: 0.58,
+      midPriceKes: 0.6,
+    });
+
+    const res = await request(buildApp()).get('/api/blockchain/overview');
+
+    expect(res.body.sources.price).toEqual({ ok: false, error: 'market_price_unverified' });
+    expect(res.body.price).toMatchObject({ ok: false, source: 'unverified', midKes: null, buyKes: null, sellKes: null });
   });
 
   test('an explorer feed that throws is reported as its own failure', async () => {

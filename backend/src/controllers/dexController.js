@@ -50,6 +50,20 @@ exports.listPools = asyncHandler(async (req, res) => {
   }
 });
 
+// GET /api/dex/params — the keeper's own limits (fee band, minimum initial
+// liquidity, paused flag). The pool-creation form validates against these
+// instead of hardcoding them, so a params change on chain cannot leave the UI
+// offering a transaction the keeper is going to reject.
+exports.getParams = asyncHandler(async (req, res) => {
+  try {
+    const r = await chainClient.get(`${base()}/marketplace/dex/v1/params`, { timeout: 10000 });
+    return res.json({ success: true, ...r.data });
+  } catch (err) {
+    if (isChainGatewayUnavailable(err)) return sendDexNotReady(res, err, 'getParams');
+    throw err;
+  }
+});
+
 // GET /api/dex/pools/:poolId
 exports.getPool = asyncHandler(async (req, res) => {
   const { poolId } = req.params;

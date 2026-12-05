@@ -29,6 +29,7 @@ const request = require('supertest');
 const BUYER = 'mall1nma8m9jl3e5mscr0rrn93hq43thw7ve6xfee4f';
 const SELLER = 'mall1e3v6mxpsdgpulr9emspwkmr2p480txr850k9dn';
 const OTHER = 'mall1fgfc4hdtsdy59jqgswu3d4jpvnx6cn8zxewqa5';
+const RELEASE_HASH = 'A'.repeat(64);
 
 jest.mock('axios');
 const axios = require('axios');
@@ -139,6 +140,27 @@ function chainEscrow(overrides) {
   };
 }
 
+function releaseTx(overrides = {}) {
+  return {
+    tx_response: {
+      txhash: RELEASE_HASH,
+      height: '123',
+      code: 0,
+      timestamp: '2026-11-28T08:00:00Z',
+    },
+    tx: {
+      body: {
+        messages: [{
+          '@type': '/marketplace.marketplace.v1.MsgReleaseFunds',
+          escrowId: '7',
+          releaseBy: BUYER,
+        }],
+      },
+    },
+    ...overrides,
+  };
+}
+
 function buildApp(user = { _id: 'user-1', walletAddress: BUYER, role: 'user' }) {
   mockState.user = user;
   require('../middleware/auth').mockImplementation((req, _res, next) => {
@@ -221,7 +243,7 @@ describe('POST /api/marketplace/orders', () => {
 
     expect(res.status).toBe(400);
     expect(res.body.error.code).toBe('INVALID_AMOUNT');
-    expect(res.body.error.message).toMatch(/holds 64 MAL, this order states 65 MAL/);
+    expect(res.body.error.message).toMatch(/holds 64 MALL, this order states 65 MALL/);
     expect(MarketplaceOrder.create).not.toHaveBeenCalled();
   });
 
@@ -395,6 +417,86 @@ describe('POST /api/marketplace/orders', () => {
     expect(MarketplaceOrder.create).not.toHaveBeenCalled();
   });
 
+  test('rejects a one-micro-unit mismatch instead of rounding the receipt total', async () => {
+    const app = buildApp();
+
+    const res = await request(app).post('/api/marketplace/orders').send(orderBody({
+      items: [{ listingId: 'L1', name: 'Exact unit', qty: 1, price: 1.000001 }],
+      total: 1.000002,
+    }));
+
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('INVALID_AMOUNT');
+    expect(axios.get).not.toHaveBeenCalled();
+    expect(MarketplaceOrder.create).not.toHaveBeenCalled();
+  });
+
+  test('rejects a price finer than six decimals before asking the chain', async () => {
+    const app = buildApp();
+
+    const res = await request(app).post('/api/marketplace/orders').send(orderBody({
+      items: [{ listingId: 'L1', name: 'Too precise', qty: 1, price: 1.2345678 }],
+      total: 1.2345678,
+    }));
+
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('INVALID_AMOUNT');
+    expect(res.body.error.message).toMatch(/no more than six decimal places/);
+    expect(axios.get).not.toHaveBeenCalled();
+    expect(MarketplaceOrder.create).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    { label: 'zero price', body: { items: [{ name: 'Free item', qty: 1, price: 0 }], total: 0 } },
+    { label: 'zero total', body: { total: 0 } },
+  ])('rejects $label', async ({ body }) => {
+    const app = buildApp();
+    const res = await request(app).post('/api/marketplace/orders').send(orderBody(body));
+
+    expect(res.status).toBe(400);
+    expect(MarketplaceOrder.create).not.toHaveBeenCalled();
+  });
+
+  test('stores an exact six-decimal amount in base units', async () => {
+    axios.get.mockResolvedValue({ data: { escrow: chainEscrow({ amount: '1234567' }) } });
+    const app = buildApp();
+
+    const res = await request(app).post('/api/marketplace/orders').send(orderBody({
+      items: [{ listingId: 'L1', name: 'Exact unit', qty: 1, price: 1.234567 }],
+      total: 1.234567,
+    }));
+
+    expect(res.status).toBe(201);
+    expect(res.body.order.amountBaseUnits).toBe('1234567');
+    expect(res.body.order.total).toBe(1.234567);
+  });
+
+  test('does not disclose another account receipt through the public escrow id', async () => {
+    const app = buildApp({ _id: 'user-2', walletAddress: OTHER, role: 'user' });
+    MarketplaceOrder.findOne.mockReturnValue(chain(docWith({ userId: 'user-1' })));
+
+    const res = await request(app).post('/api/marketplace/orders').send(orderBody());
+
+    expect(res.status).toBe(403);
+    expect(res.body.order).toBeUndefined();
+    expect(MarketplaceOrder.create).not.toHaveBeenCalled();
+    expect(axios.get).not.toHaveBeenCalled();
+  });
+
+  test('does not disclose another account receipt through the create transaction hash', async () => {
+    const app = buildApp({ _id: 'user-2', walletAddress: OTHER, role: 'user' });
+    MarketplaceOrder.findOne
+      .mockReturnValueOnce(chain(null))
+      .mockReturnValueOnce(chain(docWith({ userId: 'user-1' })));
+
+    const res = await request(app).post('/api/marketplace/orders').send(orderBody());
+
+    expect(res.status).toBe(403);
+    expect(res.body.order).toBeUndefined();
+    expect(MarketplaceOrder.create).not.toHaveBeenCalled();
+    expect(axios.get).not.toHaveBeenCalled();
+  });
+
   test('line items with an empty name are rejected by the schema', async () => {
     const app = buildApp();
 
@@ -434,6 +536,8 @@ describe('GET /api/marketplace/orders', () => {
       itemNames: ['Nairobi Roast Coffee — 500g'],
     });
     expect(res.body.total).toBe(1);
+    expect(res.body.currency).toEqual({ denom: 'stake', display: 'MALL', decimals: 6 });
+    expect(res.body.orders[0].currency).toEqual({ denom: 'stake', display: 'MALL', decimals: 6 });
   });
 
   test('a status filter is applied and an unknown one is ignored rather than injected', async () => {
@@ -491,14 +595,19 @@ describe('PATCH /api/marketplace/orders/:id', () => {
     const app = buildApp();
     const doc = docWith({ status: 'transit' });
     MarketplaceOrder.findOne.mockResolvedValue(doc);
+    axios.get.mockResolvedValue({ data: releaseTx() });
 
     const res = await request(app)
       .patch('/api/marketplace/orders/MLC-261112-TESTORDER')
-      .send({ status: 'delivered', releaseTxHash: 'RELEASEHASH' });
+      .send({ status: 'delivered', releaseTxHash: RELEASE_HASH });
 
     expect(res.status).toBe(200);
     expect(doc.save).toHaveBeenCalled();
-    expect(res.body.order).toMatchObject({ status: 'delivered', releaseTxHash: 'RELEASEHASH' });
+    expect(res.body.order).toMatchObject({ status: 'delivered', releaseTxHash: RELEASE_HASH });
+    expect(axios.get).toHaveBeenCalledWith(
+      expect.stringContaining(`/cosmos/tx/v1beta1/txs/${RELEASE_HASH}`),
+      expect.any(Object),
+    );
   });
 
   test('refuses to mark an order delivered without the MsgReleaseFunds hash', async () => {
@@ -513,6 +622,129 @@ describe('PATCH /api/marketplace/orders/:id', () => {
     expect(res.body.error.code).toBe('INVALID_TRANSACTION');
   });
 
+  test('rejects a syntactically invalid release hash before querying the chain', async () => {
+    const app = buildApp();
+    MarketplaceOrder.findOne.mockResolvedValue(docWith({ status: 'transit' }));
+
+    const res = await request(app)
+      .patch('/api/marketplace/orders/MLC-261112-TESTORDER')
+      .send({ status: 'delivered', releaseTxHash: 'not-a-chain-hash' });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('INVALID_REQUEST_FORMAT');
+    expect(axios.get).not.toHaveBeenCalled();
+  });
+
+  test('rejects a successful transaction that is not MsgReleaseFunds', async () => {
+    const app = buildApp();
+    const doc = docWith({ status: 'transit' });
+    MarketplaceOrder.findOne.mockResolvedValue(doc);
+    axios.get.mockResolvedValue({
+      data: releaseTx({
+        tx: { body: { messages: [{ '@type': '/cosmos.bank.v1beta1.MsgSend' }] } },
+      }),
+    });
+
+    const res = await request(app)
+      .patch('/api/marketplace/orders/MLC-261112-TESTORDER')
+      .send({ status: 'delivered', releaseTxHash: RELEASE_HASH });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error.message).toMatch(/not a MsgReleaseFunds/);
+    expect(doc.save).not.toHaveBeenCalled();
+    expect(doc.status).toBe('transit');
+  });
+
+  test('rejects MsgReleaseFunds for a different escrow', async () => {
+    const app = buildApp();
+    const doc = docWith({ status: 'disputed' });
+    MarketplaceOrder.findOne.mockResolvedValue(doc);
+    axios.get.mockResolvedValue({
+      data: releaseTx({
+        tx: { body: { messages: [{
+          '@type': '/marketplace.marketplace.v1.MsgReleaseFunds',
+          escrow_id: '99',
+          release_by: BUYER,
+        }] } },
+      }),
+    });
+
+    const res = await request(app)
+      .patch('/api/marketplace/orders/MLC-261112-TESTORDER')
+      .send({ status: 'delivered', releaseTxHash: RELEASE_HASH });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error.message).toMatch(/does not match/);
+    expect(doc.save).not.toHaveBeenCalled();
+  });
+
+  test('rejects MsgReleaseFunds signed by a different buyer', async () => {
+    const app = buildApp();
+    const doc = docWith({ status: 'transit' });
+    MarketplaceOrder.findOne.mockResolvedValue(doc);
+    axios.get.mockResolvedValue({
+      data: releaseTx({
+        tx: { body: { messages: [{
+          '@type': '/marketplace.marketplace.v1.MsgReleaseFunds',
+          escrowId: '7',
+          releaseBy: OTHER,
+        }] } },
+      }),
+    });
+
+    const res = await request(app)
+      .patch('/api/marketplace/orders/MLC-261112-TESTORDER')
+      .send({ status: 'delivered', releaseTxHash: RELEASE_HASH });
+
+    expect(res.status).toBe(400);
+    expect(doc.save).not.toHaveBeenCalled();
+  });
+
+  test('fails closed when the release transaction cannot be verified', async () => {
+    const app = buildApp();
+    const doc = docWith({ status: 'transit' });
+    MarketplaceOrder.findOne.mockResolvedValue(doc);
+    axios.get.mockRejectedValue(new Error('connect ECONNREFUSED'));
+
+    const res = await request(app)
+      .patch('/api/marketplace/orders/MLC-261112-TESTORDER')
+      .send({ status: 'delivered', releaseTxHash: RELEASE_HASH });
+
+    expect(res.status).toBe(503);
+    expect(res.body.error.code).toBe('RPC_ERROR');
+    expect(doc.save).not.toHaveBeenCalled();
+    expect(doc.status).toBe('transit');
+  });
+
+  test('a disputed order can become delivered only with the buyer release hash', async () => {
+    const app = buildApp();
+    const doc = docWith({ status: 'disputed' });
+    MarketplaceOrder.findOne.mockResolvedValue(doc);
+    axios.get.mockResolvedValue({ data: releaseTx() });
+
+    const res = await request(app)
+      .patch('/api/marketplace/orders/MLC-261112-TESTORDER')
+      .send({ status: 'delivered', releaseTxHash: RELEASE_HASH });
+
+    expect(res.status).toBe(200);
+    expect(doc.save).toHaveBeenCalled();
+    expect(res.body.order).toMatchObject({ status: 'delivered', releaseTxHash: RELEASE_HASH });
+  });
+
+  test('a disputed order cannot be marked delivered without the release hash', async () => {
+    const app = buildApp();
+    const doc = docWith({ status: 'disputed' });
+    MarketplaceOrder.findOne.mockResolvedValue(doc);
+
+    const res = await request(app)
+      .patch('/api/marketplace/orders/MLC-261112-TESTORDER')
+      .send({ status: 'delivered' });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('INVALID_TRANSACTION');
+    expect(doc.save).not.toHaveBeenCalled();
+  });
+
   test('only forward steps: processing cannot jump to delivered', async () => {
     const app = buildApp();
     const doc = docWith({ status: 'processing' });
@@ -520,7 +752,7 @@ describe('PATCH /api/marketplace/orders/:id', () => {
 
     const res = await request(app)
       .patch('/api/marketplace/orders/MLC-261112-TESTORDER')
-      .send({ status: 'delivered', releaseTxHash: 'X'.repeat(64) });
+      .send({ status: 'delivered', releaseTxHash: RELEASE_HASH });
 
     expect(res.status).toBe(400);
     expect(res.body.error.message).toMatch(/cannot move to 'delivered'/);
@@ -593,6 +825,54 @@ describe('GET /api/marketplace/orders/manage', () => {
     const app = buildApp({ _id: 'admin-2', role: 'admin', adminCategory: 'mining' });
     const res = await request(app).get('/api/marketplace/orders/manage');
     expect(res.status).toBe(403);
+  });
+});
+
+describe('MarketplaceOrder amount validation', () => {
+  const ActualMarketplaceOrder = jest.requireActual('../models/MarketplaceOrder');
+  const validDocument = () => ({
+    orderNumber: 'MLC-261128-MODELTEST',
+    userId: 'user-1',
+    buyerAddress: BUYER,
+    sellerAddress: SELLER,
+    items: [{ listingId: 'L1', name: 'Exact unit', qty: 1, price: 1.234567 }],
+    total: 1.234567,
+    amountBaseUnits: '1234567',
+    denom: 'stake',
+  });
+
+  test('accepts an exact six-decimal MALL receipt', async () => {
+    const doc = new ActualMarketplaceOrder(validDocument());
+    // Mongoose resolves a successful validate() with no return value.
+    await expect(doc.validate()).resolves.toBeUndefined();
+  });
+
+  test('rejects a finer-than-six-decimal unit price at the model boundary', async () => {
+    const doc = new ActualMarketplaceOrder({
+      ...validDocument(),
+      items: [{ listingId: 'L1', name: 'Too precise', qty: 1, price: 1.2345678 }],
+      total: 1.2345678,
+      amountBaseUnits: '1234568',
+    });
+    await expect(doc.validate()).rejects.toMatchObject({
+      errors: { 'items.0.price': expect.anything() },
+    });
+  });
+
+  test('rejects zero totals and zero base-unit amounts', async () => {
+    const doc = new ActualMarketplaceOrder({
+      ...validDocument(),
+      items: [{ listingId: 'L1', name: 'Free item', qty: 1, price: 0 }],
+      total: 0,
+      amountBaseUnits: '0',
+    });
+    await expect(doc.validate()).rejects.toMatchObject({
+      errors: {
+        'items.0.price': expect.anything(),
+        total: expect.anything(),
+        amountBaseUnits: expect.anything(),
+      },
+    });
   });
 });
 

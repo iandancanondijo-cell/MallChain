@@ -1,4 +1,5 @@
 const passport = require('passport');
+const { googleStrategyCallbackUrl } = require('./googleCallback');
 let GoogleStrategy;
 
 // Register Google OAuth strategy only when client ID/secret are provided
@@ -7,7 +8,10 @@ if (process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) {
   passport.use(new GoogleStrategy({
     clientID: process.env.GOOGLE_CLIENT_ID,
     clientSecret: process.env.GOOGLE_CLIENT_SECRET,
-    callbackURL: (process.env.BACKEND_URL || 'http://localhost:4000') + '/api/auth/google/callback'
+    // Default only: the routes pass a per-request redirect_uri derived from
+    // the request's public origin (see utils/googleCallback.js), because this
+    // module is required once and cannot know which host is serving the flow.
+    callbackURL: googleStrategyCallbackUrl()
   }, function(accessToken, refreshToken, profile, cb) {
     cb(null, profile);
   }));

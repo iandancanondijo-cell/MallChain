@@ -45,18 +45,83 @@ if (!IS_TEST_ENV) {
     });
 }
 
+/**
+ * Where the payout key would come from on this deployment.
+ *
+ * This is the question that decides whether production may pay out — the
+ * environment *name* never was a good proxy for it. `if (isProduction)
+ * return false` was written when this repo had no secrets manager at all, so a
+ * production faucet could only sign from a plaintext hot key in the server env,
+ * i.e. weaker custody than every other signer in the codebase. That is no longer
+ * the shape of the deployment: Vault is configured as the key source
+ * (VAULT_ADDR + AppRole, `faucet_mnemonic` under the KV path, 5-of-3 unseal and
+ * human custody per scripts/vault-unseal.sh), and keyManager.getFaucetMnemonic
+ * already requires Vault in production. The old blanket refusal therefore did
+ * nothing about custody — it only made Mallpoints→Mallcoin conversion answer
+ * `503 payout_disabled` to every real user the moment the backend ran with
+ * NODE_ENV=production, which is what the public domain needs for trust-proxy/HSTS.
+ *
+ *   'vault' — Vault is configured to hold the faucet key, so payouts may run in
+ *             production. Configured is not the same as *answering*: a sealed or
+ *             stopped Vault still fails closed, as payout_key_locked below.
+ *   'env'   — only a plaintext env var could sign (FAUCET_PRIVATE_KEY_HEX /
+ *             FAUCET_MNEMONIC / OPERATOR_MNEMONIC / TREASURY_MNEMONIC). Never
+ *             acceptable for payouts in production.
+ *   'none'  — nothing configured at all.
+ *
+ * Reads the same process.env keys keyManager reads, so the gate and the actual
+ * resolution can never disagree about which source is in play.
+ */
+function payoutKeyCustody() {
+  const vaultConfigured = Boolean(process.env.VAULT_ADDR)
+    && (Boolean(process.env.VAULT_TOKEN)
+        || (Boolean(process.env.VAULT_ROLE_ID) && Boolean(process.env.VAULT_SECRET_ID)));
+  if (vaultConfigured) return 'vault';
+  if (process.env.FAUCET_PRIVATE_KEY_HEX || process.env.FAUCET_MNEMONIC
+      || process.env.OPERATOR_MNEMONIC || process.env.TREASURY_MNEMONIC) return 'env';
+  return 'none';
+}
+
 function isFaucetEnabled() {
-  // Hard-disabled in production, full stop — not an env var toggle. A free
-  // MALL/gas faucet requires a real funded hot wallet key sitting in server
-  // env vars with no HSM/KMS custody (see amlProvider.js-style decision
-  // elsewhere in this codebase: infra not available here, so the feature is
-  // simply off rather than shipped with weaker custody than everything
-  // else). FAUCET_ENABLED can still turn it off early in dev/staging, but
-  // can no longer turn it back on in production.
-  if (isProduction) return false;
+  // The kill switch wins everywhere, in every environment.
   if (process.env.FAUCET_ENABLED === 'false') return false;
-  if (process.env.FAUCET_ENABLED === 'true') return true;
+  if (isProduction) {
+    // In production custody decides, and FAUCET_ENABLED=true cannot override it.
+    // That preserves the original guarantee ("the env flag can no longer turn it
+    // back on") while making the feature exist for real users.
+    return payoutKeyCustody() === 'vault';
+  }
   return true;
+}
+
+/**
+ * Whether a *free* handout (an unasked-for MLCNS claim, or gas funding for any
+ * address) may run. Kept separate from isFaucetEnabled() on purpose: the
+ * production gate above is about custody for settlement credits — Mallpoints
+ * conversions and paid purchases, which move value the user already owns or
+ * already paid for — and turning those on is not the same decision as starting
+ * to drip free tokens to whoever posts an address. Nothing in the payout
+ * decision authorises that, so free grants stay off in production until asked
+ * for explicitly.
+ */
+function isFreeGrantEnabled() {
+  return isFaucetEnabled() && !isProduction;
+}
+
+/**
+ * Why payouts are off, for the operator-facing status surface. Null when they
+ * are on, so a caller can show one honest sentence instead of a bare false.
+ */
+function payoutDisabledReason() {
+  if (isFaucetEnabled()) return null;
+  if (process.env.FAUCET_ENABLED === 'false') return 'switched off by FAUCET_ENABLED=false';
+  if (isProduction && payoutKeyCustody() === 'env') {
+    return 'production refuses to pay out from a plaintext env-var key; move the faucet key into Vault';
+  }
+  if (isProduction && payoutKeyCustody() === 'none') {
+    return 'no payout key configured (Vault holds the faucet key on this deployment)';
+  }
+  return 'payouts are disabled on this deployment';
 }
 
 async function getFaucetMnemonic() {
@@ -67,6 +132,11 @@ async function getFaucetMnemonic() {
   } catch (_) {
     /* Vault unreachable or unconfigured — fall through to legacy env selection. */
   }
+
+  // Reaching this line in production means Vault did not answer, and everything
+  // below is a plaintext key. Returning it would make isFaucetEnabled()'s
+  // custody gate decorative, so the fallback is dev/staging only.
+  if (isProduction) return null;
 
   if (process.env.FAUCET_MNEMONIC) return process.env.FAUCET_MNEMONIC;
   if (process.env.OPERATOR_MNEMONIC) {
@@ -81,6 +151,10 @@ async function getFaucetMnemonic() {
 }
 
 function getFaucetPrivateKeyHex() {
+  // FAUCET_PRIVATE_KEY_HEX is a raw key in the process environment and
+  // getFundingAccount() prefers it over any mnemonic, so without this it would
+  // be the signing path in production regardless of the Vault gate above.
+  if (isProduction) return null;
   return process.env.FAUCET_PRIVATE_KEY_HEX || null;
 }
 
@@ -248,19 +322,112 @@ async function setCooldown(address) {
 }
 
 /**
+ * Read-only rehearsal of creditMlcns' refusal conditions, for callers that
+ * must know whether a payout is possible BEFORE they commit a balance change.
+ *
+ * POST /api/mallpoints/convert debits Mallpoints in a Mongo transaction and
+ * then pays out through this faucet. Discovering at credit time that the
+ * payout cannot happen — payouts switched off, the payout wallet unfunded,
+ * the amount over the per-request cap — meant the route debited, rolled the
+ * debit back, and answered a generic 502 whose detail ("Faucet is disabled in
+ * production", "Amount must be between 0 and 10000 MLCNS") described our
+ * infrastructure rather than anything the caller could act on.
+ *
+ * Returns null when the credit would be attempted, otherwise the reason it
+ * would not, as { status, code, error } plus `maxMlcns` when a limit is what
+ * blocks it. Never mutates: no cooldown is consumed, no tx is broadcast.
+ */
+async function preflightMlcnsPayout(address, amountMlcns) {
+  // Cheap, hermetic checks first so a request that can never be paid is
+  // refused without touching Redis, the payout wallet, or the chain.
+  if (!isValidAddress(address)) {
+    return { status: 400, code: 'invalid_address', error: 'Invalid recipient address' };
+  }
+
+  const amount = Number(amountMlcns);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return { status: 400, code: 'invalid_amount', error: 'Payout amount must be greater than 0' };
+  }
+  if (amount > MAX_PER_REQUEST) {
+    return {
+      status: 400,
+      code: 'over_payout_limit',
+      error: `This conversion pays out ${amount} Mallcoin, above the ${MAX_PER_REQUEST} maximum for a single conversion.`,
+      maxMlcns: MAX_PER_REQUEST,
+    };
+  }
+
+  if (!isFaucetEnabled()) {
+    return {
+      status: 503,
+      code: 'payout_disabled',
+      error: `Mallcoin payouts are switched off on this deployment (${payoutDisabledReason()}), so Mallpoints cannot be converted yet.`,
+    };
+  }
+
+  // getFundingAccount() resolves the key, which for a Vault-backed deployment
+  // means a live Vault call. A sealed or stopped Vault must read as its own
+  // state: it is one operator unseal away from paying, whereas "no payout wallet
+  // configured" tells the operator to go provision a key. Telling those apart is
+  // also why a wallet-construction error is absorbed here — preflight's contract
+  // is "reason or null", never a throw.
+  const fundingAccount = await getFundingAccount().catch(() => null);
+  if (!fundingAccount) {
+    if (payoutKeyCustody() === 'vault') {
+      return {
+        status: 503,
+        code: 'payout_key_locked',
+        error: 'The payout key is held in Vault, which is not answering on this deployment (it boots sealed). No Mallpoints were moved — conversion works again once an operator unseals it.',
+      };
+    }
+    return {
+      status: 503,
+      code: 'payout_unconfigured',
+      error: 'This server has no funded payout wallet configured, so Mallpoints cannot be converted yet.',
+    };
+  }
+
+  try {
+    await checkAddressCooldown(address);
+  } catch (e) {
+    if (e && e.status === 429) return { status: 429, code: 'payout_cooldown', error: e.message };
+    if (e && e.code === 'faucet_unfunded') {
+      return { status: 503, code: 'payout_unfunded', error: 'The payout wallet is not ready on-chain yet — try again shortly.' };
+    }
+    // Redis/chain unavailability is not a reason to refuse a payout outright:
+    // creditMlcns applies the same checks again and is the authority there, so
+    // let the real attempt surface the real root cause.
+  }
+
+  try {
+    await guardFaucetFundedOrThrow(fundingAccount);
+  } catch (e) {
+    if (e && e.code === 'faucet_unfunded') {
+      return { status: 503, code: 'payout_unfunded', error: 'The payout wallet has no on-chain account yet — try again shortly.' };
+    }
+    // Same reasoning: a chain read that failed for network reasons must not be
+    // reported to the user as "you cannot convert".
+  }
+
+  return null;
+}
+
+/**
  * Credit MLCNS to a wallet via on-chain MsgTransferMallcoin from the faucet account.
  */
 async function creditMlcns(address, amountMlcns = DEFAULT_MLCNS) {
   if (!isFaucetEnabled()) {
-    const err = new Error('Faucet is disabled in production');
+    const err = new Error(`Mallcoin payouts are switched off on this deployment (${payoutDisabledReason()})`);
     err.status = 403;
     throw err;
   }
 
-  const fundingAccount = await getFundingAccount();
+  const fundingAccount = await getFundingAccount().catch(() => null);
   if (!fundingAccount) {
     const err = new Error(
-      'Set FAUCET_PRIVATE_KEY_HEX, FAUCET_MNEMONIC, or OPERATOR_MNEMONIC (wallet must hold MLCNS + stake for gas)'
+      payoutKeyCustody() === 'vault'
+        ? 'The payout key is held in Vault, which is not answering on this deployment (it boots sealed)'
+        : 'Set FAUCET_PRIVATE_KEY_HEX, FAUCET_MNEMONIC, or OPERATOR_MNEMONIC (wallet must hold MLCNS + stake for gas)'
     );
     err.status = 503;
     throw err;
@@ -348,6 +515,17 @@ async function creditMlcns(address, amountMlcns = DEFAULT_MLCNS) {
   };
 }
 
+/**
+ * The per-request MLCNS ceiling, for callers that need to turn a rate into a
+ * maximum number of points (the conversion route does, so it can tell a holder
+ * exactly how much of their balance one conversion can carry instead of just
+ * refusing). Reading FAUCET_MAX_MLCNS is the operator's lever; this is the only
+ * honest way to see it without an async status call.
+ */
+function payoutMaxMlcns() {
+  return MAX_PER_REQUEST;
+}
+
 async function getFaucetStatus() {
   const privateKeyHex = getFaucetPrivateKeyHex();
   let mnemonic;
@@ -383,6 +561,11 @@ async function getFaucetStatus() {
 
   return {
     enabled: isFaucetEnabled(),
+    // What an operator needs to act on: where the key lives, and why payouts are
+    // off when they are. `configured` alone could not distinguish "no key" from
+    // "key in Vault, Vault sealed".
+    keyCustody: payoutKeyCustody(),
+    disabledReason: payoutDisabledReason(),
     configured: Boolean(privateKeyHex || mnemonic),
     faucetAddress,
     faucetBalance,
@@ -400,8 +583,12 @@ async function getFaucetStatus() {
  * but needs native stake tokens to pay transaction fees.
  */
 async function fundGas(address) {
-  if (!isFaucetEnabled()) {
-    const err = new Error('Faucet is disabled');
+  if (!isFreeGrantEnabled()) {
+    const err = new Error(
+      isProduction
+        ? 'Free gas funding is not enabled on a production deployment'
+        : 'Faucet is disabled'
+    );
     err.status = 403;
     throw err;
   }
@@ -457,6 +644,11 @@ async function fundGas(address) {
 
 module.exports = {
   isFaucetEnabled,
+  isFreeGrantEnabled,
+  payoutKeyCustody,
+  payoutDisabledReason,
+  payoutMaxMlcns,
+  preflightMlcnsPayout,
   creditMlcns,
   fundGas,
   getFaucetStatus,

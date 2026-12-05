@@ -3,6 +3,7 @@ const logger = require('../utils/logger')
 const { AppError, ErrorCodes } = require('../utils/errorHandler')
 const { createBlockchainBreaker } = require('../utils/circuitBreaker')
 const { config } = require('../config')
+const { marketPriceRawPayload } = require('../services/marketPriceContract')
 
 const CHAIN_REST = process.env.CHAIN_REST_URL || process.env.VITE_CHAIN_REST || 'http://localhost:1317'
 const CHAIN_RPC = config.chain.rpc
@@ -87,6 +88,17 @@ async function getMarketPrice(req, res) {
   const path = '/tmp/marketplace/mlcoin/v1/market/price'
   logger.info('getMarketPrice', 'Fetching market price')
   const data = await fetchChain(path)
+  const marketPrice = data?.market_price || data?.marketPrice
+  if (marketPrice) {
+    // This proxy preserves the chain's integer-cent response shape, but clamps
+    // legacy values to the same canonical band as every decimal-KES endpoint.
+    if (data.market_price) {
+      data.market_price = marketPriceRawPayload(marketPrice)
+    }
+    if (data.marketPrice) {
+      data.marketPrice = marketPriceRawPayload(marketPrice)
+    }
+  }
   return res.json(data)
 }
 

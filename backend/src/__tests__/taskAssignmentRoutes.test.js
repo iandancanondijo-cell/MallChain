@@ -57,6 +57,11 @@ jest.mock('../services/minesReviewService', () => ({
   checkAndResolve: jest.fn(),
   computeWeight: jest.fn().mockReturnValue(1),
   refreshReviewerStats: jest.fn(),
+  // /my-assigned and /reviewer/unstake sweep the assignment queue
+  // fire-and-forget (assignPendingTasks().catch(() => {})) — a synchronous
+  // TypeError inside the route unless the mock carries the fn too.
+  assignPendingTasks: jest.fn().mockResolvedValue(undefined),
+  MIN_REVIEWER_STAKE: 50,
 }));
 
 jest.mock('../services/notify', () => ({

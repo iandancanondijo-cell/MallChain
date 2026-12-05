@@ -143,6 +143,21 @@ describe('POST /api/buy/sell liquidity gate', () => {
     expect(MallcoinSale.create).not.toHaveBeenCalled();
   });
 
+  test('blocks fallback and provenance-less prices before creating a sale or withdrawal', async () => {
+    for (const quote of [
+      { sellPriceKes: 0.58, fallback: true, source: 'fallback' },
+      { sellPriceKes: 0.58 },
+      { buyPriceKes: 0.62, fallback: false, source: 'onchain' },
+    ]) {
+      getMarketPrice.mockResolvedValue(quote);
+      const res = await request(app).post('/api/buy/sell').send(body);
+
+      expect(res.status).toBe(503);
+      expect(checkSellLiquidity).not.toHaveBeenCalled();
+      expect(MallcoinSale.create).not.toHaveBeenCalled();
+    }
+  });
+
   test('403s a cash-out from a wallet that has not met the age rule, before anything is written', async () => {
     // The rule is balance-blind on purpose: 1 MALL or 1M, a 4-day-old wallet
     // cannot cash out. Asserting it here (on the route) proves the guard is
@@ -153,7 +168,7 @@ describe('POST /api/buy/sell liquidity gate', () => {
       reference: 'walletLinkedAt', referenceAt: '2026-11-07T00:00:00.000Z',
       unlockAt: '2026-12-06T00:00:00.000Z', walletLinked: true,
     });
-    getMarketPrice.mockResolvedValue({ sellPriceKes: 0.6 });
+    getMarketPrice.mockResolvedValue({ buyPriceKes: 0.62, sellPriceKes: 0.6, fallback: false, source: 'onchain' });
 
     const res = await request(app).post('/api/buy/sell').send(body);
 
@@ -165,7 +180,7 @@ describe('POST /api/buy/sell liquidity gate', () => {
   });
 
   test('still enforces the liquidity check with a real price and queues instead of rejecting outright when temporarily insufficient', async () => {
-    getMarketPrice.mockResolvedValue({ sellPriceKes: 0.6 });
+    getMarketPrice.mockResolvedValue({ buyPriceKes: 0.62, sellPriceKes: 0.6, fallback: false, source: 'onchain' });
     checkSellLiquidity.mockResolvedValue({ ok: false, reserveKes: 400_000, error: 'Insufficient pool liquidity' });
     const { holdForLiquidity } = require('../services/withdrawalLiquidityQueueService');
 

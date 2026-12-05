@@ -9,11 +9,17 @@
 // no-op for every legitimate multer-produced filename (no path separators)
 // but neutralizes traversal payloads.
 const path = require('path');
+const fs = require('fs/promises');
 
+jest.mock('fs/promises', () => ({ writeFile: jest.fn(), unlink: jest.fn() }));
 jest.mock('../models/kyc');
 jest.mock('../models/user');
 jest.mock('../models/AuditLog', () => ({ create: jest.fn().mockResolvedValue({}) }));
-jest.mock('../middleware/upload', () => ({ KYC_UPLOAD_DIR: '/fake/kyc/uploads' }));
+jest.mock('../middleware/upload', () => ({
+  KYC_UPLOAD_DIR: '/fake/kyc/uploads',
+  KYC_MAX_BYTES: 10 * 1024 * 1024,
+  KYC_ALLOWED_MIME_TYPES: ['image/jpeg', 'image/png', 'application/pdf'],
+}));
 // Only services/amlProvider.js's real vendor clients call axios, and only when
 // AML_PROVIDER_* env vars point at one (see the "screening actually ran"
 // block below). Mocking it keeps those tests from reaching the network.
@@ -81,6 +87,8 @@ describe('kycController', () => {
     // AuditLog.create(...).catch(...) without awaiting it, so this must
     // resolve (not return undefined) or that unguarded .catch() throws.
     AuditLog.create.mockResolvedValue({});
+    fs.writeFile.mockResolvedValue(undefined);
+    fs.unlink.mockResolvedValue(undefined);
     // Same reset problem for decryptKycPii — see the module-scope comment
     // above; a passthrough is correct since fixtures here are plaintext.
     KYC.decryptKycPii.mockImplementation((k) => k);
@@ -101,6 +109,21 @@ describe('kycController', () => {
   });
 
   describe('uploadDocument', () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+
+    function uploadReq(overrides = {}) {
+      return {
+        user: { id: 'u1' },
+        body: { side: 'front' },
+        file: {
+          buffer: png,
+          mimetype: 'image/png',
+          originalname: 'synthetic-id.png',
+        },
+        ...overrides,
+      };
+    }
+
     test('rejects when no file was uploaded', async () => {
       const req = { file: undefined };
       const res = mockRes();
@@ -109,11 +132,77 @@ describe('kycController', () => {
       expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 400, message: 'No document uploaded' }));
     });
 
-    test('returns the stored filename as documentRef', async () => {
-      const req = { file: { filename: 'u1-12345-id.png' } };
+    test('validates bytes and writes an owner-prefixed private file before returning its ref', async () => {
+      const req = uploadReq();
       const res = mockRes();
       await kycCtrl.uploadDocument(req, res);
-      expect(res.json).toHaveBeenCalledWith({ ok: true, documentRef: 'u1-12345-id.png' });
+
+      expect(fs.writeFile).toHaveBeenCalledTimes(1);
+      const [filePath, bytes, options] = fs.writeFile.mock.calls[0];
+      expect(filePath.startsWith('/fake/kyc/uploads/u1-')).toBe(true);
+      expect(filePath.endsWith('.png')).toBe(true);
+      expect(bytes).toBe(png);
+      expect(options).toEqual({ flag: 'wx', mode: 0o600 });
+      expect(res.json).toHaveBeenCalledWith({ ok: true, documentRef: path.basename(filePath) });
+    });
+
+    test('accepts a PDF whose declared MIME matches its signature', async () => {
+      const req = uploadReq({
+        file: { buffer: Buffer.from('%PDF-1.7\nsynthetic'), mimetype: 'application/pdf', originalname: 'synthetic-id.pdf' },
+      });
+      const res = mockRes();
+      await kycCtrl.uploadDocument(req, res);
+      expect(fs.writeFile).toHaveBeenCalledWith(expect.stringMatching(/\.pdf$/), expect.any(Buffer), { flag: 'wx', mode: 0o600 });
+      expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ ok: true }));
+    });
+
+    test('rejects bytes that do not match the declared image format', async () => {
+      const req = uploadReq({
+        file: { buffer: Buffer.from('%PDF-1.7\nsynthetic'), mimetype: 'image/png', originalname: 'synthetic-id.png' },
+      });
+      const next = mockNext();
+      await kycCtrl.uploadDocument(req, mockRes(), next);
+      expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 400, message: expect.stringMatching(/do not match/) }));
+      expect(fs.writeFile).not.toHaveBeenCalled();
+    });
+
+    test('rejects unsupported contents without writing a file', async () => {
+      const req = uploadReq({
+        file: { buffer: Buffer.from('<html>not an ID</html>'), mimetype: 'image/png', originalname: 'synthetic-id.png' },
+      });
+      const next = mockNext();
+      await kycCtrl.uploadDocument(req, mockRes(), next);
+      expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 400 }));
+      expect(fs.writeFile).not.toHaveBeenCalled();
+    });
+
+    test('rejects an oversized buffer before writing', async () => {
+      const req = uploadReq({
+        file: { buffer: Buffer.alloc(10 * 1024 * 1024 + 1), mimetype: 'image/png', originalname: 'synthetic-id.png' },
+      });
+      const next = mockNext();
+      await kycCtrl.uploadDocument(req, mockRes(), next);
+      expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 413 }));
+      expect(fs.writeFile).not.toHaveBeenCalled();
+    });
+
+    test('rejects an invalid side and an unauthenticated upload', async () => {
+      const invalidSideNext = mockNext();
+      await kycCtrl.uploadDocument(uploadReq({ body: { side: 'selfie' } }), mockRes(), invalidSideNext);
+      expect(invalidSideNext).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 400 }));
+
+      const unauthenticatedNext = mockNext();
+      await kycCtrl.uploadDocument(uploadReq({ user: undefined }), mockRes(), unauthenticatedNext);
+      expect(unauthenticatedNext).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 401 }));
+      expect(fs.writeFile).not.toHaveBeenCalled();
+    });
+
+    test('returns a safe 500 and removes a partial file when persistence fails', async () => {
+      fs.writeFile.mockRejectedValue(Object.assign(new Error('disk full'), { code: 'ENOSPC' }));
+      const next = mockNext();
+      await kycCtrl.uploadDocument(uploadReq(), mockRes(), next);
+      expect(fs.unlink).toHaveBeenCalledWith(expect.stringMatching(/^\/fake\/kyc\/uploads\/u1-/));
+      expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 500, message: 'The document could not be saved. Please try again.' }));
     });
   });
 

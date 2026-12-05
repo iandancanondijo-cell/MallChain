@@ -28,9 +28,11 @@ const EmailVerificationSchema = new Schema({
   // to satisfy the `change` flow's queries, which filtered on status alone, so
   // verifying a code sent to an attacker-chosen backup address completed a
   // primary-email change. Every read now filters on purpose as well as status.
+  // `reset` is a password-reset code: single-step, checked only by
+  // POST /api/auth/reset-password (newCodeHash only, like `signup`).
   purpose: {
     type: String,
-    enum: ['change', 'backup', 'signup'],
+    enum: ['change', 'backup', 'signup', 'reset'],
     default: 'change',
     index: true,
   },

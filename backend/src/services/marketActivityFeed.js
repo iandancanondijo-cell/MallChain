@@ -44,8 +44,9 @@ const DEFAULT_LIMIT = 20
 
 // Ledger flows that describe a market action rather than bookkeeping. 'buy' is
 // a credited MLCN purchase, 'withdraw' is a settled cash-out (the sell side of
-// the same market), 'mallpoints_purchase' is buying Mallpoints with MLCN.
-const TRADE_FLOWS = ['buy', 'withdraw', 'mallpoints_purchase', 'mallpoints_convert']
+// the same market), 'mallpoints_purchase' is buying Mallpoints with MLCN, and
+// 'mlcns_swap_to_points' is the same trade done from the Mallcoin side.
+const TRADE_FLOWS = ['buy', 'withdraw', 'mallpoints_purchase', 'mallpoints_convert', 'mlcns_swap_to_points']
 
 /**
  * A ledger row → a trade event. `creditTxHash` is the first hash that exists on
@@ -66,7 +67,7 @@ function toTradeEvent(row) {
   }
 }
 
-/** A catalog listing → a listing event. Priced in MAL, the escrow denom. */
+/** A catalog listing → a listing event. Priced in MALL, the escrow denom. */
 function toListingEvent(listing) {
   const price = Number(listing?.price || 0)
   if (!Number.isFinite(price) || price <= 0) return null
@@ -74,9 +75,14 @@ function toListingEvent(listing) {
     id: String(listing._id || listing.listingId || ''),
     type: 'listing',
     title: String(listing.title || '').slice(0, 120),
+    // Products and services share one feed, and "New: Plumbing" reads as a
+    // broken product listing unless the row says which kind it is. Absent on
+    // documents posted before the catalog grew a `kind`, so the client shows
+    // the product label only when it is told otherwise.
+    kind: listing.kind === 'service' ? 'service' : 'product',
     category: listing.category || 'other',
     price,
-    currency: 'MAL',
+    currency: 'MALL',
     timestamp: new Date(listing.createdAt || Date.now()).toISOString(),
   }
 }

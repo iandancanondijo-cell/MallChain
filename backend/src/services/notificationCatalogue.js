@@ -488,6 +488,13 @@ const mlptsTemplates = [
     ['in_app', 'email'],
     'Mallpoints conversion completed'),
 
+  t('mlpts.swap_in_completed', 'mlpts.swap_in_completed', 'campaign', 'success',
+    ['input_amount', 'output_amount', 'rate', 'swap_reference'],
+    'Swap into Mallpoints completed',
+    'Your Mallcoin swap has been completed and the Mallpoints are in your balance.\n\nPaid: {{input_amount}} MLCNS\nReceived: {{output_amount}} MLPTS\nRate applied: {{rate}}\nTransaction reference: {{swap_reference}}.',
+    ['in_app', 'email'],
+    'Mallcoin swapped into Mallpoints'),
+
   t('mlpts.conversion_rejected', 'mlpts.conversion_rejected', 'campaign', 'warning',
     ['input_amount', 'user_safe_reason'],
     'Conversion rejected',

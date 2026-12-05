@@ -38,16 +38,17 @@ const MarketplaceOrder = require('../models/MarketplaceOrder');
 const User = require('../models/user');
 const { config } = require('../config');
 const { AppError, ErrorCodes, asyncHandler } = require('../utils/errorHandler');
+const {
+  marketplaceTokenBaseUnits,
+  marketplaceTokenAmount,
+  formatMarketplaceToken,
+} = require('../utils/marketplaceAmount');
 
 const router = express.Router();
 const CHAIN_REST = config.chain.rest.replace(/\/$/, '');
 const ADDRESS_RE = MarketplaceOrder.ADDRESS_RE;
+const CHAIN_HASH_RE = /^[0-9A-Fa-f]{64}$/;
 
-// The chain's native denom has 6 decimals; a listing price is a MAL amount.
-// Every comparison below is done in integer micro-units so float drift can
-// never turn a correct order into a rejected one (or vice versa).
-const MICRO = 1_000_000;
-const toMicro = (amount) => Math.round(Number(amount) * MICRO);
 const MAX_PAGE_SIZE = 50;
 
 /**
@@ -80,7 +81,7 @@ const itemSchema = Joi.object({
   listingId: Joi.string().trim().allow('').max(64).default(''),
   name: Joi.string().trim().min(1).max(120).required(),
   qty: Joi.number().integer().min(1).max(999).default(1),
-  price: Joi.number().min(0).max(1e9).required(),
+  price: Joi.number().greater(0).max(1e9).required(),
 });
 
 const createSchema = Joi.object({
@@ -91,7 +92,7 @@ const createSchema = Joi.object({
   escrowId: Joi.string().trim().max(64).allow(''),
   createTxHash: Joi.string().trim().max(128).allow(''),
   items: Joi.array().items(itemSchema).min(1).max(60).required(),
-  total: Joi.number().min(0).max(1e9).required(),
+  total: Joi.number().greater(0).max(1e9).required(),
   description: Joi.string().trim().allow('').max(200).default(''),
 });
 
@@ -102,7 +103,7 @@ const TRANSITIONS = {
   processing: ['shipped', 'disputed'],
   shipped: ['transit', 'disputed'],
   transit: ['delivered', 'disputed'],
-  disputed: ['cancelled'],
+  disputed: ['delivered', 'cancelled'],
   delivered: [],
   cancelled: [],
 };
@@ -126,7 +127,7 @@ function toPublicOrder(doc) {
     total: doc.total,
     amountBaseUnits: doc.amountBaseUnits,
     denom: doc.denom,
-    currency: { denom: doc.denom, display: 'MAL', decimals: 6 },
+    currency: { denom: doc.denom, display: 'MALL', decimals: 6 },
     status: doc.status,
     buyerAddress: doc.buyerAddress,
     sellerAddress: doc.sellerAddress,
@@ -161,10 +162,13 @@ function userIdOf(user) {
  *   not_found  → no such escrow (reject: a receipt for nothing)
  *   unreachable→ could not ask, or would not answer (record unverified)
  *
- * The "would not answer" case is not hypothetical: an older `marketplaced`
- * binary serves HTTP 200 with a grpc status body (`{"code":12,"message":"Not
- * Implemented"}`) for queries it never registered, so a 2xx here still has to
- * be checked for the envelope before it is read as data.
+ * The "would not answer" case is not hypothetical: this gateway answers a path
+ * it has never registered — e.g. the plural `/escrows`, which the proto does
+ * not declare — with a grpc status body (`{"code":12,"message":"Not
+ * Implemented"}`) instead of data, so a response still has to be checked for
+ * the envelope before it is read. Verified live on 2026-11-14 against the
+ * binary built from this tree: `/escrow/{id}` returns the record, so the node
+ * implements the query; it is the path that was wrong, not the build.
  */
 function isGrpcStatusBody(payload) {
   return Boolean(payload)
@@ -188,6 +192,78 @@ async function lookupEscrow(escrowId) {
   } catch (e) {
     const message = e.response?.data?.message || e.message || '';
     return { state: /not found/i.test(message) ? 'not_found' : 'unreachable', message };
+  }
+}
+
+/**
+ * A delivery receipt may say "released" only when the named transaction is a
+ * successful MsgReleaseFunds for this order's escrow and buyer. A nonempty
+ * client-supplied string is not proof; the chain is. Node failures fail closed
+ * so an outage cannot turn an unverified claim into a verified receipt.
+ */
+async function verifyReleaseTransaction(order, escrowId, txHash) {
+  if (!escrowId) {
+    throw new AppError(
+      ErrorCodes.INVALID_TRANSACTION,
+      'escrowId required: delivery must identify the escrow that MsgReleaseFunds settled',
+      400
+    );
+  }
+
+  let data;
+  try {
+    ({ data } = await axios.get(
+      `${CHAIN_REST}/cosmos/tx/v1beta1/txs/${encodeURIComponent(txHash)}`,
+      { timeout: 8000 }
+    ));
+  } catch (e) {
+    if (e.response?.status === 404) {
+      throw new AppError(
+        ErrorCodes.INVALID_TRANSACTION,
+        'releaseTxHash does not identify a transaction on-chain',
+        400
+      );
+    }
+    throw new AppError(
+      ErrorCodes.RPC_ERROR,
+      'Could not verify MsgReleaseFunds on-chain — delivery status was not changed',
+      503
+    );
+  }
+
+  const tx = data?.tx_response;
+  if (!tx || Number(tx.code ?? 0) !== 0) {
+    throw new AppError(
+      ErrorCodes.INVALID_TRANSACTION,
+      'releaseTxHash is not a successful transaction',
+      400
+    );
+  }
+  if (!tx.txhash || String(tx.txhash).toLowerCase() !== txHash.toLowerCase()) {
+    throw new AppError(
+      ErrorCodes.INVALID_TRANSACTION,
+      'The chain returned a different transaction hash',
+      400
+    );
+  }
+
+  const messages = Array.isArray(data?.tx?.body?.messages) ? data.tx.body.messages : [];
+  const release = messages.find((msg) => String(msg?.['@type'] || '').endsWith('.MsgReleaseFunds'));
+  if (!release) {
+    throw new AppError(
+      ErrorCodes.INVALID_TRANSACTION,
+      'releaseTxHash is not a MsgReleaseFunds transaction',
+      400
+    );
+  }
+  const releasedEscrow = release.escrowId ?? release.escrow_id;
+  const releasedBy = release.releaseBy ?? release.release_by;
+  if (releasedEscrow !== escrowId || releasedBy !== order.buyerAddress) {
+    throw new AppError(
+      ErrorCodes.INVALID_TRANSACTION,
+      'MsgReleaseFunds does not match this order\'s escrow and buyer',
+      400
+    );
   }
 }
 
@@ -221,7 +297,7 @@ router.get('/', auth, limiters.standard, asyncHandler(async (req, res) => {
     total,
     limit,
     statuses: Object.keys(TRANSITIONS),
-    currency: { denom: 'stake', display: 'MAL', decimals: 6 },
+    currency: { denom: 'stake', display: 'MALL', decimals: 6 },
   });
 }));
 
@@ -300,14 +376,23 @@ router.post('/', auth, limiters.standard, asyncHandler(async (req, res) => {
     );
   }
 
-  // Client-side arithmetic, in integers: the receipt must add up before the
-  // chain is consulted, so a wrong `total` is reported as the client bug it is.
-  const itemsMicro = value.items.reduce((acc, i) => acc + toMicro(i.price) * i.qty, 0);
-  const totalMicro = toMicro(value.total);
-  if (Math.abs(itemsMicro - totalMicro) > 1) {
+  // Exact integer arithmetic: every unit price and the total must be a
+  // positive MALL amount with at most six decimal places. No rounding and no
+  // one-micro-unit tolerance — the receipt must equal what checkout escrowed.
+  const lineUnits = value.items.map((item) => marketplaceTokenBaseUnits(item.price));
+  const totalMicro = marketplaceTokenBaseUnits(value.total);
+  if (lineUnits.some((units) => units === null) || totalMicro === null) {
     throw new AppError(
       ErrorCodes.INVALID_AMOUNT,
-      `total ${value.total} does not match the line items (${itemsMicro / MICRO} MAL for the items sent)`,
+      'Every price and the total must be a positive MALL amount with no more than six decimal places',
+      400
+    );
+  }
+  const itemsMicro = lineUnits.reduce((sum, units, index) => sum + units * BigInt(value.items[index].qty), 0n);
+  if (itemsMicro !== totalMicro) {
+    throw new AppError(
+      ErrorCodes.INVALID_AMOUNT,
+      `total ${value.total} does not match the line items (${formatMarketplaceToken(itemsMicro)} MALL for the items sent)`,
       400
     );
   }
@@ -323,12 +408,28 @@ router.post('/', auth, limiters.standard, asyncHandler(async (req, res) => {
   if (escrowId) {
     const existingByEscrow = await MarketplaceOrder.findOne({ escrowId }).lean();
     if (existingByEscrow) {
+      if (String(existingByEscrow.userId) !== userIdOf(req.user)) {
+        // The identifiers are public chain data. Never use them as a read
+        // oracle for another account's receipt, even though they dedupe writes.
+        throw new AppError(
+          ErrorCodes.INSUFFICIENT_PERMISSIONS,
+          'That escrow is already recorded to another account',
+          403
+        );
+      }
       return res.status(200).json({ ok: true, created: false, order: toPublicOrder(existingByEscrow) });
     }
   }
   if (value.createTxHash) {
     const existingByTx = await MarketplaceOrder.findOne({ createTxHash: value.createTxHash }).lean();
     if (existingByTx) {
+      if (String(existingByTx.userId) !== userIdOf(req.user)) {
+        throw new AppError(
+          ErrorCodes.INSUFFICIENT_PERMISSIONS,
+          'That create transaction is already recorded to another account',
+          403
+        );
+      }
       return res.status(200).json({ ok: true, created: false, order: toPublicOrder(existingByTx) });
     }
   }
@@ -375,11 +476,26 @@ router.post('/', auth, limiters.standard, asyncHandler(async (req, res) => {
         400
       );
     }
-    const held = Number(escrow.amount ?? escrow.lockedFunds ?? 0);
-    if (Number.isFinite(held) && held !== totalMicro) {
+    if (escrow.denom && escrow.denom !== 'stake') {
       throw new AppError(
         ErrorCodes.INVALID_AMOUNT,
-        `Escrow ${escrowId} holds ${held / MICRO} MAL, this order states ${value.total} MAL`,
+        `Escrow ${escrowId} holds ${escrow.denom}, not MALL (stake)`,
+        400
+      );
+    }
+    const heldText = String(escrow.amount ?? escrow.lockedFunds ?? '');
+    if (!/^[0-9]+$/.test(heldText)) {
+      throw new AppError(
+        ErrorCodes.INVALID_AMOUNT,
+        `Escrow ${escrowId} returned an invalid base-unit amount`,
+        400
+      );
+    }
+    const held = BigInt(heldText);
+    if (held !== totalMicro) {
+      throw new AppError(
+        ErrorCodes.INVALID_AMOUNT,
+        `Escrow ${escrowId} holds ${formatMarketplaceToken(held)} MALL, this order states ${value.total} MALL`,
         400
       );
     }
@@ -387,10 +503,10 @@ router.post('/', auth, limiters.standard, asyncHandler(async (req, res) => {
 
   // Amount stored is the chain's when known, the buyer's claim otherwise — and
   // escrowVerified says which, so nothing downstream has to guess.
-  const amountBaseUnits = escrowState === 'found'
-    ? String(Number(escrow.amount ?? escrow.lockedFunds ?? totalMicro) || totalMicro)
-    : String(totalMicro);
-  const storedMicro = Number(amountBaseUnits);
+  const storedMicro = escrowState === 'found'
+    ? BigInt(String(escrow.amount ?? escrow.lockedFunds))
+    : totalMicro;
+  const amountBaseUnits = storedMicro.toString();
 
   const orderNumber = await MarketplaceOrder.mintOrderNumber();
   const created = await MarketplaceOrder.create({
@@ -401,7 +517,7 @@ router.post('/', auth, limiters.standard, asyncHandler(async (req, res) => {
     escrowId,
     createTxHash: escrow?.createTxHash || value.createTxHash || '',
     items: value.items,
-    total: storedMicro / MICRO,
+    total: marketplaceTokenAmount(storedMicro),
     amountBaseUnits,
     denom: escrow?.denom || 'stake',
     description: escrow?.description || value.description || '',
@@ -435,7 +551,7 @@ router.patch('/:id', auth, limiters.standard, asyncHandler(async (req, res) => {
 
   const schema = Joi.object({
     status: Joi.string().trim().lowercase().valid(...Object.keys(TRANSITIONS)).required(),
-    releaseTxHash: Joi.string().trim().max(128).allow(''),
+    releaseTxHash: Joi.string().trim().pattern(CHAIN_HASH_RE).allow(''),
     disputeTxHash: Joi.string().trim().max(128).allow(''),
     escrowId: Joi.string().trim().max(64).allow(''),
   });
@@ -458,16 +574,23 @@ router.patch('/:id', auth, limiters.standard, asyncHandler(async (req, res) => {
       403
     );
   }
-  if (value.status === 'delivered' && !(value.releaseTxHash || order.releaseTxHash)) {
-    throw new AppError(
-      ErrorCodes.INVALID_TRANSACTION,
-      'releaseTxHash required: delivery is confirmed by MsgReleaseFunds, not by this endpoint',
-      400
-    );
+  const releaseTxHash = value.releaseTxHash || order.releaseTxHash;
+  const targetEscrowId = value.escrowId || order.escrowId;
+  if (value.status === 'delivered') {
+    if (!releaseTxHash) {
+      throw new AppError(
+        ErrorCodes.INVALID_TRANSACTION,
+        'releaseTxHash required: delivery is confirmed by MsgReleaseFunds, not by this endpoint',
+        400
+      );
+    }
+    if (value.status !== from || value.releaseTxHash) {
+      await verifyReleaseTransaction(order, targetEscrowId, releaseTxHash);
+    }
   }
 
   order.status = value.status;
-  if (value.releaseTxHash) order.releaseTxHash = value.releaseTxHash;
+  if (releaseTxHash) order.releaseTxHash = releaseTxHash;
   if (value.disputeTxHash) order.disputeTxHash = value.disputeTxHash;
   // The storefront's broadcast can return the escrow id after the order exists
   // (create-then-attach); letting it through keeps the receipt linked to the

@@ -15,13 +15,23 @@
  * filter-before-pagination behaviour are exercised exactly as they run against
  * a node. The controller behind /:id is mocked to prove that only a 64-hex
  * hash takes the chain path and an ObjectId still reaches Mongo.
+ *
+ * The third fake is the least convenient one on purpose. A row's
+ * `balance.before`/`balance_after` are read from the store at a past height
+ * through /abci_query, because this node's LCD ignores `?height=` and the
+ * on-chain transaction log cannot be replayed into balances (genesis
+ * allocations never pass through it). So the tests hand back the wire format the
+ * node actually returns — protobuf varints, and the key it claims it looked up —
+ * rather than a shape the service would happily parse but no chain produces.
  */
 const express = require('express');
 const request = require('supertest');
 
-jest.mock('axios', () => ({ get: jest.fn() }));
+jest.mock('axios', () => ({ get: jest.fn(), post: jest.fn() }));
 jest.mock('../middleware/auth', () => (req, _res, next) => next());
-jest.mock('../config', () => ({ config: { chain: { rpc: 'http://127.0.0.1:26657' } } }));
+jest.mock('../config', () => ({
+  config: { chain: { rpc: 'http://127.0.0.1:26657', rest: 'http://127.0.0.1:1317' } },
+}));
 jest.mock('../controllers/txController', () => ({
   list: jest.fn((_req, res) => res.json({ via: 'controller.list' })),
   // The Mongo-record path: /:id must still hand a non-hash id to this.
@@ -32,6 +42,11 @@ jest.mock('../controllers/txController', () => ({
 
 const axios = require('axios');
 const txRouter = require('../routes/tx');
+
+beforeEach(() => {
+  axios.get.mockReset();
+  axios.post.mockReset();
+});
 
 const ADDRESS = `mall1${'a'.repeat(42)}`;
 const OTHER = `mall1${'b'.repeat(42)}`;
@@ -89,6 +104,67 @@ function nodeRows(rows) {
 }
 
 const iso = (day) => `2026-11-0${day}T12:00:00Z`;
+
+const BALANCE_PREFIX = 'walletBalance/value/';
+
+function varintBytes(value) {
+  const out = [];
+  let rest = value;
+  while (rest > 0x7f) {
+    out.push((rest % 128) | 0x80);
+    rest = Math.floor(rest / 128);
+  }
+  out.push(rest);
+  return out;
+}
+
+/**
+ * A `WalletBalance` record as the x/mlcoin store keeps it: index (1) and address
+ * (2) as strings, balance (3) and locked (4) as varints. Field order matters —
+ * the service walks the record by tag, so this also proves it skips the strings
+ * instead of reading one as a number.
+ */
+function encodeWalletBalance(address, balance, locked = 0) {
+  const index = Buffer.from('1', 'utf8');
+  const addr = Buffer.from(address, 'utf8');
+  return Buffer.from([
+    0x0a, index.length, ...index,
+    0x12, addr.length, ...addr,
+    0x18, ...varintBytes(balance),
+    0x20, ...varintBytes(locked),
+  ]).toString('base64');
+}
+
+/**
+ * Fake the node's /abci_query: answer each requested height from `balances`,
+ * echoing the key it was asked for. Heights missing from the map answer with no
+ * value, which is what a pruned height — or a wallet that did not exist yet —
+ * looks like to the caller.
+ *
+ * `at` lets a test corrupt the echo (a node answering for a different key) to
+ * prove the guard, which is what stops one wallet's money being printed on
+ * another wallet's transaction.
+ */
+function nodeBalances(balances, { at = 'echo' } = {}) {
+  axios.post.mockImplementation(async (_url, body) => {
+    const { data, height } = body.params;
+    const key = Buffer.from(data, 'hex').toString('utf8');
+    const balance = balances[Number(height)];
+    return {
+      data: {
+        jsonrpc: '2.0',
+        id: 1,
+        result: {
+          response: {
+            code: 0,
+            key: Buffer.from(at === 'echo' ? key : at, 'utf8').toString('base64'),
+            value: balance === undefined ? '' : encodeWalletBalance(key.slice(BALANCE_PREFIX.length), balance),
+          },
+        },
+      },
+    };
+  });
+}
 
 describe('GET /api/tx/history — published row shape', () => {
   test('every row carries id, epoch-milliseconds and the taxonomy next to the legacy fields', async () => {
@@ -246,6 +322,95 @@ describe('GET /api/tx/history — filtering', () => {
   });
 });
 
+describe('GET /api/tx/history — balance before and after', () => {
+  /**
+   * The pair is the wallet's own recorded state at the two block boundaries
+   * around the row, so for a sender the change is the amount *plus* the network
+   * fee (x/mlcoin charges amount × 97 ÷ 10,000,000, minimum 1 base unit). A
+   * client that assumed the change equals the amount would reconcile wrong.
+   */
+  test('the window is read at block − 1 and block, in base units and display units', async () => {
+    nodeRows([
+      {
+        hash: HASH_A,
+        height: 10,
+        timestamp: iso(1),
+        message: { '@type': '/marketplace.mlcoin.v1.MsgTransferMallcoin', from_address: ADDRESS, to_address: OTHER, amount: '25000000' },
+      },
+    ]);
+    nodeBalances({ 9: 125_000_242, 10: 100_000_000 });
+
+    const res = await request(app()).get('/api/tx/history').query({ address: ADDRESS });
+
+    expect(res.body.transactions[0].balance).toEqual({
+      denom: 'MLCNS',
+      atBlock: 10,
+      before: '125000242',
+      after: '100000000',
+      beforeDisplay: 125.000242,
+      afterDisplay: 100,
+    });
+  });
+
+  test('state is per block, so rows that share a block share their window', async () => {
+    nodeRows([
+      { hash: HASH_A, height: 20, timestamp: iso(1), message: { '@type': '/marketplace.mlcoin.v1.MsgTransferMallcoin', from_address: ADDRESS, to_address: OTHER, amount: '1000' } },
+      { hash: HASH_B, height: 20, timestamp: iso(1), message: { '@type': '/marketplace.mlcoin.v1.MsgStake', from_address: ADDRESS, amount: '2000' } },
+    ]);
+    nodeBalances({ 19: 900, 20: 797 });
+
+    const res = await request(app()).get('/api/tx/history').query({ address: ADDRESS });
+    const windows = res.body.transactions.map((t) => t.balance);
+
+    // Not a bug to fix by re-reading the block: the node keeps one state root per
+    // block, so the finest cut available is the block boundary.
+    expect(windows[0]).toEqual(windows[1]);
+    expect(windows[0]).toMatchObject({ before: '900', after: '797', atBlock: 20 });
+    // Each height is looked up once, not once per row.
+    expect(axios.post.mock.calls.length).toBe(2);
+  });
+
+  test('a height the node answers nothing for yields null, never a balance of 0', async () => {
+    nodeRows([
+      { hash: HASH_A, height: 10, timestamp: iso(1), message: { '@type': '/marketplace.mlcoin.v1.MsgTransferMallcoin', from_address: ADDRESS, to_address: OTHER, amount: '1' } },
+    ]);
+    nodeBalances({}); // pruned, or the node refused the query
+
+    const res = await request(app()).get('/api/tx/history').query({ address: ADDRESS });
+
+    expect(res.body.transactions[0].balance).toBeNull();
+  });
+
+  test('a wallet with no record at block − 1 reports no prior balance, not zero', async () => {
+    nodeRows([
+      { hash: HASH_A, height: 51, timestamp: iso(1), message: { '@type': '/marketplace.mlcoin.v1.MsgTransferMallcoin', from_address: OTHER, to_address: ADDRESS, amount: '62000000' } },
+    ]);
+    nodeBalances({ 51: 62_000_000 });
+
+    const res = await request(app()).get('/api/tx/history').query({ address: ADDRESS });
+
+    expect(res.body.transactions[0].balance).toMatchObject({
+      before: null,
+      after: '62000000',
+      beforeDisplay: null,
+      afterDisplay: 62,
+    });
+  });
+
+  test('a query the node answers for a different key is discarded', async () => {
+    nodeRows([
+      { hash: HASH_A, height: 10, timestamp: iso(1), message: { '@type': '/marketplace.mlcoin.v1.MsgTransferMallcoin', from_address: ADDRESS, to_address: OTHER, amount: '1' } },
+    ]);
+    // The echo guard is what keeps a mis-encoded lookup from printing someone
+    // else's balance on this row, so it has to fail closed.
+    nodeBalances({ 9: 5, 10: 5 }, { at: `${BALANCE_PREFIX}${OTHER}` });
+
+    const res = await request(app()).get('/api/tx/history').query({ address: ADDRESS });
+
+    expect(res.body.transactions[0].balance).toBeNull();
+  });
+});
+
 describe('GET /api/tx/types', () => {
   test('publishes the catalogue a client needs to render categories', async () => {
     const res = await request(app()).get('/api/tx/types');
@@ -280,6 +445,31 @@ describe('GET /api/tx/:id', () => {
       timestampMs: Date.parse(iso(4)),
       gasUsed: 55000,
     });
+  });
+
+  test('the detail carries the same window, for the wallet it was read from', async () => {
+    nodeRows([
+      { hash: HASH_A, height: 42, timestamp: iso(4), message: { '@type': '/marketplace.mlcoin.v1.MsgTransferMallcoin', from_address: ADDRESS, to_address: OTHER, amount: '25000000' } },
+    ]);
+    nodeBalances({ 41: 125_000_242, 42: 100_000_000 });
+
+    const res = await request(app()).get(`/api/tx/${HASH_A}`).query({ address: ADDRESS });
+
+    expect(res.body.transaction.balance).toMatchObject({ atBlock: 42, before: '125000242', after: '100000000' });
+  });
+
+  test('with no wallet named there is no balance to report, so the field is absent', async () => {
+    nodeRows([
+      { hash: HASH_A, height: 42, timestamp: iso(4), message: { '@type': '/marketplace.mlcoin.v1.MsgTransferMallcoin', from_address: ADDRESS, to_address: OTHER, amount: '25000000' } },
+    ]);
+    nodeBalances({ 41: 1, 42: 1 });
+
+    const res = await request(app()).get(`/api/tx/${HASH_A}`);
+
+    // Defaulting to the sender would show a third party's balances as the
+    // reader's own, which is worse than showing none.
+    expect(res.body.transaction).not.toHaveProperty('balance');
+    expect(axios.post).not.toHaveBeenCalled();
   });
 
   test('a non-hash id still goes to the Mongo record controller', async () => {

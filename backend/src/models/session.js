@@ -24,6 +24,13 @@ const SessionSchema = new Schema({
   // field would collide with it on a second null.
   tokenHash: { type: String, required: false, default: null },
 
+  // SHA-256 digest of the server-issued device cookie (utils/deviceCookie.js).
+  // This is what lets one browser's successive JWTs group into one device in
+  // the Active Sessions panel; the raw cookie value is never stored. Null for
+  // rows issued before the cookie existed — those are shown individually
+  // rather than merged on a guess.
+  deviceKey: { type: String, default: null, index: true },
+
   // Device & browser, as stated by the request's User-Agent (null = the
   // request did not state it). See utils/deviceInfo.js.
   device: { type: String, default: 'unknown' }, // 'desktop' | 'mobile' | 'tablet' | 'unknown'
@@ -39,6 +46,11 @@ const SessionSchema = new Schema({
 
   // How this session came to exist, so the panel can say so.
   loginMethod: { type: String, default: 'password' }, // 'password' | 'google' | 'refresh'
+  // Whether a second factor was presented when this token's sign-in happened.
+  // A refresh row inherits it from the token it replaced (see signToken), so
+  // the panel can still say "2FA was used" after rotation closes the original
+  // row.
+  mfaUsed: { type: Boolean, default: false },
 
   // Activity tracking (throttled write in requireAuth — see sessionRegistry.touch)
   createdAt: { type: Date, default: Date.now },
@@ -59,6 +71,9 @@ const SessionSchema = new Schema({
 // Indexes for performance
 SessionSchema.index({ userId: 1, isActive: 1 });
 SessionSchema.index({ userId: 1, lastActivityAt: -1 });
+// The Active Sessions query groups this account's live rows by device, and
+// per-device sign-out filters on the same pair.
+SessionSchema.index({ userId: 1, deviceKey: 1, isActive: 1 });
 SessionSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 }); // TTL index
 
 module.exports = mongoose.models.Session || mongoose.model('Session', SessionSchema);

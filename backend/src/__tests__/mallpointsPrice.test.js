@@ -26,7 +26,11 @@ jest.mock('../services/mallpointsService', () => ({
   buildConversionStatus: jest.fn(),
 }));
 jest.mock('../services/badgeService', () => ({ getUserBadgeInfo: jest.fn() }));
-jest.mock('../services/faucetService', () => ({ creditMlcns: jest.fn() }));
+// routes/mallpoints.js reads the per-conversion payout ceiling off the faucet
+// service (it is what converts into maxPointsPerConversion below), so the mock
+// has to carry it — an incomplete double makes /price's oracle block throw and
+// the endpoint silently publishes no conversion at all.
+jest.mock('../services/faucetService', () => ({ creditMlcns: jest.fn(), payoutMaxMlcns: jest.fn(() => 10000) }));
 jest.mock('../services/mallcoinService', () => ({
   getMlptsPerMlcnsScale: jest.fn().mockReturnValue(1000000),
   getMarketPrice: jest.fn(),
@@ -125,6 +129,11 @@ describe('GET /api/mallpoints/price', () => {
     // differently from the rest of the app.
     expect(body.conversion.valueRatio).toBeCloseTo(3.225806, 6);
     expect(body.conversion.human).toBe('1 MP ≈ 3.23 MLCNS');
+    // The ceiling /convert enforces, published in both units so a holder above
+    // it is offered a choice instead of a refusal.
+    expect(body.conversion.payoutMaxMlcns).toBe(10000);
+    expect(body.conversion.maxPointsPerConversion).toBe(Math.floor(10000 / body.conversion.valueRatio));
+    expect(body.conversion.maxPointsPerConversion).toBe(3100);
   });
 
   test('keeps the peg when the oracle cannot answer, and publishes no ratio', async () => {

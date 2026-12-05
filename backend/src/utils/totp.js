@@ -12,6 +12,14 @@ const STEP_SECONDS = 30;
 const DIGITS = 6;
 const WINDOW = 1; // tolerate ±1 step (±30s) of clock drift
 
+// Backup codes are read from paper and typed on devices without biometrics,
+// so the product specifies lower-case letters and digits only — no case
+// ambiguity to get wrong when reading them aloud or copying them. Ten symbols
+// over a 36-character alphabet is ~52 bits per code, far beyond guessing
+// inside the 15-minute account lockout, and short enough to write down.
+const BACKUP_CODE_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789';
+const BACKUP_CODE_LENGTH = 10;
+
 function generateSecret(byteLength = 20) {
   const bytes = crypto.randomBytes(byteLength);
   let bits = '';
@@ -66,8 +74,44 @@ function verifyToken(base32Secret, token) {
   return false;
 }
 
-function generateBackupCodes(count = 8) {
-  return Array.from({ length: count }, () => crypto.randomBytes(5).toString('hex').toUpperCase());
+/**
+ * Twelve distinct single-use recovery codes, as the product specifies: only
+ * lower-case letters and digits, never a repeated code. Unbiased selection
+ * comes from crypto.randomInt; the Set loop is what guarantees "12 different"
+ * even though a collision is astronomically unlikely.
+ */
+function generateBackupCodes(count = 12) {
+  const codes = new Set();
+  while (codes.size < count) {
+    let code = '';
+    for (let i = 0; i < BACKUP_CODE_LENGTH; i++) {
+      code += BACKUP_CODE_ALPHABET[crypto.randomInt(BACKUP_CODE_ALPHABET.length)];
+    }
+    codes.add(code);
+  }
+  return [...codes];
+}
+
+/**
+ * The form a typed code is compared in: trimmed, lower-cased, with the spaces
+ * and dashes people insert while copying removed. Case and spacing must never
+ * be the reason a correct code from paper is rejected.
+ */
+function normalizeBackupCode(code) {
+  return String(code ?? '').trim().toLowerCase().replace(/[\s-]+/g, '');
+}
+
+/**
+ * Every stored-hash form an input may legitimately match. Codes issued before
+ * the switch to lower-case were hashed in upper-case, so both the canonical
+ * lower-case form and its upper-case twin are tried; that keeps already
+ * printed codes usable without weakening the single-use rule.
+ */
+function backupCodeCandidates(code) {
+  const canonical = normalizeBackupCode(code);
+  if (!canonical) return [];
+  const upper = canonical.toUpperCase();
+  return upper === canonical ? [canonical] : [canonical, upper];
 }
 
 /** otpauth:// URI for QR-code/authenticator-app enrollment. */
@@ -76,4 +120,11 @@ function keyUri(secret, accountLabel, issuer = 'Mallchain') {
   return `otpauth://totp/${label}?secret=${secret}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=${DIGITS}&period=${STEP_SECONDS}`;
 }
 
-module.exports = { generateSecret, verifyToken, generateBackupCodes, keyUri };
+module.exports = {
+  generateSecret,
+  verifyToken,
+  generateBackupCodes,
+  normalizeBackupCode,
+  backupCodeCandidates,
+  keyUri,
+};

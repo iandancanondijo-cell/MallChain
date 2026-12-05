@@ -14,6 +14,7 @@ const validatorEligibility = require('../services/validatorEligibility');
 const { notify } = require('../services/notify');
 const { syncMallPointAccount } = require('../services/mallpointsService');
 const logger = require('../utils/logger');
+const { privacyByAccount, isDiscoverable } = require('../utils/profileVisibility');
 const { respondFailure } = require('../utils/respondFailure');
 
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -239,6 +240,12 @@ router.get('/my-assigned', verifyToken, async (req, res) => {
   try {
     const userId = req.userId;
     const validatorId = userId; // Use user ID as validator ID
+
+    // A reviewer opening their queue is the sweep trigger: submissions that
+    // fell back to manual review before anyone staked get assigned here, so
+    // "always assigned when reviewers are available" doesn't need a scheduler.
+    // Failures must not break the queue read — the next sweep retries.
+    await minesReviewService.assignPendingTasks().catch(() => {});
 
     const candidates = await TaskSubmission.find({
       assigned_validators: validatorId,
@@ -499,6 +506,13 @@ router.post('/reviewer/stake', verifyToken, async (req, res) => {
       session.endSession();
     }
 
+    // A newly-active reviewer makes the pool non-empty: hand the submissions
+    // that fell back to manual review to reviewers now. Off the response path
+    // — a failed sweep must not fail a stake that already committed.
+    if (reviewer && reviewer.stakeStatus === 'active') {
+      minesReviewService.assignPendingTasks().catch(() => {});
+    }
+
     return res.json(ok(reviewer));
   } catch (e) { return res.status(400).json(fail(e)); }
 });
@@ -640,14 +654,116 @@ router.get('/reviewer/profile', verifyToken, async (req, res) => {
   } catch (e) { return respondFailure(res, e, fail); }
 });
 
-// Public: top reviewers by reputation
+// Public: the Proof Reviewer board.
+//
+// Three things this had to become. It used to answer with raw MinesReviewer
+// documents, which put a reviewer's EMAIL and validator address on an
+// unauthenticated endpoint — the same class of leak the participant board was
+// fixed for. It ranked by `mining_reputation` with no explanation of what the
+// number rests on, and it applied `.limit(50)` before anything was filtered, so
+// a reviewer whose account had since been banned or deleted just removed a row
+// and renumbered everyone below them.
+//
+// Now: accounts are resolved and banned/deleted ones dropped BEFORE the limit,
+// the two halves of "is this person actually reviewing work" (an active bond AND
+// an approved validator application) travel with each row, and a reviewer's
+// ACCOUNT username is used only while their own profileVisibility allows it —
+// otherwise they are named by the moniker they chose for the role, or by an
+// anonymous handle built from their id.
+const REVIEWER_BOARD_LIMIT = 50;
+
 router.get('/reviewer/leaderboard', async (_req, res) => {
   try {
+    // 'unstaked' is excluded because such an account holds no bond at all and
+    // is therefore not part of the pool work is drawn from. 'suspended' is
+    // NOT excluded — it is a real state with a real history, and the row
+    // below says what it means rather than hiding it.
     const reviewers = await MinesReviewer.find({ stakeStatus: { $ne: 'unstaked' } })
-      .sort({ mining_reputation: -1, total_earnings: -1 })
-      .limit(50)
+      // validator_id is the final key for the same reason the participant
+      // board sorts on _id last: two reviewers with identical reputation AND
+      // identical earnings must not trade places between two page loads.
+      .sort({ mining_reputation: -1, total_earnings: -1, validator_id: 1 })
       .lean();
-    return res.json(ok(reviewers));
+
+    const keys = [...new Set(reviewers.map((r) => String(r.validator_id)))];
+    const objectIds = keys.filter((k) => mongoose.isValidObjectId(k)).map((k) => new mongoose.Types.ObjectId(k));
+    const [accounts, allowedResult, privacy] = await Promise.all([
+      // One indexed read for the whole board; the ids stored on the reviewer
+      // rows are the only way back to an account (validator_id is a hex string).
+      objectIds.length
+        ? User.find({ _id: { $in: objectIds } }).select('username banned').lean()
+        : Promise.resolve([]),
+      // The approval half. A failure here is reported as null ("not reported")
+      // rather than false, because false would tell a reader someone's
+      // application was withdrawn when nothing actually checked it — the same
+      // rule /reviewer/profile follows.
+      validatorEligibility.allowedAccountKeys().catch((e) => {
+        logger.error('taskAssignment', { route: '/reviewer/leaderboard', error: e.message });
+        return null;
+      }),
+      // profileVisibility, so an account that has hidden its profile is not
+      // named here either. This is an unauthenticated endpoint.
+      privacyByAccount(keys),
+    ]);
+    const byId = new Map(accounts.map((u) => [String(u._id), u]));
+
+    const ranked = reviewers
+      .filter((r) => {
+        const u = byId.get(String(r.validator_id));
+        return Boolean(u) && u.banned !== true;
+      })
+      .map((r, i) => {
+        const u = byId.get(String(r.validator_id));
+        const named = isDiscoverable(privacy, r.validator_id);
+        return {
+          id: String(r._id),
+          position: i + 1,
+          // Username when the account lets itself be named, then the moniker
+          // this reviewer chose for the role, then an anonymous handle built
+          // from the id. Never the email, and never the validator_address.
+          //
+          // The moniker survives a hidden profile on purpose: it is the name
+          // this reviewer signed up to review under, on the reviewer record
+          // itself, not a field copied out of their account. What
+          // profileVisibility withdraws is the account identity.
+          display_name: (named && u.username)
+            || r.moniker
+            || `reviewer ${String(r.validator_id).slice(-6)}`,
+          stake_status: r.stakeStatus,
+          staked_amount: r.stakedAmount || 0,
+          min_required_stake: r.minRequiredStake ?? null,
+          total_slashed: r.totalSlashed || 0,
+          missed_vote_streak: r.missedVoteStreak || 0,
+          mining_reputation: r.mining_reputation ?? null,
+          total_earnings: r.total_earnings || 0,
+          tasks_assigned: r.tasks_assigned || 0,
+          tasks_voted: r.tasks_voted || 0,
+          tasks_approved: r.tasks_approved || 0,
+          tasks_rejected: r.tasks_rejected || 0,
+          approval_rate: r.approval_rate || 0,
+          response_rate: r.response_rate || 0,
+          avg_response_time_ms: r.avg_response_time_ms || 0,
+          last_vote_at: r.last_vote_at || null,
+          last_assigned_at: r.last_assigned_at || null,
+          application_approved: allowedResult === null ? null : allowedResult.has(String(r.validator_id)),
+        };
+      });
+
+    res.json(ok({
+      entries: ranked.slice(0, REVIEWER_BOARD_LIMIT),
+      // Without this the board cannot be distinguished from "the whole
+      // reviewer pool", and the near-empty board most deployments actually
+      // have would read as a bug rather than as the honest answer. It counts
+      // the pool BEFORE the cut, because that is the denominator the page
+      // needs to say "top 50 of 212".
+      meta: {
+        totalReviewers: ranked.length,
+        boardLimit: REVIEWER_BOARD_LIMIT,
+        approval_list_available: allowedResult !== null,
+        ranking: 'mining_reputation, then total_earnings',
+        requires: 'an active reviewer bond',
+      },
+    }));
   } catch (e) { return respondFailure(res, e, fail); }
 });
 

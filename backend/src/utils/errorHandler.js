@@ -245,8 +245,28 @@ function errorHandler() {
       // server-side and stay 5xx.
       const clientErr = classifyDriverError(err);
 
+      // An error that opts in with `err.expose === true` and a 4xx status is
+      // deliberately phrased for the caller: the CORS origin rejection
+      // (config/index.js) and the translated Daraja refusals in routes/buy.js
+      // and routes/badge.js both set it. Previously the `expose` flag was
+      // ignored here, so those responses arrived as a 4xx whose body read
+      // "Internal server error. Please try again later." — the status said
+      // "your request" while the message said "our fault", and a buyer whose
+      // M-Pesa prompt genuinely had not been sent got no explanation at all.
+      // Honour the flag, but only for 4xx and only with an authored message;
+      // everything else stays gated on DEBUG_ERRORS.
+      const statusForExposed = err.statusCode || err.status;
+      const exposedClientError =
+        !clientErr &&
+        err.expose === true &&
+        typeof statusForExposed === 'number' &&
+        statusForExposed >= 400 &&
+        statusForExposed < 500 &&
+        typeof err.message === 'string' &&
+        err.message.length > 0;
+
       error = new AppError(
-        clientErr ? clientErr.code : ErrorCodes.INTERNAL_ERROR,
+        clientErr ? clientErr.code : exposedClientError ? (typeof err.code === 'string' ? err.code : ErrorCodes.INVALID_REQUEST_FORMAT) : ErrorCodes.INTERNAL_ERROR,
         // A raw driver/library error message can contain connection
         // strings, file paths, or field values (e.g. a Mongo duplicate-key
         // error echoes the offending document). Never forward that to the
@@ -254,12 +274,15 @@ function errorHandler() {
         // message still reaches the log call below either way. A 4xx message
         // is different: naming the bad parameter is the point of the response,
         // and `clientErr.message` is built from err.path (a schema field name),
-        // never from the raw driver text.
+        // never from the raw driver text. An `exposedClientError` message is
+        // authored by us for the caller, so it is safe to forward too.
         clientErr
           ? clientErr.message
-          : showDetail
+          : exposedClientError
             ? err.message
-            : (MessageMap[ErrorCodes.INTERNAL_ERROR] || 'Internal server error'),
+            : showDetail
+              ? err.message
+              : (MessageMap[ErrorCodes.INTERNAL_ERROR] || 'Internal server error'),
         clientErr ? clientErr.statusCode : (err.statusCode || err.status || 500),
         showDetail ? { originalError: err.message?.substring(0, 100) } : {}
       );

@@ -1,6 +1,9 @@
 const express = require('express');
 const router = express.Router();
 const kycCtrl = require('../controllers/kycController');
+const KYC = require('../models/kyc');
+const AuditLog = require('../models/AuditLog');
+const logger = require('../utils/logger');
 const auth = require('../middleware/auth');
 const { validateInput, schemas } = require('../middleware/inputValidation');
 const { uploadKycDocument } = require('../middleware/upload');
@@ -31,26 +34,52 @@ const kycSchemas = {
     annualIncome: Joi.string().required(),
     politicalExposure: Joi.boolean().default(false)
   })
-  // Validate that at least one of the document formats is provided
-  .external(async (value) => {
-    const hasSingleDoc = !!value.idDocumentUrl;
-    const hasDualDocs = !!(value.idFrontUrl && value.idBackUrl);
-    
-    if (!hasSingleDoc && !hasDualDocs) {
-      throw new Error('Either idDocumentUrl (deprecated) or both idFrontUrl and idBackUrl are required');
-    }
-    
-    // Prefer dual-document format; warn if using deprecated single format
-    if (hasSingleDoc && !hasDualDocs) {
-      console.warn('KYC submission using deprecated single-document format');
-    }
-  })
+  // New submissions need both sides of a card/licence. Legacy clients may
+  // still submit idDocumentUrl alone. Relational rules produce normal Joi
+  // validation details; a plain Error from .external() became a 500.
+  .with('idFrontUrl', 'idBackUrl')
+  .with('idBackUrl', 'idFrontUrl')
+  .or('idDocumentUrl', 'idFrontUrl')
 };
+
+const kycDocumentUpload = uploadKycDocument.single('document');
+
+// Multer runs before the controller, so translate its rejections here rather
+// than letting the global error handler turn actionable client errors into 500s.
+function uploadKycDocumentWithErrors(req, res, next) {
+  kycDocumentUpload(req, res, (err) => {
+    if (!err) return next();
+    if (err.name === 'MulterError') {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({
+          ok: false,
+          code: 413,
+          error: 'The document is larger than the 10 MB upload limit. Choose a smaller file.',
+        });
+      }
+      return res.status(400).json({
+        ok: false,
+        code: 400,
+        error: err.code === 'LIMIT_UNEXPECTED_FILE'
+          ? 'Upload one ID document in the document field.'
+          : 'The document upload was invalid. Try again with one PNG, JPG, or PDF file.',
+      });
+    }
+    if (err.message === 'Only PNG, JPG, or PDF files are accepted') {
+      return res.status(400).json({
+        ok: false,
+        code: 400,
+        error: 'Unsupported format. Only PNG, JPG, or PDF files are accepted.',
+      });
+    }
+    return next(err);
+  });
+}
 
 // Upload the ID document — must happen before /submit, which requires the
 // returned documentRef. Not served statically; only the owner or an admin
 // can read it back via GET /document/:kycId below.
-router.post('/document', auth, uploadKycDocument.single('document'), kycCtrl.uploadDocument);
+router.post('/document', auth, uploadKycDocumentWithErrors, kycCtrl.uploadDocument);
 
 // Stream an uploaded document back — owner or admin/superadmin only.
 router.get('/document/:kycId', auth, kycCtrl.getDocument);

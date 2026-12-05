@@ -1,10 +1,16 @@
 // Liquidity-pool ledger coverage ("activate the pool to record every single
 // thing"): the LiquidityPoolActivity flow enum now includes the informational
-// flows (mallpoints_purchase / reward / transfer / faucet / refund), every
-// wrapper stamps affectsReserves correctly, and the pool RESERVES remain the
+// flows (reward / transfer / faucet / refund), every wrapper stamps
+// affectsReserves correctly, and the pool's ON-CHAIN reserve figure remains the
 // credited-MallcoinPurchase aggregation only — informational ledger rows can
-// never move them (see the RESERVE SEMANTICS comment in
+// never move it (see the RESERVE SEMANTICS comment in
 // models/LiquidityPoolActivity.js).
+//
+// mallpoints_purchase is the exception, and deliberately so: Mallpoints bought
+// with real M-Pesa fiat is pool liquidity, but the purchase itself is only a
+// Redis record with a 10-minute TTL, so these journal rows are the sole
+// durable record of that money. services/poolReserveService.js reads its
+// Mallpoints inflow from them, which makes affectsReserves: true load-bearing.
 jest.mock('../models/LiquidityPoolActivity', () => {
   const create = jest.fn(async (payload) => payload);
   const model = { create, decryptPhone: (a) => a };
@@ -27,10 +33,25 @@ jest.mock('../services/dexTxBuilder', () => ({
   addLiquidityOnChain: jest.fn(),
   removeLiquidityOnChain: jest.fn(),
 }));
+// The pool ledger cache is a consumer of these rows, not a producer, so it is
+// stubbed here — but stubbed as a SPY, because "a reserve-moving row drops the
+// cache" is one of the behaviours this file exists to pin down.
+jest.mock('../services/poolReserveService', () => ({
+  invalidatePoolReserveCache: jest.fn(),
+  getPoolReserveState: jest.fn(),
+  headroomFor: jest.fn(),
+  evaluatePoolDraw: jest.fn(),
+  getAllTimeReceipts: jest.fn(),
+  onPoolCacheInvalidated: jest.fn(() => () => {}),
+  SELL_POOL_ID: 2,
+  POOL_MIN_RESERVE_PCT: 20,
+  POOL_SLA_MIN_RESERVE_PCT: 5,
+}));
 
 const LiquidityPoolActivity = require('../models/LiquidityPoolActivity');
 const MallPointAccount = require('../models/MallPointAccount');
 const MallcoinPurchase = require('../models/MallcoinPurchase');
+const poolReserveService = require('../services/poolReserveService');
 const {
   recordLiquidityActivity,
   recordBuyLiquidityActivity,
@@ -51,6 +72,7 @@ describe('LiquidityPoolActivity flow enum (real schema)', () => {
 
   test.each([
     'buy', 'withdraw', 'reconciliation', 'mallpoints_convert',
+    'mlcns_swap_to_points',
     'mallpoints_purchase', 'reward', 'transfer', 'faucet', 'refund',
   ])('accepts flow %p', (flow) => {
     const doc = new Actual({ flow, stage: 'test_stage' });
@@ -132,15 +154,32 @@ describe('liquidityActivityService wrappers', () => {
     expect(payload.phone).toBeUndefined();
   });
 
-  test('recordMallpointsPurchaseActivity records the fiat leg as informational', async () => {
+  test('recordMallpointsPurchaseActivity records the fiat leg as pool inflow', async () => {
     const purchase = { quoteId: 'q1', address: 'mall1addr', amountKes: 500, mallpointsAmount: 45 };
     await recordMallpointsPurchaseActivity('mallpoints_credited', purchase);
     const payload = LiquidityPoolActivity.create.mock.calls[0][0];
     expect(payload).toMatchObject({
-      flow: 'mallpoints_purchase', affectsReserves: false, stage: 'mallpoints_credited',
+      // true, not false: these rows are the only durable record of Mallpoints
+      // fiat (the purchase itself is a 10-minute Redis record), and
+      // poolReserveService adds them up as the pool's Mallpoints inflow.
+      flow: 'mallpoints_purchase', affectsReserves: true, stage: 'mallpoints_credited',
+      // status 'success' is part of the contract — the inflow sum matches on
+      // {flow, status:'success'}, so a row left at the default 'info' would be
+      // invisible to the pool.
+      status: 'success',
       quoteId: 'q1', walletAddress: 'mall1addr', fiatAmount: 500, provider: 'safaricom_mpesa',
     });
     expect(payload.metadata.mallpointsAmount).toBe(45);
+  });
+
+  test('a reserve-moving row drops the pool ledger cache so the next gate sees it', async () => {
+    await recordMallpointsPurchaseActivity('mallpoints_credited', { quoteId: 'q1', amountKes: 500 });
+    expect(poolReserveService.invalidatePoolReserveCache).toHaveBeenCalledTimes(1);
+  });
+
+  test('an informational row leaves the cached pool position alone', async () => {
+    await recordRewardActivity({ amountMlpts: 10, userId: 'u1' });
+    expect(poolReserveService.invalidatePoolReserveCache).not.toHaveBeenCalled();
   });
 
   test('reserve-moving wrappers (buy/withdraw) mark affectsReserves: true', async () => {

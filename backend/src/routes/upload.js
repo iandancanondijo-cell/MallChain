@@ -15,6 +15,11 @@ const { limiters } = require('../middleware/rateLimiter');
  * - Product Images: marketplace listings
  * - Course Materials: EDU platform resources
  * - Store Banners: shop branding
+ *
+ * Every file-accepting chain here ends in multerErrors() (see below) so that
+ * multer's own refusals — too large, wrong mimetype, unexpected field — reach
+ * the user as the 400/413 they are instead of the masked 500 the global error
+ * handler would otherwise produce.
  */
 
 // Ensure upload directories exist
@@ -82,7 +87,10 @@ const uploadProductImage = multer({
   fileFilter: (_req, file, cb) => {
     const allowed = ['image/jpeg', 'image/png', 'image/webp'];
     if (!allowed.includes(file.mimetype)) {
-      return cb(new Error('Only JPG, PNG, or WebP files are accepted for product images'));
+      return cb(Object.assign(
+        new Error('Only JPG, PNG, or WebP files are accepted for product images'),
+        { code: 'UPLOAD_MIMETYPE' },
+      ));
     }
     cb(null, true);
   },
@@ -103,7 +111,10 @@ const uploadStoreBanner = multer({
   fileFilter: (_req, file, cb) => {
     const allowed = ['image/jpeg', 'image/png', 'image/webp'];
     if (!allowed.includes(file.mimetype)) {
-      return cb(new Error('Only JPG, PNG, or WebP files are accepted for banners'));
+      return cb(Object.assign(
+        new Error('Only JPG, PNG, or WebP files are accepted for banners'),
+        { code: 'UPLOAD_MIMETYPE' },
+      ));
     }
     cb(null, true);
   },
@@ -116,7 +127,10 @@ const uploadProductImages = multer({
   fileFilter: (_req, file, cb) => {
     const allowed = ['image/jpeg', 'image/png', 'image/webp'];
     if (!allowed.includes(file.mimetype)) {
-      return cb(new Error('Only JPG, PNG, or WebP files are accepted'));
+      return cb(Object.assign(
+        new Error('Only JPG, PNG, or WebP files are accepted'),
+        { code: 'UPLOAD_MIMETYPE' },
+      ));
     }
     cb(null, true);
   },
@@ -175,6 +189,7 @@ router.post(
   auth,
   limiters.standard,
   uploadProductImage.single('file'),
+  multerErrors('Product image', 5),
   uploadCtrl.uploadProductImage
 );
 
@@ -188,26 +203,23 @@ router.post(
   auth,
   limiters.standard,
   uploadProductImages.array('files', 10), // Max 10 images
+  multerErrors('Product images', 5),
   (req, res) => {
-    try {
-      if (!req.files || req.files.length === 0) {
-        return res.status(400).json({ error: 'No files provided' });
-      }
-
-      const urls = req.files.map(file => ({
-        url: `/uploads/products/${file.filename}`,
-        filename: file.filename,
-        size: file.size,
-      }));
-
-      res.json({
-        ok: true,
-        files: urls,
-        count: urls.length,
-      });
-    } catch (err) {
-      res.status(500).json({ error: err.message });
+    if (!req.files || req.files.length === 0) {
+      return res.status(400).json({ error: 'No files provided' });
     }
+
+    const urls = req.files.map(file => ({
+      url: `/uploads/products/${file.filename}`,
+      filename: file.filename,
+      size: file.size,
+    }));
+
+    res.json({
+      ok: true,
+      files: urls,
+      count: urls.length,
+    });
   }
 );
 
@@ -221,6 +233,7 @@ router.post(
   auth,
   limiters.standard,
   uploadStoreBanner.single('file'),
+  multerErrors('Store banner', 2),
   uploadCtrl.uploadStoreBanner
 );
 

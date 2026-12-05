@@ -233,8 +233,14 @@ exports.processPayment = async (req, res) => {
  */
 async function lookupTxViaRpcSearch(txHash) {
   const rpcUrl = `${CHAIN_RPC.replace(/\/$/, '')}/tx_search`;
+  // The whole query must be a JSON string (outer double quotes) and the hash
+  // plain hex: unlike the raw `/tx?hash=0x…` endpoint, tx_search hex-decodes
+  // the value itself, so a `0x` prefix makes every lookup die on
+  // "invalid byte: U+0078 'x'" and the confirmation poll falls back to
+  // "pending" for a tx that already committed.
+  const plain = String(txHash).replace(/^0x/i, '');
   const { data } = await axios.get(rpcUrl, {
-    params: { query: `"tx.hash='0x${String(txHash).toUpperCase()}'"`, per_page: 1 },
+    params: { query: `"tx.hash='${plain}'"`, per_page: 1 },
     timeout: 3000,
   });
   const item = data?.result?.txs?.[0];
@@ -509,7 +515,7 @@ exports.getGasBalance = async (req, res) => {
     return res.json({
       success: true,
       denom,
-      displayDenom: config.chain.displayDenom || 'MAL',
+      displayDenom: config.chain.displayDenom || 'MALL',
       amount: amount.toString(),
       display,
       sufficient: display >= minGas,

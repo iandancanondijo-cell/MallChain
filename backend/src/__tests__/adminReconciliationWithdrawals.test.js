@@ -13,7 +13,7 @@ jest.mock('../models/TaskSubmission', () => ({}));
 jest.mock('../models/LiquidityReconciliation', () => ({ findById: jest.fn() }));
 // decryptPhone: the retry route reads the (encrypted-at-rest) seller phone
 // via this static; tests store plaintext, so the mock just passes it through.
-jest.mock('../models/WithdrawalRequest', () => ({ findById: jest.fn(), decryptPhone: (w) => ({ ...w, phone: w.phone }) }));
+jest.mock('../models/WithdrawalRequest', () => ({ findById: jest.fn(), find: jest.fn(), decryptPhone: (w) => ({ ...w, phone: w.phone }) }));
 jest.mock('../middleware/adminAuth', () => ({
   // adminCategory: 'treasury' — reconciliation + withdrawal admin routes sit
   // behind requireCategory('treasury').
@@ -66,10 +66,41 @@ jest.mock('../services/activityEvents', () => ({
 jest.mock('../middleware/rateLimiter', () => ({
   limiters: { strict: (req, res, next) => next() },
 }));
+// The treasury pool surfaces read the net-margin ledger. Only the ledger READ
+// is stubbed here (its maths is covered by poolReserveService.test.js); the
+// rest of the module stays real so these tests exercise the actual response
+// shape the admin window renders.
+jest.mock('../services/poolReserveService', () => {
+  const actual = jest.requireActual('../services/poolReserveService');
+  return {
+    ...actual,
+    getPoolReserveState: jest.fn(),
+    getAllTimeReceipts: jest.fn(),
+    invalidatePoolReserveCache: jest.fn(),
+  };
+});
+// Same for the payment ceiling: describeSla stays real (it is a pure view of
+// the withdrawal document), while enforceNow — which releases funds — is
+// stubbed and covered by withdrawalSlaService.test.js.
+jest.mock('../services/withdrawalSlaService', () => {
+  const actual = jest.requireActual('../services/withdrawalSlaService');
+  return { ...actual, enforceNow: jest.fn() };
+});
+// The tamper-evident chain append is fire-and-forget on every privileged
+// mutation; stubbed so these tests don't buffer writes against a real Mongo.
+// Everything else the integrity routes expose stays real.
+jest.mock('../services/auditChainService', () => {
+  const actual = jest.requireActual('../services/auditChainService');
+  return { ...actual, appendAuditEvent: jest.fn().mockResolvedValue({ ok: true }) };
+});
 
 const LiquidityReconciliation = require('../models/LiquidityReconciliation');
 const WithdrawalRequest = require('../models/WithdrawalRequest');
+const AuditLog = require('../models/AuditLog');
 const { initiateB2CPayout } = require('../services/b2cPayoutService');
+const poolReserveService = require('../services/poolReserveService');
+const withdrawalSlaService = require('../services/withdrawalSlaService');
+const auditChainService = require('../services/auditChainService');
 const activityEvents = require('../services/activityEvents');
 const adminPanel = require('../routes/adminPanel');
 
@@ -208,6 +239,44 @@ describe('POST /api/admin/withdrawals/:id/retry', () => {
     });
   });
 
+  test('503s and keeps the withdrawal retryable when the market price cannot be verified', async () => {
+    const doc = fakeDoc({
+      _id: 'w1', status: 'failed', phone: '254712345678', amountMlcns: 100,
+      withdrawalId: 'wd1', walletAddress: 'mall1holder',
+    });
+    WithdrawalRequest.findById.mockResolvedValue(doc);
+    initiateB2CPayout.mockResolvedValue({
+      ok: false,
+      error: 'Unable to verify the current market price right now. Please try again shortly.',
+      code: 'market_price_unverified',
+      retryable: true,
+    });
+
+    const res = await request(app).post('/api/admin/withdrawals/w1/retry');
+
+    expect(res.status).toBe(503);
+    expect(res.body.code).toBe('market_price_unverified');
+    expect(res.body.withdrawal.status).toBe('failed');
+    expect(doc.status).toBe('failed');
+    expect(doc.notes).toMatch(/Unable to verify/);
+    expect(doc.save).toHaveBeenCalledTimes(1);
+    expect(AuditLog.create).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'withdrawal_retry',
+      outcome: 'failure',
+      details: expect.objectContaining({ outcome: 'deferred' }),
+    }));
+    expect(auditChainService.appendAuditEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ role: 'admin' }), 'admin_withdrawal_retry', 'withdrawal:wd1',
+      expect.objectContaining({ outcome: 'deferred' }),
+    );
+
+    await flushAsync();
+    // A temporary chain-read outage is not a terminal payout failure. Treasury
+    // must be able to retry the same record without a contradictory user alert.
+    expect(activityEvents.emitWithdrawalFailed).not.toHaveBeenCalled();
+    expect(activityEvents.emitWithdrawalProcessing).not.toHaveBeenCalled();
+  });
+
   test('202s and moves to pending_review when the retry requires manual approval', async () => {
     const doc = fakeDoc({ _id: 'w1', status: 'failed', phone: '254712345678', amountMlcns: 100, withdrawalId: 'wd1', walletAddress: 'mall1holder' });
     WithdrawalRequest.findById.mockResolvedValue(doc);
@@ -256,6 +325,10 @@ describe('POST /api/admin/withdrawals/:id/resolve', () => {
     expect(res.status).toBe(200);
     expect(doc.status).toBe('refunded');
     expect(doc.notes).toBe('Refunded via manual M-Pesa send, ref XYZ.');
+    // Settling a payout by hand moves money the pool ledger cannot see from
+    // here, so the cached position is dropped on both outcomes — otherwise the
+    // next cash-out could be authorised against KES that is already gone.
+    expect(poolReserveService.invalidatePoolReserveCache).toHaveBeenCalled();
 
     await flushAsync();
     // 'refunded' = funds went back through another channel, not a completed
@@ -287,5 +360,157 @@ describe('POST /api/admin/withdrawals/:id/resolve', () => {
       reference_id: 'wd1',
     });
     expect(activityEvents.emitComplianceAlert).not.toHaveBeenCalled();
+  });
+});
+
+// The treasury window's pool surface: it must show exactly what the gates see
+// (net-margin reserves, the percentage reserve floor, the committed/drawable
+// split), the all-time receipts figure that includes badge money, and the
+// withdrawals currently waiting on the 72-hour payment ceiling.
+describe('GET /api/admin/treasury/pool', () => {
+  let app;
+  beforeEach(() => {
+    jest.clearAllMocks();
+    app = buildApp();
+    // Built with the real derivation so the response is asserted against a
+    // state the service could actually produce, not a hand-written shape.
+    poolReserveService.getPoolReserveState.mockResolvedValue(poolReserveService._derivePoolState({
+      mlcnsInflowKes: 80000,
+      mlcnsInflowMlcns: 1000,
+      mlcnsInflowCount: 12,
+      mallpointsInflowKes: 20000,
+      mallpointsInflowCount: 30,
+      settledOutflowKes: 40000,
+      settledOutflowMlcns: 500,
+      settledOutflowCount: 7,
+      committedOutflowKes: 10000,
+      committedOutflowCount: 2,
+    }));
+    poolReserveService.getAllTimeReceipts.mockResolvedValue({
+      totalKes: 115000,
+      mallcoinPurchaseKes: 80000,
+      mallpointsPurchaseKes: 20000,
+      badgePurchaseKes: 15000,
+      badgeExcludedFromPool: true,
+      paidOutKes: 40000,
+    });
+    mockHeldWithdrawals([
+      {
+        withdrawalId: 'wd1', status: 'queued_liquidity', amountKes: 12000, amountMlcns: 15,
+        queuedAt: new Date(Date.now() - 80 * 3600 * 1000),
+      },
+    ]);
+  });
+
+  function mockHeldWithdrawals(docs) {
+    WithdrawalRequest.find.mockReturnValue({
+      sort: jest.fn().mockReturnValue({
+        select: jest.fn().mockReturnValue({ lean: jest.fn().mockResolvedValue(docs) }),
+      }),
+    });
+  }
+
+  test('reports the pool as a net-margin ledger with every figure as a percentage of inflow', async () => {
+    const res = await request(app).get('/api/admin/treasury/pool');
+
+    expect(res.status).toBe(200);
+    expect(res.body.pool).toMatchObject({
+      reserveSource: 'net-margin-ledger',
+      inflowKes: 100000,
+      availableKes: 60000,
+      reserveFloorPct: 20,
+      reserveFloorKes: 20000,
+      drawableKes: 30000,
+      badgeReceiptsExcludedFromPool: true,
+    });
+    expect(res.body.pool.percent.ofInflowDrawable).toBe(30);
+    // Read straight from the ledger, never from a cache tick, so an admin
+    // acting on this page is acting on the current position.
+    expect(poolReserveService.getPoolReserveState).toHaveBeenCalledWith({ force: true });
+  });
+
+  test('shows the all-time receipts alongside the pool, badges included', async () => {
+    const res = await request(app).get('/api/admin/treasury/pool');
+
+    expect(res.body.receipts).toMatchObject({ totalKes: 115000, badgePurchaseKes: 15000 });
+    expect(res.body.receipts.badgeExcludedFromPool).toBe(true);
+  });
+
+  test('lists what is waiting on the payment ceiling, with the countdown each item has left', async () => {
+    const res = await request(app).get('/api/admin/treasury/pool');
+
+    expect(res.body.paymentCeiling).toMatchObject({ maxDelayHours: 72, slaFloorPct: 5, heldCount: 1, heldKes: 12000 });
+    const held = res.body.paymentCeiling.held[0];
+    expect(held.withdrawalId).toBe('wd1');
+    expect(held.sla.held).toBe(true);
+    expect(held.sla.overdue).toBe(true); // 80 hours queued > the 72-hour ceiling
+    expect(held.sla.slaFloorPct).toBe(5);
+  });
+
+  test('fails closed with 503 rather than showing an unreadable pool as empty', async () => {
+    poolReserveService.getPoolReserveState.mockRejectedValue(new Error('mongo down'));
+
+    const res = await request(app).get('/api/admin/treasury/pool');
+
+    expect(res.status).toBe(503);
+    expect(res.body.error).toMatch(/not readable/i);
+    // Not a zeroed-out pool: the window has to be able to tell the two apart.
+    expect(res.body.pool).toBeUndefined();
+  });
+});
+
+// The operator's way to run the 72-hour ladder now instead of waiting for the
+// sweep — it must call the same code path the automation uses, so settling
+// early cannot leave a state the sweep would not itself have produced.
+describe('POST /api/admin/withdrawals/:id/settle-now', () => {
+  let app;
+  beforeEach(() => { jest.clearAllMocks(); app = buildApp(); });
+
+  test('runs the ceiling ladder for the named withdrawal and records it twice', async () => {
+    withdrawalSlaService.enforceNow.mockResolvedValue({
+      ok: true, withdrawalId: 'wd1', status: 'queued_liquidity', action: 'settled',
+    });
+
+    const res = await request(app).post('/api/admin/withdrawals/w1/settle-now').send({});
+
+    expect(res.status).toBe(200);
+    expect(withdrawalSlaService.enforceNow).toHaveBeenCalledWith({ withdrawalId: 'w1' });
+    expect(res.body).toMatchObject({ ok: true, action: 'settled', withdrawalId: 'wd1' });
+    // Admin audit trail + tamper-evident chain, the same pair every other
+    // privileged mutation on this router writes.
+    expect(AuditLog.create).toHaveBeenCalledWith(expect.objectContaining({ action: 'withdrawal_settled_now' }));
+    expect(auditChainService.appendAuditEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ role: 'admin' }), 'admin_withdrawal_settle_now', 'withdrawal:wd1',
+      expect.objectContaining({ action: 'settled' }),
+    );
+  });
+
+  test('404s for an unknown withdrawal', async () => {
+    withdrawalSlaService.enforceNow.mockResolvedValue({ ok: false, reason: 'not_found' });
+
+    const res = await request(app).post('/api/admin/withdrawals/nope/settle-now').send({});
+
+    expect(res.status).toBe(404);
+  });
+
+  test('409s when the withdrawal is not being held, and says what it is instead', async () => {
+    withdrawalSlaService.enforceNow.mockResolvedValue({ ok: false, reason: 'not_held', status: 'completed' });
+
+    const res = await request(app).post('/api/admin/withdrawals/w1/settle-now').send({});
+
+    expect(res.status).toBe(409);
+    expect(res.body.error).toMatch(/completed/);
+  });
+
+  test('503s when the pool ledger cannot be read, and does not audit a decision that never happened', async () => {
+    withdrawalSlaService.enforceNow.mockResolvedValue({
+      ok: false, reason: 'pool_state_unreadable', error: 'mongo down',
+    });
+
+    const res = await request(app).post('/api/admin/withdrawals/w1/settle-now').send({});
+
+    expect(res.status).toBe(503);
+    expect(res.body.code).toBe('pool_state_unreadable');
+    expect(AuditLog.create).not.toHaveBeenCalled();
   });
 });

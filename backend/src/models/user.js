@@ -73,14 +73,24 @@ const UserSchema = new Schema({
   // 29-day clock the person already served.
   walletLinkedAt: { type: Date },
 
-  // bcrypt(PIN) uploaded by the wallet connect / change-PIN flows (see
-  // POST /api/wallet/pin/set-pin). The PIN itself never leaves the device —
-  // only its hash, which mirrors the client-side st.wallet.pinHash so
-  // /api/wallet/pin/verify-pin can apply server-side rate limiting and
-  // lockout (PinAttempt) instead of failing "No PIN set" for every user.
-  // select:false — never returned by a plain findById.
+  // bcrypt hashes of the wallet's enrolled secrets. The secrets themselves
+  // never leave the device; these hashes exist so verify-pin and protection
+  // rotation can apply server-side rate limiting. A wallet may enroll either
+  // method or both, but activeMethod names the single method the UI presents
+  // first. Unlock accepts one secret, never a PIN-then-cipher sequence.
+  // protectionVersion is a compare-and-swap token for rotations. The last
+  // operation fingerprints let an idempotent retry recover a successful CAS
+  // if the process stopped before its replay record was completed.
+  // select:false — hashes and operation fingerprints are never returned by a
+  // plain findById.
   wallet: {
     pinHash: { type: String, select: false },
+    cipherHash: { type: String, select: false },
+    activeMethod: { type: String, enum: ['pin', 'cipher'], default: null },
+    protectionVersion: { type: Number, default: 0, min: 0 },
+    lastOperationKeyHash: { type: String, select: false },
+    lastOperationRequestHash: { type: String, select: false },
+    updatedAt: { type: Date },
   },
 
   // Balances
@@ -112,6 +122,11 @@ const UserSchema = new Schema({
   referralEarnings: { type: Number, default: 0 },
   referralCount: { type: Number, default: 0 },
   referralClaimed: { type: Number, default: 0 },
+  // Set once this account's referrer has actually been paid (services/
+  // referralRewards.js), which happens only after THIS account passes KYC.
+  // The atomic set is the exactly-once guard: re-approvals, re-links and
+  // concurrent clicks all hit this flag and stop at the second write.
+  referralRewarded: { type: Boolean, default: false },
 
   // Timestamps
   lastLoginAt: { type: Date },

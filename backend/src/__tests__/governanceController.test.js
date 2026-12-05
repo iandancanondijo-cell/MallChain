@@ -18,6 +18,7 @@ function buildApp() {
   app.get('/proposal/:id', governanceCtrl.getProposal);
   app.get('/proposal/:id/vote/:voter', governanceCtrl.getUserVote);
   app.get('/deposit-params', governanceCtrl.getDepositParams);
+  app.get('/params', governanceCtrl.getGovRules);
   app.get('/voting-power/:address', governanceCtrl.getVotingPower);
   app.post('/vote', governanceCtrl.vote);
   return app;
@@ -122,6 +123,24 @@ describe('governanceController', () => {
       expect(res.status).toBe(200);
       expect(res.body.proposals[0].userVote).toEqual({ option: 'VOTE_OPTION_YES', voted: true });
     });
+    test('tells an answered-but-empty chain apart from an unreachable one', async () => {
+      // Both gov versions reply with an empty list: this is a fresh chain, and
+      // the client must be able to say "nothing submitted yet" rather than
+      // "cannot reach the node". Before this, both cases returned the same
+      // source and a user was invited to submit the first proposal during an
+      // outage.
+      axios.get.mockImplementation((url) => {
+        if (url.includes('/proposals')) return Promise.resolve({ data: { proposals: [] } });
+        return Promise.reject(new Error('unexpected url ' + url));
+      });
+
+      const app = buildApp();
+      const res = await request(app).get('/proposals');
+
+      expect(res.status).toBe(200);
+      expect(res.body.source).toBe('v1');
+      expect(res.body.proposals).toEqual([]);
+    });
   });
 
   describe('getProposal', () => {
@@ -200,6 +219,86 @@ describe('governanceController', () => {
 
       expect(res.status).toBe(200);
       expect(res.body.totalStaked).toBe('0');
+    });
+  });
+
+  describe('getGovRules', () => {
+    test('reports the chain rules and turns quorum into a stake figure', async () => {
+      axios.get.mockImplementation((url) => {
+        if (url.includes('/cosmos/gov/v1/params/deposit')) {
+          return Promise.resolve({
+            data: {
+              params: {
+                min_deposit: [{ denom: 'stake', amount: '10000000' }],
+                max_deposit_period: '172800s',
+                voting_period: '172800s',
+                expedited_voting_period: '86400s',
+                expedited_min_deposit: [{ denom: 'stake', amount: '50000000' }],
+                quorum: '0.334000000000000000',
+                threshold: '0.500000000000000000',
+                veto_threshold: '0.334000000000000000',
+                burn_vote_veto: true,
+              },
+            },
+          });
+        }
+        if (url.includes('/cosmos/staking/v1beta1/pool')) {
+          return Promise.resolve({ data: { pool: { bonded_tokens: '1000000000', not_bonded_tokens: '0' } } });
+        }
+        if (url.includes('/cosmos/staking/v1beta1/params')) {
+          return Promise.resolve({ data: { params: { bond_denom: 'stake', unbonding_time: '1814400s', max_validators: 100 } } });
+        }
+        return Promise.reject(new Error('unexpected url ' + url));
+      });
+
+      const app = buildApp();
+      const res = await request(app).get('/params');
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.rules).toMatchObject({
+        available: true,
+        denom: 'stake',
+        minDeposit: '10000000',
+        quorum: '0.334000000000000000',
+        bondedStake: '1000000000',
+        // 0.334 × 1,000,000,000 base units without float drift.
+        quorumStake: '334000000',
+        unbondingPeriod: '1814400s',
+        burnVoteVeto: true,
+      });
+    });
+
+    test('says the rules are unavailable rather than inventing defaults', async () => {
+      axios.get.mockRejectedValue(new Error('ECONNREFUSED'));
+
+      const app = buildApp();
+      const res = await request(app).get('/params');
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(false);
+      expect(res.body.rules.available).toBe(false);
+      expect(res.body.rules.quorum).toBeNull();
+      expect(res.body.rules.minDeposit).toBeNull();
+    });
+
+    test('reports an unreadable spendable balance as null, not zero', async () => {
+      // Delegations answered (so the power is a real 0) but every other read
+      // failed: "you have nothing to delegate" and "we could not ask" are
+      // different statements and the UI only disables on a real zero.
+      axios.get.mockImplementation((url) => {
+        if (url.includes('/cosmos/staking/v1beta1/delegations/')) {
+          return Promise.resolve({ data: { delegation_responses: [] } });
+        }
+        return Promise.reject(new Error('ECONNREFUSED'));
+      });
+
+      const app = buildApp();
+      const res = await request(app).get('/voting-power/mall1voter');
+
+      expect(res.status).toBe(200);
+      expect(res.body.totalStaked).toBe('0');
+      expect(res.body.liquidStake).toBeNull();
     });
   });
 

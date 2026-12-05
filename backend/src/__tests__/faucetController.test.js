@@ -13,9 +13,12 @@ jest.mock('../services/faucetService', () => ({
   creditMlcns: jest.fn(),
   getFaucetStatus: jest.fn(),
   fundGas: jest.fn(),
+  // Default: free claims allowed, so the existing pass-through tests below keep
+  // exercising the credit path. The production-policy test overrides it.
+  isFreeGrantEnabled: jest.fn(() => true),
 }));
 
-const { creditMlcns, getFaucetStatus, fundGas } = require('../services/faucetService');
+const { creditMlcns, getFaucetStatus, fundGas, isFreeGrantEnabled } = require('../services/faucetService');
 const { errorHandler } = require('../utils/errorHandler');
 const faucetRoutes = require('../routes/faucet');
 
@@ -74,6 +77,20 @@ describe('faucet routes', () => {
 
       expect(res.status).toBe(400);
       expect(res.body.error.message).toBe('address is required');
+      expect(creditMlcns).not.toHaveBeenCalled();
+    });
+
+    // The custody decision is scoped to settlement credits, so the free-claim
+    // endpoint keeps its own gate: enabling Vault-backed payouts in production
+    // must not turn /api/faucet/mlcns into an open faucet.
+    test('refuses a free claim when grants are off, without calling the payout path', async () => {
+      isFreeGrantEnabled.mockReturnValueOnce(false);
+
+      const res = await request(app).post('/api/faucet/mlcns').send({ address: 'mall1recipient' });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.message).toMatch(/Free faucet claims are not enabled/);
+      expect(res.body.error.message).toMatch(/Converting Mallpoints and purchased Mallcoin are unaffected/);
       expect(creditMlcns).not.toHaveBeenCalled();
     });
 

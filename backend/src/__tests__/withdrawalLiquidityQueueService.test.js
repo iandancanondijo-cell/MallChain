@@ -22,6 +22,20 @@ jest.mock('../services/sellGateService', () => ({
   SELL_POOL_ID: 2,
   checkSellLiquidity: jest.fn(),
 }));
+// The queue is now sized against the pool's net-margin ledger
+// (services/poolReserveService.js), not the raw on-chain reserve figure. The
+// ledger maths itself is covered by poolReserveService.test.js; here only the
+// aggregate reads are replaced so a scan can be pointed at a known drawable
+// amount. headroomFor stays real, so these tests assert against the genuine
+// percentage-floor calculation rather than a stubbed number.
+jest.mock('../services/poolReserveService', () => {
+  const actual = jest.requireActual('../services/poolReserveService');
+  return {
+    ...actual,
+    getPoolReserveState: jest.fn(),
+    invalidatePoolReserveCache: jest.fn(),
+  };
+});
 jest.mock('../services/sellExecutionService', () => ({
   executeSellSettlement: jest.fn(),
 }));
@@ -51,7 +65,7 @@ jest.mock('../services/walletAgeService', () => ({
 
 const WithdrawalRequest = require('../models/WithdrawalRequest');
 const MallcoinSale = require('../models/MallcoinSale');
-const liquidityController = require('../controllers/liquidityController');
+const poolReserveService = require('../services/poolReserveService');
 const { executeSellSettlement } = require('../services/sellExecutionService');
 const { checkWalletWithdrawalAge } = require('../services/walletAgeService');
 const {
@@ -59,6 +73,28 @@ const {
   releaseQueuedWithdrawal,
   processQueuedWithdrawals,
 } = require('../services/withdrawalLiquidityQueueService');
+
+/**
+ * A pool state that leaves exactly `drawable` KES above its reserve floor.
+ *
+ * The queue scan reads `uncommittedKes` and `inflowKes` and derives the
+ * headroom itself (`headroomFor` is the real implementation), so the fixture is
+ * built from the other direction: a floor of 20% of `inflow`, and enough
+ * uncommitted money above it to make `drawable` available.
+ */
+function poolWithDrawable(drawable) {
+  const inflowKes = 10000;
+  const reserveFloorKes = (inflowKes * 20) / 100; // POOL_MIN_RESERVE_PCT default
+  return {
+    inflowKes,
+    availableKes: inflowKes,
+    committedKes: 0,
+    uncommittedKes: reserveFloorKes + drawable,
+    reserveFloorPct: 20,
+    reserveFloorKes,
+    drawableKes: drawable,
+  };
+}
 
 function makeWithdrawal(overrides = {}) {
   return {
@@ -97,7 +133,7 @@ describe('withdrawalLiquidityQueueService', () => {
   });
 
   describe('releaseQueuedWithdrawal', () => {
-    test('decrypts the held tx bytes and settles it, clearing pendingTxBytes', async () => {
+    test('decrypts the held tx bytes and settles without consuming the signature itself', async () => {
       const withdrawal = makeWithdrawal();
       const sale = { pendingTxBytes: 'ENCRYPTED', pendingTxBytesSetAt: new Date() };
       MallcoinSale.findOne.mockResolvedValue(sale);
@@ -107,10 +143,33 @@ describe('withdrawalLiquidityQueueService', () => {
       const result = await releaseQueuedWithdrawal(withdrawal);
 
       expect(result.ok).toBe(true);
-      expect(sale.pendingTxBytes).toBeNull();
+      // Signature consumption belongs to executeSellSettlement and happens only
+      // after its price and wallet-age preflight gates pass.
+      expect(sale.pendingTxBytes).toBe('ENCRYPTED');
       expect(executeSellSettlement).toHaveBeenCalledWith(
         expect.objectContaining({ txBytes: 'DECRYPTED_TX_BYTES', sellerAddress: withdrawal.walletAddress })
       );
+    });
+
+    test('a retryable price-verification failure keeps the held signature intact', async () => {
+      const withdrawal = makeWithdrawal({ status: 'queued_liquidity' });
+      const sale = { pendingTxBytes: 'ENCRYPTED', pendingTxBytesSetAt: new Date() };
+      MallcoinSale.findOne.mockResolvedValue(sale);
+      MallcoinSale.decryptPendingTxBytes.mockReturnValue('DECRYPTED_TX_BYTES');
+      executeSellSettlement.mockResolvedValue({
+        status: 503,
+        body: { code: 'market_price_unverified', retryable: true },
+      });
+
+      const result = await releaseQueuedWithdrawal(withdrawal);
+
+      expect(result).toMatchObject({
+        ok: false,
+        code: 'market_price_unverified',
+        retryable: true,
+      });
+      expect(sale.pendingTxBytes).toBe('ENCRYPTED');
+      expect(withdrawal.status).toBe('queued_liquidity');
     });
 
     test('classifies a sequence-mismatch settlement result as resignRequired, not a hard failure', async () => {
@@ -163,28 +222,110 @@ describe('withdrawalLiquidityQueueService', () => {
       WithdrawalRequest.find.mockReturnValue({ sort: jest.fn().mockResolvedValue(docs) });
     }
 
-    test('releases withdrawals oldest-first while they fit the current reserve', async () => {
-      liquidityController.fetchPoolsFromBlockchain.mockResolvedValue([{ id: 2, reserve1: 1500 }]);
+    test('releases withdrawals oldest-first while they fit the pool headroom above its reserve floor', async () => {
+      // drawable 1,500 -> w1 (1,000) fits, headroom becomes 500 -> w2 (400) fits
+      poolReserveService.getPoolReserveState.mockResolvedValue(poolWithDrawable(1500));
       const w1 = makeWithdrawal({ withdrawalId: 'w1', amountKes: 1000 });
       const w2 = makeWithdrawal({ withdrawalId: 'w2', amountKes: 400 });
       mockQueue([w1, w2]);
-      // A fresh object per call — mockResolvedValue would return the exact
-      // same object reference every time, and releaseQueuedWithdrawal
-      // mutates it (pendingTxBytes = null), which would otherwise make the
-      // second release see the first release's already-cleared object.
+      // A fresh object per call because settlement owns signature consumption;
+      // this mock deliberately leaves each held transaction untouched.
       MallcoinSale.findOne.mockImplementation(() => Promise.resolve({ pendingTxBytes: 'ENCRYPTED' }));
       MallcoinSale.decryptPendingTxBytes.mockReturnValue('TX');
       executeSellSettlement.mockResolvedValue({ status: 200, body: { success: true } });
 
       const result = await processQueuedWithdrawals();
 
-      // reserve 1500 -> w1 (1000) fits, reserve becomes 500 -> w2 (400) fits
       expect(result.released).toEqual(['w1', 'w2']);
       expect(executeSellSettlement).toHaveBeenCalledTimes(2);
+      expect(result.reserveFloorPct).toBe(20);
+    });
+
+    test('the headroom a scan can promise is the drawable percentage above the floor, never the whole reserve', async () => {
+      // The pool physically holds 7,000 KES, but 2,000 of it is the 20% floor,
+      // so only 5,000 is drawable. w1 sits inside what is actually available
+      // and w2 only fits if the floor were ignored — which it must not be.
+      poolReserveService.getPoolReserveState.mockResolvedValue(poolWithDrawable(1500));
+      mockQueue([
+        makeWithdrawal({ withdrawalId: 'w1', amountKes: 1000 }),
+        makeWithdrawal({ withdrawalId: 'w2', amountKes: 1000 }), // would need 2,000 total
+      ]);
+      MallcoinSale.findOne.mockImplementation(() => Promise.resolve({ pendingTxBytes: 'ENCRYPTED' }));
+      MallcoinSale.decryptPendingTxBytes.mockReturnValue('TX');
+      executeSellSettlement.mockResolvedValue({ status: 200, body: { success: true } });
+
+      const result = await processQueuedWithdrawals();
+
+      expect(result.released).toEqual(['w1']);
+      expect(executeSellSettlement).toHaveBeenCalledTimes(1);
+    });
+
+    test('each release is deducted from the running headroom so one scan cannot jointly over-promise', async () => {
+      poolReserveService.getPoolReserveState.mockResolvedValue(poolWithDrawable(1200));
+      mockQueue([
+        makeWithdrawal({ withdrawalId: 'w1', amountKes: 500 }),
+        makeWithdrawal({ withdrawalId: 'w2', amountKes: 500 }),
+        makeWithdrawal({ withdrawalId: 'w3', amountKes: 500 }), // 1,500 cumulative > 1,200
+      ]);
+      MallcoinSale.findOne.mockImplementation(() => Promise.resolve({ pendingTxBytes: 'ENCRYPTED' }));
+      MallcoinSale.decryptPendingTxBytes.mockReturnValue('TX');
+      executeSellSettlement.mockResolvedValue({ status: 200, body: { success: true } });
+
+      const result = await processQueuedWithdrawals();
+
+      expect(result.released).toEqual(['w1', 'w2']);
+    });
+
+    test('a released withdrawal invalidates the pool cache so the next gate sees the new position', async () => {
+      poolReserveService.getPoolReserveState.mockResolvedValue(poolWithDrawable(1000));
+      mockQueue([makeWithdrawal({ withdrawalId: 'w1', amountKes: 1000 })]);
+      MallcoinSale.findOne.mockResolvedValue({ pendingTxBytes: 'ENCRYPTED' });
+      MallcoinSale.decryptPendingTxBytes.mockReturnValue('TX');
+      executeSellSettlement.mockResolvedValue({ status: 200, body: { success: true } });
+
+      await processQueuedWithdrawals();
+
+      expect(poolReserveService.invalidatePoolReserveCache).toHaveBeenCalledTimes(1);
+    });
+
+    test('reads the ledger rather than the cache: a scan must see the inflow that just unblocked it', async () => {
+      poolReserveService.getPoolReserveState.mockResolvedValue(poolWithDrawable(1000));
+      mockQueue([]);
+
+      await processQueuedWithdrawals();
+
+      expect(poolReserveService.getPoolReserveState).toHaveBeenCalledWith({ force: true });
+    });
+
+    test('nothing released leaves the cache alone', async () => {
+      poolReserveService.getPoolReserveState.mockResolvedValue(poolWithDrawable(100));
+      mockQueue([makeWithdrawal({ withdrawalId: 'w1', amountKes: 1000 })]);
+
+      const result = await processQueuedWithdrawals();
+
+      expect(result.released).toEqual([]);
+      expect(poolReserveService.invalidatePoolReserveCache).not.toHaveBeenCalled();
+    });
+
+    test('an explicit floorPct override reaches the headroom maths (the 72-hour SLA break-glass)', async () => {
+      // Same pool, deeper floor: 5% instead of 20% makes 1,500 more drawable,
+      // which is the only reason w1 can be released here.
+      poolReserveService.getPoolReserveState.mockResolvedValue(poolWithDrawable(0));
+      mockQueue([makeWithdrawal({ withdrawalId: 'w1', amountKes: 1000 })]);
+      MallcoinSale.findOne.mockResolvedValue({ pendingTxBytes: 'ENCRYPTED' });
+      MallcoinSale.decryptPendingTxBytes.mockReturnValue('TX');
+      executeSellSettlement.mockResolvedValue({ status: 200, body: { success: true } });
+
+      const blocked = await processQueuedWithdrawals();
+      expect(blocked.released).toEqual([]);
+
+      const released = await processQueuedWithdrawals({ floorPct: 5 });
+      expect(released.released).toEqual(['w1']);
+      expect(released.reserveFloorPct).toBe(5);
     });
 
     test('stops at the first withdrawal that does not fit (strict FIFO, not bin-packing)', async () => {
-      liquidityController.fetchPoolsFromBlockchain.mockResolvedValue([{ id: 2, reserve1: 500 }]);
+      poolReserveService.getPoolReserveState.mockResolvedValue(poolWithDrawable(500));
       const w1 = makeWithdrawal({ withdrawalId: 'w1', amountKes: 1000 }); // does not fit
       const w2 = makeWithdrawal({ withdrawalId: 'w2', amountKes: 100 }); // would fit, but is behind w1
       mockQueue([w1, w2]);
@@ -196,7 +337,7 @@ describe('withdrawalLiquidityQueueService', () => {
     });
 
     test('a failed release does not stop the scan from considering the rest of the queue', async () => {
-      liquidityController.fetchPoolsFromBlockchain.mockResolvedValue([{ id: 2, reserve1: 2000 }]);
+      poolReserveService.getPoolReserveState.mockResolvedValue(poolWithDrawable(2000));
       const w1 = makeWithdrawal({ withdrawalId: 'w1', amountKes: 500 });
       const w2 = makeWithdrawal({ withdrawalId: 'w2', amountKes: 500 });
       mockQueue([w1, w2]);
@@ -211,11 +352,15 @@ describe('withdrawalLiquidityQueueService', () => {
       expect(result.released).toEqual(['w2']);
     });
 
-    test('skips the scan cleanly (does not throw) when the pool cannot be read', async () => {
-      liquidityController.fetchPoolsFromBlockchain.mockRejectedValue(new Error('rpc down'));
+    test('skips the scan cleanly (does not throw) when the pool ledger cannot be read', async () => {
+      poolReserveService.getPoolReserveState.mockRejectedValue(new Error('ledger read failed'));
       const result = await processQueuedWithdrawals();
       expect(result.skipped).toBe(true);
       expect(result.released).toEqual([]);
+      // Fail closed: with no trustworthy headroom figure nothing is released,
+      // and the queue is left untouched for the next scan.
+      expect(executeSellSettlement).not.toHaveBeenCalled();
+      expect(WithdrawalRequest.find).not.toHaveBeenCalled();
     });
   });
 });

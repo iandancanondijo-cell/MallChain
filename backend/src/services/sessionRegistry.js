@@ -148,6 +148,7 @@ async function recordIssuedSession({
   loginMethod = 'password',
   recordLogin = false,
   mfaUsed = false,
+  deviceKey = null,
 } = {}) {
   try {
     if (!userId || !jti || !expiresAt) {
@@ -159,6 +160,9 @@ async function recordIssuedSession({
       userId,
       jti,
       tokenHash: hashToken(token),
+      // Display grouping only — see utils/sessionGrouping.js. The raw device
+      // cookie lives in the browser; only its digest is kept here.
+      deviceKey: deviceKey || req?.deviceKey || null,
       device: meta.device,
       browser: meta.browser,
       browserVersion: meta.browserVersion,
@@ -168,6 +172,7 @@ async function recordIssuedSession({
       country: meta.country,
       city: meta.city,
       loginMethod,
+      mfaUsed: Boolean(mfaUsed),
       userAgent: meta.userAgent,
       expiresAt: new Date(expiresAt),
       lastActivityAt: new Date(),
@@ -246,6 +251,29 @@ async function endSessionByJti(jti, { userId } = {}) {
 }
 
 /**
+ * End every live session that belongs to one device group (one device cookie).
+ * This is what the panel's per-device "Sign out" acts on: one button for a
+ * laptop that may hold two rotated JWTs, closing both.
+ *
+ * `exceptJti` is the caller's own token: the route refuses to end the device
+ * you are using, so this exists to make that refusal enforceable in the
+ * filter rather than only in the UI.
+ */
+async function endDeviceSessions({ userId, deviceKey, exceptJti = null } = {}) {
+  try {
+    if (!userId || !deviceKey) return { closed: 0, rows: [] };
+    const filter = { userId, deviceKey, isActive: true };
+    if (exceptJti) filter.jti = { $ne: exceptJti };
+    const rows = await Session.find(filter);
+    const closed = await closeSessions(rows);
+    return { closed, rows };
+  } catch (error) {
+    logger.error('sessionRegistry', 'failed to end device sessions', error, { userId: String(userId) });
+    return { closed: 0, rows: [] };
+  }
+}
+
+/**
  * Everything except the caller's own token. Returns the rows it closed so the
  * route can report a number that matches what actually happened.
  */
@@ -298,6 +326,7 @@ module.exports = {
   recordIssuedSession,
   recordFailedLoginAttempt,
   endSessionByJti,
+  endDeviceSessions,
   endOtherSessions,
   endAllSessions,
   touch,

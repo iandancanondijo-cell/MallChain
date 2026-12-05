@@ -12,6 +12,7 @@ jest.mock('../models/MinesReviewer', () => ({
 jest.mock('../models/TaskSubmission', () => ({
   findOneAndUpdate: jest.fn(),
   findById: jest.fn(),
+  updateOne: jest.fn(),
 }));
 jest.mock('../models/user', () => ({
   findByIdAndUpdate: jest.fn(),
@@ -27,9 +28,12 @@ jest.mock('../models/WalletTransaction', () => ({
 jest.mock('../models/Campaign', () => ({
   findById: jest.fn(),
   findByIdAndUpdate: jest.fn(),
+  // campaignLifecycle.completeIfExhausted claims the one-time owner notice here.
+  findOneAndUpdate: jest.fn(),
 }));
 jest.mock('../services/notify', () => ({
   notify: jest.fn(),
+  notifyUser: jest.fn().mockResolvedValue(undefined),
 }));
 // autoAssignReviewers() gates the pool on the admin-approved validator
 // allow-list (services/validatorEligibility.js). Left real, requiring it
@@ -57,11 +61,13 @@ const WalletTransaction = require('../models/WalletTransaction');
 const Campaign = require('../models/Campaign');
 const validatorEligibility = require('../services/validatorEligibility');
 const { syncMallPointAccount } = require('../services/mallpointsService');
+const { notifyUser } = require('../services/notify');
 const {
   computeWeight,
   autoAssignReviewers,
+  assignPendingTasks,
   checkAndResolve,
-  VOTE_REWARD,
+  voteRewardMlpts,
   MISSED_VOTE_PENALTY,
   SUSPEND_AFTER_MISSES,
 } = require('../services/minesReviewService');
@@ -106,8 +112,9 @@ beforeEach(() => {
     withTransaction: async (fn) => fn(),
     endSession: jest.fn(),
   });
-  Campaign.findById.mockReturnValue({ lean: jest.fn().mockResolvedValue(null) });
+  Campaign.findById.mockReturnValue(chainable(null));
   Campaign.findByIdAndUpdate.mockReturnValue(chainable({}));
+  Campaign.findOneAndUpdate.mockReturnValue(chainable(null));
   WalletTransaction.create.mockResolvedValue([{}]);
   User.findByIdAndUpdate.mockReturnValue(chainable({}));
   MinesReviewer.findOneAndUpdate.mockImplementation(async (query) => ({ validator_id: query.validator_id }));
@@ -188,6 +195,61 @@ describe('autoAssignReviewers', () => {
   });
 });
 
+describe('assignPendingTasks', () => {
+  function claimable(overrides = {}) {
+    return fakeTask({ assignment_status: 'none', assigned_validators: [], save: jest.fn().mockResolvedValue(), ...overrides });
+  }
+
+  test('claims a fallback task and hands it to the reviewer pool', async () => {
+    const pool = Array.from({ length: 6 }, (_, i) => ({ validator_id: `r${i}` }));
+    MinesReviewer.find.mockReturnValue({ lean: jest.fn().mockResolvedValue(pool) });
+    const claimed = claimable();
+    // First claim wins a task; the next claim finds the queue empty, exactly
+    // what the conditional update returns once nothing matches the filter.
+    TaskSubmission.findOneAndUpdate
+      .mockReturnValueOnce(chainable(claimed))
+      .mockReturnValue(chainable(null));
+    TaskSubmission.updateOne.mockReturnValue(chainable({}));
+
+    const assigned = await assignPendingTasks();
+
+    expect(assigned).toBe(1);
+    // The claim keys on the exact fallback state so two concurrent sweeps
+    // cannot both win the same task.
+    expect(TaskSubmission.findOneAndUpdate).toHaveBeenCalledWith(
+      { status: 'manual_review', assignment_status: { $in: ['none', 'pending_assignment'] } },
+      { $set: { assignment_status: 'pending_assignment' } },
+      expect.any(Object)
+    );
+    expect(claimed.assigned_validators).toHaveLength(6);
+  });
+
+  test('gives the task back to the fallback queue and stops when no reviewer is eligible', async () => {
+    MinesReviewer.find.mockReturnValue({ lean: jest.fn().mockResolvedValue([]) });
+    const claimed = claimable();
+    TaskSubmission.findOneAndUpdate.mockReturnValue(chainable(claimed));
+    TaskSubmission.updateOne.mockReturnValue(chainable({}));
+
+    expect(await assignPendingTasks()).toBe(0);
+    expect(TaskSubmission.updateOne).toHaveBeenCalledWith(
+      { _id: claimed._id },
+      { $set: { assignment_status: 'none' } }
+    );
+  });
+
+  test('stops sweeping after the batch limit instead of looping over a huge queue', async () => {
+    const pool = Array.from({ length: 6 }, (_, i) => ({ validator_id: `r${i}` }));
+    MinesReviewer.find.mockReturnValue({ lean: jest.fn().mockResolvedValue(pool) });
+    TaskSubmission.findOneAndUpdate.mockReturnValue(chainable(claimable()));
+    TaskSubmission.updateOne.mockReturnValue(chainable({}));
+
+    const assigned = await assignPendingTasks(3);
+
+    expect(assigned).toBe(3);
+    expect(TaskSubmission.findOneAndUpdate).toHaveBeenCalledTimes(3);
+  });
+});
+
 describe('checkAndResolve — gating', () => {
   test('returns null when the task is not in an assignable/voting state', async () => {
     const task = fakeTask({ assignment_status: 'approved' });
@@ -258,7 +320,9 @@ describe('checkAndResolve — reward/penalty payout', () => {
   }
 
   test('credits the submitter from the campaign rate_per_task on approval', async () => {
-    Campaign.findById.mockReturnValue({ lean: jest.fn().mockResolvedValue({ rate_per_task: 5 }) });
+    Campaign.findById.mockReturnValue(chainable({
+      _id: 'camp1', status: 'active', rate_per_task: 5, budget_remaining: 100,
+    }));
     const task = approvedTask();
 
     await checkAndResolve(task);
@@ -278,8 +342,42 @@ describe('checkAndResolve — reward/penalty payout', () => {
     );
   });
 
+  test('tells the campaign owner once when a payout takes the budget under one reward', async () => {
+    // The last funded reward has just been paid: the post-debit read sees a
+    // remaining budget (0) that no longer covers the 5 MLPTS rate, so this
+    // settlement is what exhausted the campaign.
+    const drained = {
+      _id: 'camp1', creator_id: 'creator1', title: 'Instagram likes',
+      status: 'active', rate_per_task: 5, budget_remaining: 0, budget_total: 10,
+      completions_count: 1,
+    };
+    Campaign.findById.mockReturnValue(chainable(drained));
+    // completeIfExhausted claims the one-time notice latch; the claimed doc is
+    // what announceExhaustion reads afterwards.
+    Campaign.findOneAndUpdate.mockReturnValue(chainable({ ...drained, completions_count: 2 }));
+    User.findById.mockImplementation(() => chainable({ _id: 'creator1', walletAddress: 'mall1creator' }));
+
+    await checkAndResolve(approvedTask());
+
+    expect(Campaign.findOneAndUpdate).toHaveBeenCalledWith(
+      { _id: 'camp1', exhausted_notified_at: null },
+      expect.objectContaining({ $set: expect.objectContaining({ exhausted_notified_at: expect.any(Date) }) }),
+      expect.any(Object)
+    );
+    // announceExhaustion is fire-and-forget after the commit; let its
+    // microtasks drain before asserting on the notice.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(notifyUser).toHaveBeenCalledTimes(1);
+    expect(notifyUser.mock.calls[0][1]).toMatchObject({
+      kind: 'campaign',
+      category: 'campaigns',
+      title: expect.stringMatching(/run out of budget/i),
+    });
+  });
+
   test('rewards majority-matching reviewers and credits their mlpts_balance', async () => {
     const task = approvedTask();
+    const reward = voteRewardMlpts();
 
     await checkAndResolve(task);
 
@@ -287,11 +385,16 @@ describe('checkAndResolve — reward/penalty payout', () => {
     for (const id of ['r1', 'r2', 'r3', 'r4']) {
       expect(MinesReviewer.findOneAndUpdate).toHaveBeenCalledWith(
         { validator_id: id },
-        expect.objectContaining({ $inc: { total_earnings: VOTE_REWARD } }),
+        expect.objectContaining({ $inc: { total_earnings: reward } }),
         expect.any(Object)
       );
-      expect(User.findByIdAndUpdate).toHaveBeenCalledWith(id, { $inc: { mlpts_balance: VOTE_REWARD } });
+      expect(User.findByIdAndUpdate).toHaveBeenCalledWith(id, { $inc: { mlpts_balance: reward } });
     }
+  });
+
+  test('a vote pays the KSh 0.49 promise converted through the fiat peg, not a fixed MLPTS figure', () => {
+    // Default peg 1 MLPTS = KSh 2 → KSh 0.49 pays 0.245 MLPTS.
+    expect(voteRewardMlpts()).toBeCloseTo(0.245, 6);
   });
 
   test('does not reward the minority voter (voted no, task approved)', async () => {

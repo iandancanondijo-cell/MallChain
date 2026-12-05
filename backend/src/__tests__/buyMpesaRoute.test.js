@@ -60,7 +60,13 @@ jest.mock('../services/liquidityPoolCapService', () => ({
   invalidateCache: jest.fn(),
 }));
 jest.mock('../services/mallcoinService', () => ({
-  getMarketPrice: jest.fn().mockResolvedValue({ buyPriceKes: 1, sellPriceKes: 1 }),
+  getMarketPrice: jest.fn().mockResolvedValue({
+    buyPriceKes: 0.93,
+    sellPriceKes: 0.87,
+    midPriceKes: 0.9,
+    fallback: false,
+    source: 'onchain',
+  }),
 }));
 // Only the callback processor is stubbed (this suite asserts on DLQ enqueue
 // behaviour); describeFailure is the real translator, so a route change that
@@ -118,6 +124,7 @@ const IdempotencyKey = require('../models/IdempotencyKey');
 const User = require('../models/user');
 const { processMpesaCallback } = require('../services/mpesaCallbackService');
 const { enqueueFailedCallback } = require('../mallwallet/queue/paymentCallbackQueue');
+const { getMarketPrice } = require('../services/mallcoinService');
 const buyRoutes = require('../routes/buy');
 
 function buildApp() {
@@ -328,6 +335,78 @@ describe('POST /api/buy/reserve idempotency', () => {
 
     expect(res.status).toBe(403);
     expect(MallcoinPurchase.create).not.toHaveBeenCalled();
+  });
+});
+
+describe('buy price provenance', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    getMarketPrice.mockResolvedValue({ buyPriceKes: 0.1, sellPriceKes: 1.3, fallback: false });
+  });
+
+  test('config returns bounded rates with explicit on-chain provenance', async () => {
+    const res = await request(buildApp()).get('/api/buy/config');
+
+    expect(res.status).toBe(200);
+    expect(res.body.rates).toEqual({
+      buyPriceKes: 0.62,
+      sellPriceKes: 0.87,
+      fallback: false,
+      source: 'onchain',
+    });
+  });
+
+  test('config labels a configured default instead of presenting it as live', async () => {
+    getMarketPrice.mockResolvedValue({ buyPriceKes: 0.62, sellPriceKes: 0.58, fallback: true });
+
+    const res = await request(buildApp()).get('/api/buy/config');
+
+    expect(res.status).toBe(200);
+    expect(res.body.rates).toEqual({
+      buyPriceKes: 0.62,
+      sellPriceKes: 0.58,
+      fallback: true,
+      source: 'configured-default',
+    });
+  });
+
+  test('sell preview fails closed when only the configured fallback is available', async () => {
+    getMarketPrice.mockResolvedValue({ buyPriceKes: 0.62, sellPriceKes: 0.58, fallback: true });
+
+    const res = await request(buildApp()).get('/api/buy/sell/preview').query({ amount: 100 });
+
+    expect(res.status).toBe(503);
+    expect(res.body.error).toMatch(/Unable to verify the current market price/);
+  });
+
+  // A cash-out can be entered in shillings. The MLCNS figure the chain will
+  // move is then derived HERE, from this request's verified quote — not from a
+  // rate the browser chose — so the number the user reviews and the number the
+  // transaction moves cannot disagree.
+  test('sell preview derives the MLCNS amount from a KES request at the verified rate', async () => {
+    const { checkSellLiquidity } = require('../services/sellGateService');
+    checkSellLiquidity.mockResolvedValue({
+      ok: true, reserveKes: 5000, drawableKes: 5000, drawablePct: 10, availableKes: 5000,
+      inflowKes: 0, reserveFloorPct: 5, reserveFloorKes: 250, requestedPctOfPool: 1,
+      utilizationPercent: 5, resultingFloorPct: 6, error: null,
+    });
+
+    // 160 KES at the 0.80 KES/MALL on-chain quote below is exactly 200 MALL.
+    getMarketPrice.mockResolvedValue({ buyPriceKes: 0.8, sellPriceKes: 0.8, fallback: false, source: 'onchain' });
+    const res = await request(buildApp()).get('/api/buy/sell/preview').query({ amountKes: 160 });
+
+    expect(res.status).toBe(200);
+    expect(res.body.amount).toBe(200);
+    expect(res.body.sellPriceKes).toBe(0.8);
+    expect(res.body.estimatedKes).toBeCloseTo(160, 6);
+  });
+
+  test('sell preview refuses a non-positive KES amount before quoting', async () => {
+    const res = await request(buildApp()).get('/api/buy/sell/preview').query({ amountKes: -5 });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/amountKes/);
+    expect(getMarketPrice).not.toHaveBeenCalled();
   });
 });
 

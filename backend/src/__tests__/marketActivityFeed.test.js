@@ -118,7 +118,7 @@ describe('getRecentEvents', () => {
     const query = LiquidityPoolActivity.find.mock.calls[0][0]
     expect(query.status).toBe('success')
     expect(query.flow.$in.sort()).toEqual(
-      ['buy', 'mallpoints_convert', 'mallpoints_purchase', 'withdraw'].sort()
+      ['buy', 'mallpoints_convert', 'mlcns_swap_to_points', 'mallpoints_purchase', 'withdraw'].sort()
     )
     // A seven-day horizon, so the backlog is "what the market did this week",
     // not the whole collection sorted at request time.
@@ -180,9 +180,9 @@ describe('event shapes', () => {
     expect(new Date(event.timestamp).getFullYear()).toBeGreaterThanOrEqual(2026)
   })
 
-  test('a listing is priced in MAL, the escrow denom', () => {
+  test('a listing is priced in MALL, the escrow denom', () => {
     const event = toListingEvent({ _id: 'l', title: 'Oil 1L', price: 3.5, category: 'food', createdAt: new Date() })
-    expect(event.currency).toBe('MAL')
+    expect(event.currency).toBe('MALL')
     expect(event.price).toBe(3.5)
   })
 })

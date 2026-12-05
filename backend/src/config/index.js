@@ -458,6 +458,23 @@ function validateRuntimeSecrets() {
   }
 }
 
+// A request from a foreign Origin is a client mistake (or an attack), not a
+// server fault. The previous bare `new Error('Not allowed by CORS')` had no
+// statusCode, so the global error handler reported it as INTERNAL_ERROR/500
+// and logged it as a crash — noisy on the ops dashboards and misleading to
+// callers. Tag the error with 403 + a stable code so the handler refuses the
+// request cleanly. We still *throw* (rather than `callback(null, false)`)
+// because throwing stops the handler chain from running for a foreign origin,
+// while `false` would merely omit the CORS headers and still execute the route.
+function corsOriginDenied(origin) {
+  const err = new Error('Not allowed by CORS');
+  err.statusCode = 403;
+  err.code = 'cors_origin_denied';
+  err.expose = true;
+  err.origin = origin;
+  return err;
+}
+
 function getAllowedOrigins() {
   const baseOrigins = [
     config.frontendUrl,
@@ -477,14 +494,14 @@ function getAllowedOrigins() {
       if (/^http:\/\/(localhost|127\.0\.0\.1):\d+$/i.test(origin)) {
         return callback(null, true);
       }
-      return callback(new Error('Not allowed by CORS'));
+      return callback(corsOriginDenied(origin));
     };
   }
 
   return (origin, callback) => {
     if (!origin) return callback(null, true);
     if (baseOrigins.includes(origin)) return callback(null, true);
-    return callback(new Error('Not allowed by CORS'));
+    return callback(corsOriginDenied(origin));
   };
 }
 

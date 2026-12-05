@@ -21,13 +21,19 @@ const express = require('express');
 const mongoose = require('mongoose');
 const router = express.Router();
 const requireAuth = require('../middleware/requireAuth');
+const deviceIdentity = require('../middleware/deviceIdentity');
 const Session = require('../models/session');
 const logger = require('../utils/logger');
 const { browserLabel } = require('../utils/deviceInfo');
-const { endSessionByJti, endOtherSessions, recordIssuedSession } = require('../services/sessionRegistry');
+const { groupSessions } = require('../utils/sessionGrouping');
+const { endSessionByJti, endDeviceSessions, endOtherSessions, recordIssuedSession } = require('../services/sessionRegistry');
 const { effectiveSessionTtlMinutes } = require('../utils/sessionPolicy');
 
 router.use(requireAuth());
+// Assigns req.deviceKey (digest of the browser's device cookie), minting the
+// cookie if this request is the first from this browser. Needed on GET so a
+// backfilled row can be grouped with the browser it belongs to.
+router.use(deviceIdentity);
 
 /**
  * Response shape used across this file: `error` carries the human-readable
@@ -51,6 +57,9 @@ function shape(session, jti) {
     os: session.os || null,
     automatedClient: Boolean(session.automatedClient),
     loginMethod: session.loginMethod || null,
+    // Whether a second factor was presented at the sign-in this token came
+    // from. The panel used to have no way to answer "password or 2FA?".
+    mfaUsed: Boolean(session.mfaUsed),
     // Nothing here is invented: if the request did not state an address and no
     // GeoIP lookup is wired up, these stay null and the UI says so rather than
     // printing the old 'Unknown' placeholder as though it were a place.
@@ -85,6 +94,7 @@ async function ensureCurrentSessionRecord(req) {
     req,
     loginMethod: 'unknown',
     recordLogin: false,
+    deviceKey: req.deviceKey || null,
   });
 }
 
@@ -105,8 +115,18 @@ router.get('/', async (req, res) => {
     // the panel states the same lifetime the token was actually signed with.
     const { ttlMinutes } = await effectiveSessionTtlMinutes(req.user._id);
 
+    // One row per JWT is the revocation unit; the panel shows one row per
+    // device (utils/sessionGrouping.js). Both are returned: `devices` is what
+    // the UI renders, `sessions` stays for any caller that still wants the
+    // raw per-token list, and every device carries its session ids so a
+    // per-session action is still addressable.
+    const grouped = groupSessions(sessions, { currentJti: jti });
+
     res.json({
+      devices: grouped.devices,
       sessions: sessions.map((s) => shape(s, jti)),
+      deviceCount: grouped.deviceCount,
+      totalSessions: grouped.totalSessions,
       policy: {
         // The Settings copy used to promise "sessions automatically expire
         // after 24 hours of inactivity". Neither half was true: the lifetime is
@@ -124,6 +144,56 @@ router.get('/', async (req, res) => {
   } catch (error) {
     logger.error('sessions', 'Failed to get sessions', error);
     refuse(res, 500, 'session_list_failed', 'Could not load your active sessions. Try again in a moment.');
+  }
+});
+
+/**
+ * POST /api/sessions/devices/:deviceKey/logout — end every session on one
+ * device. This is what the panel's per-device "Sign out" calls: a device that
+ * rotated once holds more than one JWT row, and closing only the newest would
+ * leave the older one usable.
+ *
+ * The device you are using is refused for the same reason a single current
+ * session is: it would cut off the request that asked. Use /api/auth/logout.
+ */
+router.post('/devices/:deviceKey/logout', async (req, res) => {
+  try {
+    const userId = req.user._id;
+    const jti = currentJti(req);
+    const deviceKey = String(req.params.deviceKey || '').toLowerCase();
+
+    // A device key is the 64-char hex digest this server issued; anything
+    // else cannot name a row that belongs to this account.
+    if (!/^[a-f0-9]{64}$/.test(deviceKey)) {
+      return refuse(res, 404, 'device_not_found', 'No device with that id is signed in to your account.');
+    }
+
+    const rows = await Session.find({ userId, deviceKey, isActive: true }).lean();
+    if (!rows.length) {
+      return refuse(res, 404, 'device_not_found', 'That device is no longer signed in to your account.');
+    }
+
+    if (jti && rows.some((row) => row.jti === jti)) {
+      return refuse(
+        res,
+        409,
+        'current_session_not_terminable',
+        'That is the device you are using right now. Use Sign out to end it — ending it here would cut off the request that asked.'
+      );
+    }
+
+    const { closed } = await endDeviceSessions({ userId, deviceKey, exceptJti: jti });
+
+    logger.info('sessions', 'Device sessions terminated', {
+      userId: String(userId),
+      deviceSessions: rows.length,
+      closed,
+    });
+
+    res.json({ ok: true, terminated: true, sessionsClosed: closed });
+  } catch (error) {
+    logger.error('sessions', 'Failed to logout device', error);
+    refuse(res, 500, 'session_logout_failed', 'Could not end that device. Try again in a moment.');
   }
 });
 

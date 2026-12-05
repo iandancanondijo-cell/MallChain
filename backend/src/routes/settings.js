@@ -593,7 +593,11 @@ router.post('/security/2fa/enable', auth, limiters.strict, async (req, res) => {
     }
 
     const backupCodes = totp.generateBackupCodes();
-    const backupCodeHashes = await Promise.all(backupCodes.map((c) => bcrypt.hash(c, 10)));
+    // Hash the canonical (lower-case, unspaced) form: that is exactly what
+    // backupCodeCandidates() produces from input at sign-in.
+    const backupCodeHashes = await Promise.all(
+      backupCodes.map((c) => bcrypt.hash(totp.normalizeBackupCode(c), 10))
+    );
 
     settings.security.twoFactorSecret = pendingSecret;
     settings.security.twoFactorPendingSecret = undefined;
@@ -625,8 +629,12 @@ router.post('/security/2fa/disable', auth, limiters.strict, async (req, res) => 
     const validTotp = code && totp.verifyToken(settings.security.twoFactorSecret, code);
     let validBackup = false;
     if (!validTotp && code) {
+      const candidates = totp.backupCodeCandidates(code);
       for (const hash of settings.security.twoFactorBackupCodeHashes || []) {
-        if (await bcrypt.compare(String(code).trim().toUpperCase(), hash)) { validBackup = true; break; }
+        for (const candidate of candidates) {
+          if (await bcrypt.compare(candidate, hash)) { validBackup = true; break; }
+        }
+        if (validBackup) break;
       }
     }
     if (!validTotp && !validBackup) {

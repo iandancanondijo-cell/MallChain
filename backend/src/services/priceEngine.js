@@ -34,6 +34,7 @@
  * `services/blockBroadcaster.js`.
  */
 const { getMarketPrice } = require('./mallcoinService')
+const { normalizeMarketPrice, isVerifiedMarketPrice } = require('./marketPriceContract')
 const { getMallpointPriceKes } = require('./economyConstants')
 const { getFxRate } = require('./fxService')
 const LiquidityPoolActivity = require('./../models/LiquidityPoolActivity')
@@ -116,7 +117,8 @@ async function readVolume24h() {
  */
 async function buildSnapshot(history = []) {
   const market = await getMarketPrice()
-  const midPriceKes = market.midPriceKes
+  const quote = normalizeMarketPrice(market)
+  const midPriceKes = quote.midPriceKes
   const mlptsPriceKes = getMallpointPriceKes()
   const [usd, volume] = await Promise.all([
     readUsd(midPriceKes, mlptsPriceKes),
@@ -124,17 +126,20 @@ async function buildSnapshot(history = []) {
   ])
 
   const snapshot = {
-    buyPriceKes: round(market.buyPriceKes, 6),
-    sellPriceKes: round(market.sellPriceKes, 6),
+    buyPriceKes: round(quote.buyPriceKes, 6),
+    sellPriceKes: round(quote.sellPriceKes, 6),
     midPriceKes: round(midPriceKes, 6),
     mlptsPriceKes: round(mlptsPriceKes, 6),
     usd,
     volume24h: volume,
     change24h: changeFromHistory(history, midPriceKes),
-    // 'chain' = read from the node; 'configured-default' = the node was
-    // unreachable and these are the configured fallbacks. Surfaced because the
-    // difference matters to anyone reading a stalled price panel.
-    source: market.fallback ? 'configured-default' : 'chain',
+    // 'chain' requires a verified on-chain read. Configured defaults and
+    // provenance-less legacy values must never pose as a live measurement.
+    source: isVerifiedMarketPrice(market)
+      ? 'chain'
+      : market.fallback === true
+        ? 'configured-default'
+        : 'unverified',
     asOf: new Date().toISOString(),
   }
   return snapshot

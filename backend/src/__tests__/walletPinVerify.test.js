@@ -32,9 +32,12 @@ jest.mock('../models/PinAttempt', () => ({
   resetAttempts: jest.fn(),
   findOne: jest.fn(),
 }));
-jest.mock('../models/user', () => ({ findById: jest.fn() }));
+jest.mock('../models/user', () => ({ findById: jest.fn(), updateOne: jest.fn() }));
 jest.mock('../utils/logger', () => ({
   info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn(),
+}));
+jest.mock('../services/auditLogService', () => ({
+  logAuditEvent: jest.fn().mockResolvedValue(null),
 }));
 
 const bcrypt = require('bcryptjs');
@@ -143,5 +146,61 @@ describe('POST /api/wallet/pin/verify-pin response codes', () => {
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ ok: true, valid: true, locked: false });
     expect(PinAttempt.resetAttempts).toHaveBeenCalledWith('user-1');
+  });
+
+  test('a legacy version-0 cipher is relabelled: 200 method cipher, hash moved to cipherHash', async () => {
+    // The pre-versioning set-pin could store a cipher's hash in pinHash. Naming
+    // that match 'pin' sends the client looking for a cipher ciphertext under
+    // the 'pin' credential, which it does not have — so it reports the device as
+    // missing the very keys it is holding. Report the true method and heal the
+    // slot.
+    User.findById.mockReturnValue({
+      select: () => ({
+        lean: () => Promise.resolve({
+          _id: 'user-1',
+          wallet: { pinHash: '$2b$10$legacycipherhash', protectionVersion: 0 },
+        }),
+      }),
+    });
+    bcrypt.compare.mockResolvedValue(true);
+    User.updateOne.mockResolvedValue({ modifiedCount: 1 });
+
+    const res = await request(app())
+      .post('/api/wallet/pin/verify-pin')
+      .send({ pin: 'riverstone19' });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ ok: true, valid: true, method: 'cipher', activeMethod: 'cipher' });
+    expect(User.updateOne).toHaveBeenCalledWith(
+      expect.objectContaining({
+        _id: 'user-1',
+        'wallet.protectionVersion': { $in: [0, null] },
+        'wallet.pinHash': '$2b$10$legacycipherhash',
+      }),
+      expect.objectContaining({
+        $set: expect.objectContaining({ 'wallet.cipherHash': '$2b$10$legacycipherhash', 'wallet.activeMethod': 'cipher' }),
+        $unset: expect.objectContaining({ 'wallet.pinHash': '' }),
+      }),
+    );
+  });
+
+  test('a legacy digits-only secret still reports pin and is not moved', async () => {
+    User.findById.mockReturnValue({
+      select: () => ({
+        lean: () => Promise.resolve({
+          _id: 'user-1',
+          wallet: { pinHash: '$2b$10$legacypinhash', protectionVersion: 0 },
+        }),
+      }),
+    });
+    bcrypt.compare.mockResolvedValue(true);
+
+    const res = await request(app())
+      .post('/api/wallet/pin/verify-pin')
+      .send({ pin: '13579246' });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ ok: true, valid: true, method: 'pin', activeMethod: 'pin' });
+    expect(User.updateOne).not.toHaveBeenCalled();
   });
 });

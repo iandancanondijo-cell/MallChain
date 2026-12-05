@@ -66,7 +66,7 @@ describe('GET /api/market/price — aggregates answer null when the range is not
     await ctrl.getMarketPrice({ query: {} }, res);
 
     const body = res.json.mock.calls[0][0];
-    expect(body.market_price.mid).toBe(2.0);
+    expect(body.market_price.mid).toBe(0.9);
     expect(body.aggregates['7d']).toBeNull();
     expect(body.aggregates['24h']).toBeNull();
     // Nothing in the response pretends a fresh process has a week of history.
@@ -90,7 +90,9 @@ describe('GET /api/market/price — aggregates answer null when the range is not
     expect(agg).not.toBeNull();
     expect(agg.source).toBe('store');
     expect(agg.past).toBe(1.0);
-    expect(agg.pct).toBeCloseTo(100, 5);
+    // The recorded past stays 1.0; the current 210/190-cent legacy quote is
+    // clamped to the 93/87 ceiling, whose midpoint is 0.9.
+    expect(agg.pct).toBeCloseTo(-10, 5);
     expect(new Date(agg.since).getTime()).toBeLessThanOrEqual(Date.now() - 7 * 24 * 60 * MIN);
   });
 
@@ -109,7 +111,8 @@ describe('GET /api/market/price — aggregates answer null when the range is not
     const agg = res.json.mock.calls[0][0].aggregates['10m'];
     expect(agg.source).toBe('process');
     expect(agg.past).toBe(2.5);
-    expect(agg.pct).toBeCloseTo(-20, 5);
+    // Historical 2.5 is not rewritten; only today's quote is bounded to 0.9.
+    expect(agg.pct).toBeCloseTo(-64, 5);
     priceHistory.length = 0;
   });
 });
@@ -226,8 +229,8 @@ describe('GET /api/market/cap', () => {
     const body = res.json.mock.calls[0][0];
     expect(body.totalSupply).toBe(1_000_000);
     expect(body.circulatingSupply).toBe(250_000_000);
-    expect(body.priceKes).toBe(2);
-    expect(body.marketCapKes).toBe(500_000_000);
+    expect(body.priceKes).toBe(0.9);
+    expect(body.marketCapKes).toBe(225_000_000);
     expect(body.currency).toBe('KES');
     expect(body.asOfHeight).toBe(4242);
     expect(body.supplyFallback).toBeNull();
@@ -283,7 +286,7 @@ describe('GET /api/market/cap', () => {
     expect(noPrice.status).toHaveBeenCalledWith(502);
   });
 
-  test('502s on a zero price rather than reporting a zero cap as a measurement', async () => {
+  test('normalizes a legacy zero quote to the protocol floor rather than publishing a zero cap', async () => {
     const { ctrl, axios } = freshLoad();
     axios.get.mockImplementation((url) =>
       url.includes('emission_state')
@@ -294,6 +297,8 @@ describe('GET /api/market/cap', () => {
     const res = mockRes();
     await ctrl.getMarketCap({}, res);
 
-    expect(res.status).toHaveBeenCalledWith(502);
+    const body = res.json.mock.calls[0][0];
+    expect(body.priceKes).toBe(0.6);
+    expect(body.marketCapKes).toBe(150_000_000);
   });
 });

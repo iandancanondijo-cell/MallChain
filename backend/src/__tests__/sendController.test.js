@@ -457,7 +457,10 @@ describe('sendController — real mall1... address flow (regression for a81288e)
         expect.stringContaining('/tx_search'),
         expect.objectContaining({
           params: expect.objectContaining({
-            query: expect.stringContaining("tx.hash='0xABC123"),
+            // CometBFT hex-decodes the tx.hash query value itself: a "0x"
+            // prefix makes the node answer "invalid byte: U+0078 'x'", so the
+            // hash has to go out as plain hex.
+            query: expect.stringContaining("tx.hash='ABC123"),
           }),
         })
       );

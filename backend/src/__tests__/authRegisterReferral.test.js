@@ -2,6 +2,39 @@ const request = require('supertest');
 const express = require('express');
 const { blindIndex } = require('../utils/fieldEncryption');
 
+// login() gates on Redis before it answers anything: the failed-login lockout
+// (checkAccountLock) and the 15-minute expiry cooldown (checkLoginCooldown),
+// both of which FAIL CLOSED — a call that never returns is treated exactly
+// like a lockout. So with no in-process double these two awaits sit until the
+// test times out, which is what a suite run against a machine whose Redis is
+// stopped looks like: not an auth bug, a suite that only passes when a
+// developer happens to be running the cache. Same in-memory Map double
+// sessionCooldown.test.js uses (see also: it must not leak lockouts into a
+// live local Redis).
+const mockRedisStore = new Map();
+const mockRedisClient = {
+  get: jest.fn(async (k) => (mockRedisStore.has(k) ? mockRedisStore.get(k) : null)),
+  set: jest.fn(async (k, v) => { mockRedisStore.set(k, String(v)); return 'OK'; }),
+  incr: jest.fn(async (k) => {
+    const n = (Number(mockRedisStore.get(k)) || 0) + 1;
+    mockRedisStore.set(k, String(n));
+    return n;
+  }),
+  expire: jest.fn(async () => 1),
+  ttl: jest.fn(async () => -2),
+  del: jest.fn(async (k) => (mockRedisStore.delete(k) ? 1 : 0)),
+  quit: jest.fn(async () => {}),
+};
+jest.mock('../mallwallet/queue/redis', () => () => mockRedisClient);
+
+// Login completion emits a notification through activityEvents, which writes
+// to Mongo and (on a miss) reaches for the chain — none of it is under test
+// here, and an unawaited rejection is what turns a green suite into a noisy one.
+jest.mock('../services/activityEvents', () => ({
+  emitNewLogin: jest.fn().mockResolvedValue(undefined),
+  emitAccountCreated: jest.fn().mockResolvedValue(undefined),
+}));
+
 jest.mock('../models/user', () => ({
   findOne: jest.fn(),
   create: jest.fn(),
@@ -38,6 +71,7 @@ describe('POST /api/auth/register — user payload + referral attribution', () =
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockRedisStore.clear();
   });
 
   // login() looks the account up as User.findOne({ email_blind }).select('+password')

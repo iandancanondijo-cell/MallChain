@@ -6,6 +6,7 @@ const { config } = require('../config');
 const { createBlockchainBreaker, createPaymentBackoff } = require('../utils/circuitBreaker');
 const { paymentFailuresTotal } = require('../utils/metrics');
 const { getMarketPrice } = require('./mallcoinService');
+const { requireVerifiedMarketPrice } = require('./marketPriceContract');
 const { checkPayoutLimits, recordPayout } = require('./treasuryLimitsService');
 const logger = require('../utils/logger');
 
@@ -19,9 +20,6 @@ const {
   commandId: COMMAND_ID,
   payoutCallbackUrl: PAYOUT_CALLBACK_URL,
 } = config.payment.safaricom;
-// Fallback only, matching mallcoinService's on-chain MarketPrice default
-// (SellPrice: 58 => KES 0.58) — used if the chain is unreachable.
-const DEFAULT_PESA_PRICE_KES = Number(process.env.MLCNS_SELL_PRICE_KES || 0.58);
 const safaricomBreaker = createBlockchainBreaker();
 const paymentBackoff = createPaymentBackoff();
 
@@ -53,11 +51,23 @@ async function getSafaricomToken() {
 }
 
 async function initiateB2CPayout({ sellerPhone, mlcnsAmount, saleId }) {
-  // Use the live on-chain sell price so payouts track dynamic pricing
-  // instead of a stale fixed rate; fall back to the default if the chain
-  // is unreachable (getMarketPrice already handles that internally).
-  const { sellPriceKes } = await getMarketPrice();
-  const effectiveSellPriceKes = sellPriceKes || DEFAULT_PESA_PRICE_KES;
+  // A payout is a financial action: never price it from configured defaults or
+  // a legacy cache entry whose provenance cannot be proven. The caller can
+  // retry after the chain read recovers; no Safaricom request has been made.
+  let effectiveSellPriceKes;
+  try {
+    const market = await getMarketPrice();
+    effectiveSellPriceKes = requireVerifiedMarketPrice(market).sellPriceKes;
+  } catch (err) {
+    paymentFailuresTotal.inc({ reason: 'b2c_price_unverified' });
+    return {
+      ok: false,
+      error: 'Unable to verify the current market price right now. Please try again shortly.',
+      code: 'market_price_unverified',
+      retryable: true,
+      providerMode: getProviderMode(),
+    };
+  }
 
   // Calculate pesa amount from MLCNS
   const pesaAmount = Math.round(mlcnsAmount * effectiveSellPriceKes * 100);

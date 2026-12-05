@@ -222,6 +222,10 @@ async function emitMlptsConversionCompleted(userId, data) {
   return emit('mlpts.conversion_completed', userId, data);
 }
 
+async function emitMlptsSwapInCompleted(userId, data) {
+  return emit('mlpts.swap_in_completed', userId, data);
+}
+
 async function emitMlptsCycleOpened(userId, data) {
   return emit('mlpts.emission_cycle_opened', userId, data);
 }
@@ -646,6 +650,7 @@ module.exports = {
   emitMlptsUsed,
   emitMlptsConversionEligible,
   emitMlptsConversionCompleted,
+  emitMlptsSwapInCompleted,
   emitMlptsCycleOpened,
   emitMlptsPoolDepleted,
 

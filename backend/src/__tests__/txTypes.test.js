@@ -139,7 +139,7 @@ describe('classifyMessage', () => {
       '/marketplace.mlcoin.v1.MsgApprove',
       '/marketplace.mlcoin.v1.MsgTransferFrom',
       '/marketplace.mlcoin.v1.MsgSetCurrencyRate',
-      '/marketplace.mlcoin.v1.MsgBurn',
+      '/marketplace.mlcoin.v1.MsgBurnMallcoin',
       '/marketplace.mallpoints.v1.MsgConvertToMallcoin',
       '/marketplace.mallpoints.v1.MsgAwardPoints',
       '/marketplace.badge.v1.MsgIssueBadge',

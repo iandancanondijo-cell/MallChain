@@ -69,6 +69,7 @@ const contractsRoutes = require('./routes/contracts');
 const careersRoutes = require('./routes/careers');
 const devhubRoutes = require('./routes/devhub');
 const settingsRoutes = require('./routes/settings');
+const contactsRoutes = require('./routes/contacts');
 const rewardsRoutes = require('./routes/rewards');
 const addressMapRoutes = require('./routes/addressMap');
 const searchRoutes = require('./routes/search');
@@ -526,6 +527,8 @@ const complianceRoutes = require('./routes/compliance');
 app.use('/api/compliance', complianceRoutes);
 const sessionsRoutes = require('./routes/sessions');
 app.use('/api/sessions', sessionsRoutes);
+const webauthnRoutes = require('./routes/webauthn');
+app.use('/api/webauthn', webauthnRoutes);
 const loginActivityRoutes = require('./routes/loginActivity');
 app.use('/api/login-activity', loginActivityRoutes);
 const emailManagementRoutes = require('./routes/emailManagement');
@@ -796,6 +799,7 @@ app.use('/api/contracts', contractsRoutes);
 app.use('/api/careers', careersRoutes);
 app.use('/api/devhub', devhubRoutes);
 app.use('/api/settings', settingsRoutes);
+app.use('/api/contacts', contactsRoutes);
 const whatsappWebhookRoutes = require('./routes/whatsappWebhook');
 app.use('/api/whatsapp', whatsappWebhookRoutes);
 app.use('/api/rewards', rewardsRoutes);
@@ -1452,6 +1456,14 @@ io.on('connection', socket => {
     // cooldown keeps "always notify" responsive to new work without re-mailing
     // an unchanged queue every hour. Skipped when DISABLE_CRON=1.
     require('./jobs/pendingTaskNotifier').start();
+
+    // Hourly chain↔ledger balance check (see jobs/chainParityMonitor.js):
+    // recomputes x/mlcoin's own supply identity from the raw store read,
+    // compares every on-chain per-activity position with this backend's
+    // durable record of the same movement, stores the report, and emails
+    // treasury/super admins when the two disagree or a component missed a flow.
+    // Read-only — it moves nothing. Skipped when DISABLE_CRON=1.
+    require('./jobs/chainParityMonitor').start();
 
     // Cleanup on shutdown. SIGTERM is what `kill`, nodemon, systemd and PM2
     // actually send — handling only SIGINT meant the ordinary restart path

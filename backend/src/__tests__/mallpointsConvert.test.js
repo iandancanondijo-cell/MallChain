@@ -66,6 +66,11 @@ jest.mock('../services/badgeService', () => ({
 }));
 jest.mock('../services/faucetService', () => ({
   creditMlcns: jest.fn(),
+  preflightMlcnsPayout: jest.fn(),
+  // The per-conversion payout ceiling the route now converts into a points
+  // cap. Kept at the deployed default (FAUCET_MAX_MLCNS) so the tests describe
+  // real numbers rather than an arbitrary fixture.
+  payoutMaxMlcns: jest.fn(() => 10000),
 }));
 jest.mock('../services/mallcoinService', () => ({
   getMarketPrice: jest.fn(),
@@ -86,9 +91,10 @@ jest.mock('../mallwallet/security/verifyAdr036', () => ({
 }));
 
 const MallPointAccount = require('../models/MallPointAccount');
+const User = require('../models/user');
 const { buildConversionStatus } = require('../services/mallpointsService');
 const { getUserBadgeInfo } = require('../services/badgeService');
-const { creditMlcns } = require('../services/faucetService');
+const { creditMlcns, preflightMlcnsPayout, payoutMaxMlcns } = require('../services/faucetService');
 const { getMarketPrice } = require('../services/mallcoinService');
 const { recordLiquidityActivity } = require('../services/liquidityActivityService');
 const { verifyConvertSignature } = require('../mallwallet/security/verifyAdr036');
@@ -129,9 +135,12 @@ describe('POST /api/mallpoints/convert', () => {
     // suite's pass/fail depend on whether a real Redis was running
     // wherever it happened to execute, rather than on the code under test.
     process.env.TEST_MODE = 'true';
+    payoutMaxMlcns.mockReturnValue(10000);
     getUserBadgeInfo.mockResolvedValue({ exists: false });
     buildConversionStatus.mockReturnValue({ canConvert: true, reason: null });
     verifyConvertSignature.mockReturnValue(true);
+    // Default: the payout path can pay. Cases that need a refusal set their own.
+    preflightMlcnsPayout.mockResolvedValue(null);
   });
 
   function mockAccount(balance) {
@@ -142,9 +151,32 @@ describe('POST /api/mallpoints/convert', () => {
     return acc;
   }
 
+  // The rate the amount cap is derived from is computed by the real
+  // services/conversionRateOracle, so the cap is read from GET /api/mallpoints/price
+  // rather than hardcoded: that endpoint is what the conversion screen uses to
+  // offer the choice, and the two must agree by construction rather than by two
+  // tests both saying "3000".
+  //
+  // The price is pinned through buy/sell rather than midPriceKes because
+  // marketPriceContract.normalizeMarketPrice derives the mid from buy+sell and
+  // silently falls back to the protocol defaults (0.62/0.58 → mid 0.60) when
+  // they are absent — a `{ midPriceKes }` fixture is not the quote the oracle
+  // actually sees.
+  async function publishedConversion(buyPriceKes = 0.625, sellPriceKes = 0.625) {
+    getMarketPrice.mockResolvedValue({ buyPriceKes, sellPriceKes });
+    const res = await request(app).get('/api/mallpoints/price');
+    expect(res.status).toBe(200);
+    expect(res.body.conversion).toBeTruthy();
+    return res.body.conversion;
+  }
+
   test('converts using the live MLCNS price, not a flat 1:1 rate', async () => {
     mockAccount(100); // 100 MLPTS
-    getMarketPrice.mockResolvedValue({ midPriceKes: 0.625 }); // MLCNS price
+    getMarketPrice.mockResolvedValue({
+      buyPriceKes: 0.625,
+      sellPriceKes: 0.625,
+      midPriceKes: 0.625,
+    }); // MLCNS price; the oracle recomputes mid from normalized buy/sell
     creditMlcns.mockResolvedValue({ txHash: '0xabc' });
 
     const res = await request(app).post('/api/mallpoints/convert').send(validBody);
@@ -191,6 +223,237 @@ describe('POST /api/mallpoints/convert', () => {
     expect(res.status).toBe(502);
     expect(acc.balance).toBe(50); // restored after being decremented
     expect(recordLiquidityActivity).not.toHaveBeenCalled();
+  });
+
+  describe('payout pre-flight: never debit points the server cannot pay for', () => {
+    test('refuses before touching any balance when payouts are switched off', async () => {
+      mockAccount(50);
+      getMarketPrice.mockResolvedValue({ midPriceKes: 0.6 });
+      preflightMlcnsPayout.mockResolvedValue({
+        status: 503,
+        code: 'payout_disabled',
+        error: 'Mallcoin payouts are switched off on this deployment, so Mallpoints cannot be converted yet.',
+      });
+
+      const res = await request(app).post('/api/mallpoints/convert').send(validBody);
+
+      expect(res.status).toBe(503);
+      expect(res.body.code).toBe('payout_disabled');
+      expect(res.body.pointsDeducted).toBe(false);
+      expect(res.body.conversionStatus.canConvert).toBe(false);
+      expect(res.body.conversionStatus.reason).toBe(
+        'Mallcoin payouts are switched off on this deployment, so Mallpoints cannot be converted yet.'
+      );
+      // Nothing was touched: no debit, no payout attempt, no ledger row.
+      expect(MallPointAccount.findOneAndUpdate).not.toHaveBeenCalled();
+      expect(creditMlcns).not.toHaveBeenCalled();
+      expect(recordLiquidityActivity).not.toHaveBeenCalled();
+    });
+
+    test('turns the payout cap into the number of points a holder can convert', async () => {
+      // Backstop for a disagreement between the two views of the cap: the route
+      // already refuses an over-limit amount from its own oracle reading, so the
+      // only way to reach preflightMlcnsPayout with `over_payout_limit` is the
+      // payout path computing a different number (rate moved between the preview
+      // and the payout, or FAUCET_MAX_MLCNS differs from what /price published).
+      // The response must still hand back a convertible amount instead of a dead
+      // end — hence the balance below the cap and the untouched 3000 assertion.
+      mockAccount(2500);
+      getMarketPrice.mockResolvedValue({ midPriceKes: 0.6 });
+      preflightMlcnsPayout.mockResolvedValue({
+        status: 400,
+        code: 'over_payout_limit',
+        error: 'This conversion pays out 16666.665 Mallcoin, above the 10000 maximum for a single conversion.',
+        maxMlcns: 10000,
+      });
+
+      const res = await request(app).post('/api/mallpoints/convert').send(validBody);
+
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('over_payout_limit');
+      expect(res.body.payoutMaxMlcns).toBe(10000);
+      // 10000 MALL ÷ 3.333333 MALL per point = 3000 points per conversion.
+      expect(res.body.maxPointsPerConversion).toBe(3000);
+      expect(MallPointAccount.findOneAndUpdate).not.toHaveBeenCalled();
+      expect(creditMlcns).not.toHaveBeenCalled();
+    });
+
+    test('lets a convertible amount through to the payout unchanged', async () => {
+      mockAccount(100);
+      getMarketPrice.mockResolvedValue({ midPriceKes: 0.625 });
+      creditMlcns.mockResolvedValue({ txHash: '0xfeed' });
+
+      const res = await request(app).post('/api/mallpoints/convert').send(validBody);
+
+      expect(res.status).toBe(200);
+      // Asserted against the rate the response itself reports rather than a
+      // fixed 320: services/conversionRateOracle.js caches its answer for a
+      // TTL, so within one Jest process the rate can be the one an earlier
+      // test caused it to compute. What must hold regardless is that the
+      // payout is asked for exactly what the pre-flight was asked about, and
+      // that the amount matches the published rate.
+      const ratio = res.body.ratio.proposed_rate / res.body.ratio.rate_scale;
+      expect(res.body.mallcoins).toBeCloseTo(100 * ratio, 6);
+      expect(preflightMlcnsPayout).toHaveBeenCalledWith(address, res.body.mallcoins);
+      expect(creditMlcns).toHaveBeenCalledWith(address, res.body.mallcoins);
+    });
+
+    test('restores the profile MLPTS balance, not just the points account, when the payout fails', async () => {
+      mockAccount(50);
+      getMarketPrice.mockResolvedValue({ midPriceKes: 0.6 });
+      User.findOne.mockImplementation(() => ({
+        session: jest.fn(async () => ({ _id: 'user-1', walletAddress: address })),
+      }));
+      creditMlcns.mockRejectedValue(new Error('broadcast failed'));
+
+      const res = await request(app).post('/api/mallpoints/convert').send(validBody);
+
+      expect(res.status).toBe(502);
+      expect(res.body.pointsDeducted).toBe(false);
+      const moves = User.updateOne.mock.calls.map(([, u]) => u.$inc.mlpts_balance);
+      // The transaction debited the profile by 50; the rollback must add 50
+      // back, or a failed payout silently destroys the user's points.
+      expect(moves).toEqual([-50, 50]);
+    });
+  });
+
+  describe('choosing how many points to convert', () => {
+    // Before this, /convert always converted Math.floor(balance). A single
+    // payout is capped (10,000 MLCNS ≈ 3,125 points at 0.625 KES), so holders
+    // above the cap were refused outright and holders below it had no say.
+    test('the ceiling /price publishes is the ceiling /convert enforces', async () => {
+      const conversion = await publishedConversion();
+
+      expect(conversion.payoutMaxMlcns).toBe(10000);
+      expect(conversion.valueRatio).toBeCloseTo(3.2, 6);
+      expect(conversion.maxPointsPerConversion).toBe(Math.floor(10000 / conversion.valueRatio));
+      expect(conversion.maxPointsPerConversion).toBe(3125);
+    });
+
+    test('honours an explicit partial amount and reports what is left', async () => {
+      const { maxPointsPerConversion } = await publishedConversion();
+      const balance = maxPointsPerConversion * 2; // comfortably over one conversion
+      mockAccount(balance);
+      // The profile debit has to follow the chosen amount too, or GATE 61's
+      // MallPointAccount ↔ User.mlpts_balance parity breaks on partials.
+      User.findOne.mockImplementation(() => ({
+        session: jest.fn(async () => ({ _id: 'user-1', walletAddress: address, mlpts_balance: balance })),
+      }));
+      creditMlcns.mockResolvedValue({ txHash: '0xpartial' });
+
+      const res = await request(app).post('/api/mallpoints/convert')
+        .send({ ...validBody, points: maxPointsPerConversion });
+
+      expect(res.status).toBe(200);
+      expect(res.body.convertedPoints).toBe(maxPointsPerConversion);
+      expect(res.body.remainingPoints).toBe(balance - maxPointsPerConversion);
+      expect(MallPointAccount.findOneAndUpdate.mock.calls[0][1].$inc.balance).toBe(-maxPointsPerConversion);
+      expect(User.updateOne.mock.calls[0][1].$inc.mlpts_balance).toBe(-maxPointsPerConversion);
+      expect(creditMlcns).toHaveBeenCalledWith(address, res.body.mallcoins);
+      const ratio = res.body.ratio.proposed_rate / res.body.ratio.rate_scale;
+      expect(res.body.mallcoins).toBeCloseTo(maxPointsPerConversion * ratio, 6);
+      // Half the balance deliberately survives the window.
+      expect(res.body.mallcoins).toBeLessThan(10001);
+    });
+
+    test('asks for an amount instead of silently spending the window on part of the balance', async () => {
+      const { maxPointsPerConversion } = await publishedConversion();
+      mockAccount(maxPointsPerConversion + 250);
+
+      const res = await request(app).post('/api/mallpoints/convert').send(validBody);
+
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('amount_required');
+      expect(res.body.pointsDeducted).toBe(false);
+      expect(res.body.balancePoints).toBe(maxPointsPerConversion + 250);
+      expect(res.body.maxPointsPerConversion).toBe(maxPointsPerConversion);
+      expect(res.body.payoutMaxMlcns).toBe(10000);
+      // The window itself is still open — the refusal is about the amount, so
+      // the client must not be told it cannot convert at all.
+      expect(res.body.conversionStatus.canConvert).toBe(true);
+      expect(MallPointAccount.findOneAndUpdate).not.toHaveBeenCalled();
+      expect(creditMlcns).not.toHaveBeenCalled();
+      expect(recordLiquidityActivity).not.toHaveBeenCalled();
+    });
+
+    test('refuses an explicit amount above the ceiling before consulting the payout path', async () => {
+      const { maxPointsPerConversion } = await publishedConversion();
+      mockAccount(maxPointsPerConversion * 3);
+
+      const res = await request(app).post('/api/mallpoints/convert')
+        .send({ ...validBody, points: maxPointsPerConversion + 1 });
+
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('over_payout_limit');
+      expect(res.body.balancePoints).toBe(maxPointsPerConversion * 3);
+      expect(res.body.maxPointsPerConversion).toBe(maxPointsPerConversion);
+      expect(res.body.pointsDeducted).toBe(false);
+      expect(preflightMlcnsPayout).not.toHaveBeenCalled();
+      expect(creditMlcns).not.toHaveBeenCalled();
+    });
+
+    test('refuses an amount the holder does not have', async () => {
+      const { maxPointsPerConversion } = await publishedConversion();
+      mockAccount(40);
+
+      const res = await request(app).post('/api/mallpoints/convert')
+        .send({ ...validBody, points: maxPointsPerConversion });
+
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('insufficient_points');
+      expect(res.body.balancePoints).toBe(40);
+      expect(creditMlcns).not.toHaveBeenCalled();
+    });
+
+    test.each([[10.5], [0], [-5], ['ten'], [true], [[]], [{}]])('rejects a points value that is not a positive whole number (%p)', async (points) => {
+      mockAccount(500);
+
+      const res = await request(app).post('/api/mallpoints/convert').send({ ...validBody, points });
+
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('invalid_points');
+      expect(MallPointAccount.findOneAndUpdate).not.toHaveBeenCalled();
+      expect(creditMlcns).not.toHaveBeenCalled();
+    });
+
+    test('accepts a whole number sent as a string, the way a form field submits it', async () => {
+      mockAccount(500);
+      getMarketPrice.mockResolvedValue({ buyPriceKes: 0.625, sellPriceKes: 0.625 });
+      creditMlcns.mockResolvedValue({ txHash: '0xstr' });
+
+      const res = await request(app).post('/api/mallpoints/convert').send({ ...validBody, points: '200' });
+
+      expect(res.status).toBe(200);
+      expect(res.body.convertedPoints).toBe(200);
+      expect(res.body.remainingPoints).toBe(300);
+    });
+
+    test('rolls back the chosen amount, not the whole balance, when the payout fails', async () => {
+      const { maxPointsPerConversion } = await publishedConversion();
+      const acc = mockAccount(maxPointsPerConversion * 2);
+      creditMlcns.mockRejectedValue(new Error('broadcast failed'));
+
+      const res = await request(app).post('/api/mallpoints/convert')
+        .send({ ...validBody, points: maxPointsPerConversion });
+
+      expect(res.status).toBe(502);
+      expect(res.body.pointsDeducted).toBe(false);
+      expect(acc.balance).toBe(maxPointsPerConversion * 2);
+      expect(MallPointAccount.findOneAndUpdate.mock.calls.pop()[1].$inc.balance).toBe(maxPointsPerConversion);
+    });
+
+    test('a balance under the ceiling still converts in full when no amount is sent', async () => {
+      mockAccount(100);
+      getMarketPrice.mockResolvedValue({ midPriceKes: 0.625 });
+      creditMlcns.mockResolvedValue({ txHash: '0xfull' });
+
+      const res = await request(app).post('/api/mallpoints/convert').send(validBody);
+
+      expect(res.status).toBe(200);
+      expect(res.body.convertedPoints).toBe(100);
+      expect(res.body.remainingPoints).toBe(0);
+      expect(res.body.nextAllowedConversionAt).toBeNull();
+    });
   });
 
   describe('wallet-ownership signature requirement', () => {

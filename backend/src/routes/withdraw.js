@@ -20,6 +20,16 @@ const { requireAdmin } = require('../middleware/adminAuth');
 const optionalAuth = require('../middleware/optionalAuth');
 const { ownsRecord, redactIdentity } = require('../utils/recordOwnership');
 const { appendAuditEvent } = require('../services/auditChainService');
+const { describeSla } = require('../services/withdrawalSlaService');
+// This mirror is one of the two ways a withdrawal reaches 'completed' — the
+// other is the payout callback itself, which writes a reserve-moving ledger row
+// and is synced by liquidityActivityService. A movement that settles without
+// writing its own row has to announce itself, or the pool keeps counting money
+// that is already gone for up to a cache TTL. announceExternalFlow runs the same
+// component registry that a journaled row does (pool ledger, buy gate, chain
+// mirror, and on a real settlement the wallet room), so there is only ever one
+// definition of "everything heard about it".
+const { announceExternalFlow } = require('../services/flowSyncService');
 
 function autoPayoutEnabled() {
   return config.payment.safaricom.autoPayoutEnabled;
@@ -31,14 +41,43 @@ async function syncWithdrawalStatus(withdrawal) {
   const payout = await B2CPayout.findOne({ payoutRef: withdrawal.payoutRef });
   if (!payout) return withdrawal;
 
+  let changed = false;
   if (payout.payoutStatus === 'succeeded' && withdrawal.status !== 'completed') {
     withdrawal.status = 'completed';
     withdrawal.notes = 'B2C payout completed successfully.';
-    await withdrawal.save();
+    changed = true;
   } else if (payout.payoutStatus === 'failed' && withdrawal.status !== 'failed') {
     withdrawal.status = 'failed';
     withdrawal.notes = payout.payoutError || 'B2C payout failed.';
+    changed = true;
+  }
+  if (changed) {
     await withdrawal.save();
+    // The WithdrawalRequest post-save hook journals a `refund` row when a
+    // payout transitions to refunded, and that row syncs itself. This covers
+    // the two transitions that write no row of their own — completed (the
+    // till has paid) and failed (the hold is released) — both of which change
+    // what the pool may draw.
+    //
+    // 'completed' publishes to the owner's wallet room; 'failed' does not,
+    // because a failed payout leaves the user's MLCNS exactly where it was.
+    announceExternalFlow({
+      flow: 'withdraw',
+      stage: `payout_status_mirror_${withdrawal.status}`,
+      status: withdrawal.status === 'completed' ? 'success' : 'failed',
+      // Both outcomes change the drawable figure, so both drop the pool cache
+      // — the same defensive behaviour this line had before the registry
+      // existed.
+      affectsReserves: true,
+      withdrawalId: withdrawal.withdrawalId,
+      saleId: withdrawal.saleId || null,
+      payoutRef: withdrawal.payoutRef || null,
+      walletAddress: withdrawal.walletAddress,
+      amountMlcns: Number(withdrawal.amountMlcns) || 0,
+      fiatAmount: Number(withdrawal.amountKes) || 0,
+      currency: withdrawal.currency || 'KES',
+      note: withdrawal.notes,
+    });
   }
 
   return withdrawal;
@@ -59,6 +98,11 @@ function withdrawalSummary(withdrawal) {
     saleId: withdrawal.saleId || null,
     sellTxHash: withdrawal.sellTxHash || null,
     burnTxHash: withdrawal.burnTxHash || null,
+    // The 72-hour promise, in the response the user's own screen reads: while
+    // a payment is held (queued_liquidity / pending_review / resign_required)
+    // this names the instant by which it is paid, re-pushed or closed with the
+    // user's MLCNS left untouched. See services/withdrawalSlaService.js.
+    sla: describeSla(withdrawal),
     updatedAt: withdrawal.updatedAt,
     createdAt: withdrawal.createdAt,
   };
@@ -182,26 +226,27 @@ router.post('/mpesa', requireAdmin, idempotency({ required: true }), validateReq
     });
 
     if (!payoutResult.ok) {
-      // A cap rejection (requiresApproval) means this withdrawal is still
-      // good — it just needs a human to actually run the payout — not a
-      // dead end the requester needs to retry from scratch.
-      withdrawal.status = payoutResult.requiresApproval ? 'pending_review' : 'failed';
+      // A cap rejection or temporary price-verification outage means this
+      // withdrawal is still valid and held for review, not a dead end.
+      const heldForRetry = Boolean(payoutResult.requiresApproval || payoutResult.retryable);
+      withdrawal.status = heldForRetry ? 'pending_review' : 'failed';
       withdrawal.notes = payoutResult.error || 'Automatic payout initiation failed.';
       await withdrawal.save();
       await recordWithdrawLiquidityActivity(
-        payoutResult.requiresApproval ? 'withdraw_payout_requires_review' : 'withdraw_payout_failed',
+        heldForRetry ? 'withdraw_payout_requires_review' : 'withdraw_payout_failed',
         withdrawal,
         {
-          status: payoutResult.requiresApproval ? 'pending' : 'failed',
+          status: heldForRetry ? 'pending' : 'failed',
           payoutRef: payoutResult.payoutRef,
           providerMode: payoutResult.providerMode,
           reason: withdrawal.notes,
         }
       );
-      return res.status(payoutResult.requiresApproval ? 202 : 502).json({
-        ok: payoutResult.requiresApproval,
+      return res.status(heldForRetry ? 202 : 502).json({
+        ok: heldForRetry,
         withdrawalId,
         status: withdrawal.status,
+        code: payoutResult.code,
         error: withdrawal.notes,
       });
     }

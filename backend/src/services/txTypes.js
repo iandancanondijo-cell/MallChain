@@ -66,12 +66,12 @@ const TX_TYPE_CATALOGUE = Object.freeze([
     value: 'burn',
     label: 'Mallcoin burn',
     description: 'Mallcoin removed from circulation by the burn authority.',
-    // The URL backend/src/services/burnTxBuilder.js signs. proto/marketplace/
-    // mlcoin/v1/tx.proto has no MsgBurn message yet, so on the current chain
-    // this broadcast would be rejected — the row exists so that when it is
-    // decoded from a node that does have the handler, it reads as a burn
-    // instead of 'other'. The mismatch itself is tracked separately.
-    msgTypes: ['/marketplace.mlcoin.v1.MsgBurn'],
+    // The URL backend/src/services/burnTxBuilder.js signs: MsgBurnMallcoin,
+    // defined in proto/marketplace/mlcoin/v1/tx.proto and handled in
+    // x/mlcoin/keeper/msg_server_burn.go. It destroys coins from the signer's
+    // own wallet and debits EmissionState.Circulating, which is the figure the
+    // cash-out burn rate is measured against.
+    msgTypes: ['/marketplace.mlcoin.v1.MsgBurnMallcoin'],
   },
   {
     value: 'stake',

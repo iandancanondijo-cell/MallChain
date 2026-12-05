@@ -264,6 +264,26 @@ router.post('/send-signup-code', async (req, res) => {
     const email = User.decryptUserPii(rawUser).email;
     if (!email) return refuse(res, 400, 'no_email_on_account', 'This account has no email address to verify');
 
+    // Registration (authController.register) now issues and sends this code
+    // itself. A client that still follows it with an explicit request within a
+    // minute must not trigger a second email whose code silently invalidates
+    // the first one the user is about to read.
+    const justIssued = await EmailVerification.findOne({
+      userId,
+      purpose: 'signup',
+      status: 'pending',
+      createdAt: { $gte: new Date(Date.now() - 60 * 1000) },
+    }).lean();
+    if (justIssued) {
+      return res.json({
+        success: true,
+        alreadySent: true,
+        sentTo: maskEmail(email),
+        expiresAt: justIssued.codeExpiry,
+        message: 'Verification code sent',
+      });
+    }
+
     const code = generateCode();
     await withdraw(userId, 'signup', ['pending', 'new-verified']);
 

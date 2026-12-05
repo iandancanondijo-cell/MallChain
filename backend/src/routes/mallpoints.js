@@ -2,11 +2,12 @@ const express = require('express')
 const router = express.Router()
 const mongoose = require('mongoose')
 const MallPointAccount = require('../models/MallPointAccount')
+const MallcoinSwap = require('../models/MallcoinSwap')
 const User = require('../models/user')
 const { createLimiter } = require('../middleware/rateLimiter')
 const { getChainUserPoints, getConversionWindow, mergePoints, buildConversionStatus } = require('../services/mallpointsService')
 const { getUserBadgeInfo } = require('../services/badgeService')
-const { creditMlcns } = require('../services/faucetService')
+const { creditMlcns, preflightMlcnsPayout, payoutMaxMlcns } = require('../services/faucetService')
 const {
   getMlptsPerMlcnsScale,
 } = require('../services/mallcoinService')
@@ -16,7 +17,14 @@ const { blindIndex } = require('../utils/fieldEncryption')
 const { recordLiquidityActivity } = require('../services/liquidityActivityService')
 const { appendAuditEvent } = require('../services/auditChainService')
 const { emitMlptsConversionCompleted } = require('../services/activityEvents')
-const { verifyConvertSignature } = require('../mallwallet/security/verifyAdr036')
+const { verifyConvertSignature, verifySwapSignature } = require('../mallwallet/security/verifyAdr036')
+const {
+  quoteSwapToPoints,
+  settleSwapToPoints,
+  swapStatus,
+  swapHistory,
+  QUOTE_TTL_MS,
+} = require('../services/swapService')
 const { config } = require('../config')
 const logger = require('../utils/logger')
 
@@ -61,6 +69,14 @@ router.get('/price', async (req, res) => {
         // MLCNS minted per MLPTS, exactly as the convert flow computes it.
         valueRatio: oracle.proposedRate / oracle.rateScale,
         human: `1 MP ≈ ${(oracle.proposedRate / oracle.rateScale).toFixed(2)} MLCNS`,
+        // The ceiling POST /convert enforces, published where the conversion UI
+        // already reads the rate. Without it a holder above the cap sees a
+        // refusal with a number they cannot act on; with it the screen can offer
+        // "convert up to N now, the rest next window" as a real choice.
+        payoutMaxMlcns: payoutMaxMlcns(),
+        maxPointsPerConversion: oracle.proposedRate > 0
+          ? Math.floor(payoutMaxMlcns() / (oracle.proposedRate / oracle.rateScale))
+          : 0,
         proposedRate: oracle.proposedRate,
         rateScale: oracle.rateScale,
         minRate: oracle.minRate,
@@ -255,15 +271,111 @@ router.post('/convert', async (req, res) => {
     // backend preview == on-chain settlement.
     const oracle = await getDynamicConversionRate()
     const ratioScale = getMlptsPerMlcnsScale()
+    const mlcoinsPerPoint = oracle.proposedRate / ratioScale
+    const availablePoints = Math.floor(acc.balance)
+    if (availablePoints <= 0) return res.status(400).json({ error: 'insufficient points' })
 
-    const pointsToConvert = Math.floor(acc.balance)
-    if (pointsToConvert <= 0) return res.status(400).json({ error: 'insufficient points' })
+    // How many points to convert. This used to be the whole balance, always, and
+    // a single payout is capped (FAUCET_MAX_MLCNS, 10,000 MLCNS at the default
+    // rate ≈ 3,000 points), so any holder above that cap was refused forever and
+    // any holder below it had no choice in the matter. Two consequences shaped
+    // what happens now:
+    //   - conversion is once per window (badge holders the 15th, everyone else
+    //     the scheduled day), so quietly converting only the first 3,000 points
+    //     would spend a month's window on a fraction of their balance without
+    //     asking. An omitted amount that cannot be paid in full therefore asks
+    //     the caller to choose, and says what the choice is.
+    //   - an explicit amount is honoured, because splitting a large balance over
+    //     consecutive windows is the holder's call to make.
+    // The ADR-036 signature covers address + timestamp (not the amount), which is
+    // correct here: only the key holder can move their own points.
+    const maxPointsPerConversion = mlcoinsPerPoint > 0
+      ? Math.floor(payoutMaxMlcns() / mlcoinsPerPoint)
+      : 0
+    const rawRequested = req.body ? req.body.points : undefined
+    const askedForAmount = rawRequested !== undefined && rawRequested !== null && rawRequested !== ''
+
+    if (!askedForAmount && availablePoints > maxPointsPerConversion) {
+      return res.status(400).json({
+        error: `Your balance is ${availablePoints} Mallpoints, and one conversion pays out at most ${maxPointsPerConversion} of them. Choose how many to convert now — the rest can be converted in a later window.`,
+        code: 'amount_required',
+        pointsDeducted: false,
+        balancePoints: availablePoints,
+        maxPointsPerConversion,
+        payoutMaxMlcns: payoutMaxMlcns(),
+        conversionStatus,
+      })
+    }
+
+    let pointsToConvert
+    if (askedForAmount) {
+      // A number, or a numeric string straight out of a form field. Anything else
+      // (true, [5], {}) must not be coerced by Number() into a valid amount.
+      const numeric = typeof rawRequested === 'number'
+        || (typeof rawRequested === 'string' && rawRequested.trim() !== '')
+      const wanted = Number(rawRequested)
+      if (!numeric || !Number.isInteger(wanted) || wanted <= 0) {
+        return res.status(400).json({
+          error: 'points must be a whole number of Mallpoints greater than 0',
+          code: 'invalid_points',
+          pointsDeducted: false,
+        })
+      }
+      if (wanted > availablePoints) {
+        return res.status(400).json({
+          error: `You hold ${availablePoints} Mallpoints, so ${wanted} cannot be converted.`,
+          code: 'insufficient_points',
+          pointsDeducted: false,
+          balancePoints: availablePoints,
+        })
+      }
+      if (wanted > maxPointsPerConversion) {
+        return res.status(400).json({
+          error: `${wanted} Mallpoints pays out more than the ${payoutMaxMlcns()} Mallcoin limit for a single conversion. Convert up to ${maxPointsPerConversion} now and the rest in a later window.`,
+          code: 'over_payout_limit',
+          pointsDeducted: false,
+          balancePoints: availablePoints,
+          maxPointsPerConversion,
+          payoutMaxMlcns: payoutMaxMlcns(),
+        })
+      }
+      pointsToConvert = wanted
+    } else {
+      pointsToConvert = availablePoints
+    }
 
     // Dynamic rate math: mlcnsAmount = (pointsAmount * proposedRate) / RATE_SCALE
     const mlcoinsRaw = (pointsToConvert * oracle.proposedRate) / ratioScale
     const mlcoins6 = Math.round(mlcoinsRaw * ratioScale) / ratioScale
     const mlcoins = mlcoins6
     const kesValue = pointsToConvert * oracle.mlptsPriceKes
+
+    // Ask the payout path whether it can pay BEFORE touching a balance.
+    // creditMlcns is the only thing that turns points into Mallcoin here, and it
+    // refuses outright when payouts are switched off (see faucetService's
+    // payoutKeyCustody: production pays out only from a Vault-held key, and a
+    // sealed Vault fails closed), when the payout wallet has no on-chain account,
+    // or when the amount is over its per-request cap. Finding that out after the
+    // debit meant a rollback and a 502 whose detail described our infrastructure
+    // rather than the caller's options. The amount checks above mean the cap case
+    // can no longer reach here.
+    const payoutBlocked = await preflightMlcnsPayout(address, mlcoins)
+    if (payoutBlocked) {
+      return res.status(payoutBlocked.status).json({
+        error: payoutBlocked.error,
+        code: payoutBlocked.code,
+        pointsDeducted: false,
+        conversionStatus: { ...conversionStatus, canConvert: false, reason: payoutBlocked.error },
+        ...(payoutBlocked.maxMlcns
+          ? {
+              payoutMaxMlcns: payoutBlocked.maxMlcns,
+              // What the holder CAN convert in one go at today's rate, so the
+              // cap is actionable instead of a dead end.
+              maxPointsPerConversion: Math.floor(payoutBlocked.maxMlcns / mlcoinsPerPoint),
+            }
+          : {}),
+      })
+    }
 
     const previousLastConversionAt = acc.lastConversionAt
 
@@ -308,13 +420,14 @@ router.post('/convert', async (req, res) => {
     try {
       const credit = await creditMlcns(address, mlcoins)
 
-      // The MLCN/KES pool is the credited-purchase ledger (see
-      // liquidityController.fetchLedgerPoolReserves) — and a conversion mints
-      // MLCNS against points that carry no new fiat, so it correctly does not
-      // move the pool reserves at all. The previous operator-signed
-      // MsgAddLiquidity could never succeed (unfunded operator account;
-      // MLCNS is an internal x/mlcoin ledger token the bank-coin dex can't
-      // hold) and only ever fed the convert-liquidity DLQ.
+      // A conversion mints MLCNS against points that carry no new fiat, so it
+      // correctly does not move the pool at all: this row is written without
+      // affectsReserves, so services/poolReserveService.js — which counts
+      // MLCNS buys, Mallpoints BUYS (`mallpoints_purchase`) and settled
+      // payouts — never sees it, and the reserve floor is untouched. The
+      // previous operator-signed MsgAddLiquidity could never succeed (unfunded
+      // operator account; MLCNS is an internal x/mlcoin ledger token the
+      // bank-coin dex can't hold) and only ever fed the convert-liquidity DLQ.
       await recordLiquidityActivity({
         flow: 'mallpoints_convert',
         stage: 'liquidity_settled',
@@ -350,6 +463,7 @@ router.post('/convert', async (req, res) => {
           userId: convertedUserId ? String(convertedUserId) : null,
           convertedPoints: pointsToConvert,
           mallcoins: mlcoins,
+          remainingPoints: availablePoints - pointsToConvert,
           creditTxHash: credit?.transfer?.txHash || null,
         }
       )
@@ -358,6 +472,11 @@ router.post('/convert', async (req, res) => {
         ok: true,
         convertedPoints: pointsToConvert,
         mallcoins: mlcoins,
+        // A partial conversion leaves points behind on purpose, so the caller is
+        // told what is left and when the next window opens rather than having to
+        // re-read the balance to find out.
+        remainingPoints: availablePoints - pointsToConvert,
+        nextAllowedConversionAt: conversionStatus.nextAllowedConversionAt || null,
         ratio: {
           source: oracle.source,
           proposed_rate: oracle.proposedRate,
@@ -379,16 +498,185 @@ router.post('/convert', async (req, res) => {
         { address },
         { $inc: { balance: pointsToConvert }, $set: { lastConversionAt: previousLastConversionAt } }
       )
+      // The transaction debited User.mlpts_balance alongside MallPointAccount
+      // (GATE 61 keeps the two in step); restoring only the account left mines,
+      // creator-space and referral balances permanently lower than the points
+      // the wallet can actually convert — silent value loss on a failed payout.
+      if (convertedUserId) {
+        try {
+          await User.updateOne({ _id: convertedUserId }, { $inc: { mlpts_balance: pointsToConvert } })
+        } catch (restoreErr) {
+          logger.error('mallpoints', 'points restored on account but not on user profile', {
+            userId: convertedUserId,
+            address,
+            points: pointsToConvert,
+            error: restoreErr.message,
+          })
+        }
+      }
       logger.warn('mallpoints', 'MLCNS credit failed; points restored', { error: creditErr.message })
       return res.status(502).json({
-        error: 'Points conversion credited on ledger failed',
+        error: 'The conversion could not be paid out, so nothing was converted.',
         detail: creditErr.message,
+        pointsDeducted: false,
       })
     }
 
   } catch (e) {
     logger.error('mallpoints', { route: req.originalUrl, error: e.message || String(e) });
     res.status(500).json({ error: 'internal error' })
+  }
+})
+
+// ─── MLCNS → MLPTS swap ────────────────────────────────────────────────
+//
+// The other side of /convert: a holder gives Mallcoin back and takes Mallpoints.
+// It lives in the backend for the same reason the forward leg does — Mallpoints
+// are a Mongo balance in this deployment (`MallPointAccount`, which every wallet
+// screen reads), while the on-chain `x/mallpoints` store has never been written
+// (`user_points` total 0, and nothing broadcasts MsgAwardPoints or
+// MsgConvertToMallcoin). An on-chain reverse message would have credited a
+// balance no screen reads and that could not be redeemed back. Here the Mallcoin
+// moves for real — the holder signs the transfer themselves, exactly as Send
+// does — and the points move where points live.
+//
+// Deliberately NOT gated by the conversion window. That window limits how much
+// Mallpoint can be redeemed for cash-bearing Mallcoin; this direction creates no
+// claim on the till, in the same way buying Mallpoints with M-Pesa is open any
+// day. What limits it instead is the entry spread, which is what stops the pair
+// of legs from being a free loop around a rate that moves between them.
+//
+// The guarantee this route makes is the settle step: the transfer is read back
+// off the chain and matched against the quote (sender, pool, amount) before a
+// single point is credited, and one transfer can credit one quote only.
+const swapLimiter = createLimiter({ windowMs: 60 * 1000, max: 30 })
+
+/**
+ * Reuse guard for a swap signature. `false` means the exact same signature has
+ * already been accepted here.
+ *
+ * Only the quote consumes a nonce. Settle must be callable twice on purpose — a
+ * quote left at 'credit_failed' is retried with the same transaction hash — and
+ * its double-execution guard is the unique txHash index, which like the signed
+ * timestamp window survives Redis being unavailable.
+ */
+async function claimSwapNonce(signature) {
+  if (process.env.TEST_MODE === 'true') return true
+  const sigKey = `adr036_consumed:swap_quote:${Buffer.from(String(signature || '').slice(0, 128)).toString('base64')}`
+  let rds
+  try {
+    const getRedis = require('../mallwallet/queue/redis')
+    rds = getRedis()
+    return (await rds.set(sigKey, '1', 'EX', ADR036_CONSUMED_TTL_SECONDS, 'NX')) !== null
+  } catch (_) {
+    // Redis down: allow through, same trade-off as /convert.
+    return true
+  } finally {
+    if (rds) rds.quit().catch(() => {})
+  }
+}
+
+/**
+ * Checks the ADR-036 signature a swap call carries. `mlcns` is the value the
+ * caller signed, verbatim — the quote prices `Number(mlcns)` but verifies the
+ * text as sent, so a form field reading "10.50" is checked against "10.50".
+ * Returns a response body on failure, or null when the caller owns the wallet.
+ */
+function swapSignatureFailure(req, mlcns) {
+  const { address, timestamp, pubKey, signature } = req.body || {}
+  if (!address) return { status: 400, body: { error: 'missing address' } }
+  if (!timestamp || !pubKey || !signature) {
+    return { status: 401, body: { error: 'a wallet signature is required to swap Mallcoin for this address' } }
+  }
+  const signedAtMs = Date.parse(timestamp)
+  if (!Number.isFinite(signedAtMs) || Math.abs(Date.now() - signedAtMs) > CONVERT_SIGNATURE_MAX_AGE_MS) {
+    return { status: 401, body: { error: 'signature expired — please try again' } }
+  }
+  if (!verifySwapSignature({
+    address,
+    timestamp,
+    mlcns,
+    pubKeyBase64: pubKey,
+    signatureBase64: signature,
+    addressPrefix: config.chain.prefix,
+  })) {
+    return { status: 401, body: { error: 'invalid signature — unable to verify you control this wallet' } }
+  }
+  return null
+}
+
+// GET /api/mallpoints/swap/status — price, limits and pool availability without
+// writing anything, so a screen can show the swap state on load and on poll.
+router.get('/swap/status', async (req, res) => {
+  try {
+    const status = await swapStatus({ address: req.query.address })
+    return res.json({ ok: true, quote_ttl_ms: QUOTE_TTL_MS, ...status })
+  } catch (e) {
+    logger.error('mallpoints', { route: req.originalUrl, error: e.message || String(e) })
+    return res.status(500).json({ error: 'internal error' })
+  }
+})
+
+// POST /api/mallpoints/swap/quote — body { address, timestamp, pubKey, signature, mlcns }
+router.post('/swap/quote', swapLimiter, async (req, res) => {
+  try {
+    const { address, mlcns } = req.body || {}
+    const failure = swapSignatureFailure(req, mlcns)
+    if (failure) return res.status(failure.status).json(failure.body)
+    if (!(await claimSwapNonce(req.body?.signature))) {
+      return res.status(401).json({ error: 'signature already used — please sign a fresh message' })
+    }
+
+    const quote = await quoteSwapToPoints({ address, mlcns })
+    return res.json({ ok: true, ...quote })
+  } catch (e) {
+    if (e && Number.isInteger(e.status)) {
+      return res.status(e.status).json({ error: e.message, ...(e.code ? { code: e.code } : {}) })
+    }
+    logger.error('mallpoints', { route: req.originalUrl, error: e.message || String(e) })
+    return res.status(500).json({ error: 'internal error' })
+  }
+})
+
+// POST /api/mallpoints/swap/settle — body { swapId, txHash, address, timestamp,
+// pubKey, signature }, where the signature covers the quote's
+// `mlcns_for_signature`. Safe to call again with the same hash if the credit
+// failed the first time; never credits twice for one transfer.
+router.post('/swap/settle', swapLimiter, async (req, res) => {
+  try {
+    const { swapId, txHash, address } = req.body || {}
+    const row = await MallcoinSwap.findById(swapId).catch(() => null)
+    if (!row) return res.status(404).json({ error: 'That swap quote does not exist', code: 'swap_not_found' })
+
+    const failure = swapSignatureFailure(req, row.mlcns)
+    if (failure) return res.status(failure.status).json(failure.body)
+
+    const result = await settleSwapToPoints({ swapId, txHash, address: row.address })
+    return res.json(result)
+  } catch (e) {
+    if (e && Number.isInteger(e.status)) {
+      return res.status(e.status).json({
+        error: e.message,
+        code: e.code,
+        ...(e.recoverable ? { recoverable: true } : {}),
+      })
+    }
+    logger.error('mallpoints', { route: req.originalUrl, error: e.message || String(e) })
+    return res.status(500).json({ error: 'internal error' })
+  }
+})
+
+// GET /api/mallpoints/swap/records/:address — the holder's own swap history.
+router.get('/swap/records/:address', async (req, res) => {
+  try {
+    const { address } = req.params
+    if (!address || !/^mall1[a-z0-9]+$/.test(address)) {
+      return res.status(400).json({ error: 'invalid address' })
+    }
+    return res.json({ ok: true, ...(await swapHistory({ address, limit: req.query.limit })) })
+  } catch (e) {
+    logger.error('mallpoints', { route: req.originalUrl, error: e.message || String(e) })
+    return res.status(500).json({ error: 'internal error' })
   }
 })
 

@@ -1,4 +1,4 @@
-const { creditMlcns, getFaucetStatus, fundGas } = require('../services/faucetService');
+const { creditMlcns, getFaucetStatus, fundGas, isFreeGrantEnabled } = require('../services/faucetService');
 const { AppError, ErrorCodes, asyncHandler } = require('../utils/errorHandler');
 const { emitMlcnsTransferReceived, userIdForAddress } = require('../services/activityEvents');
 
@@ -31,6 +31,18 @@ exports.requestMlcns = asyncHandler(async (req, res) => {
   const { address, amountMlcns } = req.body || {};
   if (!address) {
     throw new AppError(ErrorCodes.MISSING_REQUIRED_FIELD, 'address is required', 400);
+  }
+  // POST /api/faucet/mlcns hands MLCNS to anyone who posts an address, which is
+  // a different decision from allowing settlement credits (Mallpoints conversion,
+  // purchased credits) to pay out from a Vault-custodied key in production. Say
+  // that explicitly rather than letting the generic disabled text imply the
+  // conversion path is off too.
+  if (!isFreeGrantEnabled()) {
+    throw new AppError(
+      ErrorCodes.INSUFFICIENT_PERMISSIONS,
+      'Free faucet claims are not enabled on this deployment. Converting Mallpoints and purchased Mallcoin are unaffected.',
+      403
+    );
   }
   try {
     // faucetService throws plain Errors with a real `.status` (429 cooldown,

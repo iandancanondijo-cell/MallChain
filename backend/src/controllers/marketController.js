@@ -5,6 +5,7 @@ const path = require('path')
 const mongoose = require('mongoose')
 
 const MarketPriceSample = require('../models/MarketPriceSample')
+const { marketPriceFromCents, marketPriceRawPayload } = require('../services/marketPriceContract')
 
 const CHAIN_REST = process.env.CHAIN_REST_URL || process.env.VITE_CHAIN_REST || 'http://localhost:1317'
 
@@ -82,11 +83,12 @@ async function readChainMarketPrice() {
   const mp = data.market_price || data.marketPrice || null
   if (!mp) return null
   // buy_price and sell_price are integers scaled by 100 in the chain proto.
-  const buy = Number(mp.buy_price) / 100
-  const sell = Number(mp.sell_price) / 100
+  // Normalize here as well as in the chain keeper: the live node may still be
+  // running the legacy binary, and a deprecated quote must not leak to clients.
+  const { buyPriceKes: buy, sellPriceKes: sell, midPriceKes: mid } = marketPriceFromCents(mp)
   const rawHeight = mp.last_update_height !== undefined ? mp.last_update_height : mp.lastUpdateHeight
   const height = Number.isFinite(Number(rawHeight)) ? Number(rawHeight) : null
-  return { buy, sell, mid: ((buy || 0) + (sell || 0)) / 2, height, raw: mp }
+  return { buy, sell, mid, height, raw: marketPriceRawPayload(mp) }
 }
 
 function rememberInMemory(sample) {

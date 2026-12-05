@@ -22,6 +22,10 @@ jest.mock('../middleware/tokenDenylist', () => ({
 jest.mock('../middleware/authCache', () => ({
   getCachedUser: jest.fn().mockResolvedValue(null),
   setCachedUser: jest.fn().mockResolvedValue(undefined),
+  // linkWallet drops this user's cached copy after the write so a route that
+  // reads req.user sees the new address; without the stub the handler throws
+  // and every successful link answers 500.
+  invalidateCachedUser: jest.fn().mockResolvedValue(undefined),
 }));
 jest.mock('../utils/activityTracker', () => ({
   markActiveToday: jest.fn(),
@@ -211,6 +215,9 @@ describe('POST /api/auth/link-wallet', () => {
     expect(userDoc.walletAddress).toBe(VALID_ADDRESS);
     expect(userDoc.save).toHaveBeenCalledTimes(1);
     expect(User.findByIdAndUpdate).not.toHaveBeenCalled();
+    // req.user is cached for 120s, so the link has to bust that entry or the
+    // next request still sees an account with no wallet.
+    expect(require('../middleware/authCache').invalidateCachedUser).toHaveBeenCalledWith('user-1');
   });
 
   // The referral rule (owner, 2026-11-09): a code is earned by connecting a
@@ -238,7 +245,10 @@ describe('POST /api/auth/link-wallet', () => {
     expect(userDoc.save).toHaveBeenCalledTimes(1);
   });
 
-  test('a link credits the referrer exactly once, on the account\'s first code', async () => {
+  // Referral rule (owner, 2026-12-02): the code is still issued at wallet
+  // linkage, but the referrer is paid only after this account passes KYC
+  // (services/referralRewards.js). A wallet link on its own must not pay.
+  test('connecting a wallet issues the code but does not pay the referrer', async () => {
     verifyLinkWalletSignature.mockReturnValue(true);
     const userDoc = mockAuthenticatedUser('user-1');
     userDoc.referredBy = 'referrer-9';
@@ -253,13 +263,12 @@ describe('POST /api/auth/link-wallet', () => {
         signature: 'fake-signature-b64',
       });
 
+    expect(res.status).toBe(200);
     expect(res.body.referralActivated).toBe(true);
-    expect(User.findByIdAndUpdate).toHaveBeenCalledWith('referrer-9', {
-      $inc: { referralCount: 1, referralEarnings: 10 },
-    });
+    expect(User.findByIdAndUpdate).not.toHaveBeenCalled();
   });
 
-  test('re-linking a wallet does not mint a second code or pay the referrer again', async () => {
+  test('re-linking a wallet does not mint a second code', async () => {
     verifyLinkWalletSignature.mockReturnValue(true);
     const userDoc = mockAuthenticatedUser('user-1');
     userDoc.referredBy = 'referrer-9';
@@ -278,26 +287,6 @@ describe('POST /api/auth/link-wallet', () => {
     expect(res.body.referralCode).toBe('MALL-EXISTING');
     expect(res.body.referralActivated).toBe(false);
     expect(User.findByIdAndUpdate).not.toHaveBeenCalled();
-  });
-
-  test('a failed referrer credit does not undo the link the caller signed for', async () => {
-    verifyLinkWalletSignature.mockReturnValue(true);
-    const userDoc = mockAuthenticatedUser('user-1');
-    userDoc.referredBy = 'referrer-9';
-    User.findByIdAndUpdate.mockRejectedValueOnce(new Error('mongo down'));
-
-    const res = await request(app)
-      .post('/api/auth/link-wallet')
-      .set(authHeader('user-1'))
-      .send({
-        address: VALID_ADDRESS,
-        timestamp: new Date().toISOString(),
-        pubKey: 'fake-pubkey-b64',
-        signature: 'fake-signature-b64',
-      });
-
-    expect(res.status).toBe(200);
-    expect(res.body.walletAddress).toBe(VALID_ADDRESS);
   });
 });
 

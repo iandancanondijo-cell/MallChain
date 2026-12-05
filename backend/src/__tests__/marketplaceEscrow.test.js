@@ -2,6 +2,13 @@ const request = require('supertest');
 const express = require('express');
 
 jest.mock('axios');
+// The escrow relay uses bare axios; mounting /catalog on the same router pulls
+// in utils/chainClient, which calls axios.create() at load time. Under the
+// automock above that returns undefined, so the suite would die before its
+// first test. Stubbing the transport here costs nothing — these tests never hit
+// a listing route, and the node reader itself is covered by
+// listingChainCodes.test.js and marketplaceCatalog.test.js.
+jest.mock('../utils/chainClient', () => ({ get: jest.fn() }));
 const axios = require('axios');
 const marketplaceRoutes = require('../routes/marketplace');
 
@@ -55,6 +62,44 @@ describe('marketplace escrow relay routes', () => {
 
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ success: true, escrow: { id: 'e1', status: 'open' } });
+  });
+
+  // The storefront decides "paid, waiting on delivery", "delivered, buyer has
+  // until X to dispute" and "the seller never delivered, reclaim it" from these
+  // fields alone. A relay that reshaped the record down to the pre-fulfilment
+  // subset would make a gated escrow look collectable before it is.
+  //
+  // The camelCase names are what this gateway answers with for this message:
+  // `status`, `buyer` and `releaseTime` were read off the live node during the
+  // dispute-release verification, and protojson lower-camel-cases every field.
+  // The chain holds no escrows yet, so the new names ride on that precedent
+  // rather than on a live record of their own.
+  test('GET /escrow/:id passes the fulfilment gating through untouched', async () => {
+    axios.get.mockResolvedValue({
+      data: {
+        escrow: {
+          id: 'e1',
+          status: 'open',
+          listingId: 'MLCS-PLU-000007-2M',
+          requireFulfillment: true,
+          fulfilledAt: '0',
+          fulfillmentNote: '',
+          confirmDeadline: '0',
+          refundAfter: '1790000000',
+        },
+      },
+    });
+
+    const res = await request(app).get('/api/marketplace/escrow/e1');
+
+    expect(res.status).toBe(200);
+    expect(res.body.escrow).toMatchObject({
+      listingId: 'MLCS-PLU-000007-2M',
+      requireFulfillment: true,
+      fulfilledAt: '0',
+      confirmDeadline: '0',
+      refundAfter: '1790000000',
+    });
   });
 
   test('GET /escrow filters the list by buyer when provided', async () => {

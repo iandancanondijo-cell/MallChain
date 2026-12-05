@@ -1,14 +1,20 @@
 const WithdrawalRequest = require('../models/WithdrawalRequest');
 const MallcoinSale = require('../models/MallcoinSale');
 const User = require('../models/user');
-const liquidityController = require('../controllers/liquidityController');
-const { SELL_POOL_ID } = require('./sellGateService');
+const { getPoolReserveState, headroomFor } = require('./poolReserveService');
 const { executeSellSettlement } = require('./sellExecutionService');
 const { recordWithdrawLiquidityActivity } = require('./liquidityActivityService');
+// A released queue item journals its own settlement row, which syncs every
+// component through that row. What the scan still has to do afterwards is tell
+// the pool "your position changed, re-read it" — done through the registry so
+// the buy gate and the chain mirror come along too, instead of this file
+// maintaining its own private half of the sync.
+const { announceExternalFlow } = require('./flowSyncService');
 const { notifyUser } = require('./notify');
 const logger = require('../utils/logger');
 const { blindIndex } = require('../utils/fieldEncryption');
 const { checkWalletWithdrawalAge } = require('./walletAgeService');
+const { deadlineFor } = require('./withdrawalSlaService');
 
 /**
  * Notifies the withdrawer of a state change. Falls back to a direct SMS
@@ -50,6 +56,10 @@ async function holdForLiquidity({ sale, withdrawal, txBytes, estimatedKes, reser
 
   withdrawal.status = 'queued_liquidity';
   withdrawal.queuedAt = now;
+  // The 72-hour promise starts here and is recorded so the queue depth, the
+  // user's own view and the admin panel all count down the same deadline
+  // (services/withdrawalSlaService.js).
+  withdrawal.slaDeadlineAt = deadlineFor({ queuedAt: now, createdAt: now });
   withdrawal.notes = 'Pool liquidity is temporarily insufficient — this withdrawal is queued and will be processed automatically once liquidity recovers.';
   await withdrawal.save();
 
@@ -62,7 +72,7 @@ async function holdForLiquidity({ sale, withdrawal, txBytes, estimatedKes, reser
 
   await notifyWithdrawalStateChange(withdrawal, {
     title: 'Withdrawal queued',
-    body: `Your withdrawal of ~${Math.round(estimatedKes)} KES is queued until pool liquidity recovers — no action needed, it will process automatically.`,
+    body: `Your withdrawal of ~${Math.round(estimatedKes)} KES is queued until pool liquidity recovers — no action needed, it will process automatically and never later than ${withdrawal.slaDeadlineAt ? new Date(withdrawal.slaDeadlineAt).toISOString().slice(0, 10) : 'within 72 hours'}.`,
   });
 }
 
@@ -84,10 +94,10 @@ async function releaseQueuedWithdrawal(withdrawal) {
 
   const txBytes = MallcoinSale.decryptPendingTxBytes(sale);
 
-  // Wallet-age rule, checked before anything is cleared or written: a
-  // withdrawal for a wallet under the minimum simply stays queued, exactly as
-  // it was, and a later scan settles it once the wallet qualifies. Checking
-  // after `pendingTxBytes = null` would strand the held signature.
+  // Wallet-age rule, checked before settlement or any write: a withdrawal for
+  // a wallet under the minimum simply stays queued with its signature intact.
+  // executeSellSettlement performs the same check again at the final broadcast
+  // boundary, where it owns signature consumption.
   const ageCheck = await checkWalletWithdrawalAge(withdrawal.walletAddress);
   if (!ageCheck.ok) {
     logger.info('withdrawalLiquidityQueueService: held withdrawal skipped — wallet age not met', {
@@ -100,9 +110,9 @@ async function releaseQueuedWithdrawal(withdrawal) {
     return { ok: false, reason: ageCheck.code || 'wallet_age_not_met' };
   }
 
-  sale.pendingTxBytes = null;
-  sale.pendingTxBytesSetAt = null;
-
+  // executeSellSettlement consumes pendingTxBytes only after its price and
+  // wallet-age preflight gates pass. A temporary verification failure therefore
+  // leaves the signed transaction intact for the next scan.
   const result = await executeSellSettlement({
     sale,
     withdrawal,
@@ -131,21 +141,38 @@ async function releaseQueuedWithdrawal(withdrawal) {
     return { ok: false, resignRequired: true };
   }
 
-  return { ok: false, reason: result.body?.error || 'settlement_failed' };
+  return {
+    ok: false,
+    reason: result.body?.error || 'settlement_failed',
+    code: result.body?.code,
+    retryable: result.body?.retryable === true,
+  };
 }
 
 /**
- * Scans queued withdrawals oldest-first against the pool's *current* KES
- * reserve, releasing what currently fits. Strict FIFO — stops at the first
+ * Scans queued withdrawals oldest-first against the pool's *current*
+ * drawable headroom, releasing what fits. Strict FIFO — stops at the first
  * withdrawal that doesn't fit rather than skipping ahead to smaller ones
  * behind it, matching "wait in a queue" as a literal first-come-first-served
  * model (not bin-packing for maximum pool utilization).
+ *
+ * The headroom is a percentage calculation, not the whole reserve: it is the
+ * part of what the pool actually holds that sits above its reserve floor
+ * (POOL_MIN_RESERVE_PCT of cumulative inflow, default 20%). The queue can
+ * therefore never drain the pool — releases stop while the floor is still
+ * intact, which is the point of the floor. Each release is deducted from the
+ * running headroom so one scan cannot jointly promise more than it has.
  */
-async function processQueuedWithdrawals() {
-  let reserveKes;
+async function processQueuedWithdrawals({ floorPct } = {}) {
+  let drawableKes;
+  let reserveFloorPct;
   try {
-    const pools = await liquidityController.fetchPoolsFromBlockchain();
-    reserveKes = pools.find((p) => p.id === SELL_POOL_ID)?.reserve1 ?? 0;
+    // force: a scan runs right after the inflow that is supposed to unblock
+    // it, so it must read the ledger, not a cached tick.
+    const state = await getPoolReserveState({ force: true });
+    const headroom = headroomFor(state, floorPct === undefined ? {} : { floorPct });
+    drawableKes = headroom.drawableKes;
+    reserveFloorPct = headroom.floorPct;
   } catch (err) {
     logger.warn('withdrawalLiquidityQueueService: pool read failed, skipping this scan', { error: err.message });
     return { released: [], skipped: true };
@@ -155,11 +182,11 @@ async function processQueuedWithdrawals() {
   const released = [];
 
   for (const withdrawal of queued) {
-    if (Number(withdrawal.amountKes) > reserveKes) break;
+    if (Number(withdrawal.amountKes) > drawableKes) break;
 
     const result = await releaseQueuedWithdrawal(withdrawal);
     if (result.ok) {
-      reserveKes -= Number(withdrawal.amountKes);
+      drawableKes -= Number(withdrawal.amountKes);
       released.push(withdrawal.withdrawalId);
     }
     // resign_required / other failure: leave it out of the queue (status
@@ -167,7 +194,25 @@ async function processQueuedWithdrawals() {
     // and keep scanning the rest — one bad item shouldn't block the queue.
   }
 
-  return { released, skipped: false };
+  // Money has left the pool: the next gate check must see the new position
+  // immediately, not one cache tick later. status 'info' because each released
+  // settlement already published its own trade and wallet update through its
+  // journal row — this announcement exists to re-read the pool, the buy gate
+  // and the chain mirror, not to tell the user twice.
+  if (released.length) {
+    announceExternalFlow({
+      flow: 'withdraw',
+      stage: 'liquidity_queue_released',
+      status: 'info',
+      affectsReserves: true,
+      direction: 'out',
+      amountMlcns: 0,
+      fiatAmount: 0,
+      metadata: { released, count: released.length },
+    });
+  }
+
+  return { released, skipped: false, drawableKes, reserveFloorPct };
 }
 
 module.exports = { holdForLiquidity, releaseQueuedWithdrawal, processQueuedWithdrawals, notifyWithdrawalStateChange };

@@ -26,6 +26,7 @@ const logger = require('../utils/logger')
 const { computeBlockStaleness } = require('../utils/chainHealth')
 const { chainStatusSnapshot } = require('./blockchainController')
 const { getMarketPrice } = require('../services/mallcoinService')
+const { normalizeMarketPrice, isVerifiedMarketPrice } = require('../services/marketPriceContract')
 const { getMallpointPriceKes } = require('../services/economyConstants')
 const explorer = require('../services/explorerService')
 
@@ -78,20 +79,20 @@ async function buildPriceStatus() {
   const out = { ok: false, midKes: null, buyKes: null, sellKes: null, pointPriceKes: null, source: 'unavailable', error: null }
   try {
     const price = await getMarketPrice()
-    // getMarketPrice() answers with the configured defaults and flags the
-    // substitution rather than throwing. Respect that flag: a fallback price
-    // is reported as not-live, and the numbers are withheld so no client can
-    // display an unverified rate as "read from the on-chain market".
-    if (!price || price.fallback) {
-      out.error = 'market_price_fallback'
-      out.source = 'fallback'
+    // getMarketPrice() answers with configured defaults and flags the
+    // substitution rather than throwing. Require explicit verified provenance:
+    // a fallback or a legacy provenance-less value is not a live measurement.
+    if (!isVerifiedMarketPrice(price)) {
+      out.error = price?.fallback === true ? 'market_price_fallback' : 'market_price_unverified'
+      out.source = price?.fallback === true ? 'fallback' : 'unverified'
       out.pointPriceKes = getMallpointPriceKes()
       return out
     }
     out.ok = true
-    out.midKes = price.midPriceKes ?? null
-    out.buyKes = price.buyPriceKes ?? null
-    out.sellKes = price.sellPriceKes ?? null
+    const quote = normalizeMarketPrice(price)
+    out.midKes = quote.midPriceKes
+    out.buyKes = quote.buyPriceKes
+    out.sellKes = quote.sellPriceKes
     out.pointPriceKes = getMallpointPriceKes()
     out.source = 'onchain'
     return out

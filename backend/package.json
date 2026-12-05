@@ -33,6 +33,7 @@
     "@opentelemetry/sdk-node": "^0.222.0",
     "@opentelemetry/semantic-conventions": "^1.43.0",
     "@scure/bip32": "^2.4.0",
+    "@simplewebauthn/server": "^13.3.3",
     "axios": "^1.13.4",
     "bcryptjs": "^3.0.3",
     "bech32": "^2.0.0",

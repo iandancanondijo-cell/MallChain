@@ -13,16 +13,31 @@ const LiquidityPoolActivitySchema = new mongoose.Schema(
     //
     // RESERVE SEMANTICS (important): only flows that genuinely move
     // fiat-backed liquidity into/out of the pool participate in reserve
-    // accounting — 'buy' adds reserves, 'withdraw' subtracts, and
-    // 'reconciliation'/'mallpoints_convert' settle existing bookkeeping.
-    // The pool reserves themselves are the credited-MallcoinPurchase ledger
-    // aggregation (see liquidityController.fetchLedgerPoolReserves), so
-    // reserve math never reads this table — but the affectsReserves flag
-    // below documents which rows correspond to real pool in/out movements
-    // versus purely informational audit rows ('mallpoints_purchase',
-    // 'reward', 'transfer', 'faucet', 'refund'): MLPTS accruals, P2P MLCNS
-    // transfers, faucet grants and refund records make value visible in the
-    // ledger without claiming a reserve change.
+    // accounting — 'buy' adds reserves, 'withdraw' subtracts,
+    // 'mallpoints_purchase' adds (it is real M-Pesa fiat into the same till),
+    // and 'reconciliation'/'mallpoints_convert' settle existing bookkeeping.
+    // 'mlcns_swap_to_points' — the reverse of 'mallpoints_convert', MLCNS in and
+    // MLPTS out — is bookkeeping too: like the forward leg it moves no fiat, so
+    // it is written without affectsReserves and must never touch the floor.
+    // The pool itself is the net-margin ledger in
+    // services/poolReserveService.js: its Mallcoin side and its payout side
+    // come from the authoritative documents (MallcoinPurchase /
+    // WithdrawalRequest), because one movement writes MANY rows here and
+    // summing them multi-counts the same money. 'mallpoints_purchase' is the
+    // single exception that is read directly — a Mallpoints purchase has no
+    // durable document of its own (it lives in Redis with a 10-minute TTL),
+    // so these rows are the only lasting record of that fiat, and each
+    // settled credit writes exactly one. The affectsReserves flag below still
+    // marks which rows move liquidity (buy / withdraw /
+    // mallpoints_purchase / reconciliation) versus purely informational audit
+    // rows ('reward', 'transfer', 'faucet', 'refund'): MLPTS accruals, P2P
+    // MLCNS transfers, faucet grants and refund records make value visible in
+    // the ledger without claiming a reserve change.
+    //
+    // Badge purchases appear nowhere in this accounting. Badge fees are money
+    // Mallchain has received, but they are not liquidity a cash-out can be
+    // paid from; they show up in the economics totals only
+    // (poolReserveService.getAllTimeReceipts).
     flow: {
       type: String,
       enum: [
@@ -30,6 +45,7 @@ const LiquidityPoolActivitySchema = new mongoose.Schema(
         'withdraw',
         'reconciliation',
         'mallpoints_convert',
+        'mlcns_swap_to_points',
         'mallpoints_purchase',
         'reward',
         'transfer',
@@ -39,9 +55,11 @@ const LiquidityPoolActivitySchema = new mongoose.Schema(
       required: true,
     },
     // True when the row represents a genuine fiat-backed in/out of pool
-    // liquidity (buy / withdraw / reconciliation settlements). False for
-    // informational rows (reward, transfer, faucet, refund,
-    // mallpoints_purchase) so they can never be mistaken for reserve moves.
+    // liquidity (buy / withdraw / mallpoints_purchase / reconciliation
+    // settlements). Writing a true also drops the pool ledger cache, so the
+    // movement is visible to the next gate check immediately. False for
+    // informational rows (reward, transfer, faucet, refund) so they can never
+    // be mistaken for reserve moves.
     affectsReserves: { type: Boolean, default: false },
     userId: { type: String },
     stage: { type: String, required: true },

@@ -16,6 +16,7 @@ const { config } = require('../config');
 const LiquidityReconciliation = require('../models/LiquidityReconciliation');
 const WithdrawalRequest = require('../models/WithdrawalRequest');
 const { getMarketPrice } = require('../services/mallcoinService');
+const { normalizeMarketPrice, requireVerifiedMarketPrice } = require('../services/marketPriceContract');
 const { createBlockchainBreaker, createPaymentBackoff } = require('../utils/circuitBreaker');
 const { processMpesaCallback, describeFailure } = require('../services/mpesaCallbackService');
 const { enqueueFailedCallback } = require('../mallwallet/queue/paymentCallbackQueue');
@@ -351,6 +352,8 @@ router.get('/config', async (_req, res) => {
     getMarketPrice(),
     getPoolCapStatus(),
   ]);
+  const marketPrice = normalizeMarketPrice(price);
+  const priceFallback = price?.fallback === true;
   return res.json({
     ok: true,
     provider: 'safaricom_mpesa',
@@ -371,31 +374,44 @@ router.get('/config', async (_req, res) => {
       cashoutReceiverAddress: config.payment.safaricom.cashoutReceiverAddress || null,
     },
     rates: {
-      buyPriceKes: price.buyPriceKes,
-      sellPriceKes: price.sellPriceKes,
+      buyPriceKes: marketPrice.buyPriceKes,
+      sellPriceKes: marketPrice.sellPriceKes,
+      fallback: priceFallback,
+      source: priceFallback ? 'configured-default' : 'onchain',
     },
     directBuy: {
       locked: gate.locked,
       thresholdKes: gate.thresholdKes,
+      // Gross cumulative KES inflow, not the net pool: this lock answers "has
+      // the pool ever accumulated this much", so it must not move when payouts
+      // reduce the net position (services/buyGateService.js).
       reserveKes: gate.reserveKes,
+      percentOfThreshold: gate.percentOfThreshold,
     },
     liquidityPool: {
       capReached: capStatus.reached,
+      // Gross inflow the cap is measured against (same reason as above).
       currentKes: capStatus.currentKes,
       capKes: capStatus.capKes,
       remainingKes: capStatus.remainingKes,
-      utilizationPercent: capStatus.utilizationPercent,
+      utilizationPercent: capStatus.percent ? capStatus.percent.capUtilization : capStatus.utilizationPercent,
+      remainingPercent: capStatus.percent ? capStatus.percent.capRemaining : null,
     },
   });
 });
 
-// The MLCN/KES pool is the credited-purchase ledger itself (see
-// liquidityController.fetchLedgerPoolReserves): a buy that reaches status
-// 'credited' has already added its real KES + MLCNS pair to the pool, so
-// there is no separate on-chain step. The previous x/dex MsgAddLiquidity
-// could never carry the real pair — MLCNS is an internal x/mlcoin ledger
-// token and the KES-side bank denom was never minted — and the operator
-// account was never funded, so it failed on every single purchase.
+// The MLCN/KES pool is a ledger, not a bank account: a buy that reaches status
+// 'credited' has already added its real KES + MLCNS pair to the pool, so there
+// is no separate on-chain step (the previous x/dex MsgAddLiquidity could never
+// carry the real pair — MLCNS is an internal x/mlcoin ledger token, the KES-side
+// bank denom was never minted, and the operator account was never funded, so it
+// failed on every single purchase).
+//
+// What "counted in the pool" now means, precisely: services/poolReserveService.js
+// adds this purchase's fiat to pool inflow the moment the journal row below is
+// written (recordLiquidityActivity drops the pool cache on any affectsReserves
+// row), so the very next gate check sees it. Mallcoin buys, Mallpoints buys and
+// settled payouts are all in that one ledger; badge purchases are not.
 async function applyLiquidityAfterCredit(purchase, mlcnsAmount) {
   const fiatAmount = Number(purchase.fiatAmount || 0);
   if (fiatAmount <= 0) return null;
@@ -699,20 +715,43 @@ router.post('/payout/callback', verifyWebhookToken, validate(schemas.payoutCallb
  */
 router.get('/sell/preview', async (req, res) => {
   try {
-    const { error, value } = schemas.amount.validate(req.query.amount);
-    if (error) {
-      return res.status(400).json({ error: error.details?.[0]?.message || 'Invalid amount' });
+    // Either unit may be quoted. /sell itself moves MLCNS, but a participant
+    // may think in shillings: when amountKes is supplied, the MLCNS figure is
+    // derived from THIS request's verified quote — the same price the cash-out
+    // will use — rather than from a client-side rate that may be stale.
+    const hasKes = req.query.amountKes !== undefined && req.query.amountKes !== '';
+
+    let amount;
+    let requestedKes = null;
+    if (hasKes) {
+      const kesCheck = schemas.amount.validate(req.query.amountKes);
+      if (kesCheck.error) {
+        return res.status(400).json({ error: 'Invalid amountKes: a positive KES amount is required' });
+      }
+      requestedKes = Number(kesCheck.value);
+    } else {
+      const { error, value } = schemas.amount.validate(req.query.amount);
+      if (error) {
+        return res.status(400).json({ error: error.details?.[0]?.message || 'Invalid amount' });
+      }
+      amount = value;
     }
-    const amount = value;
     const sellerAddress = typeof req.query.sellerAddress === 'string' ? req.query.sellerAddress : null;
 
     let marketPrice;
     try {
-      marketPrice = await getMarketPrice();
+      const quotedMarket = await getMarketPrice();
+      marketPrice = requireVerifiedMarketPrice(quotedMarket);
     } catch (err) {
       return res.status(503).json({ error: 'Unable to verify the current market price right now. Please try again shortly.' });
     }
-    const estimatedKes = Number(amount) * Number(marketPrice?.sellPriceKes || 0);
+    if (requestedKes !== null) {
+      amount = Math.round((requestedKes / marketPrice.sellPriceKes) * 1e6) / 1e6;
+      if (!Number.isFinite(amount) || amount <= 0) {
+        return res.status(400).json({ error: 'amountKes is too small to convert at the current rate' });
+      }
+    }
+    const estimatedKes = Number(amount) * marketPrice.sellPriceKes;
 
     const minimumCheck = checkMinimumWithdrawal(estimatedKes);
     const rateLimitCheck = sellerAddress
@@ -735,7 +774,9 @@ router.get('/sell/preview', async (req, res) => {
       ok: true,
       amount,
       estimatedKes,
-      sellPriceKes: marketPrice?.sellPriceKes || 0,
+      sellPriceKes: marketPrice.sellPriceKes,
+      fallback: false,
+      source: 'onchain',
       burnPercentage,
       burnAmount,
       treasuryAmount,
@@ -761,7 +802,20 @@ router.get('/sell/preview', async (req, res) => {
       },
       liquidity: {
         ok: liquidityCheck.ok,
+        // `reserveKes` is kept as the field name the client already reads, but
+        // its meaning changed: it is now the DRAWABLE amount (net available
+        // minus the percentage reserve floor), not the pool's gross KES. See
+        // services/poolReserveService.js.
         reserveKes: liquidityCheck.reserveKes,
+        drawableKes: liquidityCheck.drawableKes,
+        drawablePct: liquidityCheck.drawablePct,
+        availableKes: liquidityCheck.availableKes,
+        inflowKes: liquidityCheck.inflowKes,
+        reserveFloorPct: liquidityCheck.reserveFloorPct,
+        reserveFloorKes: liquidityCheck.reserveFloorKes,
+        requestedPctOfPool: liquidityCheck.requestedPctOfPool,
+        utilizationPercent: liquidityCheck.utilizationPercent,
+        resultingFloorPct: liquidityCheck.resultingFloorPct,
         error: liquidityCheck.ok ? null : liquidityCheck.error,
         wouldQueue: !liquidityCheck.ok,
       },
@@ -792,11 +846,12 @@ router.post('/sell', limiters.financial, validate(schemas.sell), async (req, res
     // trustworthy. Fail closed here too, consistent with sellGateService.
     let marketPrice;
     try {
-      marketPrice = await getMarketPrice();
+      const quotedMarket = await getMarketPrice();
+      marketPrice = requireVerifiedMarketPrice(quotedMarket);
     } catch (err) {
       return res.status(503).json({ error: 'Unable to verify the current market price right now. Please try again shortly.' });
     }
-    const estimatedKes = Number(amount) * Number(marketPrice?.sellPriceKes || 0);
+    const estimatedKes = Number(amount) * marketPrice.sellPriceKes;
 
     // Cheapest checks first: arithmetic -> indexed Mongo count -> indexed
     // Mongo lookup -> external chain read last. Each of these fails BEFORE
@@ -902,6 +957,23 @@ router.post('/sell', limiters.financial, validate(schemas.sell), async (req, res
         code: 'queued_liquidity',
         withdrawalId,
         saleId,
+        // The pool figure that caused the queue, expressed the way the pool is
+        // now accounted for everywhere: net available, percentage reserve
+        // floor, and the drawable headroom underneath it.
+        liquidity: {
+          drawableKes: liquidityCheck.drawableKes,
+          drawablePct: liquidityCheck.drawablePct,
+          availableKes: liquidityCheck.availableKes,
+          inflowKes: liquidityCheck.inflowKes,
+          reserveFloorPct: liquidityCheck.reserveFloorPct,
+          reserveFloorKes: liquidityCheck.reserveFloorKes,
+          requestedPctOfPool: liquidityCheck.requestedPctOfPool,
+        },
+        // Nothing may sit held past this instant — services/withdrawalSlaService.js
+        // pays, re-pushes or cancels it by then, whichever the ledger allows.
+        resolveBy: withdrawal.slaDeadlineAt || null,
+        maxDelayHours: Number(withdrawal.slaDeadlineAt ?
+          Math.round((new Date(withdrawal.slaDeadlineAt).getTime() - withdrawal.queuedAt.getTime()) / 36e5) : 72),
         message: liquidityCheck.error || 'Pool liquidity is temporarily insufficient — this withdrawal has been queued and will process automatically once liquidity recovers.',
       });
     }

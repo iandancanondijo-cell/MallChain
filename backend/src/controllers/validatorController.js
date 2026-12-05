@@ -3,6 +3,7 @@ const { config } = require('../config');
 const {
   getValidatorLeaderboard,
   getValidatorDetail,
+  fetchValidators,
   fetchSigningInfos,
   fetchEstimatedApr,
   consensusAddressFromPubkey,
@@ -14,19 +15,20 @@ const CHAIN_REST = config.chain.rest;
 /** List active validators from chain REST (for staking UI). */
 exports.listValidators = async (_req, res) => {
   try {
-    const base = CHAIN_REST.replace(/\/$/, '');
-    const [response, signingInfos, apr] = await Promise.all([
-      axios.get(
-        `${base}/cosmos/staking/v1beta1/validators?status=BOND_STATUS_BONDED&pagination.limit=100`,
-        { timeout: 8000 }
-      ),
+    // fetchValidators() walks the chain's pagination instead of asking for one
+    // 100-row page: the staking list used to stop at 100 bonded validators, so
+    // a validator that bonded later sat at a rank the UI never showed and a
+    // user could not delegate to it at all.
+    const [validatorResult, signing, apr] = await Promise.all([
+      fetchValidators(),
       // Real per-validator missed-block counts and a real inflation/bonded-ratio
       // APR estimate — both were previously hardcoded (apr: 12, uptime: 99.5)
       // regardless of what the chain actually reported.
       fetchSigningInfos(),
       fetchEstimatedApr(),
     ]);
-    const validators = (response.data?.validators || []).map((v, index) => {
+    const signingInfos = signing.infos;
+    const validators = validatorResult.items.map((v, index) => {
       const commission = v.commission?.commission_rates?.rate || '0';
       const tokens = Number(v.tokens || 0);
       // signing_infos is keyed by consensus address (mallvalcons1...), not
@@ -53,37 +55,72 @@ exports.listValidators = async (_req, res) => {
         status: v.status,
       };
     });
-    return res.json({ success: true, validators });
+    return res.json({
+      success: true,
+      validators,
+      // Whether this is the whole bonded set. Without it a page that stopped
+      // mid-pagination is indistinguishable from a chain with that many
+      // validators on it.
+      partial: validatorResult.partial || signing.partial,
+      partialReasons: [
+        ...(validatorResult.partial ? [validatorResult.reason] : []),
+        ...(signing.partial && signing.reason ? [signing.reason] : []),
+      ],
+    });
   } catch (e) {
     console.error('list validators error:', e.message);
+    // `{ok:false, error:'<what to do about it>', code:'<machine key>'}` — the
+    // shape the rest of the API answers 5xx with. The old body put the machine
+    // key in `error` and the explanation in `message`, and services/api.ts
+    // reads `error`, so every screen in front of a user printed the literal
+    // string `validators_unavailable` instead of a reason. `success:false` is
+    // kept so anything still branching on it branches the same way.
     return res.status(503).json({
+      ok: false,
       success: false,
-      error: 'validators_unavailable',
-      message: e.message,
+      error: 'The validator list could not be read from the chain. Please retry.',
+      code: 'validators_unavailable',
+      detail: e.message,
     });
   }
 };
 
 exports.listLeaderboard = async (_req, res) => {
   try {
-    const validators = await getValidatorLeaderboard();
-    return res.json({ success: true, validators });
+    const { validators, partial, partialReasons } = await getValidatorLeaderboard();
+    return res.json({ success: true, validators, partial, partialReasons });
   } catch (e) {
     console.error('validator leaderboard error:', e.message);
-    return res.status(503).json({ success: false, error: 'leaderboard_unavailable', message: e.message });
+    // Same contract fix as listValidators above: a screen that renders `error`
+    // must be handed a sentence, not a key. `detail` carries the driver message
+    // for anyone who needs to diagnose it, because the full text of a chain
+    // node's failure is not something to put in front of a user.
+    return res.status(503).json({
+      ok: false,
+      success: false,
+      error: 'The validator leaderboard could not be read from the chain. Please retry.',
+      code: 'leaderboard_unavailable',
+      detail: e.message,
+    });
   }
 };
 
 exports.getValidator = async (req, res) => {
   try {
     const { operatorAddress } = req.params;
-    if (!operatorAddress) return res.status(400).json({ success: false, error: 'operator_address_required' });
+    if (!operatorAddress) return res.status(400).json({ ok: false, success: false, error: 'A validator operator address is required', code: 'operator_address_required' });
     const validator = await getValidatorDetail(operatorAddress);
-    if (!validator) return res.status(404).json({ success: false, error: 'validator_not_found' });
+    if (!validator) return res.status(404).json({ ok: false, success: false, error: 'No validator is registered under that operator address', code: 'validator_not_found' });
     return res.json({ success: true, validator });
   } catch (e) {
     console.error('validator detail error:', e.message);
-    return res.status(503).json({ success: false, error: 'validator_unavailable', message: e.message });
+    return res.status(503).json({
+      ok: false,
+      success: false,
+      error: 'This validator profile could not be read from the chain. Please retry.',
+      code: 'validator_unavailable',
+      detail: e.message,
+    });
   }
 };
 

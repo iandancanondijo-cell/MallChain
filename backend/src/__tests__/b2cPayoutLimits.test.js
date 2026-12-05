@@ -19,7 +19,12 @@ jest.mock('../config', () => ({
   },
 }));
 jest.mock('../services/mallcoinService', () => ({
-  getMarketPrice: jest.fn().mockResolvedValue({ sellPriceKes: 1 }), // 1 KES per MLCNS, for round numbers
+  getMarketPrice: jest.fn().mockResolvedValue({
+    buyPriceKes: 0.93,
+    sellPriceKes: 1,
+    fallback: false,
+    source: 'onchain',
+  }), // above-ceiling input must clamp to 0.87
 }));
 jest.mock('../services/treasuryLimitsService', () => ({
   checkPayoutLimits: jest.fn(),
@@ -29,10 +34,52 @@ const axios = require('axios');
 jest.mock('axios');
 
 const { checkPayoutLimits, recordPayout } = require('../services/treasuryLimitsService');
+const { getMarketPrice } = require('../services/mallcoinService');
 const { initiateB2CPayout } = require('../services/b2cPayoutService');
 
 describe('initiateB2CPayout — treasury caps', () => {
-  beforeEach(() => jest.clearAllMocks());
+  beforeEach(() => {
+    jest.clearAllMocks();
+    getMarketPrice.mockResolvedValue({ buyPriceKes: 0.93, sellPriceKes: 1, fallback: false, source: 'onchain' });
+  });
+
+  test('never calls Safaricom or the treasury ledger when the price is unverified', async () => {
+    getMarketPrice.mockResolvedValue({ sellPriceKes: 0.58, fallback: true, source: 'fallback' });
+
+    const result = await initiateB2CPayout({ sellerPhone: '254700000000', mlcnsAmount: 100, saleId: 'sale-price' });
+
+    expect(result).toMatchObject({
+      ok: false,
+      code: 'market_price_unverified',
+      retryable: true,
+    });
+    expect(checkPayoutLimits).not.toHaveBeenCalled();
+    expect(axios.get).not.toHaveBeenCalled();
+    expect(axios.post).not.toHaveBeenCalled();
+    expect(recordPayout).not.toHaveBeenCalled();
+  });
+
+  test('rejects a legacy cached quote with no provenance instead of trusting its normalized value', async () => {
+    getMarketPrice.mockResolvedValue({ sellPriceKes: 0.58 });
+
+    const result = await initiateB2CPayout({ sellerPhone: '254700000000', mlcnsAmount: 100, saleId: 'sale-legacy-price' });
+
+    expect(result).toMatchObject({ ok: false, code: 'market_price_unverified', retryable: true });
+    expect(checkPayoutLimits).not.toHaveBeenCalled();
+    expect(axios.post).not.toHaveBeenCalled();
+  });
+
+  test('rejects an incomplete chain quote instead of pricing a payout from one side', async () => {
+    getMarketPrice.mockResolvedValue({ buyPriceKes: 0.62, fallback: false, source: 'onchain' });
+
+    const result = await initiateB2CPayout({ sellerPhone: '254700000000', mlcnsAmount: 100, saleId: 'sale-incomplete-price' });
+
+    expect(result).toMatchObject({ ok: false, code: 'market_price_unverified', retryable: true });
+    expect(checkPayoutLimits).not.toHaveBeenCalled();
+    expect(axios.get).not.toHaveBeenCalled();
+    expect(axios.post).not.toHaveBeenCalled();
+    expect(recordPayout).not.toHaveBeenCalled();
+  });
 
   test('never calls Safaricom when the caps check rejects the payout', async () => {
     checkPayoutLimits.mockResolvedValue({ ok: false, reason: 'exceeds the per-transaction limit' });
@@ -56,7 +103,7 @@ describe('initiateB2CPayout — treasury caps', () => {
 
     expect(result.ok).toBe(true);
     expect(axios.post).toHaveBeenCalledTimes(1);
-    expect(checkPayoutLimits).toHaveBeenCalledWith(100); // 100 MLCNS * 1 KES/MLCNS
-    expect(recordPayout).toHaveBeenCalledWith(100);
+    expect(checkPayoutLimits).toHaveBeenCalledWith(87); // 100 MLCNS * clamped 0.87 KES/MLCNS
+    expect(recordPayout).toHaveBeenCalledWith(87);
   });
 });
