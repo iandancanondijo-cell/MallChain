@@ -96,7 +96,17 @@ export default function MinesMyCampaigns() {
             ) : (
               <div className="tiny mt" style={{ color: 'var(--txt-3)' }}>No task link was published with this campaign.</div>
             )}
-            <div className="tiny mt">{c.completions_count} completions so far</div>
+            <div className="tiny mt">
+              {c.completions_count} completions so far
+              {c.performance?.expected_completions != null && ` of the ${c.performance.expected_completions} your budget funded`}
+              {c.performance?.spent_mlpts != null && ` · ${fmtNum(c.performance.spent_mlpts)} MLPTS paid out`}
+            </div>
+            {c.fundable === false && c.status === 'active' && (
+              <div className="tiny mt" style={{ color: 'var(--amber)' }}>
+                ⚠ Out of budget — the remaining {fmtNum(c.budget_remaining)} MLPTS cannot cover one {fmtNum(c.rate_per_task)} MLPTS reward,
+                so this campaign is no longer offered to participants.
+              </div>
+            )}
           </div>
         );
       })}

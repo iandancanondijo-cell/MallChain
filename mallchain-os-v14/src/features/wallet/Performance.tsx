@@ -4,6 +4,10 @@ import { useStoreVersion, fmtNum, LineChart } from '../../components/ui';
 import { usePerformance } from '../../services/performanceApi';
 
 const DAY_OPTIONS = [7, 30, 90] as const;
+/** Chain amounts in /api/history/performance are raw base units, 1e6 per coin —
+ *  the same contract the dashboard's WalletFlowChart renders by. */
+const MLCNS_DECIMALS = 6;
+const toCoins = (v: number) => v / 10 ** MLCNS_DECIMALS;
 
 /** Real on-chain inflow/outflow performance for the connected wallet — backend/src/routes/history.js's GET /api/history/performance. */
 export default function Performance() {
@@ -13,10 +17,10 @@ export default function Performance() {
   const { data, loading, error } = usePerformance(address, days);
 
   const series = data?.series ?? [];
-  const totalInflow = series.reduce((a, p) => a + p.inflow, 0);
-  const totalOutflow = series.reduce((a, p) => a + p.outflow, 0);
+  const totalInflow = series.reduce((a, p) => a + toCoins(p.inflow), 0);
+  const totalOutflow = series.reduce((a, p) => a + toCoins(p.outflow), 0);
   const netTotal = totalInflow - totalOutflow;
-  const currentCumulative = series.length ? series[series.length - 1].cumulativeNet : 0;
+  const currentCumulative = series.length ? toCoins(series[series.length - 1].cumulativeNet) : 0;
 
   return (
     <div>
@@ -34,6 +38,12 @@ export default function Performance() {
           {error && (
             <div className="card card-glow bg-gradient-card" style={{ backgroundColor: 'var(--red-dark)', borderColor: 'var(--red)', padding: 16, marginBottom: 16 }}>
               <div style={{ color: 'var(--red)', fontSize: 13 }}>⚠ {error}</div>
+            </div>
+          )}
+
+          {data?.truncated && (
+            <div className="tiny" style={{ marginBottom: 12 }}>
+              Showing the most recent {data.txCount ?? '500'} on-chain transactions — older activity is not included in these totals.
             </div>
           )}
 
@@ -77,9 +87,9 @@ export default function Performance() {
                     {[...series].reverse().map((p) => (
                       <tr key={p.date}>
                         <td>{p.date}</td>
-                        <td className="num">{fmtNum(p.inflow)}</td>
-                        <td className="num">{fmtNum(p.outflow)}</td>
-                        <td className="num">{fmtNum(p.net)}</td>
+                        <td className="num">{fmtNum(toCoins(p.inflow))}</td>
+                        <td className="num">{fmtNum(toCoins(p.outflow))}</td>
+                        <td className="num">{fmtNum(toCoins(p.net))}</td>
                       </tr>
                     ))}
                   </tbody>

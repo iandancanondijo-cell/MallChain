@@ -233,9 +233,13 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
   const cur = st.prefs.currency;
   const toDisplay = useCurrencyConverter(cur);
 
-  const isWalletConnected = st.wallet.address && st.wallet.address.length > 0;
+  const localWalletAddress = st.wallet.address;
+  const displayWalletAddress = store.getDisplayWalletAddress();
+  const canSign = store.hasLocalWalletKeys();
+  const isWalletConnected = canSign;
+  const hasDisplayWallet = !!displayWalletAddress;
   const net = useNetworkIdentity();
-  const { midKes, pointPriceKes, error: priceError, loading: priceLoading, estimating: priceEstimating } = useLivePrice();
+  const { midKes, buyKes, sellKes, pointPriceKes, error: priceError, loading: priceLoading, estimating: priceEstimating } = useLivePrice();
   // Whether this account may attach a wallet at all. Verified identity comes
   // first (backend/src/middleware/requireKyc.js answers 403 on the link), so a
   // "Link wallet" button shown without it would only cost the user a cipher
@@ -256,18 +260,17 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
       return;
     }
     setLinkCheck({ checked: true, serverAddress: res.address });
-    const linked = Boolean(res.address) && res.address === store.state.wallet.address;
-    if (store.state.wallet.linkedOnServer !== linked) {
-      store.state.wallet.linkedOnServer = linked;
-      store.commit();
-    }
+    store.state.user.walletAddress = res.address;
+    store.state.wallet.linkedOnServer = store.isLocalWalletLinked();
+    store.commit();
   }, []);
 
   useEffect(() => {
     if (st.user.authed) refreshLinkCheck();
-  }, [st.user.authed, st.wallet.address, refreshLinkCheck]);
+  }, [st.user.authed, localWalletAddress, refreshLinkCheck]);
 
-  const serverLinked = Boolean(linkCheck.serverAddress) && linkCheck.serverAddress === st.wallet.address;
+  const accountWalletLinked = Boolean(linkCheck.serverAddress);
+  const serverLinked = accountWalletLinked && linkCheck.serverAddress === localWalletAddress && canSign;
   const linkUnconfirmed = !linkCheck.checked || Boolean(linkCheck.error);
 
   const [linkingWallet, setLinkingWallet] = useState(false);
@@ -310,7 +313,7 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
       minesApi.listAvailableCampaigns(),
       minesApi.getReviewerProfile(),
       minesApi.getTransactions(30),
-      st.wallet.address ? stakingApi.getSummary(st.wallet.address) : Promise.resolve({ ok: false as const }),
+      displayWalletAddress ? stakingApi.getSummary(displayWalletAddress) : Promise.resolve({ ok: false as const }),
     ]);
     if (subResult.ok && subResult.data) setSubmissions(subResult.data);
     if (campResult.ok && campResult.data) {
@@ -321,7 +324,7 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
     if (txResult.ok && txResult.data) setEarnings(txResult.data);
     if (stakingResult.ok && 'data' in stakingResult && stakingResult.data) setStaking(stakingResult.data.summary);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [st.wallet.address]);
+  }, [displayWalletAddress]);
 
   useEffect(() => {
     loadMinesSnapshot();
@@ -332,13 +335,13 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
   // from the modules that own them, and keep a failure visible instead of
   // letting it decay into an empty list that looks like "nothing happened".
   useEffect(() => {
-    if (!st.wallet.address) {
+    if (!displayWalletAddress) {
       setRecentTxs([]);
       setRecentTxError(null);
       return;
     }
     let cancelled = false;
-    walletApi.getTransactions({ walletAddress: st.wallet.address, pageSize: 5 }).then((res) => {
+    walletApi.getTransactions({ walletAddress: displayWalletAddress, pageSize: 5 }).then((res) => {
       if (cancelled) return;
       if (res.ok && res.data) {
         setRecentTxs(res.data.transactions);
@@ -351,7 +354,7 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
     return () => {
       cancelled = true;
     };
-  }, [st.wallet.address]);
+  }, [displayWalletAddress]);
 
   useEffect(() => {
     let cancelled = false;
@@ -383,11 +386,19 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
 
   const mallKes = midKes !== null ? (st.balances.MALL || 0) * midKes : null;
 
+  // The wallet hub's "Total balance" counts MALL + Mallpoints + USD-M, while
+  // this headline used to sum only MALL + USD-M. A holder of 3 MLPTS therefore
+  // saw KES 1,800,025.80 on the wallet page and KES 1,800,019.80 here — off by
+  // exactly the KES 6.00 the Mallpoints tile right below already showed. Count
+  // points at the live rate too; if that rate is missing while the balance is
+  // non-zero, stay pending rather than quietly understate the portfolio.
   const portfolioDisplay = (() => {
     const mallDisp = toDisplay(mallKes, 'KES');
     const usdDisp = toDisplay(st.balances.USD_M || 0, 'USD');
-    if (mallDisp === null || usdDisp === null) return '…';
-    return fmtMoney(mallDisp + usdDisp, cur);
+    const pts = st.balances.MLPTS || 0;
+    const ptsDisp = pts === 0 ? 0 : pointPriceKes !== null ? toDisplay(pts * pointPriceKes, 'KES') : null;
+    if (mallDisp === null || usdDisp === null || ptsDisp === null) return '…';
+    return fmtMoney(mallDisp + usdDisp + ptsDisp, cur);
   })();
 
   // Three different reasons the rate can be missing, and the dashboard used to
@@ -483,6 +494,10 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
               </span>
               {serverLinked ? (
                 <span className="chip green" style={{ fontSize: 10 }}>Connected</span>
+              ) : accountWalletLinked ? (
+                <span className="chip" style={{ fontSize: 10 }} title="This account has a linked wallet, but this device does not hold its signing keys">
+                  Account wallet linked · read-only
+                </span>
               ) : gate.state === 'checking' ? (
                 <span className="chip" style={{ fontSize: 10, color: 'var(--txt-3)' }} title="Checking whether this account may attach a wallet">Checking verification…</span>
               ) : !gate.allowed ? (
@@ -512,7 +527,7 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
           </div>
         </div>
         <div className="dash-hero-right">
-          {!isWalletConnected ? (
+          {!hasDisplayWallet ? (
             <div className="dash-connect-card">
               <Wallet size={18} style={{ color: 'var(--cyan)' }} />
               <div>
@@ -545,8 +560,19 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
                 </a>
               )}
             </div>
+          ) : !canSign ? (
+            <div className="dash-connect-card">
+              <Wallet size={18} style={{ color: 'var(--cyan)' }} />
+              <div>
+                <div style={{ fontWeight: 700, fontSize: 13 }}>Account wallet linked</div>
+                <div style={{ fontSize: 11.5, color: 'var(--txt-3)', marginTop: 2 }}>Balance is live. Connect this device to sign transactions.</div>
+              </div>
+              <button className="btn btn-primary btn-sm" onClick={() => navigate('/wallet/connect')}>
+                Connect this device
+              </button>
+            </div>
           ) : (
-            <WalletFlowChart address={st.wallet.address} balanceCoins={st.balances.MALL || 0} midKes={midKes} currency={cur} height={130} />
+            <WalletFlowChart address={displayWalletAddress} balanceCoins={st.balances.MALL || 0} buyKes={buyKes} sellKes={sellKes} currency={cur} height={130} />
           )}
         </div>
       </section>
@@ -554,7 +580,7 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
       {/* One sentence, in the app's own words, for why the wallet actions above
           are disabled — shown whenever the gate refuses and the account does
           not already hold this address on the server. */}
-      {gate.blocked && !serverLinked && (
+      {gate.blocked && !accountWalletLinked && (
         <WalletGateNotice gate={gate} onRetry={refreshWalletGate} />
       )}
 
@@ -629,7 +655,7 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
             <h2>Recent transactions</h2>
             <button className="sec-link-btn" onClick={() => navigate('/wallet/history')}>View all</button>
           </div>
-          {!isWalletConnected ? (
+          {!hasDisplayWallet ? (
             <div className="dash-empty">
               <Wallet size={24} style={{ opacity: 0.4 }} />
               <p>No wallet connected</p>
@@ -666,7 +692,7 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
       <section className="dash-quick-actions" aria-label="Quick actions">
         <div className="sec-title"><h2>Quick actions</h2></div>
         <div className="dash-action-grid stagger">
-          <button className="dash-action-card card-glow" onClick={() => navigate('/wallet/send')}>
+          <button className="dash-action-card card-glow" onClick={() => navigate(canSign ? '/wallet/send' : '/wallet/connect')} title={canSign ? 'Send MALL' : 'Connect this device to sign a transfer'}>
             <ArrowUpRight size={18} />
             <span>Send MALL</span>
           </button>
@@ -682,7 +708,7 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
             <Shield size={18} />
             <span>Reviewer queue</span>
           </button>
-          <button className="dash-action-card card-glow" onClick={() => navigate('/governance')}>
+          <button className="dash-action-card card-glow" onClick={() => navigate(canSign ? '/governance' : '/wallet/connect')} title={canSign ? 'Vote on a proposal' : 'Connect this device to sign a vote'}>
             <Zap size={18} />
             <span>Vote</span>
           </button>

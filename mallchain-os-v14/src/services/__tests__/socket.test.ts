@@ -246,8 +246,8 @@ describe('SocketManager - Socket.IO Connection Tests', () => {
       
       // Shaped like the payload backend/src/services/walletSync.js emits, so
       // this suite cannot drift into asserting a contract the server does not
-      // have (these fixtures used to carry `balances.MALL`, a key that has
-      // never been on the wire, and the hook that read it typechecked).
+      // have (these fixtures used to carry an unsupported native-balance key
+      // that was never on the wire, and the hook that read it typechecked).
       const testData = {
         address: 'mall1test',
         balances: { mlcns: 1000, mlcnsAvailable: 950, mlcnsLocked: 50 },
@@ -306,7 +306,7 @@ describe('SocketManager - Socket.IO Connection Tests', () => {
         title: 'Maize flour 2kg',
         category: 'food',
         price: 12.5,
-        currency: 'MAL' as const,
+        currency: 'MALL' as const,
         timestamp: new Date().toISOString(),
       };
 

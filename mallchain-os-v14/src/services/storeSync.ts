@@ -36,7 +36,7 @@
  *   event never fires in the tab that made the change
  */
 
-import { store, OS_KEY, type AppState } from '../store/store';
+import { store, OS_KEY, WALLET_DISCONNECT_STORAGE_KEY, type AppState } from '../store/store';
 import { authService, SESSION_KEY } from './auth';
 
 const SYNC_INTERVAL_MS = 3000; // Check session validity every 3 seconds
@@ -54,8 +54,11 @@ export class StoreSync {
       return;
     }
 
-    // Read session marker from localStorage on app startup
+    // Read session and wallet-disconnect policy from localStorage on app startup.
+    // The latter matters when this tab was open before another tab disconnected:
+    // its in-memory keys must go even if the OS_KEY event has not arrived yet.
     this.syncAuthStateFromSession();
+    store.syncWalletDisconnectPolicy();
 
     // Listen for external localStorage changes (other tabs, browser extensions, DevTools)
     window.addEventListener('storage', this.handleStorageChange);
@@ -184,6 +187,15 @@ export class StoreSync {
     // both a token clear and an OS_KEY clear.
     if (event.key === null) {
       store.reset();
+      return;
+    }
+
+    if (event.key === WALLET_DISCONNECT_STORAGE_KEY) {
+      // The tombstone is written before OS_KEY during a disconnect. Enforce it
+      // immediately; the following whole-state event may still be an older
+      // connected snapshot. A null value only permits a later explicit connected
+      // snapshot to lift the local flag — removal alone never restores keys.
+      store.syncWalletDisconnectPolicy(event.newValue);
       return;
     }
 

@@ -1,6 +1,6 @@
 /**
  * CommandPalette — Ctrl/Cmd+K global palette. Commands cover every route
- * plus actions: New transaction, Create campaign, Deploy contract,
+ * plus actions: New transaction, Create campaign, Contract records,
  * Switch currency.
  */
 import { useEffect, useMemo, useState } from 'react';
@@ -68,6 +68,9 @@ export default function CommandPalette({ navigate, isAdminRoute }: { navigate: (
       { label: 'My Campaigns', icon: '📣', run: go('/mines/my-campaigns') },
       { label: 'Proof Reviewer Queue', icon: '🛂', run: go('/mines/validator-queue') },
       { label: 'Become a Validator', icon: '🛡', run: go('/validators') },
+      // Both boards, because the page now answers two different questions and a
+      // reader searching for "leaderboard" has to pick which pool they mean.
+      { label: 'Mines Leaderboard', icon: '🏆', run: go('/mines/leaderboard') },
       { label: 'Validators Leaderboard', icon: '🏅', run: go('/validators/leaderboard') },
       { label: 'Explorer', icon: '🔎', run: go('/explorer') },
       { label: 'Messaging', icon: '💬', run: go('/messaging') },
@@ -80,7 +83,7 @@ export default function CommandPalette({ navigate, isAdminRoute }: { navigate: (
       { label: 'Profile & Settings', icon: '⚙', run: go('/settings') },
       { label: 'New transaction', icon: '💸', run: go('/wallet/send') },
       { label: 'Create campaign', icon: '➕', run: go('/mines/my-campaigns') },
-      { label: 'Deploy contract', icon: '🚀', run: go('/contracts') },
+      { label: 'Contract records', icon: '📜', run: go('/contracts') },
       {
         label: 'Cycle currency', icon: '💱', run: () => {
           const cur = store.state.prefs.currency;

@@ -11,7 +11,7 @@
  */
 import type { ApiResult } from '../../services/api';
 import type { AdminKycSubmission } from '../../services/adminApi';
-import { useEffect, useRef } from 'react';
+import { useEffect, useId, useRef, type ReactNode } from 'react';
 import { fmtNum } from '../../components/ui';
 
 export interface AdminFetchError {
@@ -53,32 +53,92 @@ export function collectErrors(entries: Array<[string, ApiResult<unknown> | null 
   return out;
 }
 
-export function AdminErrorBanner({ errors }: { errors: AdminFetchError[] }) {
+export function AdminErrorBanner({ errors, onRetry }: { errors: AdminFetchError[]; onRetry?: () => void }) {
+  const titleId = useId();
   if (!errors.length) return null;
   return (
-    <div
-      style={{
-        border: '1px solid rgba(255,122,112,0.45)',
-        background: 'rgba(255,122,112,0.08)',
-        borderRadius: 12,
-        padding: '10px 14px',
-        margin: '0 0 14px',
-        color: 'var(--danger, #FF7A70)',
-        fontSize: 13,
-      }}
-    >
-      <b>Some sections couldn't be loaded:</b>
-      <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+    <div className="admin-error" role="alert" aria-labelledby={titleId}>
+      <div className="admin-error__head">
+        <strong id={titleId}>Some sections couldn’t be loaded</strong>
+        {onRetry && (
+          <button type="button" className="btn btn-ghost btn-sm" onClick={onRetry}>
+            Try again
+          </button>
+        )}
+      </div>
+      <ul>
         {errors.map((e, i) => (
-          <li key={i}>
-            <span className="mono">{e.endpoint}</span> — {e.status ? `HTTP ${e.status} ` : ''}
-            ({e.hint}){e.message && e.status !== 403 ? `: ${e.message}` : ''}
+          <li key={`${e.endpoint}-${i}`}>
+            <span className="mono">{e.endpoint}</span>
+            {e.status ? ` (HTTP ${e.status})` : ''}: {e.message}. {e.hint}.
           </li>
         ))}
       </ul>
-      <div style={{ marginTop: 6, color: 'var(--txt-3, #999)' }}>
-        When a section shows an error above, its list below may look empty even though data exists.
+      <p>Data from a failed section is unavailable or may be stale; it is not an empty result.</p>
+    </div>
+  );
+}
+
+/**
+ * One honest state contract for an operational section. A first load never
+ * flashes an empty result, and a failed request never masquerades as one.
+ */
+export function AdminDataState({
+  loading,
+  error,
+  empty,
+  loadingLabel = 'Loading records…',
+  emptyTitle = 'No records yet',
+  emptyMessage,
+  onRetry,
+  children,
+}: {
+  loading: boolean;
+  error?: string | null;
+  empty: boolean;
+  loadingLabel?: string;
+  emptyTitle?: string;
+  emptyMessage?: ReactNode;
+  onRetry?: () => void;
+  children: ReactNode;
+}) {
+  if (loading) {
+    return (
+      <div className="admin-state admin-state--loading" role="status">
+        <span className="admin-state__mark" aria-hidden="true" />
+        <strong>{loadingLabel}</strong>
       </div>
+    );
+  }
+  if (error) {
+    return (
+      <div className="admin-state admin-state--error" role="alert">
+        <strong>This section is unavailable</strong>
+        <p>{error}</p>
+        {onRetry && (
+          <button type="button" className="btn btn-ghost btn-sm" onClick={onRetry}>
+            Try again
+          </button>
+        )}
+      </div>
+    );
+  }
+  if (empty) {
+    return (
+      <div className="admin-state" role="status">
+        <strong>{emptyTitle}</strong>
+        {emptyMessage && <p>{emptyMessage}</p>}
+      </div>
+    );
+  }
+  return <>{children}</>;
+}
+
+/** A labelled, keyboard-scrollable frame for dense operational tables. */
+export function AdminTableFrame({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="admin-table-frame" role="region" aria-label={label} tabIndex={0}>
+      {children}
     </div>
   );
 }

@@ -98,6 +98,20 @@ export interface MinesCampaign {
   budget_total?: number | null;
   status: 'active' | 'paused' | 'completed';
   completions_count: number;
+  /** Server-computed on the creator's own list: false once the budget cannot cover one reward. */
+  fundable?: boolean;
+  /** Completions against the count the funded budget could buy (creator's list only). */
+  performance?: {
+    campaign_id: string | null;
+    title: string;
+    rate_per_task: number;
+    completions_count: number;
+    expected_completions: number | null;
+    budget_total: number | null;
+    budget_remaining: number;
+    spent_mlpts: number | null;
+    exhausted: boolean;
+  };
 }
 
 /**
@@ -127,7 +141,15 @@ export interface CampaignTaskDetail {
     daily_cap_mlpts: number;
     paid_when: string;
   };
-  budget: { funded: number | null; remaining: number; completions: number };
+  budget: {
+    funded: number | null;
+    remaining: number;
+    completions: number;
+    /** floor(remaining / rate) — how many more rewards the budget covers, null without a rate. */
+    rewards_left?: number | null;
+    /** False when the remaining budget cannot cover one reward: no link will be issued. */
+    accepting?: boolean;
+  };
   rules: { max_completions_per_user: number; cooldown_seconds: number };
   link: { openable: boolean; host: string | null; released: boolean };
   me: {
@@ -176,6 +198,13 @@ export interface PendingOpen {
   platform: string;
   rate_per_task: number | null;
   campaign_status: string;
+  /**
+   * Whether a screenshot filed now could actually be paid. False means the
+   * campaign's remaining budget is under one reward (or it stopped being
+   * active) — the row must offer "close this open", not "finish the proof".
+   */
+  campaign_fundable: boolean;
+  budget_remaining: number | null;
 }
 
 /** POST /api/mines/campaigns/:id/open — the destination, released once per slot. */
@@ -258,12 +287,118 @@ export interface WalletTx {
   created_at: string;
 }
 
+/**
+ * One ranked row of GET /api/mines/leaderboard.
+ *
+ * `position` comes from the server, and the client must display it rather than
+ * its own array index: the board drops participants whose account is banned or
+ * gone before it cuts to the limit, so an index-derived rank is a number the
+ * page invented instead of one the ranking decided.
+ *
+ * `identified` and `activityVisible` are that account's own privacy switches,
+ * read server-side (backend/src/utils/profileVisibility.js):
+ *  - `identified: false` means the account has hidden its profile, so `name`
+ *    is the anonymous `participant xxxxxx` handle and `avatarUrl` is null.
+ *    The page should say that this is a choice rather than leave a faceless
+ *    handle to be read as missing data;
+ *  - a row with `activityVisible: false` is never sent at all — such a
+ *    participant is counted in `meta.totalParticipants` and in everyone's
+ *    rank, and appears in `meta.activityHidden` instead.
+ */
 export interface ParticipantLeaderboardEntry {
   id: string;
   name: string;
   earned: number;
   tasks: number;
   rankPoints: number;
+  position: number;
+  /** The account's own profile picture, or null when it never uploaded one —
+   *  and null whenever the account has hidden its profile. */
+  avatarUrl?: string | null;
+  /** Whether this account lets itself be named and shown. Default: yes. */
+  identified?: boolean;
+  /** Whether this account's task counts may be listed publicly. Default: yes. */
+  activityVisible?: boolean;
+}
+
+/**
+ * GET /api/mines/leaderboard. An object rather than a bare array, because a
+ * list of 50 with no denominator is read as "these are the only participants":
+ * `meta.totalParticipants` is what lets the page say "57th of 120".
+ *
+ * `activityHidden` is how many of those are not in `entries` because they hid
+ * their activity. The displayed rows can therefore have gaps in `position`,
+ * and this is the number that turns a gap into an explanation.
+ */
+export interface ParticipantLeaderboardFeed {
+  entries: ParticipantLeaderboardEntry[];
+  meta: {
+    totalParticipants: number;
+    boardLimit: number;
+    activityHidden?: number;
+  };
+}
+
+/**
+ * GET /api/mines/leaderboard/me — this account's rank over the WHOLE rankable
+ * pool, computed with the same rules as the board so the two cannot disagree.
+ *
+ * `ranked: false` with `rank: null` is a real state, not a failure: the account
+ * has nothing approved by reviewers yet. The old page could not tell that apart
+ * from "you are below the top 50", because it searched the displayed rows.
+ */
+export interface ParticipantRanking {
+  ranked: boolean;
+  rank: number | null;
+  earned: number;
+  tasks: number;
+  totalParticipants: number;
+  boardLimit: number;
+}
+
+/**
+ * One ranked row of GET /api/task-assignment/reviewer/leaderboard — a Proof
+ * Reviewer's own bond and record, never their contact detail.
+ *
+ * `application_approved` is the other half of the reviewer rule: true/false is
+ * what the approval list says, and null means the list could not be read, which
+ * is not the same claim. Every figure here is a field the reviewer record
+ * already holds; the board adds no score of its own.
+ */
+export interface ReviewerLeaderboardEntry {
+  id: string;
+  position: number;
+  display_name: string;
+  stake_status: 'active' | 'suspended' | string;
+  staked_amount: number;
+  min_required_stake: number | null;
+  total_slashed: number;
+  missed_vote_streak: number;
+  mining_reputation: number | null;
+  total_earnings: number;
+  tasks_assigned: number;
+  tasks_voted: number;
+  tasks_approved: number;
+  tasks_rejected: number;
+  approval_rate: number;
+  response_rate: number;
+  avg_response_time_ms: number;
+  last_vote_at: string | null;
+  last_assigned_at: string | null;
+  application_approved: boolean | null;
+}
+
+export interface ReviewerLeaderboardFeed {
+  entries: ReviewerLeaderboardEntry[];
+  meta: {
+    /** The whole bonded pool BEFORE the 50-row cut — not entries.length. */
+    totalReviewers: number;
+    boardLimit: number;
+    /** false = the approval list could not be read, so every application_approved is null. */
+    approval_list_available: boolean;
+    ranking: string;
+    requires: string;
+  };
 }
 
 /** GET /api/mines/earnings/summary — settled submissions only, never wallet credits. */
@@ -353,7 +488,7 @@ class MinesApi {
     return unwrap(api.post('/api/task-assignment/reviewer/unstake', amount ? { amount } : {}));
   }
 
-  async getReviewerLeaderboard(): Promise<ApiResult<ReviewerProfile[]>> {
+  async getReviewerLeaderboard(): Promise<ApiResult<ReviewerLeaderboardFeed>> {
     return unwrap(api.get('/api/task-assignment/reviewer/leaderboard'));
   }
 
@@ -381,6 +516,16 @@ class MinesApi {
    */
   async pendingOpens(): Promise<ApiResult<PendingOpen[]>> {
     return unwrap(api.get('/api/mines/opens/pending'));
+  }
+
+  /**
+   * Close an open attempt without a screenshot. The slot is spent either way;
+   * this retires the row so Participation stops asking for a proof that is
+   * never coming (or that the campaign can no longer pay for). One-way — the
+   * server refuses to re-open a forfeited slot, and pays nothing for it.
+   */
+  async forfeitOpen(openId: string): Promise<ApiResult<{ forfeited: boolean; open_id: string; slot: number }>> {
+    return unwrap(api.post(`/api/mines/opens/${encodeURIComponent(openId)}/forfeit`, {}));
   }
 
   async myCampaigns(creatorId: string): Promise<ApiResult<MinesCampaign[]>> {
@@ -451,8 +596,23 @@ class MinesApi {
     return unwrap(api.get('/api/mines/earnings/summary'));
   }
 
-  async campaignLeaderboard(): Promise<ApiResult<ParticipantLeaderboardEntry[]>> {
+  /**
+   * The displayed slice of the participant board, plus the size of the pool it
+   * was cut from. A failed read comes back as `ok:false` — the caller must show
+   * a failure and a retry, because "no participants" is a statement about the
+   * platform that a database outage has not earned.
+   */
+  async campaignLeaderboard(): Promise<ApiResult<ParticipantLeaderboardFeed>> {
     return unwrap(api.get('/api/mines/leaderboard'));
+  }
+
+  /**
+   * This account's true rank, over every rankable participant rather than the
+   * 50 rows the board happens to display. Authenticated, and it answers
+   * `ranked: false` for an account that has nothing approved yet.
+   */
+  async myParticipantRank(): Promise<ApiResult<ParticipantRanking>> {
+    return unwrap(api.get('/api/mines/leaderboard/me'));
   }
 }
 

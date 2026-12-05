@@ -18,7 +18,7 @@
   --_line: rgba(238, 242, 248, 0.1);
   --_line-strong: rgba(238, 242, 248, 0.18);
   --_glass: rgba(13, 17, 27, 0.55);
-  --_glass-border: rgba(255, 255, 255, 0.07);
+  --_glass-border: rgba(28, 24, 16, 0.085);
   --_input-bg: rgba(5, 8, 16, 0.7);
   --_ease: cubic-bezier(0.16, 1, 0.3, 1);
   position: relative;
@@ -201,8 +201,8 @@
   -webkit-backdrop-filter: blur(24px);
   box-shadow:
     0 40px 120px -30px rgba(0, 0, 0, 0.8),
-    0 0 0 1px rgba(255, 255, 255, 0.03) inset,
-    0 1px 0 rgba(255, 255, 255, 0.05) inset;
+    0 0 0 1px rgba(28, 24, 16, 0.045) inset,
+    0 1px 0 rgba(28, 24, 16, 0.065) inset;
   animation: kyc-panel-in 0.6s var(--_ease) both;
 }
 

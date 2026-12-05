@@ -77,7 +77,8 @@ export default function RunANode({ navigate }: { navigate: (p: string) => void }
         <p>
           Mallchain is a Cosmos-SDK blockchain. Anybody, anywhere can run its software and verify its
           history themselves — no permission, no account on our site, no trust in our servers required.
-          This page is the start of that door being open.
+          Architecture bundles and setup instructions are available below; peer onboarding is currently
+          operator-assisted because the reference node has no stable public peer address.
         </p>
         <div className="mc-hero-btns">
           <button className="btn btn-primary" onClick={() => navigate('/validators')}><Shield size={14} /> Become a Validator</button>
@@ -118,9 +119,9 @@ export default function RunANode({ navigate }: { navigate: (p: string) => void }
         </p>
         <p>
           What you do <b>not</b> get (and don't need): our marketplace backend and MongoDB. They contain user
-          PII/KYC and an off-chain ledger that is itself reconciled <i>from</i> the chain (hourly job + hash-chained
-          audit trail being added now). Chain state travels; private ledgers don't. The block explorer UI,
-          however, is self-hostable against your node (see the repo's <code>explorer/</code>).
+          PII/KYC and an off-chain ledger that is reconciled <i>from</i> the chain by a scheduled job, with a
+          hash-chained audit trail for integrity checks. Chain state travels; private ledgers don't. The block
+          explorer UI, however, is self-hostable against your node (see the repo's <code>explorer/</code>).
         </p>
       </div>
 
@@ -137,7 +138,7 @@ export default function RunANode({ navigate }: { navigate: (p: string) => void }
         </div>
         <div className="card" style={{ padding: 16 }}>
           <Shield size={18} /> <b>Validator</b>
-          <p className="sub">A full node that signs blocks with bonded <code>stake</code> and earns commission. Requires uptime; downtime beyond the signing window jails you. Apply on the Validators page, then run CREATE_VALIDATOR.sh.</p>
+          <p className="sub">A full node that signs blocks with bonded <code>stake</code> and earns commission. Requires uptime; downtime beyond the signing window jails you. Run <code>CREATE_VALIDATOR.sh</code> after the node is synced, then submit the operator application on the Validators page.</p>
         </div>
       </div>
 
@@ -148,12 +149,14 @@ export default function RunANode({ navigate }: { navigate: (p: string) => void }
         <p className="sub">
           Served by the network API at <code>{DOWNLOAD_BASE}/</code> — per-architecture bundles
           (<code>amd64.zip</code>, <code>arm64.zip</code>), the combined bundle (<code>full.zip</code>),
-          <code> sha256sums.txt</code> and the setup guide (<code>docs</code>).
-          Each bundle contains the binary, a <code>gen-node-home</code> helper, <b>genesis.json exported live from
-          the running chain</b>, example configs, and a step-by-step INSTALL.md.
+          the checksum route (<code>sha256sums.txt</code>, delivered as <code>SHA256SUMS.txt</code>) and the setup guide (<code>docs</code>). The download index reports
+          which artifacts are currently present; a route can return 404 when an artifact has not been built.
+          Each bundle contains the binary, a <code>gen-node-home</code> helper, a <code>genesis.json</code>
+          captured from the running chain when the builder can reach it (otherwise the committed genesis copy),
+          example configs, and a step-by-step INSTALL.md.
         </p>
         <ol className="sub" style={{ paddingLeft: 20, display: 'grid', gap: 6 }}>
-          <li>Verify: <code>sha256sum -c sha256sums.txt</code> — do not run an unverified binary.</li>
+          <li>Verify inside the unpacked bundle: <code>sha256sum -c SHA256SUMS.txt</code> — do not run an unverified binary.</li>
           <li>Create the node home — <b>the binary has NO <code>init</code> command</b>; use the bundled
             <code> gen-node-home &lt;home-dir&gt;</code>.</li>
           <li>Copy <code>genesis.json</code> + configs, set <code>moniker</code> and <code>persistent_peers</code>.</li>
@@ -179,18 +182,18 @@ export default function RunANode({ navigate }: { navigate: (p: string) => void }
       <div className="sec-title">Getting peers — current honest state</div>
       <div className="card" style={{ padding: 18, display: 'grid', gap: 10 }}>
         <p className="sub">
-          Our reference node (moniker <b>AvastaIan</b>) runs on a Starlink residential connection, which is
-          CGNAT: the P2P port is bound on <code>0.0.0.0:26656</code> but inbound traffic cannot reach the
-          machine (verified — no router to configure, no static IP, external dials fail), and the HTTP-only
+          The reference deployment uses a Starlink residential connection. CGNAT means the P2P port can
+          be bound on <code>0.0.0.0:26656</code> but inbound traffic cannot reach the host (previously
+          verified — no router to configure, no static IP, external dials fail), and the HTTP-only
           tunnel that serves our API cannot carry raw TCP. <b>There is no stable public peer address
-          yet.</b> Outbound dials from the reference node do work, so the fast path today is: open 26656 on
+          yet.</b> When the node is running, outbound dials work, so the fast path today is: open 26656 on
           your node, share your <code>node_id@&lt;public-ip&gt;:26656</code> with the operators (DevHub
           contact), and we add it to <code>persistent_peers</code> — the connection is bidirectional and you
           sync normally. A node on a public VPS with <code>external_address = "&lt;public-ip&gt;:26656"</code>
           set is what this network needs most — it would become the seed everyone joins self-service.
         </p>
         <p className="sub">
-          Chain facts (verified live via <code>/cosmos/staking/v1beta1/params</code>): bond denom <b>stake</b>,
+          Reference chain parameters (confirm on your synced node via <code>/cosmos/staking/v1beta1/params</code>): bond denom <b>stake</b>,
           max validators 100, unbonding 21 days, min commission 0.
         </p>
       </div>

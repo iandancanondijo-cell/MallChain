@@ -7,12 +7,13 @@ import { useCurrencyConverter, type FiatUnit } from '../../services/currency';
 import { authService } from '../../services/auth';
 import { LoadingState } from '../../components/LoadingState';
 import { useWalletGate, reportLinkFailure, linkAttemptGuard } from './walletGate';
+import { lockWalletSession } from '../../services/walletUnlock';
 import WalletGateNotice from './WalletGateNotice';
 import { AccountPicture, AddressIdentity } from '../../components/WalletIdentity';
 import { networkLabel, useNetworkSnapshot } from '../../hooks/useNetworkIdentity';
 import {
   ArrowUpRight, ArrowDownLeft, CreditCard, Building2, Sparkles,
-  Repeat, Clock, BarChart3, Wallet, Copy, ExternalLink, Settings, Lock, Banknote
+  Repeat, Clock, BarChart3, Wallet, Copy, ExternalLink, Settings, Lock, Banknote, ContactRound
 } from 'lucide-react';
 
 /**
@@ -25,7 +26,11 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
   const st = store.state;
   const cur = st.prefs.currency;
   const toDisplay = useCurrencyConverter(cur);
-  const walletAddress = st.wallet.address;
+  const localWalletAddress = st.wallet.address;
+  const displayWalletAddress = store.getDisplayWalletAddress();
+  const canSign = store.hasLocalWalletKeys();
+  const accountWalletLinked = !!st.user.walletAddress;
+  const walletAddress = displayWalletAddress;
   const walletCreatedAt = st.wallet.createdAt;
 
   const { balance, loading, error, retry } = useWalletData(walletAddress);
@@ -82,14 +87,18 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
 
   const { midKes, pointPriceKes } = useLivePrice();
 
-  const isWalletConnected = walletAddress && walletAddress.length > 0;
+  const hasDisplayWallet = !!walletAddress;
 
-  // Honest link status: st.wallet.address only proves this device holds a
-  // wallet; "Connected" means the backend confirmed (or just completed) the
-  // account↔address link that /api/send/* requires.
+  // Account linkage and device signing capability are separate facts. A
+  // server-linked address can be displayed read-only; only local key material
+  // can authorize Send/Withdraw/Swap on this device.
   const [linkingWallet, setLinkingWallet] = useState(false);
   const linkWalletNow = async () => {
     if (!walletAddress || linkingWallet) return;
+    if (!canSign) {
+      navigate('/wallet/connect');
+      return;
+    }
     // Restore mode allows exactly one address — the account's own. The button
     // is rendered from the same verdict, so this is only the race guard.
     const refused = linkAttemptGuard(gate, walletAddress);
@@ -171,6 +180,7 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
     { label: 'Swap', icon: Repeat, p: '/wallet/swap', color: 'var(--emerald)' },
     { label: 'Points', icon: Sparkles, p: '/wallet/points', color: 'var(--cyan)' },
     { label: 'History', icon: Clock, p: '/wallet/history', color: 'var(--txt-2)' },
+    { label: 'Contacts', icon: ContactRound, p: '/wallet/address-book', color: 'var(--cyan)' },
     { label: 'Performance', icon: BarChart3, p: '/wallet/performance', color: 'var(--green-2)' },
   ];
 
@@ -195,7 +205,7 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
         <div className="wallet-hero-left">
           <div className="wallet-hero-head">
             <h1 className="text-gradient">Wallet</h1>
-            {isWalletConnected && (
+            {hasDisplayWallet && (
               <button className="wallet-addr-chip" onClick={copyAddress} title="Copy address">
                 {/* This wallet is registered to this account, so the account's
                     own picture belongs beside its address. */}
@@ -204,10 +214,21 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
                 <Copy size={11} />
               </button>
             )}
-            {isWalletConnected && (
-              <button className="wallet-settings-btn" onClick={() => navigate('/wallet/settings')} title="Wallet settings">
-                <Settings size={14} />
-              </button>
+            {canSign && (
+              <>
+                {/* Seal this tab's unlock without signing out or disconnecting —
+                    for the moment the device is handed over. */}
+                <button
+                  className="wallet-settings-btn"
+                  onClick={lockWalletSession}
+                  title="Lock the wallet on this device until your cipher again"
+                >
+                  <Lock size={14} />
+                </button>
+                <button className="wallet-settings-btn" onClick={() => navigate('/wallet/settings')} title="Wallet settings">
+                  <Settings size={14} />
+                </button>
+              </>
             )}
           </div>
 
@@ -215,27 +236,29 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
             <span className="wallet-hero-label">Total balance</span>
             <span className="wallet-hero-num">{loading ? '...' : totalDisplay}</span>
             <span className="wallet-hero-meta">
-              {isWalletConnected ? (
+              {hasDisplayWallet ? (
                 <>
                   <span className="chip" style={{ fontSize: 10 }}>
                     <Clock size={10} style={{ marginRight: 3 }} />{getWalletAge()} old
                   </span>
                   <span className="chip gold" style={{ fontSize: 10 }}>{cur}</span>
-                  {st.wallet.linkedOnServer
+                  {canSign && st.wallet.linkedOnServer
                     ? <span className="chip green" style={{ fontSize: 10 }}>Connected</span>
-                    : gate.state === 'checking'
-                      ? <span className="chip" style={{ fontSize: 10, color: 'var(--txt-3)' }}>Checking verification…</span>
-                      : !gate.allowed
-                        ? (
-                          <a className="chip" style={{ fontSize: 10, color: 'var(--gold)' }} href="#/kyc" title="A wallet is attached to an account only after its identity is verified">
-                            Verification needed
-                          </a>
-                        )
-                        : (
-                          <button className="chip" style={{ fontSize: 10, color: 'var(--gold)' }} onClick={linkWalletNow} disabled={linkingWallet} title="Confirm your cipher to link this wallet to your account">
-                            {linkingWallet ? 'Linking…' : 'Link wallet'}
-                          </button>
-                        )}
+                    : accountWalletLinked && !canSign
+                      ? <span className="chip" style={{ fontSize: 10 }} title="This account has a linked wallet, but this device does not hold its signing keys">Account wallet linked · read-only</span>
+                      : gate.state === 'checking'
+                        ? <span className="chip" style={{ fontSize: 10, color: 'var(--txt-3)' }}>Checking verification…</span>
+                        : !gate.allowed
+                          ? (
+                            <a className="chip" style={{ fontSize: 10, color: 'var(--gold)' }} href="#/kyc" title="A wallet is attached to an account only after its identity is verified">
+                              Verification needed
+                            </a>
+                          )
+                          : (
+                            <button className="chip" style={{ fontSize: 10, color: 'var(--gold)' }} onClick={linkWalletNow} disabled={linkingWallet} title="Confirm your cipher to link this wallet to your account">
+                              {linkingWallet ? 'Linking…' : 'Link wallet'}
+                            </button>
+                          )}
                   {balance && <span className="chip green" style={{ fontSize: 10 }}>Live</span>}
                 </>
               ) : (
@@ -246,7 +269,7 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
         </div>
 
         <div className="wallet-hero-right">
-          {!isWalletConnected && (
+          {!hasDisplayWallet && (
             <div className="wallet-connect-card">
               <Wallet size={18} style={{ color: 'var(--cyan)' }} />
               <div>
@@ -262,7 +285,17 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
               )}
             </div>
           )}
-          {isWalletConnected && (
+          {hasDisplayWallet && !canSign && (
+            <div className="wallet-connect-card">
+              <Wallet size={18} style={{ color: 'var(--cyan)' }} />
+              <div>
+                <div style={{ fontWeight: 700, fontSize: 13 }}>Read-only on this device</div>
+                <div style={{ fontSize: 11.5, color: 'var(--txt-3)', marginTop: 2 }}>Connect the account wallet here to send, withdraw, or convert.</div>
+              </div>
+              <button className="btn btn-primary btn-sm" onClick={() => navigate('/wallet/connect')}>Connect this device</button>
+            </div>
+          )}
+          {canSign && (
             <div className="wallet-quick-send">
               <button className="btn btn-primary" onClick={() => navigate('/wallet/send')} style={{ flex: 1 }}>
                 <ArrowUpRight size={14} /> Send MALL
@@ -276,7 +309,7 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
       </div>
 
       {/* One sentence explaining the disabled wallet actions above. */}
-      {gate.blocked && !st.wallet.linkedOnServer && (
+      {gate.blocked && !accountWalletLinked && (
         <WalletGateNotice gate={gate} onRetry={refreshGate} />
       )}
 
@@ -320,14 +353,19 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
         <div className="sec-title"><h2>Actions</h2></div>
         <div className="wallet-action-grid stagger">
           {actions.map((a) => {
-            const isLocked = !isWalletConnected && a.p !== '/wallet/history';
+            // Buy is a funding action: it credits this account's wallet, so a
+            // device that cannot sign for that wallet must not offer it —
+            // topping up a read-only wallet just moves money to a key it does
+            // not hold. History, receive and performance stay readable.
+            const readOnlyAction = ['/wallet/history', '/wallet/receive', '/wallet/performance', '/wallet/address-book'].includes(a.p);
+            const isLocked = !hasDisplayWallet || (!canSign && !readOnlyAction);
             return (
               <button
                 key={a.label}
                 className={`wallet-action-tile${isLocked ? ' wallet-action-tile--locked' : ''}`}
                 onClick={() => navigate(a.p)}
                 disabled={isLocked}
-                title={isLocked ? 'Connect your wallet to use this feature' : a.label}
+                title={isLocked ? 'Connect this device to use this signing feature' : a.label}
               >
                 <div className="wallet-action-icon" style={{ color: a.color }}>
                   <a.icon size={18} />
@@ -371,10 +409,10 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
 
         <div className="card card-glow bg-gradient-card">
           <div className="sec-title"><h2>Wallet details</h2></div>
-          {!isWalletConnected ? (
+          {!hasDisplayWallet ? (
             <div className="wallet-empty-inline">
               <Wallet size={20} style={{ opacity: 0.3 }} />
-              <p>No wallet connected</p>
+              <p>No wallet linked</p>
             </div>
           ) : (
             <div className="wallet-details-list">
@@ -394,10 +432,16 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
                 <span className="wallet-detail-label">Display currency</span>
                 <span>{cur}</span>
               </div>
+              <div className="wallet-detail-row">
+                <span className="wallet-detail-label">Signing on this device</span>
+                <span>{canSign ? 'Available' : 'Read-only'}</span>
+              </div>
               <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-                <button className="btn btn-ghost btn-sm" onClick={() => navigate('/wallet/settings')}>
-                  <Settings size={12} /> Settings
-                </button>
+                {canSign && (
+                  <button className="btn btn-ghost btn-sm" onClick={() => navigate('/wallet/settings')}>
+                    <Settings size={12} /> Settings
+                  </button>
+                )}
                 <button className="btn btn-ghost btn-sm" onClick={() => navigate('/explorer')}>
                   <ExternalLink size={12} /> Explorer
                 </button>

@@ -19,6 +19,7 @@
  *    the cap from x/mlcoin's emission_state times that same price.
  */
 import { api } from './api';
+import { normalizeMarketPrices } from './marketPrice';
 
 export interface PriceSample {
   ts: number;
@@ -65,10 +66,14 @@ export interface PriceStoreCoverage {
 
 export interface MarketPriceResponse {
   market_price?: {
+    /** Decimal KES per MLCNS. Raw chain integer cents live under `raw`. */
     buy_price?: number;
     sell_price?: number;
     mid?: number;
     last_update_height?: number | string | null;
+    fallback?: boolean;
+    source?: string;
+    raw?: Record<string, unknown>;
   };
   history?: PriceSample[];
   window?: PriceWindow;
@@ -88,7 +93,26 @@ export async function fetchMarketPrice(
   if (opts.points) params.set('points', String(opts.points));
   const qs = params.toString();
   const res = await api.get<MarketPriceResponse>(`/api/market/price${qs ? `?${qs}` : ''}`);
-  return res.ok ? res.data ?? null : null;
+  if (!res.ok || !res.data) return null;
+
+  // The REST controller converts chain integer cents to decimal KES before it
+  // responds. Normalize that decimal quote; `raw` is the diagnostic cents
+  // payload and must never be fed through a second /100 conversion.
+  const current = res.data.market_price;
+  if (!current || (!('buy_price' in current) && !('sell_price' in current))) return res.data;
+  const quote = normalizeMarketPrices({
+    buyPriceKes: current.buy_price,
+    sellPriceKes: current.sell_price,
+  });
+  return {
+    ...res.data,
+    market_price: {
+      ...current,
+      buy_price: quote.buyPriceKes,
+      sell_price: quote.sellPriceKes,
+      mid: quote.midPriceKes,
+    },
+  };
 }
 
 export interface MarketCapResponse {

@@ -45,7 +45,35 @@ export class ReceiveAmountMismatchError extends Error {
 
 interface IntentResponse { success: boolean; intent?: ReceiveIntentView }
 interface ActiveResponse { success: boolean; active: ReceiveIntentView | null }
-interface SessionResponse { success: boolean; active: ReceiveIntentView | null; latest: ReceiveIntentView | null }
+interface SessionResponse {
+  success: boolean;
+  active: ReceiveIntentView | null;
+  latest: ReceiveIntentView | null;
+  /** The receiver's one live scan code — what the QR encodes. Null once spent. */
+  code: ReceiveCodeView | null;
+  /** Most recent consumed code (within 24h): drives the "generate a new one" state. */
+  codeSpent: ReceiveCodeView | null;
+}
+
+/**
+ * The single-use token a receive QR carries. The receiver mints it, the first
+ * sender to scan spends it, and it is bound to that sender's account — so
+ * reloading the send page still works for them while anyone else is refused
+ * with a 410. An expired or cancelled code refuses everyone.
+ */
+export interface ReceiveCodeView {
+  token: string;
+  walletAddress: string;
+  /** Stated amount frozen at mint time — pre-fill only, never an enforcement. */
+  amountMlcns: number | null;
+  status: 'active' | 'spent' | 'cancelled';
+  expiresAt: string;
+  createdAt: string;
+  claimedAt: string | null;
+}
+
+interface CodeResponse { success: boolean; code?: ReceiveCodeView }
+interface ClaimResponse { success: boolean; replay: boolean; walletAddress: string | null; amountMlcns: number | null }
 
 export const receiveApi = {
   /** Declare the exact amount this wallet expects to receive. */
@@ -67,8 +95,29 @@ export const receiveApi = {
     return api.get<ActiveResponse>(`/api/receive/intent/active/${encodeURIComponent(address)}`);
   },
 
-  /** Session view for the RECEIVER: active intent + latest finished one. */
+  /** Session view for the RECEIVER: active intent + latest finished one + scan code. */
   getSession(address: string): Promise<ApiResult<SessionResponse>> {
     return api.get<SessionResponse>(`/api/receive/session/${encodeURIComponent(address)}`);
+  },
+
+  /**
+   * Mint (or replace) the one-time code this wallet's QR carries. Retiring the
+   * previous code is the backend's job; this returns the fresh token.
+   */
+  mintCode(opts?: { amountMlcns?: number; walletAddress?: string; ttlMinutes?: number }): Promise<ApiResult<CodeResponse>> {
+    return api.post<CodeResponse>('/api/receive/code', {
+      ...(opts?.amountMlcns ? { amountMlcns: opts.amountMlcns } : {}),
+      ...(opts?.walletAddress ? { walletAddress: opts.walletAddress } : {}),
+      ...(opts?.ttlMinutes ? { ttlMinutes: opts.ttlMinutes } : {}),
+    });
+  },
+
+  /**
+   * Spend a scanned code. `code === 410` (serverCode `scan_code_*`) means the
+   * code is no longer spendable for this account and the pre-fill must be
+   * refused — the receiver generates a fresh code.
+   */
+  claimCode(token: string): Promise<ApiResult<ClaimResponse>> {
+    return api.post<ClaimResponse>('/api/receive/code/claim', { token });
   },
 };

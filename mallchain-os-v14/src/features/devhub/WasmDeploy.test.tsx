@@ -1,61 +1,62 @@
 /**
- * The wasm bench.
+ * The WASM lab is an inspector, not a deployment bench.
  *
- * There is no compiler in this deployment, so the page must say so and must not
- * imply otherwise. What it does do is real: it walks the bytes you built, refuses
- * a module the chain would refuse, and signs MsgStoreCode / MsgInstantiateContract
- * with the app's own builders. The inspector is not mocked here — the fixture is a
- * structurally valid binary — so a drop really does produce a report.
+ * The fixture below matches x/wasm's custom ABI. These tests use the real
+ * inspector and pin that the page never offers a recovery phrase, confirmation,
+ * signing, broadcast or console hand-off.
  */
 import { useState } from 'react';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { WasmDeploy } from './WasmDeploy';
+import { WasmLab } from './WasmDeploy';
 import { ToastHost } from '../../components/ui';
-import { store } from '../../store/store';
 import { formatBytes, MAX_WASM_BYTES, type WasmInspection } from '../../services/wasmInspect';
-import { requestMnemonic } from '../../services/mnemonicAccess';
-import { storeCode, deployContract } from '../../services/wasmTx';
 
 vi.mock('./devhub.css', () => ({}));
-vi.mock('../../services/mnemonicAccess', () => ({ requestMnemonic: vi.fn() }));
-vi.mock('../../services/wasmTx', () => ({ storeCode: vi.fn(), deployContract: vi.fn() }));
 
-const unlock = vi.mocked(requestMnemonic);
-const store_ = vi.mocked(storeCode);
-const deploy_ = vi.mocked(deployContract);
 const confirmMock = vi.fn<(message?: string) => boolean>();
-
-const FROM = 'mall1qvdrzjzlw6x6fw7jayqpwtj9t3ec4gdchnnmtc';
-const CONTRACT = 'mall1contractqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq';
 const PHRASE = 'a recovery phrase that must never be printed';
 
 function leb(n: number): number[] {
   const out: number[] = [];
   let v = n;
-  do { let b = v & 0x7f; v >>>= 7; if (v !== 0) b |= 0x80; out.push(b); } while (v !== 0);
+  do {
+    const b = v & 0x7f;
+    v >>>= 7;
+    out.push(v !== 0 ? b | 0x80 : b);
+  } while (v !== 0);
   return out;
 }
 const str = (s: string) => [...leb(s.length), ...Array.from(new TextEncoder().encode(s))];
 const section = (id: number, body: number[]) => [id, ...leb(body.length), ...body];
 
-/** A valid module: env import, six functions, 17 pages of memory, the exports x/wasm wants. */
-function moduleBytes(): Uint8Array {
-  const names: Array<[string, number, number]> = [
-    ['memory', 2, 0], ['allocate', 0, 1], ['deallocate', 0, 2], ['interface_version_8', 0, 3],
-    ['instantiate', 0, 4], ['execute', 0, 5], ['query', 0, 6],
-  ];
-  const defined = 6;
+/** A section-valid module with env.db_read and the chain's four custom exports. */
+function moduleBytes(standardCosmWasm = false): Uint8Array {
+  const definedTypes = standardCosmWasm ? [0, 1, 1, 1, 1, 1] : [0, 1, 1, 1];
+  const names: Array<[string, number, number]> = standardCosmWasm
+    ? [
+      ['memory', 2, 0], ['allocate', 0, 1], ['deallocate', 0, 2], ['interface_version_8', 0, 3],
+      ['instantiate', 0, 4], ['execute', 0, 5], ['query', 0, 6],
+    ]
+    : [
+      ['memory', 2, 0], ['allocate', 0, 1], ['_instantiate', 0, 2],
+      ['_execute', 0, 3], ['_query', 0, 4],
+    ];
   const exports = [...leb(names.length)];
   for (const [name, kind, index] of names) exports.push(...str(name), kind, ...leb(index));
-  const code = [...leb(defined)];
-  for (let i = 0; i < defined; i++) code.push(2, 0, 0x0b);
+  const code = [...leb(definedTypes.length)];
+  for (let i = 0; i < definedTypes.length; i++) code.push(3, 0, 0x41, 0, 0x0b);
   return new Uint8Array([
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-    ...section(1, [1, 0x60, 0, 0]),
-    ...section(2, [1, ...str('env'), ...str('db_read'), 0, 0]),
-    ...section(3, [...leb(defined), 0, 0, 0, 0, 0, 0]),
-    ...section(5, [1, 0, ...leb(17)]),
+    ...section(1, [
+      3,
+      0x60, 1, 0x7f, 1, 0x7f,
+      0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+      0x60, 0, 0,
+    ]),
+    ...section(2, [1, ...str('env'), ...str('db_read'), 0, 1]),
+    ...section(3, [...leb(definedTypes.length), ...definedTypes]),
+    ...section(5, [1, 0, 17]),
     ...section(7, exports),
     ...section(10, code),
   ]);
@@ -65,27 +66,14 @@ const BYTES = moduleBytes();
 const wasmFile = (bytes: Uint8Array = BYTES, name = 'counter.wasm') => new File([bytes], name, { type: 'application/wasm' });
 
 let onInspect = vi.fn();
-let onUseInConsole = vi.fn();
 
 function Harness({ initial = null }: { initial?: WasmInspection | null }) {
   const [wasm, setWasm] = useState<WasmInspection | null>(initial);
-  return (
-    <WasmDeploy
-      wasm={wasm}
-      onInspect={(r) => { onInspect(r); setWasm(r); }}
-      onUseInConsole={onUseInConsole}
-    />
-  );
+  return <WasmLab wasm={wasm} onInspect={(r) => { onInspect(r); setWasm(r); }} />;
 }
 
-function mount(wallet = FROM, initial: WasmInspection | null = null) {
-  store.state.wallet.address = wallet;
-  return render(
-    <>
-      <Harness initial={initial} />
-      <ToastHost />
-    </>,
-  );
+function mount(initial: WasmInspection | null = null) {
+  return render(<><Harness initial={initial} /><ToastHost /></>);
 }
 
 async function drop(file = wasmFile()) {
@@ -96,29 +84,32 @@ async function drop(file = wasmFile()) {
 
 const report = (): WasmInspection => onInspect.mock.calls[onInspect.mock.calls.length - 1][0] as WasmInspection;
 const button = (name: string | RegExp) => screen.getByRole('button', { name }) as HTMLButtonElement;
-const initField = () => screen.getByLabelText('Instantiate message (JSON)') as HTMLTextAreaElement;
 
 beforeEach(() => {
   cleanup();
   vi.clearAllMocks();
   onInspect = vi.fn();
-  onUseInConsole = vi.fn();
   Object.defineProperty(window, 'confirm', { value: confirmMock, configurable: true, writable: true });
   confirmMock.mockReturnValue(true);
-  Object.defineProperty(navigator, 'clipboard', { value: { writeText: vi.fn().mockResolvedValue(undefined) }, configurable: true });
-  unlock.mockResolvedValue(PHRASE);
-  store_.mockResolvedValue({ codeId: '17', txHash: 'STORETX' });
-  deploy_.mockResolvedValue({ codeId: '18', storeTxHash: 'STORETX2', address: CONTRACT, instantiateTxHash: 'INITTX' });
+  Object.defineProperty(navigator, 'clipboard', { value: { writeText: vi.fn().mockResolvedValue(undefined) }, configurable: true, writable: true });
 });
 
 describe('what the page admits', () => {
-  test('it says plainly that it does not compile, and explains what is real instead', () => {
+  test('it says plainly that it neither compiles nor deploys', () => {
     mount();
-    expect(screen.getByText('This page does not compile.')).toBeTruthy();
+    expect(screen.getByText(/This page does not compile/)).toBeTruthy();
     expect(screen.getByText(/No Rust toolchain runs here/)).toBeTruthy();
-    expect(screen.getByText('MsgStoreCode')).toBeTruthy();
-    expect(screen.getByText('MsgInstantiateContract')).toBeTruthy();
-    expect(screen.getByText(/Both are signed offline on this device/)).toBeTruthy();
+    expect(screen.getByText(/This lab does not deploy/)).toBeTruthy();
+    expect(screen.getByText('signing disabled')).toBeTruthy();
+  });
+
+  test('it names the incompatible message families instead of implying standard CosmWasm support', () => {
+    mount();
+    expect(document.body.textContent).toContain('/cosmwasm.wasm.v1.*');
+    expect(document.body.textContent).toContain('/marketplace.wasm.types.v1.*');
+    expect(document.body.textContent).toContain('contract ABI is also custom');
+    expect(document.body.textContent).toContain('mgp20');
+    expect(document.body.textContent).toContain('emits no code-ID event');
   });
 
   test('the build steps are commands you can actually run, each copyable', () => {
@@ -139,45 +130,46 @@ describe('what the page admits', () => {
     expect(document.body.textContent).not.toContain('pip install mallchain');
   });
 
-  test('the drop zone states the limit and that the bytes stay in the tab', () => {
+  test('the drop zone states the real limit and that the bytes stay local', () => {
     mount();
     expect(screen.getByText('Drop a compiled .wasm here')).toBeTruthy();
     expect(document.querySelector('.dh-drop-m')?.textContent).toContain(`max ${formatBytes(MAX_WASM_BYTES)}`);
-    expect(screen.getByText(/The bytes stay in this tab until you sign an upload/)).toBeTruthy();
+    expect(screen.getByText(/The bytes stay in this tab. Nothing is executed, signed or uploaded/)).toBeTruthy();
   });
 
-  test('the required exports are named, so a bad build is diagnosable', () => {
+  test('the required custom exports and signatures are named', () => {
     mount();
-    expect(screen.getByText(/must export/)).toBeTruthy();
-    for (const name of ['allocate', 'deallocate', 'interface_version_8']) {
+    for (const name of ['memory', 'allocate(i32) -> i32', '_instantiate(i32, i32) -> i32', '_execute(i32, i32) -> i32', '_query(i32, i32) -> i32']) {
       expect(document.body.textContent).toContain(name);
     }
+    expect(document.body.textContent).not.toContain('interface_version_8');
   });
 });
 
 describe('inspecting a module', () => {
-  test('choosing a valid file reports the bytes, not a canned summary', async () => {
+  test('choosing a valid file reports the bytes, not a canned deployment summary', async () => {
     mount();
     await drop();
     const r = report();
     expect(r.ok).toBe(true);
     expect(r.fileName).toBe('counter.wasm');
     expect(r.bytes).toBe(BYTES.length);
-    expect(r.functionCount).toBe(6);
+    expect(r.functionCount).toBe(4);
     expect(r.memoryPages).toBe(17);
     expect(r.importModules).toEqual(['env']);
-    expect(screen.getByText('deployable')).toBeTruthy();
+    expect(screen.getByText('inspection passed')).toBeTruthy();
     expect(screen.getByText(formatBytes(BYTES.length))).toBeTruthy();
     expect(screen.getByText('17 pages')).toBeTruthy();
     expect(screen.getByText(/counter\.wasm inspected/)).toBeTruthy();
+    expect(document.querySelector('.dh-report')?.textContent).not.toMatch(/deployment succeeded|instantiated|txHash/i);
   });
 
-  test('the export table is listed and the entry points are marked', async () => {
+  test('the export table is listed and the custom entry points are marked', async () => {
     mount();
     await drop();
     const marked = Array.from(document.querySelectorAll('.dh-export.entry')).map((n) => n.textContent);
-    expect(marked).toEqual(expect.arrayContaining(['allocate', 'deallocate', 'interface_version_8', 'instantiate', 'execute', 'query']));
-    expect(document.querySelectorAll('.dh-export').length).toBe(7);
+    expect(marked).toEqual(expect.arrayContaining(['memory', 'allocate', '_instantiate', '_execute', '_query']));
+    expect(document.querySelectorAll('.dh-export').length).toBe(5);
     expect(document.querySelectorAll('.dh-section-chip').length).toBe(6);
   });
 
@@ -202,11 +194,16 @@ describe('inspecting a module', () => {
     mount();
     await drop(wasmFile(new TextEncoder().encode('fn main() {}'), 'lib.rs'));
     expect(report().ok).toBe(false);
-    expect(screen.getByText('rejected')).toBeTruthy();
-    expect(document.querySelector('.dh-issues')?.textContent).toMatch(/cargo wasm|cargo build/);
-    expect(button('Store code only').disabled).toBe(true);
-    expect(button('Store & instantiate').disabled).toBe(true);
-    expect(screen.getByText(/the chain would reject it and you would still pay gas/)).toBeTruthy();
+    expect(screen.getByText('checks failed')).toBeTruthy();
+    expect(document.querySelector('.dh-issues')?.textContent).toContain('wasm32-unknown-unknown');
+  });
+
+  test('a standard CosmWasm module is reported as incompatible, not deployable', async () => {
+    mount();
+    await drop(wasmFile(moduleBytes(true), 'standard.wasm'));
+    expect(report().ok).toBe(false);
+    expect(document.querySelector('.dh-issues')?.textContent).toContain('Missing custom ABI function exports');
+    expect(document.querySelector('.dh-issues')?.textContent).toContain('Standard CosmWasm exports found');
   });
 
   test('a module missing its entry points is rejected and told which ones', async () => {
@@ -215,7 +212,7 @@ describe('inspecting a module', () => {
     await drop(wasmFile(bytes, 'empty.wasm'));
     expect(report().ok).toBe(false);
     expect(document.querySelector('.dh-issues')?.textContent).toContain('allocate');
-    expect(button('Store & instantiate').disabled).toBe(true);
+    expect(document.querySelector('.dh-issues')?.textContent).toContain('_instantiate');
   });
 
   test('the checksum is shown, or its absence is explained — never faked', async () => {
@@ -252,202 +249,17 @@ describe('inspecting a module', () => {
   });
 });
 
-describe('the instantiate message', () => {
-  test('broken JSON is named as broken and blocks instantiation', async () => {
+describe('there is no signing path', () => {
+  test('no wallet, label, init-message, upload or console hand-off controls exist', async () => {
     mount();
     await drop();
-    fireEvent.change(initField(), { target: { value: '{"count":' } });
-    expect(screen.getByText(/^Invalid JSON:/)).toBeTruthy();
-    expect(initField().className).toContain('bad');
-    expect(button('Store & instantiate').disabled).toBe(true);
-    expect(button('Store code only').disabled).toBe(false);
-  });
-
-  test('a JSON array is not an instantiate message', async () => {
-    mount();
-    await drop();
-    fireEvent.change(initField(), { target: { value: '[1,2,3]' } });
-    expect(screen.getByText('The instantiate message must be a JSON object.')).toBeTruthy();
-    expect(button('Store & instantiate').disabled).toBe(true);
-  });
-
-  test('the mgp20 preset matches the contract in the repo', async () => {
-    mount();
-    fireEvent.click(button('mgp20 token shape'));
-    expect(JSON.parse(initField().value)).toEqual({ name: 'Example Token', symbol: 'EXT', decimals: 6 });
-    expect(screen.getByText(/wasm\/contracts\/mgp20\/src\/lib\.rs/)).toBeTruthy();
-  });
-
-  test('Empty object and Format both do what they say', async () => {
-    mount();
-    fireEvent.click(button('mgp20 token shape'));
-    fireEvent.click(button('Format'));
-    expect(initField().value).toContain('\n  "name": "Example Token"');
-    fireEvent.click(button('Empty object'));
-    expect(initField().value).toBe('{}');
-  });
-
-  test('Format on broken JSON says to fix it instead of throwing', async () => {
-    mount();
-    fireEvent.change(initField(), { target: { value: '{oops' } });
-    fireEvent.click(button('Format'));
-    expect(screen.getByText('Fix the JSON first')).toBeTruthy();
-    expect(initField().value).toBe('{oops');
-  });
-
-  test('the label is editable and capped at the chain’s 128 characters', () => {
-    mount();
-    const label = screen.getByLabelText('Instance label') as HTMLInputElement;
-    expect(label.value).toBe('my-contract');
-    expect(label.maxLength).toBe(128);
-    fireEvent.change(label, { target: { value: 'counter-eu' } });
-    expect(label.value).toBe('counter-eu');
-  });
-});
-
-describe('uploading for real', () => {
-  test('with no module both upload buttons are disabled', () => {
-    mount();
-    expect(button('Store code only').disabled).toBe(true);
-    expect(button('Store & instantiate').disabled).toBe(true);
-  });
-
-  test('with no wallet the buttons stay disabled and the reason is shown', async () => {
-    mount('');
-    await drop();
-    expect(button('Store code only').disabled).toBe(true);
-    expect(screen.getByText('Connect a wallet to enable uploading.')).toBeTruthy();
-    expect(unlock).not.toHaveBeenCalled();
-  });
-
-  test('Store code only confirms the size and the signer, then signs one transaction', async () => {
-    mount();
-    await drop();
-    await act(async () => { fireEvent.click(button('Store code only')); });
-    expect(confirmMock).toHaveBeenCalledTimes(1);
-    const asked = String(confirmMock.mock.calls[0][0]);
-    expect(asked).toContain('counter.wasm');
-    expect(asked).toContain(formatBytes(BYTES.length));
-    expect(asked).toContain('MsgStoreCode');
-    expect(asked).toContain(FROM);
-    expect(asked).toContain('cannot be undone');
-    expect(unlock).toHaveBeenCalledTimes(1);
-    expect(store_).toHaveBeenCalledTimes(1);
-    expect(store_.mock.calls[0][0]).toMatchObject({ mnemonic: PHRASE, sender: FROM });
-    expect(store_.mock.calls[0][0].wasmByteCode).toEqual(BYTES);
-    expect(deploy_).not.toHaveBeenCalled();
-    expect(screen.getByText('17')).toBeTruthy();
-    expect(screen.getByText('STORETX')).toBeTruthy();
-    expect(screen.getByText('Stored as code 17')).toBeTruthy();
-  });
-
-  test('Store & instantiate sends the trimmed label and the parsed message, and reports both transactions', async () => {
-    mount();
-    await drop();
-    fireEvent.change(screen.getByLabelText('Instance label'), { target: { value: '  counter-eu  ' } });
-    fireEvent.change(initField(), { target: { value: '{"count":7}' } });
-    await act(async () => { fireEvent.click(button('Store & instantiate')); });
-    expect(String(confirmMock.mock.calls[0][0])).toContain('Two transactions');
-    expect(deploy_).toHaveBeenCalledTimes(1);
-    expect(deploy_.mock.calls[0][0]).toMatchObject({ sender: FROM, label: 'counter-eu', initMsg: { count: 7 } });
-    expect(store_).not.toHaveBeenCalled();
-    expect(screen.getByText('18')).toBeTruthy();
-    expect(screen.getByText('STORETX2')).toBeTruthy();
-    expect(screen.getByText(CONTRACT)).toBeTruthy();
-    expect(screen.getByText('INITTX')).toBeTruthy();
-  });
-
-  test('declining the confirmation uploads nothing', async () => {
-    confirmMock.mockReturnValue(false);
-    mount();
-    await drop();
-    await act(async () => { fireEvent.click(button('Store code only')); });
-    expect(unlock).not.toHaveBeenCalled();
-    expect(store_).not.toHaveBeenCalled();
-    expect(document.querySelector('.dh-result')).toBeNull();
-  });
-
-  test('a dismissed cipher wall uploads nothing and says so', async () => {
-    unlock.mockResolvedValue(null);
-    mount();
-    await drop();
-    await act(async () => { fireEvent.click(button('Store code only')); });
-    expect(store_).not.toHaveBeenCalled();
-    expect(screen.getByText('The cipher wall was dismissed, so nothing was uploaded.')).toBeTruthy();
-  });
-
-  test('a broadcast failure is surfaced verbatim, with no result rows', async () => {
-    store_.mockRejectedValue(new Error('no chain node is reachable from this stub'));
-    mount();
-    await drop();
-    await act(async () => { fireEvent.click(button('Store code only')); });
-    expect(screen.getByRole('alert').textContent).toContain('no chain node is reachable from this stub');
-    expect(document.querySelector('.dh-result')).toBeNull();
-    expect(button('Store code only').disabled).toBe(false);
-  });
-
-  test('an empty label blocks instantiation before anything is signed', async () => {
-    mount();
-    await drop();
-    fireEvent.change(screen.getByLabelText('Instance label'), { target: { value: '   ' } });
-    await act(async () => { fireEvent.click(button('Store & instantiate')); });
-    expect(screen.getByRole('alert').textContent).toContain('Give the instance a label');
-    expect(unlock).not.toHaveBeenCalled();
-    expect(deploy_).not.toHaveBeenCalled();
-  });
-
-  test('the recovery phrase is never rendered', async () => {
-    mount();
-    await drop();
-    await act(async () => { fireEvent.click(button('Store code only')); });
+    for (const name of ['Store code only', 'Store & instantiate', 'store wasm', 'deploy label …', 'Call it in the console']) {
+      expect(screen.queryByRole('button', { name })).toBeNull();
+    }
+    expect(screen.queryByLabelText('Instance label')).toBeNull();
+    expect(screen.queryByLabelText('Instantiate message (JSON)')).toBeNull();
+    expect(screen.queryByText('Or drive it from a sentence')).toBeNull();
     expect(document.body.textContent).not.toContain(PHRASE);
-  });
-
-  test('Copy code ID and Copy address copy the values the chain returned', async () => {
-    mount();
-    await drop();
-    await act(async () => { fireEvent.click(button('Store & instantiate')); });
-    fireEvent.click(button('Copy code ID'));
-    expect(navigator.clipboard.writeText).toHaveBeenCalledWith('18');
-    fireEvent.click(button('Copy address'));
-    expect(navigator.clipboard.writeText).toHaveBeenCalledWith(CONTRACT);
-  });
-});
-
-describe('handing work to the console', () => {
-  test('a ready module offers the three upload sentences', async () => {
-    mount();
-    await drop();
-    fireEvent.click(button('store wasm'));
-    expect(onUseInConsole).toHaveBeenLastCalledWith('store wasm');
-    fireEvent.click(button('deploy label …'));
-    expect(onUseInConsole).toHaveBeenLastCalledWith('deploy label "my-contract" init {}');
-    fireEvent.click(button('instantiate an existing code ID'));
-    expect(onUseInConsole).toHaveBeenLastCalledWith('instantiate 1 label "my-contract" init {}');
-  });
-
-  test('the hand-off carries the label and message you actually typed', async () => {
-    mount();
-    await drop();
-    fireEvent.change(screen.getByLabelText('Instance label'), { target: { value: 'counter-eu' } });
-    fireEvent.change(initField(), { target: { value: '{"count":3}' } });
-    fireEvent.click(button('deploy label …'));
-    expect(onUseInConsole).toHaveBeenLastCalledWith('deploy label "counter-eu" init {"count":3}');
-  });
-
-  test('after a deploy the console is offered a call against the real address', async () => {
-    mount();
-    await drop();
-    await act(async () => { fireEvent.click(button('Store & instantiate')); });
-    fireEvent.click(button('Call it in the console'));
-    expect(onUseInConsole).toHaveBeenCalledWith(`execute ${CONTRACT} {"transfer":{"to":"mall1…","amount":"100"}}`);
-    expect(screen.queryByText('Or drive it from a sentence')).toBeNull();
-  });
-
-  test('a rejected module offers no upload sentences at all', async () => {
-    mount();
-    await drop(wasmFile(new TextEncoder().encode('not wasm'), 'notes.txt'));
-    expect(screen.queryByText('Or drive it from a sentence')).toBeNull();
-    expect(screen.queryByRole('button', { name: 'store wasm' })).toBeNull();
+    expect(confirmMock).not.toHaveBeenCalled();
   });
 });

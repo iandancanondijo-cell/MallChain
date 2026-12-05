@@ -17,6 +17,15 @@ import './AvatarUpload.css';
  * The preview of a file that has not landed yet is a local object URL, and it is
  * given back — on replace, on unmount, and on any refusal — so a file the server
  * said no to cannot sit there looking like the account's picture.
+ *
+ * And a second note, because the rewrite briefly carried the same class of bug:
+ * this control used to call `fetch('/api/upload/avatar')` directly. A relative
+ * path reaches the page origin, not the API origin, so the production bundle
+ * 404s it; and a raw fetch has no X-CSRF-Token, so the dev server proxied it
+ * straight to a backend that 403'd it with "invalid or missing CSRF token".
+ * Both symptoms read as "avatar update fails" while every unit test — which
+ * stubbed global fetch — stayed green. It goes through `api.upload()` now, like
+ * every other mutating call in the app.
  */
 
 /** backend/src/routes/upload.js — avatarStorage rejects anything else, and multer
@@ -121,22 +130,34 @@ export function AvatarPicker({ storedUrl, name, initial, hasBadge, email, onStor
     form.append('file', file);
 
     try {
-      const res = await fetch('/api/upload/avatar', {
-        method: 'POST',
-        body: form,
-        credentials: 'include',
-      });
-      const payload = await res.json().catch(() => ({} as { url?: string; error?: string }));
+      // Through the api client, not a hand-rolled fetch. The client is what
+      // prefixes config.apiBaseUrl and attaches X-CSRF-Token on a mutating
+      // request (middleware/requireAuth.js answers 403 "invalid or missing
+      // CSRF token" without it, for cookie-authenticated sessions — which is
+      // the only way this app is authenticated), and it retries once through a
+      // fresh token when a 403 says the token went stale. api.upload() is
+      // FormData-aware: it sends no Content-Type so the browser keeps the
+      // multipart boundary.
+      const res = await api.upload<{ url?: string }>('/api/upload/avatar', form);
 
-      if (!res.ok || !payload.url) {
-        // multer's own message is the useful one ("Only JPG, PNG, or WebP…",
-        // "Avatar image must be 2MB or smaller"), so it goes through when the
-        // server has one.
-        fail(payload.error || `Upload failed (HTTP ${res.status}). Nothing was saved.`);
+      if (!res.ok) {
+        // Two different nothings. A status code means the server saw the file
+        // and refused it, and its own text is the useful one ("Only JPG, PNG,
+        // or WebP files are accepted for avatars", "Avatar image must be 2MB
+        // or smaller"). No status means the request never landed — the client
+        // has already surfaced the connection failure, so say what is actually
+        // true here: nothing was saved.
+        fail(res.code
+          ? (res.error || `Upload failed (HTTP ${res.code}). Nothing was saved.`)
+          : 'Could not reach the server, so nothing was saved. Check your connection and try again.');
+        return;
+      }
+      if (!res.data?.url) {
+        fail('The server accepted the file but gave back no picture path, so nothing was saved. Try again.');
         return;
       }
 
-      const stored = payload.url;
+      const stored = res.data.url;
       // Confirm against the account record rather than trusting the response
       // alone: this is the value every later page load will render.
       const me = await api.get<{ user?: { avatarUrl?: string | null } }>('/api/auth/me');

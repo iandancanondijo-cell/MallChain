@@ -1,212 +1,490 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  BadgeCheck,
+  Blocks,
+  ChevronRight,
+  Coins,
+  Landmark,
+  LayoutDashboard,
+  LockKeyhole,
+  LogOut,
+  Menu,
+  MessagesSquare,
+  Pickaxe,
+  Settings2,
+  ShieldCheck,
+  Store,
+  Users,
+  X,
+  type LucideIcon,
+} from 'lucide-react';
 import { store } from '../../../store/store';
 import { useStoreVersion } from '../../../components/ui';
 import CategoryPage from '../categories/CategoryPage';
 import ReportsAdmin from '../categories/ReportsAdmin';
 import PlatformAdmin from '../categories/PlatformAdmin';
+import '../admin.css';
 
-// View state model:
-//   'home'     — superadmin only: chooser modal listing all categories
-//   'platform' — superadmin only: system-wide operations window
-//   <category> — a single category window (works for any role, scoped server-side)
-//
-// The prior 'specialised' view (advanced/console.ts) was removed as part of
-// the "purge admin hardcoded data" pass: it was a self-contained demo engine
-// whose seeded rows and Math.random monitoring baselines kept rendering as
-// fake data whenever a backend block was unimplemented. All admin surfaces
-// are now served live through the React category pages below.
-//
-// URL hash drives routing. Examples:
-//   #/admin?cat=kyc → KYC category window
-//   #/admin?cat=platform → superadmin Platform window
-//   #/admin         → Home chooser for superadmin, direct category for category admin
-type AdminView = 'home' | 'users' | 'blockchain' | 'validator' | 'kyc' | 'mining' | 'treasury' | 'marketplace' | 'mlpts' | 'reports' | 'platform';
+export type AdminCategoryId =
+  | 'users'
+  | 'blockchain'
+  | 'validator'
+  | 'kyc'
+  | 'mining'
+  | 'treasury'
+  | 'marketplace'
+  | 'mlpts'
+  | 'reports'
+  | 'platform';
 
-const CATEGORIES: AdminView[] = ['users', 'blockchain', 'validator', 'kyc', 'mining', 'treasury', 'marketplace', 'mlpts', 'reports', 'platform'];
+export type AdminView = 'home' | AdminCategoryId;
 
-// What each window covers — shown as one-liners in the chooser so an admin
-// can study and go across all parts of Mallchain without guessing.
-export const CATEGORY_DESCRIPTIONS: Record<Exclude<AdminView, 'home'>, { title: string; sub: string }> = {
-  users: { title: 'Users Admin', sub: 'Account search, ban/unban, and provisioning new category admins' },
-  blockchain: { title: 'Blockchain Admin', sub: 'Block height, chain health, validators and governance proposals' },
-  validator: { title: 'Validator Admin', sub: 'Validator sign-up applications — approve or reject the active set' },
-  kyc: { title: 'KYC & AML Admin', sub: 'Identity submissions, AML reviews, decision history, structuring flags' },
-  mining: { title: 'Mining Admin', sub: 'Campaigns, task submissions awaiting payout, badge issuance' },
-  treasury: { title: 'Treasury Admin', sub: 'Withdrawal payouts, treasury ledger, burn policies, AML flags' },
-  marketplace: { title: 'Marketplace Admin', sub: 'Seller listings to moderate, on-chain escrow deals, burn events' },
-  mlpts: { title: 'MLPTS & Liquidity Admin', sub: 'Mallpoints↔Mallcoin conversions and every liquidity pool flow' },
-  reports: { title: 'Reports Admin', sub: 'Read and action escalation reports from category admins' },
-  platform: { title: 'Platform Control', sub: 'Superadmin only: maintenance pause, broadcasts, audit log, reconciliation, roles, badge design' },
+type AdminGroup = 'Operations' | 'Network & compliance' | 'Administration';
+
+export interface AdminCategory {
+  id: AdminCategoryId;
+  title: string;
+  description: string;
+  group: AdminGroup;
+  icon: LucideIcon;
+  provenance: string;
+}
+
+/**
+ * The category registry is the single source for navigation, deep links and the
+ * control-room directory. Server-side category middleware remains authoritative;
+ * this registry only keeps an admin from mounting a window outside their remit.
+ */
+export const ADMIN_CATEGORIES: AdminCategory[] = [
+  {
+    id: 'users',
+    title: 'Users',
+    description: 'Account search, bans and scoped administrator provisioning.',
+    group: 'Operations',
+    icon: Users,
+    provenance: 'MongoDB account records',
+  },
+  {
+    id: 'mining',
+    title: 'Mining & badges',
+    description: 'Campaign payouts, task proof review and badge issuance.',
+    group: 'Operations',
+    icon: Pickaxe,
+    provenance: 'Mining and badge ledgers',
+  },
+  {
+    id: 'treasury',
+    title: 'Treasury',
+    description: 'Withdrawal ceilings, pool margin, AML flags and burn policy.',
+    group: 'Operations',
+    icon: Landmark,
+    provenance: 'Treasury ledger and payout gates',
+  },
+  {
+    id: 'marketplace',
+    title: 'Marketplace',
+    description: 'Catalog moderation, on-chain escrows and purchase burns.',
+    group: 'Operations',
+    icon: Store,
+    provenance: 'Catalog, chain escrow and treasury',
+  },
+  {
+    id: 'mlpts',
+    title: 'MLPTS & liquidity',
+    description: 'Mallpoints conversions and liquidity movement by flow.',
+    group: 'Operations',
+    icon: Coins,
+    provenance: 'Conversion and liquidity journals',
+  },
+  {
+    id: 'blockchain',
+    title: 'Blockchain',
+    description: 'Chain height, finalized blocks, validators and governance.',
+    group: 'Network & compliance',
+    icon: Blocks,
+    provenance: 'Live chain REST and governance',
+  },
+  {
+    id: 'validator',
+    title: 'Validators',
+    description: 'Review sign-up applications for the active validator set.',
+    group: 'Network & compliance',
+    icon: ShieldCheck,
+    provenance: 'Validator application queue',
+  },
+  {
+    id: 'kyc',
+    title: 'KYC & AML',
+    description: 'Identity evidence, AML provenance, decisions and flags.',
+    group: 'Network & compliance',
+    icon: BadgeCheck,
+    provenance: 'Identity records and review proofs',
+  },
+  {
+    id: 'reports',
+    title: 'Reports',
+    description: 'Category escalations, replies and action status.',
+    group: 'Administration',
+    icon: MessagesSquare,
+    provenance: 'Admin report channel',
+  },
+  {
+    id: 'platform',
+    title: 'Platform control',
+    description: 'Maintenance, broadcasts, reconciliation, audit and roles.',
+    group: 'Administration',
+    icon: Settings2,
+    provenance: 'System-wide operational controls',
+  },
+];
+
+const GROUPS: AdminGroup[] = ['Operations', 'Network & compliance', 'Administration'];
+const CATEGORY_IDS = new Set(ADMIN_CATEGORIES.map((category) => category.id));
+const HOME: AdminCategory = {
+  id: 'users',
+  title: 'Control room',
+  description: 'Every administrative window, grouped by operational responsibility.',
+  group: 'Administration',
+  icon: LayoutDashboard,
+  provenance: 'Live category registry',
 };
+
+/** Backwards-compatible description lookup used by older admin links/tests. */
+export const CATEGORY_DESCRIPTIONS: Record<AdminCategoryId, { title: string; sub: string }> =
+  Object.fromEntries(ADMIN_CATEGORIES.map((category) => [
+    category.id,
+    { title: category.title, sub: category.description },
+  ])) as Record<AdminCategoryId, { title: string; sub: string }>;
 
 function parseHashView(): AdminView | null {
   const hash = window.location.hash || '';
-  const catMatch = hash.match(/cat=([a-z]+)/);
-  if (catMatch && (catMatch[1] === 'home' || CATEGORIES.includes(catMatch[1] as AdminView))) {
-    return catMatch[1] as AdminView;
+  const match = hash.match(/cat=([a-z]+)/);
+  const candidate = match?.[1];
+  if (candidate === 'home' || (candidate && CATEGORY_IDS.has(candidate as AdminCategoryId))) {
+    return candidate as AdminView;
   }
-  if (hash.includes('view=home')) return 'home';
-  return null;
+  return hash.includes('view=home') ? 'home' : null;
 }
 
 function getInitialView(): AdminView {
   const fromHash = parseHashView();
   if (fromHash) return fromHash;
-
-  const role = store.state.user.role;
-  const cat = store.state.user.adminCategory;
-
-  if (role === 'admin') return (cat as AdminView) || 'home';
+  const { role, adminCategory } = store.state.user;
+  if (role === 'admin' && adminCategory && CATEGORY_IDS.has(adminCategory)) return adminCategory;
   return 'home';
+}
+
+function canAccess(view: AdminView, role = store.state.user.role, category = store.state.user.adminCategory): boolean {
+  if (role === 'superadmin') return true;
+  if (role !== 'admin') return false;
+  if (view === 'home') return false;
+  return view === 'reports' || view === category;
+}
+
+function categoryFor(view: AdminView): AdminCategory {
+  if (view === 'home') return HOME;
+  return ADMIN_CATEGORIES.find((category) => category.id === view)!;
+}
+
+function availableCategories(): AdminCategory[] {
+  const { role, adminCategory } = store.state.user;
+  if (role === 'superadmin') return ADMIN_CATEGORIES;
+  return ADMIN_CATEGORIES.filter((category) => category.id === 'reports' || category.id === adminCategory);
 }
 
 export default function AdminApp() {
   useStoreVersion();
   const [view, setView] = useState<AdminView>(getInitialView);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const menuButtonRef = useRef<HTMLButtonElement>(null);
+  const drawerRef = useRef<HTMLDivElement>(null);
+  const me = store.state.user;
+  const current = categoryFor(view);
+  const permitted = canAccess(view);
 
   useEffect(() => {
     const compute = () => {
       const next = getInitialView();
-      setView((prev) => (prev === next ? prev : next));
+      setView((previous) => (previous === next ? previous : next));
     };
     return store.subscribe(compute);
   }, []);
 
-  const syncHash = (next: AdminView) => {
-    if (next === 'home') {
-      window.location.hash = '#/admin';
-    } else {
-      window.location.hash = `#/admin?cat=${next}`;
-    }
-  };
-
   useEffect(() => {
-    const onHash = () => {
-      const next = parseHashView() || getInitialView();
-      setView(next);
-    };
+    const onHash = () => setView(parseHashView() || getInitialView());
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
-  const chooseCategory = (cat: AdminView) => {
-    try {
-      localStorage.setItem('admin_view_preference', cat);
-    } catch {}
-    setView(cat);
-    syncHash(cat);
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+    const drawer = drawerRef.current;
+    const focusable = () => Array.from(
+      drawer?.querySelectorAll<HTMLElement>(
+        'button:not([disabled]):not([tabindex="-1"]), a[href], [tabindex]:not([tabindex="-1"])',
+      ) ?? [],
+    ).filter((element) => !element.hidden && element.getAttribute('aria-hidden') !== 'true');
+
+    focusable()[0]?.focus();
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setMobileNavOpen(false);
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const items = focusable();
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (!first || !last) return;
+      if (event.shiftKey && (document.activeElement === first || !drawer?.contains(document.activeElement))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      document.body.style.overflow = previousOverflow;
+      menuButtonRef.current?.focus();
+    };
+  }, [mobileNavOpen]);
+
+  const syncHash = (next: AdminView) => {
+    window.location.hash = next === 'home' ? '#/admin' : `#/admin?cat=${next}`;
   };
 
-  const goHome = () => {
+  const chooseCategory = (next: AdminView) => {
+    if (!canAccess(next)) return;
     try {
-      localStorage.setItem('admin_view_preference', 'home');
+      localStorage.setItem('admin_view_preference', next);
     } catch {}
-    setView('home');
-    syncHash('home');
+    setView(next);
+    syncHash(next);
+    setMobileNavOpen(false);
   };
 
-  const role = store.state.user.role;
+  const navigation = (
+    <>
+      <div className="admin-rail__brand">
+        <img className="admin-rail__mark" src="/mallchain.svg" alt="" width={34} height={34} aria-hidden="true" />
+        <div>
+          <strong>Mallchain</strong>
+          <span>Administration</span>
+        </div>
+      </div>
 
-  if (view === 'home') {
-    return (
-      <Chooser
-        isSuperadmin={role === 'superadmin'}
-        onPickCategory={chooseCategory}
-        currentView={'home'}
-      />
-    );
-  }
+      {me.role === 'superadmin' && (
+        <button
+          type="button"
+          className="admin-rail__home"
+          aria-current={view === 'home' ? 'page' : undefined}
+          onClick={() => chooseCategory('home')}
+        >
+          <LayoutDashboard size={17} aria-hidden="true" />
+          Control room
+        </button>
+      )}
+
+      <nav className="admin-rail__nav" aria-label="Admin categories">
+        {GROUPS.map((group) => {
+          const categories = availableCategories().filter((category) => category.group === group);
+          if (!categories.length) return null;
+          return (
+            <div className="admin-rail__group" key={group}>
+              <h2>{group}</h2>
+              {categories.map((category) => {
+                const Icon = category.icon;
+                return (
+                  <button
+                    type="button"
+                    key={category.id}
+                    className="admin-rail__link"
+                    aria-current={view === category.id ? 'page' : undefined}
+                    onClick={() => chooseCategory(category.id)}
+                  >
+                    <Icon size={17} aria-hidden="true" />
+                    <span>{category.title}</span>
+                    {view === category.id && <span className="admin-rail__active" aria-hidden="true" />}
+                  </button>
+                );
+              })}
+            </div>
+          );
+        })}
+      </nav>
+
+      <div className="admin-rail__foot">
+        <div className="admin-rail__scope">
+          <LockKeyhole size={15} aria-hidden="true" />
+          <span>
+            {me.role === 'superadmin'
+              ? 'All categories'
+              : me.adminCategory
+                ? `${categoryFor(me.adminCategory).title} scope`
+                : 'No category assigned'}
+          </span>
+        </div>
+        <a className="admin-rail__exit" href="#/">
+          <LogOut size={16} aria-hidden="true" />
+          Exit admin
+        </a>
+      </div>
+    </>
+  );
 
   return (
-    <>
-      <div className="adm-actions">
-        {role === 'superadmin' && (
-          <button type="button" className="btn btn-ghost btn-sm" onClick={goHome}>
-            ← Categories
-          </button>
-        )}
-        <a className="btn btn-ghost btn-sm" href="#/">Exit admin</a>
-      </div>
-      {view === 'reports' ? (
-        <ReportsAdmin />
-      ) : view === 'platform' ? (
-        <PlatformAdmin />
-      ) : (
-        <CategoryPage category={view as Exclude<AdminView, 'home' | 'reports' | 'platform'>} />
+    <div className="admin-shell">
+      <aside className="admin-rail" inert={mobileNavOpen ? true : undefined}>{navigation}</aside>
+
+      {mobileNavOpen && (
+        <div
+          ref={drawerRef}
+          className="admin-drawer-layer"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Admin navigation"
+        >
+          <button
+            type="button"
+            className="admin-drawer-backdrop"
+            aria-hidden="true"
+            tabIndex={-1}
+            onClick={() => setMobileNavOpen(false)}
+          />
+          <aside className="admin-rail admin-rail--mobile" aria-label="Admin navigation">
+            <button
+              type="button"
+              className="admin-drawer-close"
+              aria-label="Close admin navigation"
+              onClick={() => setMobileNavOpen(false)}
+            >
+              <X size={20} aria-hidden="true" />
+            </button>
+            {navigation}
+          </aside>
+        </div>
       )}
-    </>
+
+      <div className="admin-frame" inert={mobileNavOpen ? true : undefined}>
+        <header className="admin-header">
+          <div className="admin-header__identity">
+            <button
+              ref={menuButtonRef}
+              type="button"
+              className="admin-menu-button"
+              aria-label="Open admin navigation"
+              aria-expanded={mobileNavOpen}
+              onClick={() => setMobileNavOpen(true)}
+            >
+              <Menu size={21} aria-hidden="true" />
+            </button>
+            <div className="admin-header__title">
+              <div className="admin-header__path">
+                <span>Admin</span>
+                <ChevronRight size={13} aria-hidden="true" />
+                <span>{current.title}</span>
+              </div>
+              <h1>{current.title}</h1>
+            </div>
+          </div>
+
+          <div className="admin-header__meta">
+            <div className="admin-header__account">
+              <strong>{me.name || me.email || 'Administrator'}</strong>
+              <span>{me.email || 'Signed-in administrator'}</span>
+            </div>
+            <span className={`admin-role ${me.role === 'superadmin' ? 'admin-role--super' : ''}`}>
+              {me.role === 'superadmin' ? 'Superadmin' : 'Category admin'}
+            </span>
+          </div>
+        </header>
+
+        <div id="admin-content" className="admin-workspace" tabIndex={-1}>
+          {!permitted ? (
+            <section className="admin-access-denied" aria-labelledby="admin-access-title">
+              <LockKeyhole size={24} aria-hidden="true" />
+              <h2 id="admin-access-title">This category is outside your assignment</h2>
+              <p>
+                You are signed in as {me.adminCategory ? categoryFor(me.adminCategory).title : 'an unassigned'} admin.
+                Open your assigned category or contact a superadmin if your responsibilities changed.
+              </p>
+              {me.adminCategory && me.adminCategory !== 'reports' && (
+                <button type="button" className="btn btn-primary" onClick={() => chooseCategory(me.adminCategory!)}>
+                  Open {categoryFor(me.adminCategory).title}
+                </button>
+              )}
+            </section>
+          ) : view === 'home' ? (
+            <ControlRoomDirectory onPickCategory={chooseCategory} />
+          ) : view === 'reports' ? (
+            <ReportsAdmin />
+          ) : view === 'platform' ? (
+            <PlatformAdmin />
+          ) : (
+            <CategoryPage category={view} />
+          )}
+        </div>
+      </div>
+    </div>
   );
 }
 
-function Chooser({
-  isSuperadmin,
-  onPickCategory,
-  currentView,
-}: {
-  isSuperadmin: boolean;
-  onPickCategory: (cat: AdminView) => void;
-  currentView: AdminView;
-}) {
-  if (!isSuperadmin) {
-    return (
-      <div style={{ padding: 40, textAlign: 'center', color: 'var(--txt-2, #888)' }}>
-        <h2 style={{ margin: 0 }}>No category assigned</h2>
-        <p>Contact the superadmin to assign you to a category window.</p>
-      </div>
-    );
-  }
-
-  const cats: Array<{ id: AdminView; title: string; sub: string }> = [
-    'platform', 'users', 'blockchain', 'validator', 'kyc', 'mining', 'treasury', 'marketplace', 'mlpts', 'reports',
-  ].map((id) => ({
-    id: id as AdminView,
-    title: CATEGORY_DESCRIPTIONS[id as Exclude<AdminView, 'home'>].title,
-    sub: CATEGORY_DESCRIPTIONS[id as Exclude<AdminView, 'home'>].sub,
-  }));
-
+function ControlRoomDirectory({ onPickCategory }: { onPickCategory: (category: AdminView) => void }) {
+  const categories = useMemo(() => availableCategories(), []);
   return (
-    <div style={{ padding: '40px 20px', maxWidth: 1100, margin: '0 auto' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 32, flexWrap: 'wrap', gap: 12 }}>
+    <div className="admin-directory">
+      <section className="admin-directory__intro" aria-labelledby="admin-directory-title">
         <div>
-          <h2 style={{ margin: '0 0 6px', color: 'var(--txt-1, #fff)' }}>Choose an admin window</h2>
-          <p style={{ margin: 0, color: 'var(--txt-3, #888)', fontSize: 14 }}>
-            Each window shows only data for its category. Super admin can switch freely.
+          <h2 id="admin-directory-title">Operational windows</h2>
+          <p>
+            Choose the surface that matches the decision in front of you. Each window exposes its
+            data source, review state and actions without mixing in consumer dashboard features.
           </p>
         </div>
-        <a className="btn btn-ghost btn-sm" href="#/">Exit admin</a>
-      </div>
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 14 }}>
-        {cats.map((c) => (
-          <button
-            key={c.id}
-            onClick={() => onPickCategory(c.id)}
-            className="adm-cat-tile"
-            data-active={currentView === c.id ? 'true' : 'false'}
-          >
-            <strong>{c.title}</strong>
-            <span className="adm-cat-sub">{c.sub}</span>
-          </button>
-        ))}
-      </div>
-      <style>{`
-        .adm-cat-tile {
-          background: rgba(255,255,255,0.04);
-          border: 1px solid rgba(255,255,255,0.08);
-          border-radius: 14px;
-          padding: 18px 16px;
-          text-align: left;
-          color: var(--txt-1, #fff);
-          cursor: pointer;
-          font: inherit;
-          display: flex;
-          flex-direction: column;
-          gap: 6px;
-          transition: transform .15s ease, border-color .15s ease, background .15s ease;
-        }
-        .adm-cat-tile:hover { transform: translateY(-2px); border-color: rgba(255,255,255,0.18); background: rgba(255,255,255,0.07); }
-        .adm-cat-tile strong { font-size: 15px; }
-        .adm-cat-sub { font-size: 12px; color: var(--txt-3, #999); font-weight: 400; }
-      `}</style>
+        <div className="admin-directory__access">
+          <Activity size={18} aria-hidden="true" />
+          <span>Server-enforced category scope</span>
+        </div>
+      </section>
+
+      {GROUPS.map((group) => (
+        <section className="admin-directory__group" key={group} aria-labelledby={`admin-group-${group.replace(/\W/g, '-')}`}>
+          <div className="admin-directory__group-head">
+            <h3 id={`admin-group-${group.replace(/\W/g, '-')}`}>{group}</h3>
+            <span>{categories.filter((category) => category.group === group).length} windows</span>
+          </div>
+          <div className="admin-directory__rows">
+            {categories.filter((category) => category.group === group).map((category) => {
+              const Icon = category.icon;
+              return (
+                <button
+                  type="button"
+                  className="admin-directory__row"
+                  key={category.id}
+                  onClick={() => onPickCategory(category.id)}
+                >
+                  <span className="admin-directory__icon"><Icon size={20} aria-hidden="true" /></span>
+                  <span className="admin-directory__copy">
+                    <strong>{category.title}</strong>
+                    <span>{category.description}</span>
+                    <small>{category.provenance}</small>
+                  </span>
+                  <ChevronRight size={18} aria-hidden="true" />
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      ))}
     </div>
   );
 }

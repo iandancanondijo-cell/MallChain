@@ -10,10 +10,21 @@ import { saveWalletCredential } from './credentialSave';
 import { CipherSetup } from '../../components/CipherWall';
 import { Shield, Check, AlertTriangle, Key, Wallet, ArrowLeft, ChevronRight } from 'lucide-react';
 import { encryptMnemonic, decryptMnemonic, type VaultEntry } from './walletCrypto';
+import {
+  ColdPickerCancelled,
+  createColdWalletOnDrive,
+  isColdWalletDriveSupported,
+  pickColdWalletDirectory,
+  removeColdWalletFile,
+  type ColdDirectoryHandle,
+  type ColdWalletFile,
+} from './coldWalletDrive';
+import { setColdSession } from '../../services/coldSession';
 import { CreatePasswordStep, CreateSeedStep, CreateConfirmStep, CreateSecureStep } from './WalletCreateSteps';
 import { ConnectMethodStep, ConnectRetrieveStep, ConnectImportStep } from './WalletImportSteps';
 import { useWalletGate, invalidateWalletGate, canAttachAddress } from './walletGate';
 import WalletGateNotice from './WalletGateNotice';
+import { clearSessionDraft } from '../../services/sessionDraft';
 
 const FLOW_STEPS = [
   'landing', 'create-password', 'create-seed', 'create-confirm', 'create-secure',
@@ -321,29 +332,127 @@ export default function WalletFlow({ navigate, onBack }: { navigate: (p: string)
       setError(`The phrase you unlocked gives a different address (${formatAddressForDisplay(pendingWallet.address)}) than the wallet already on this account (${formatAddressForDisplay(gate.restoreAddress || '')}), so nothing was saved. Use the recovery phrase for that wallet, or verify your identity to connect a new one.`);
       return;
     }
+    // Cold storage needs its drive chosen NOW: showDirectoryPicker() only opens
+    // while this submit still counts as user activation, and every step below
+    // is async. A cancelled picker creates nothing at all.
+    let coldDir: ColdDirectoryHandle | null = null;
+    if (securedMethod.cold) {
+      if (!isColdWalletDriveSupported()) {
+        setError('Cold storage needs a Chromium desktop browser (Chrome or Edge) with a removable drive attached. Choose another method, or use a supported browser.');
+        return;
+      }
+      try {
+        coldDir = await pickColdWalletDirectory();
+      } catch (err) {
+        setError(err instanceof ColdPickerCancelled
+          ? 'No drive was selected, so nothing was created. Plug in a drive and try again.'
+          : `The drive could not be opened: ${err instanceof Error ? err.message : 'unknown error'}`);
+        return;
+      }
+    }
+
+    const reconnecting = store.isWalletDisconnected();
+    if (!store.beginWalletConnection()) {
+      setError(`This browser could not lift the previous disconnect (${store.storageError || 'storage unavailable'}), so no wallet was connected. Free up browser storage and try again.`);
+      return;
+    }
     setLoading(true);
+    let coldWritten: { dir: ColdDirectoryHandle; fileName: string; file: ColdWalletFile } | null = null;
     try {
-      st.wallet.address = pendingWallet.address;
-      st.wallet.accountId = pendingWallet.address;
-      st.wallet.chainId = chain.chainId;
-      st.wallet.createdAt = Date.now();
+      const wallet = store.state.wallet;
+      wallet.address = pendingWallet.address;
+      wallet.accountId = pendingWallet.address;
+      wallet.chainId = chain.chainId;
+      wallet.createdAt = Date.now();
+
+      // Write and verify the signed drive copy BEFORE anything is enrolled.
+      // If the drive step fails, no wallet exists locally or on the server yet,
+      // so the person is left exactly where they were.
+      if (coldDir) {
+        const created = await createColdWalletOnDrive(coldDir, {
+          mnemonic: pendingWallet.mnemonic,
+          cipher,
+          address: pendingWallet.address,
+          deviceLabel: coldDir.name,
+        });
+        if (!created.ok) {
+          setError(created.error);
+          if (reconnecting) await store.disconnectWalletAsync();
+          return;
+        }
+        coldWritten = { dir: coldDir, fileName: created.fileName, file: created.file };
+      }
+
       // Hash, encrypt, save AND prove — see credentialSave.ts. This screen
       // used to toast success off the in-memory assignment, so a browser that
       // refused the write handed the user a cipher that could never unlock
       // anything, and the next visit blamed them for typing it wrong.
       const saved = await saveWalletCredential(pendingWallet.mnemonic, cipher);
       if (!saved.ok) {
-        setError(saved.error);
-        setLoading(false);
+        if (coldWritten) await removeColdWalletFile(coldWritten.dir, coldWritten.fileName);
+        if (reconnecting) {
+          // The tombstone was lifted for this attempt. A failed proof must put
+          // it back, including the vault copy and mnemonic-bearing wizard draft;
+          // an address without a usable credential is not a connection.
+          const cleaned = await store.disconnectWalletAsync();
+          setPendingWallet(null);
+          wizard.goTo('landing');
+          setError(saved.error + (!cleaned ? ` The browser also could not confirm cleanup (${store.storageError || 'storage unavailable'}).` : ''));
+        } else {
+          setError(saved.error);
+        }
         return;
+      }
+      if (store.isWalletDisconnected()) {
+        // Another tab disconnected while the crypto round trip was running.
+        if (coldWritten) await removeColdWalletFile(coldWritten.dir, coldWritten.fileName);
+        const cleaned = await store.disconnectWalletAsync();
+        setPendingWallet(null);
+        wizard.goTo('landing');
+        setError('The wallet was disconnected in another tab, so this connection was cancelled.' + (!cleaned ? ` Cleanup still needs attention (${store.storageError || 'storage unavailable'}).` : ''));
+        return;
+      }
+      if (coldWritten) {
+        // The drive now holds the signed manifest and the encrypted phrase.
+        // Remove this machine's signing copy, remember which drive owns it, and
+        // keep the phrase in memory only for this session — that is what makes
+        // "unplug the drive and the wallet goes with it" true.
+        const manifest = coldWritten.file.manifest;
+        const stripped = await store.removeLocalKeyMaterialForColdStorage();
+        const bound = await store.bindColdWallet({
+          fileName: coldWritten.fileName,
+          deviceLabel: manifest.deviceLabel,
+          address: manifest.address,
+          publicKey: manifest.publicKey,
+          derivationPath: manifest.derivationPath,
+          signedAt: manifest.createdAt,
+        });
+        if (bound) setColdSession(manifest.address, pendingWallet.mnemonic);
+        if (!stripped || !bound) {
+          toast('Saved to the drive, but this browser could not finish removing its local copy. Re-check before relying on cold storage.', false);
+        } else {
+          toast(`Cold-storage wallet saved to ${manifest.deviceLabel}`);
+        }
       }
       setWalletAddress(pendingWallet.address);
       setPendingWallet(null);
       goTo('success');
+      // Success no longer needs a resumable phrase/password draft. Keep the
+      // in-memory success screen, but a reload starts clean at the landing.
+      clearSessionDraft('walletCreate');
     } catch (error) {
-      setError(`Could not secure the wallet: ${error instanceof Error ? error.message : 'unexpected error'}`);
+      if (coldWritten) await removeColdWalletFile(coldWritten.dir, coldWritten.fileName);
+      if (reconnecting) {
+        const cleaned = await store.disconnectWalletAsync();
+        setPendingWallet(null);
+        wizard.goTo('landing');
+        setError(`Could not secure the wallet: ${error instanceof Error ? error.message : 'unexpected error'}` + (!cleaned ? ` Cleanup also failed (${store.storageError || 'storage unavailable'}).` : ''));
+      } else {
+        setError(`Could not secure the wallet: ${error instanceof Error ? error.message : 'unexpected error'}`);
+      }
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   const handleCopyAddress = () => { navigator.clipboard.writeText(walletAddress); toast('Address copied to clipboard'); };
@@ -432,10 +541,11 @@ export default function WalletFlow({ navigate, onBack }: { navigate: (p: string)
       <div style={{ marginBottom: 8, fontSize: 12, fontWeight: 700, color: 'var(--gold)', letterSpacing: 1, textTransform: 'uppercase' }}>Final step</div>
       <h1 className="text-gradient" style={{ fontSize: 24, fontWeight: 700, marginBottom: 8 }}>Choose your cipher</h1>
       <p style={{ color: 'var(--txt-3)', fontSize: 14, marginBottom: 20 }}>
-        Instead of a PIN, your wallet is locked by a <strong>cipher</strong>: an ordered sequence of glyphs from this wall —
-        any shapes, symbols, numbers or letters. Four to twelve glyphs, whichever you engrave; that exact sequence is the one
-        and only thing that unlocks this wallet when you send, stake, vote, or buy. It is never stored anywhere in plain text —
-        forget it and the wallet can only be restored from the 24-word phrase you just saved.
+        Secure this device with a <strong>cipher</strong>: an ordered sequence of glyphs from this wall —
+        any shapes, symbols, numbers or letters. Four to twelve glyphs, whichever you engrave; that exact sequence
+        unlocks wallet actions that need a signature on this device, such as sending, staking, voting or withdrawing.
+        You can add a PIN later in Security settings. The cipher is never stored in plain text — forget it and the
+        wallet can only be restored from the 24-word phrase you just saved.
       </p>
       {error && (
         <div style={{ color: 'var(--red)', fontSize: 13, padding: 12, background: 'var(--red-dim)', borderRadius: 8, display: 'flex', alignItems: 'center', gap: 8, marginBottom: 16 }}>

@@ -15,7 +15,7 @@ import { delegate, undelegate } from './stakingDelegateTx';
 import { castVote, submitProposal } from './governanceTx';
 import { swap } from './dexTx';
 import { createEscrow, releaseFunds, openDispute } from './marketplaceTx';
-import { storeCode, instantiateContract, executeContract, deployContract } from './wasmTx';
+import { isWasmTransactionKind, WASM_TX_UNAVAILABLE_REASON } from './wasmTx';
 
 export type LogLevel = 'info' | 'ok' | 'warn' | 'error';
 export type LogFn = (level: LogLevel, text: string) => void;
@@ -24,9 +24,6 @@ export interface RunContext {
   fromAddress: string;
   /** Present only after the cipher wall has been passed. */
   mnemonic: string | null;
-  /** The inspected .wasm, required by storeCode / deploy. */
-  wasm?: Uint8Array | null;
-  wasmName?: string;
   log: LogFn;
 }
 
@@ -50,6 +47,13 @@ export async function runCommand(command: ParsedCommand, ctx: RunContext): Promi
   const { intent, risk } = command;
   const log = ctx.log;
 
+  // Defensive boundary for a manually constructed ParsedCommand as well as the
+  // parser's normal refusal. This runs before wallet or mnemonic checks.
+  if (isWasmTransactionKind(intent.kind)) {
+    log('error', WASM_TX_UNAVAILABLE_REASON);
+    return { ok: false, error: WASM_TX_UNAVAILABLE_REASON };
+  }
+
   if (intent.kind === 'balance') {
     log('info', `Reading ${intent.address} from the wallet API…`);
     const res = await walletApi.getBalance(intent.address);
@@ -65,9 +69,6 @@ export async function runCommand(command: ParsedCommand, ctx: RunContext): Promi
 
   if (!ctx.fromAddress) {
     return { ok: false, error: 'Connect a wallet before running a command that signs. Profile → Wallet, or the Send screen.' };
-  }
-  if (command.needsWasm && !ctx.wasm) {
-    return { ok: false, error: 'Attach a compiled .wasm first — the Deploy tab inspects it and hands the bytes to this console.' };
   }
   if (command.needsMnemonic && !ctx.mnemonic) {
     return { ok: false, error: 'Signing was cancelled at the cipher wall, so nothing was sent.' };
@@ -134,31 +135,6 @@ export async function runCommand(command: ParsedCommand, ctx: RunContext): Promi
       case 'dispute': {
         const r = await openDispute({ mnemonic, buyer: from, escrowId: intent.escrowId });
         log('ok', `Dispute opened · tx ${r.txHash}`);
-        return { ok: true, data: rows(r) };
-      }
-      case 'storeCode': {
-        const bytes = ctx.wasm as Uint8Array;
-        log('info', `Uploading ${ctx.wasmName || 'module'} (${bytes.length} bytes) as MsgStoreCode…`);
-        const r = await storeCode({ mnemonic, sender: from, wasmByteCode: bytes });
-        log('ok', `Stored as code ${r.codeId} · tx ${r.txHash}`);
-        return { ok: true, data: rows({ ...r }) };
-      }
-      case 'instantiate': {
-        const r = await instantiateContract({ mnemonic, sender: from, codeId: intent.codeId, label: intent.label, initMsg: intent.initMsg });
-        log('ok', `Contract live at ${r.address} · tx ${r.txHash}`);
-        return { ok: true, data: rows({ ...r }) };
-      }
-      case 'deploy': {
-        const bytes = ctx.wasm as Uint8Array;
-        log('info', `Step 1 of 2 · MsgStoreCode (${bytes.length} bytes)`);
-        const r = await deployContract({ mnemonic, sender: from, wasmByteCode: bytes, label: intent.label, initMsg: intent.initMsg });
-        log('ok', `Code ${r.codeId} stored · tx ${r.storeTxHash}`);
-        log('ok', `Step 2 of 2 · instantiated at ${r.address} · tx ${r.instantiateTxHash}`);
-        return { ok: true, data: rows({ ...r }) };
-      }
-      case 'execute': {
-        const r = await executeContract({ mnemonic, sender: from, contractAddress: intent.contractAddress, executeMsg: intent.executeMsg });
-        log('ok', `Contract call confirmed · tx ${r.txHash}`);
         return { ok: true, data: rows(r) };
       }
       default:

@@ -3,6 +3,7 @@ import {
   sessionApi,
   sessionErrorCode,
   type Session,
+  type SessionDevice,
   type SessionPolicy,
 } from '../../../services/sessionApi';
 import { EmptyState, toast, useStoreVersion } from '../../../components/ui';
@@ -10,25 +11,29 @@ import { EmptyState, toast, useStoreVersion } from '../../../components/ui';
 /**
  * SessionManager — the devices the server says are signed in as you.
  *
- * Everything on screen comes from GET /api/sessions: the rows, which row is
- * "you", and how long a session lasts. It used to render a hardcoded
- * "sessions automatically expire after 24 hours of inactivity" note above a
- * table that could never contain anything, because nothing wrote a session
- * row and the "which one is mine" check read an Authorization header that a
- * cookie-authenticated frontend never sends. The policy line below is now
- * derived from the same SESSION_TTL_MIN the token is signed with, and it says
- * plainly that activity does not extend a session — because it does not.
+ * Everything on screen comes from GET /api/sessions. The server keeps one row
+ * per issued JWT (that is the unit revocation works on), but a single browser
+ * rotates its token whenever it refreshes, so rendering those rows directly
+ * listed one laptop two or three times. The endpoint now groups rows by the
+ * server-issued device cookie and this panel renders one row per device, with
+ * the session count, the network it is on, when it was first and last seen,
+ * and whether the sign-in behind it used a password or a second factor.
+ *
+ * A device you are using is refused by the per-device sign-out route (it would
+ * cut off the request that asked), so the current row offers no button.
  */
 export function SessionManager() {
   useStoreVersion();
   // null = never successfully loaded (distinct from [] = loaded, nothing else
   // signed in). The old component collapsed both into "No other active
   // sessions", which made a server error look like a clean account.
-  const [sessions, setSessions] = useState<Session[] | null>(null);
+  const [devices, setDevices] = useState<SessionDevice[] | null>(null);
   const [policy, setPolicy] = useState<SessionPolicy | null>(null);
+  const [totalSessions, setTotalSessions] = useState(0);
   const [tracked, setTracked] = useState(true);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  // groupKey of the device being signed out, or 'all' for the bulk action.
   const [terminating, setTerminating] = useState<string | null>(null);
   // Ticks so "ends in 23 min" and "active 2m ago" stay honest without a
   // refetch every half-minute.
@@ -39,11 +44,22 @@ export function SessionManager() {
     setLoadError(null);
     const res = await sessionApi.listSessions();
     if (res.ok && res.data) {
-      setSessions(res.data.sessions ?? []);
+      // `devices` is the grouped view. The per-session array is still there for
+      // older callers, so a server that has not yet been upgraded (or a cached
+      // response from before the deploy) still renders something honest.
+      const groups = Array.isArray(res.data.devices) && res.data.devices.length
+        ? res.data.devices
+        : groupsFromSessions(res.data.sessions || []);
+      setDevices(groups);
       setPolicy(res.data.policy ?? null);
       setTracked(res.data.currentSessionTracked !== false);
+      setTotalSessions(
+        typeof res.data.totalSessions === 'number'
+          ? res.data.totalSessions
+          : groups.reduce((sum, group) => sum + group.sessionCount, 0)
+      );
     } else {
-      setSessions(null);
+      setDevices(null);
       setLoadError(res.error || 'Could not load your active sessions.');
     }
     setLoading(false);
@@ -58,50 +74,62 @@ export function SessionManager() {
     return () => clearInterval(timer);
   }, []);
 
-  const endSession = async (session: Session) => {
-    setTerminating(session.id);
-    const res = await sessionApi.logoutSession(session.id);
+  const endDevice = async (device: SessionDevice) => {
+    if (!device.deviceKey) return;
+    const label = deviceLine(device);
+    const count = device.sessionCount;
+    if (!window.confirm(
+      `Sign out ${label}? ${count > 1 ? `Its ${count} active sessions` : 'It'} will have to sign in again.`
+    )) return;
+
+    setTerminating(device.groupKey);
+    const res = await sessionApi.logoutDevice(device.deviceKey);
     setTerminating(null);
 
     if (res.ok) {
-      setSessions((prev) => (prev || []).filter((s) => s.id !== session.id));
-      toast('That device is signed out. Its token is revoked, so it stops working immediately.');
-      return;
-    }
-    if (sessionErrorCode(res) === 'current_session_not_terminable') {
-      toast(res.error || 'That is the session you are using now — use Sign out instead.', false);
+      toast(
+        res.data?.sessionsClosed
+          ? `${label} is signed out (${res.data.sessionsClosed} session${res.data.sessionsClosed === 1 ? '' : 's'} ended).`
+          : `${label} is signed out.`
+      );
       loadSessions();
       return;
     }
-    toast(res.error || 'Could not end that session. Try again in a moment.', false);
+    if (sessionErrorCode(res) === 'current_session_not_terminable') {
+      toast(res.error || 'That is the device you are using now — use Sign out instead.', false);
+      loadSessions();
+      return;
+    }
+    toast(res.error || 'Could not sign out that device. Try again in a moment.', false);
   };
 
   const endAllOthers = async () => {
-    const others = (sessions || []).filter((s) => !s.isCurrent).length;
+    const others = (devices || []).filter((d) => !d.isCurrent).length;
     if (!others) return;
-    if (!window.confirm(`Sign out the other ${others} session${others === 1 ? '' : 's'}? Each device will have to sign in again.`)) return;
+    if (!window.confirm(`Sign out all other ${others} device${others === 1 ? '' : 's'}? Each will have to sign in again.`)) return;
 
     setTerminating('all');
     const res = await sessionApi.logoutAllOthers();
     setTerminating(null);
 
     if (res.ok) {
-      setSessions((prev) => (prev || []).filter((s) => s.isCurrent));
       const closed = res.data?.loggedOut ?? 0;
       toast(
         closed
           ? `Signed out ${closed} other session${closed === 1 ? '' : 's'}.`
           : 'No other session was still open — this list was already up to date.'
       );
+      loadSessions();
       return;
     }
     toast(res.error || 'Could not sign out your other sessions. Try again in a moment.', false);
   };
 
-  const current = sessions?.find((s) => s.isCurrent) || null;
-  const others = (sessions || []).filter((s) => !s.isCurrent);
+  const current = devices?.find((d) => d.isCurrent) || null;
+  const others = (devices || []).filter((d) => !d.isCurrent);
+  const deviceCount = devices?.length ?? 0;
 
-  if (loading && sessions === null) {
+  if (loading && devices === null) {
     return (
       <div className="card mb">
         <div className="sec-title">
@@ -140,9 +168,9 @@ export function SessionManager() {
       <div className="sec-title">
         <h2>Active sessions</h2>
         <span className="sub">
-          {sessions === null
+          {devices === null
             ? 'Not loaded'
-            : `${sessions.length} signed in${policy ? ` · sessions last ${policy.ttlMinutes} min` : ''}`}
+            : `${deviceCount} device${deviceCount === 1 ? '' : 's'} · ${totalSessions} active session${totalSessions === 1 ? '' : 's'}${policy ? ` · each lasts ${policy.ttlMinutes} min` : ''}`}
         </span>
         <button
           className="sec-link"
@@ -185,15 +213,23 @@ export function SessionManager() {
             }}
           >
             <div className="row" style={{ gap: 10, alignItems: 'flex-start' }}>
-              <div style={{ fontSize: 18, lineHeight: '20px' }}>{deviceGlyph(current.device)}</div>
+              <div style={{ fontSize: 18, lineHeight: '20px' }}>{deviceGlyph(current)}</div>
               <div style={{ flex: 1, minWidth: 160 }}>
                 <div style={{ fontWeight: 600, fontSize: 13 }}>{deviceLine(current)}</div>
                 <div className="tiny" style={{ marginTop: 2 }}>
-                  {describeSession(current, now)}
+                  {networkLine(current)}
+                </div>
+                <div className="tiny" style={{ marginTop: 2 }}>
+                  {sessionsLabel(current)} · {authSummary(current)}
+                </div>
+                <div className="tiny" style={{ marginTop: 2, color: 'var(--txt-3)' }}>
+                  Last active {relativeTime(current.lastActivityAt, now)}
+                  {current.firstSeenAt ? ` · first seen ${formatDateTime(current.firstSeenAt)}` : ''}
                 </div>
               </div>
               <span className="chip green">In use</span>
             </div>
+            {sessionList(current, now)}
             {policy?.endsAt && (() => {
               const remaining = minutesUntil(policy.endsAt, now);
               return (
@@ -208,15 +244,15 @@ export function SessionManager() {
         </div>
       )}
 
-      {sessions === null ? null : others.length > 0 ? (
+      {devices === null ? null : others.length > 0 ? (
         <div>
           <div className="card-label" style={{ marginBottom: 8 }}>
             Other devices ({others.length})
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
-            {others.map((session) => (
+            {others.map((device) => (
               <div
-                key={session.id}
+                key={device.groupKey}
                 style={{
                   padding: 12,
                   border: '1px solid var(--outline)',
@@ -229,27 +265,39 @@ export function SessionManager() {
                 }}
               >
                 <div className="row" style={{ gap: 10, flex: 1, minWidth: 200, alignItems: 'flex-start' }}>
-                  <div style={{ fontSize: 18, lineHeight: '20px' }}>{deviceGlyph(session.device)}</div>
+                  <div style={{ fontSize: 18, lineHeight: '20px' }}>{deviceGlyph(device)}</div>
                   <div>
-                    <div style={{ fontWeight: 600, fontSize: 13 }}>{deviceLine(session)}</div>
+                    <div style={{ fontWeight: 600, fontSize: 13 }}>{deviceLine(device)}</div>
+                    <div className="tiny" style={{ marginTop: 2 }}>{networkLine(device)}</div>
                     <div className="tiny" style={{ marginTop: 2 }}>
-                      {describeSession(session, now)}
+                      {sessionsLabel(device)} · {authSummary(device)}
                     </div>
-                    {session.automatedClient && (
+                    <div className="tiny" style={{ marginTop: 2, color: 'var(--txt-3)' }}>
+                      Last active {relativeTime(device.lastActivityAt, now)}
+                      {device.firstSeenAt ? ` · first seen ${formatDateTime(device.firstSeenAt)}` : ''}
+                    </div>
+                    {device.automatedClient && (
                       <div className="tiny" style={{ marginTop: 2, color: 'var(--gold)' }}>
                         A command-line or scripted client, not a browser.
                       </div>
                     )}
+                    {!device.tracked && (
+                      <div className="tiny" style={{ marginTop: 2, color: 'var(--gold)' }}>
+                        Recorded before device tracking — shown on its own, not grouped.
+                      </div>
+                    )}
+                    {sessionList(device, now)}
                   </div>
                 </div>
                 <button
                   className="btn btn-ghost btn-sm"
-                  onClick={() => endSession(session)}
-                  disabled={terminating !== null}
+                  onClick={() => endDevice(device)}
+                  disabled={terminating !== null || !device.tracked}
+                  title={device.tracked ? 'Sign out every session on this device' : 'This session predates device tracking'}
                   style={{ whiteSpace: 'nowrap' }}
                 >
-                  {terminating === session.id && <span className="spin" />}
-                  {terminating === session.id ? 'Signing out…' : 'Sign out'}
+                  {terminating === device.groupKey && <span className="spin" />}
+                  {terminating === device.groupKey ? 'Signing out…' : 'Sign out'}
                 </button>
               </div>
             ))}
@@ -263,12 +311,12 @@ export function SessionManager() {
             {terminating === 'all' && <span className="spin" />}
             {terminating === 'all'
               ? 'Signing out…'
-              : `Sign out all ${others.length} other session${others.length === 1 ? '' : 's'}`}
+              : `Sign out all ${others.length} other device${others.length === 1 ? '' : 's'}`}
           </button>
         </div>
       ) : (
         <div className="tiny" style={{ color: 'var(--txt-3)', textAlign: 'center', padding: '12px 0' }}>
-          No other device is signed in to this account.
+          {devices === null ? 'Not loaded' : 'No other device is signed in to this account.'}
         </div>
       )}
 
@@ -304,25 +352,87 @@ const DEVICE_GLYPH: Record<Session['device'], string> = {
   unknown: '•',
 };
 
-function deviceGlyph(device: Session['device']) {
-  return DEVICE_GLYPH[device] ?? '•';
+function deviceGlyph(device: Pick<SessionDevice, 'device'>) {
+  return DEVICE_GLYPH[device.device] ?? '•';
 }
 
-function deviceLine(session: Session) {
-  const parts = [session.browser, session.os].filter(Boolean);
+function deviceLine(device: Pick<SessionDevice, 'browser' | 'os'>) {
+  const parts = [device.browser, device.os].filter(Boolean);
   return parts.length ? parts.join(' on ') : 'Browser not stated by the device';
 }
 
-function locationPart(session: Session) {
-  const parts = [session.location?.city, session.location?.country].filter(Boolean);
-  if (!parts.length) return null;
-  return parts.join(', ');
+function placeLabel(device: Pick<SessionDevice, 'location'>) {
+  const city = device.location?.city;
+  const country = device.location?.country;
+  if (city && country) return `${city}, ${country}`;
+  return country || city || null;
 }
 
-function clockTime(iso: string) {
+function networkLine(device: Pick<SessionDevice, 'location' | 'ipAddress' | 'automatedClient'>) {
+  const bits: string[] = [];
+  const place = placeLabel(device);
+  bits.push(place ? `📍 ${place}` : '📍 Location not recorded');
+  if (device.ipAddress) bits.push(`network ${device.ipAddress}`);
+  return bits.join(' · ');
+}
+
+function sessionsLabel(device: Pick<SessionDevice, 'sessionCount'>) {
+  const n = device.sessionCount;
+  return `${n} active session${n === 1 ? '' : 's'}`;
+}
+
+function authSummary(device: Pick<SessionDevice, 'authentication'>) {
+  const { passwordSignIns, googleSignIns, refreshRotations, twoFactorSignIns, usedTwoFactor } = device.authentication;
+  const parts: string[] = [];
+  if (passwordSignIns) parts.push(`${passwordSignIns} password sign-in${passwordSignIns === 1 ? '' : 's'}`);
+  if (googleSignIns) parts.push(`${googleSignIns} Google sign-in${googleSignIns === 1 ? '' : 's'}`);
+
+  let line = parts.length
+    ? parts.join(' + ')
+    : refreshRotations
+      ? 'renewed without signing in again'
+      : 'sign-in method not recorded';
+
+  if (usedTwoFactor) {
+    line += twoFactorSignIns
+      ? ` · ${twoFactorSignIns} with 2FA`
+      : ' · 2FA was used at sign-in';
+  } else if (parts.length) {
+    line += ' · no second factor';
+  }
+  return line;
+}
+
+function sessionList(device: SessionDevice, now: number) {
+  if (device.sessionCount <= 1) return null;
+  const shown = device.sessions.slice(0, 4);
+  const extra = device.sessions.length - shown.length;
+  return (
+    <div className="tiny" style={{ marginTop: 6, color: 'var(--txt-3)', lineHeight: 1.6 }}>
+      {shown.map((session, index) => (
+        <div key={session.id}>
+          Session {index + 1}: {session.startedAt ? `signed in ${formatDateTime(session.startedAt)}` : 'start time not recorded'}
+          {session.expiresAt ? ` · ends ${clockTime(session.expiresAt)}` : ''}
+          {session.lastActivityAt ? ` · active ${relativeTime(session.lastActivityAt, now)}` : ''}
+        </div>
+      ))}
+      {extra > 0 && <div>+{extra} older session{extra === 1 ? '' : 's'}</div>}
+    </div>
+  );
+}
+
+function clockTime(iso: string | null | undefined) {
+  if (!iso) return '';
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '';
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function formatDateTime(iso: string | null | undefined) {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 }
 
 function minutesUntil(iso: string | null | undefined, now: number) {
@@ -332,21 +442,8 @@ function minutesUntil(iso: string | null | undefined, now: number) {
   return Math.round(ms / 60000);
 }
 
-function describeSession(session: Session, now: number) {
-  const bits: string[] = [];
-  const place = locationPart(session);
-  // No location was ever resolved for these sessions, so say what IS known
-  // instead of the old '📍 Unknown, Unknown'.
-  bits.push(place ? `📍 ${place}` : '📍 Location not recorded');
-  if (session.ipAddress) bits.push(session.ipAddress);
-  if (session.loginMethod === 'google') bits.push('via Google');
-  if (session.loginMethod === 'refresh') bits.push('renewed without signing in again');
-  bits.push(`active ${relativeTime(session.lastActivityAt, now)}`);
-  bits.push(`signed in ${relativeTime(session.startedAt, now)}`);
-  return bits.join(' · ');
-}
-
-function relativeTime(iso: string, now: number) {
+function relativeTime(iso: string | null | undefined, now: number) {
+  if (!iso) return 'time not recorded';
   const then = new Date(iso).getTime();
   if (Number.isNaN(then)) return 'unknown';
   const diffMs = now - then;
@@ -358,4 +455,49 @@ function relativeTime(iso: string, now: number) {
   const days = Math.floor(hours / 24);
   if (days < 30) return `${days}d ago`;
   return new Date(iso).toLocaleDateString();
+}
+
+/**
+ * Fallback for a server response that predates device grouping. One session
+ * per row is exactly what the old panel did; it is only used when `devices`
+ * is absent, and every row is marked untracked so the per-device button stays
+ * disabled rather than acting on a group that does not exist server-side.
+ */
+function groupsFromSessions(sessions: Session[]): SessionDevice[] {
+  return sessions.map((session) => ({
+    groupKey: `session:${session.id}`,
+    deviceKey: null,
+    tracked: false,
+    device: session.device,
+    browser: session.browser,
+    os: session.os,
+    automatedClient: session.automatedClient,
+    location: session.location,
+    ipAddress: session.ipAddress,
+    firstSeenAt: session.startedAt,
+    lastActivityAt: session.lastActivityAt,
+    expiresAt: session.expiresAt,
+    sessionCount: 1,
+    isCurrent: session.isCurrent,
+    currentSessionId: session.isCurrent ? session.id : null,
+    authentication: {
+      signIns: session.loginMethod === 'refresh' ? 0 : 1,
+      passwordSignIns: session.loginMethod === 'password' ? 1 : 0,
+      googleSignIns: session.loginMethod === 'google' ? 1 : 0,
+      refreshRotations: session.loginMethod === 'refresh' ? 1 : 0,
+      twoFactorSignIns: session.mfaUsed ? 1 : 0,
+      usedTwoFactor: session.mfaUsed,
+    },
+    sessions: [{
+      id: session.id,
+      startedAt: session.startedAt,
+      lastActivityAt: session.lastActivityAt,
+      expiresAt: session.expiresAt,
+      loginMethod: session.loginMethod,
+      mfaUsed: session.mfaUsed,
+      ipAddress: session.ipAddress,
+      country: session.location?.country ?? null,
+      isCurrent: session.isCurrent,
+    }],
+  }));
 }

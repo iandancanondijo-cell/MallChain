@@ -18,6 +18,7 @@ import { runCommand } from '../../services/commandRunner';
 import { requestMnemonic } from '../../services/mnemonicAccess';
 import { COMMAND_EXAMPLES } from '../../services/commandParser';
 import type { WasmInspection } from '../../services/wasmInspect';
+import { WASM_TX_UNAVAILABLE_REASON } from '../../services/wasmTx';
 
 vi.mock('./devhub.css', () => ({}));
 vi.mock('../../services/commandRunner', () => ({ runCommand: vi.fn() }));
@@ -34,7 +35,7 @@ const PHRASE = 'a recovery phrase that must never be printed';
 
 const WASM: WasmInspection = {
   ok: true, fileName: 'counter.wasm', bytes: 4096, sha256: 'a'.repeat(64), version: 1,
-  sections: [], exports: [], importModules: ['env'], functionCount: 6, memoryPages: 17,
+  sections: [], exports: [], importModules: ['env'], functionCount: 4, memoryPages: 17,
   issues: [], data: new Uint8Array([0, 97, 115, 109]),
 };
 
@@ -57,7 +58,7 @@ function mount(props: Partial<Parameters<typeof CommandConsole>[0]> = {}, wallet
   store.state.wallet.pinEncryptedMnemonic = holdsKeys ? 'cipher-blob' : '';
   return render(
     <>
-      <CommandConsole wasm={null} onOpenDeploy={() => {}} {...props} />
+      <CommandConsole wasm={null} onOpenWasmLab={() => {}} {...props} />
       <ToastHost />
     </>,
   );
@@ -161,27 +162,39 @@ describe('the preview is the contract', () => {
     expect(runButton().disabled).toBe(true);
   });
 
-  test('an upload command with no module is blocked and offers the Deploy tab', () => {
-    const onOpenDeploy = vi.fn();
-    mount({ onOpenDeploy });
+  test('a WASM command is refused and the rail opens the local lab', () => {
+    const onOpenWasmLab = vi.fn();
+    mount({ onOpenWasmLab });
     type('store wasm');
-    expect(screen.getByText('This command uploads a module, and none is attached.')).toBeTruthy();
+    expect(problem()).toContain(WASM_TX_UNAVAILABLE_REASON);
     expect(runButton().disabled).toBe(true);
-    fireEvent.click(screen.getByRole('button', { name: 'Open the Deploy tab' }));
-    expect(onOpenDeploy).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Open WASM lab' }));
+    expect(onOpenWasmLab).toHaveBeenCalledTimes(1);
   });
 
-  test('an attached module unblocks the upload and is named in the rail', () => {
+  test('an inspected module never unblocks a WASM transaction', () => {
     mount({ wasm: WASM });
     type('store wasm');
-    expect(runButton().disabled).toBe(false);
+    expect(problem()).toContain(WASM_TX_UNAVAILABLE_REASON);
+    expect(runButton().disabled).toBe(true);
     expect(screen.getByText(/counter\.wasm/)).toBeTruthy();
-    expect(screen.getByText('valid')).toBeTruthy();
+    expect(screen.getByText('inspection passed')).toBeTruthy();
   });
 
-  test('a rejected module is labelled rejected, never ready', () => {
+  test('a failed inspection is labelled checks failed, never ready', () => {
     mount({ wasm: { ...WASM, ok: false } });
-    expect(screen.getByText('rejected')).toBeTruthy();
+    expect(screen.getByText('checks failed')).toBeTruthy();
+    expect(screen.queryByText('ready')).toBeNull();
+  });
+
+  test('Ctrl+Enter cannot bypass the parser refusal or reach confirmation and key access', async () => {
+    mount();
+    type('deploy label "counter" init {}');
+    await act(async () => { fireEvent.keyDown(composer(), { key: 'Enter', ctrlKey: true }); });
+    expect(log()).toContain(WASM_TX_UNAVAILABLE_REASON);
+    expect(confirmMock).not.toHaveBeenCalled();
+    expect(unlock).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
   });
 });
 
@@ -194,7 +207,7 @@ describe('running a command', () => {
     expect(confirmMock).not.toHaveBeenCalled();
     expect(unlock).not.toHaveBeenCalled();
     expect(run).toHaveBeenCalledTimes(1);
-    expect(run.mock.calls[0][1]).toMatchObject({ fromAddress: FROM, mnemonic: null, wasm: null });
+    expect(run.mock.calls[0][1]).toMatchObject({ fromAddress: FROM, mnemonic: null });
     expect(log()).toContain('Done.');
     expect(log()).toContain('12.5');
   });
@@ -247,12 +260,12 @@ describe('running a command', () => {
     expect(screen.getByText('no wallet connected')).toBeTruthy();
   });
 
-  test('the attached bytes are handed to the runner, not re-read from disk', async () => {
+  test('local inspection metadata is never handed to the runner as transaction input', async () => {
     mount({ wasm: WASM });
-    type('store wasm');
+    type(`balance of ${ADDR}`);
     await clickRun();
-    expect(run.mock.calls[0][1].wasm).toBe(WASM.data);
-    expect(run.mock.calls[0][1].wasmName).toBe('counter.wasm');
+    expect(run.mock.calls[0][1]).not.toHaveProperty('wasm');
+    expect(run.mock.calls[0][1]).not.toHaveProperty('wasmName');
   });
 
   test('a real broadcast failure is printed verbatim and never narrated as success', async () => {
@@ -421,28 +434,20 @@ describe('the session log', () => {
   });
 });
 
-describe('hand-off and remount', () => {
-  test('a command handed over from the Deploy bench lands in the composer', () => {
-    mount({ seed: { text: 'store wasm', id: 1 } });
-    expect(composer().value).toBe('store wasm');
-  });
-
-  test('a new hand-off replaces the composer contents', () => {
-    const { rerender } = mount({ seed: { text: 'store wasm', id: 1 } });
-    rerender(
-      <>
-        <CommandConsole wasm={null} onOpenDeploy={() => {}} seed={{ text: 'deploy label "counter" init {"count":0}', id: 2 }} />
-        <ToastHost />
-      </>,
-    );
-    expect(composer().value).toBe('deploy label "counter" init {"count":0}');
+describe('inspection rail and remount', () => {
+  test('the rail opens the lab without writing a command into the composer', () => {
+    const onOpenWasmLab = vi.fn();
+    mount({ onOpenWasmLab });
+    fireEvent.click(screen.getByRole('button', { name: 'Open WASM lab' }));
+    expect(onOpenWasmLab).toHaveBeenCalledTimes(1);
+    expect(composer().value).toBe('');
   });
 
   test('StrictMode mount-unmount-remount leaves the console able to run', async () => {
     store.state.wallet.address = FROM;
     render(
       <StrictMode>
-        <CommandConsole wasm={null} onOpenDeploy={() => {}} />
+        <CommandConsole wasm={null} onOpenWasmLab={() => {}} />
         <ToastHost />
       </StrictMode>,
     );

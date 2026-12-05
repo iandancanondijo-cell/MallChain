@@ -4,6 +4,10 @@
  * (the swapper's own tokens move), so — unlike the operator-mnemonic-funded
  * liquidity add/remove in backend/src/services/dexTxBuilder.js — it must be
  * signed with the caller's own account key, never the server's.
+ *
+ * No pool-creation signer lives here: x/dex reserves are bank coins, while
+ * wallet Mallcoin is the x/mlcoin ledger, so funding a pool today would trade a
+ * balance no wallet displays. See the empty state in WalletSwap.tsx.
  */
 import { DirectSecp256k1HdWallet, encodePubkey, makeAuthInfoBytes, makeSignDoc } from '@cosmjs/proto-signing';
 import { calculateFee, GasPrice } from '@cosmjs/stargate';
@@ -91,7 +95,7 @@ async function signAndBroadcast(opts: { mnemonic: string; fromAddress: string; t
   try {
     data = await broadcastWithRetry('/api/dex/broadcast', { txBytes: toBase64(txRawBytes) });
   } catch (err) {
-    throw new DexTxError(err instanceof Error ? err.message : 'Swap failed during broadcast');
+    throw new DexTxError(err instanceof Error ? err.message : 'DEX transaction failed during broadcast');
   }
   await waitForConfirmation(data.txHash);
   return { txHash: data.txHash };

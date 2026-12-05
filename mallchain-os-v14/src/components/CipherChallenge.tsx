@@ -14,13 +14,13 @@
  * Three states beyond the wall itself:
  *  - No key material on this device (fresh browser / post-logout) → an
  *    actionable "connect wallet" card instead of the old misleading
- *    "Incorrect PIN" cascade. This is the "no wallet connected even though
- *    I connected it" fix: the /me boot seed sets st.wallet.address only, so
- *    every signing surface used to hit a vague toast. Now the ONE place that
- *    knows whether the secrets exist explains what to do about it.
- *  - Legacy numeric-PIN wallet that wants to switch: "unlock with your old
- *    PIN and engrave a cipher" migration (verify PIN → decrypt → CipherSetup
- *    → re-encrypt under the cipher → mirror hash to server).
+ *    "Incorrect PIN" cascade. An account-linked address is display context,
+ *    not a device wallet: only local encrypted key material can sign. The
+ *    challenge therefore fails closed and explains how to connect this device.
+ *  - Legacy numeric-PIN wallet that wants to add a cipher: "unlock with your
+ *    old PIN and engrave a cipher" migration (verify PIN → decrypt → CipherSetup
+ *    → re-encrypt under the cipher → proofed server rotation). The PIN remains
+ *    enrolled, so either method can unlock in one challenge.
  *  - Pre-secret-gating wallet whose phrase is still plaintext on this device:
  *    straight to CipherSetup — there is no old secret to verify — and the
  *    plaintext is destroyed only once the new cipher provably opens the copy
@@ -32,7 +32,7 @@
  */
 import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Wallet } from 'lucide-react';
-import { store } from '../store/store';
+import { store, type WalletProtectionMethod } from '../store/store';
 import { decryptMnemonic, verifyPin } from '../services/security';
 import { api, getPinChallengeLock } from '../services/api';
 import { config } from '../services/config';
@@ -41,12 +41,12 @@ import { mnemonicRequestBus, type MnemonicRequest } from '../services/mnemonicAc
 import { Modal, toast } from './ui';
 import PINInput from './PINInput';
 import { CipherWall, CipherSetup } from './CipherWall';
-import { saveWalletCredential } from '../features/wallet/credentialSave';
+import { backfillWalletProtection, saveWalletCredential } from '../features/wallet/credentialSave';
 
 /** Verifications a session may mis-type before the wallet comes off this device. */
 const MAX_ATTEMPTS = 3;
 
-type Phase = 'wall' | 'legacy' | 'setup' | 'no_wallet';
+type Phase = 'wall' | 'legacy' | 'setup' | 'no_wallet' | 'cold_locked';
 
 export function CipherChallengeHost() {
   const [pending, setPending] = useState<MnemonicRequest | null>(null);
@@ -61,8 +61,14 @@ export function CipherChallengeHost() {
   // Held only between the legacy-PIN unlock and the cipher enrollment;
   // dropped the moment the request resolves.
   const migrationMnemonicRef = useRef<string | null>(null);
+  const migrationProofRef = useRef<{ secret: string; method: WalletProtectionMethod } | null>(null);
+  const migrationAttemptRef = useRef<{ secret: string; key: string } | null>(null);
   // Snapshot of what this device holds, taken when the modal opens.
-  const deviceStateRef = useRef({ hasCiphertext: false, isCipher: false });
+  const deviceStateRef = useRef<{ hasCiphertext: boolean; isCipher: boolean; methods: WalletProtectionMethod[] }>({
+    hasCiphertext: false,
+    isCipher: false,
+    methods: [],
+  });
 
   useEffect(() => {
     const fn = (req: MnemonicRequest) => {
@@ -74,9 +80,11 @@ export function CipherChallengeHost() {
         return;
       }
       const st = store.state.wallet;
+      const methods = store.getEnrolledWalletMethods();
       deviceStateRef.current = {
-        hasCiphertext: !!st.pinEncryptedMnemonic,
-        isCipher: st.secretMode === 'cipher',
+        hasCiphertext: methods.length > 0,
+        isCipher: methods.includes('cipher'),
+        methods,
       };
       // Accounts predating secret-gating hold the phrase in plaintext with
       // nothing to unlock. Rather than send them through the connect flow to
@@ -84,10 +92,11 @@ export function CipherChallengeHost() {
       // enrollment: `saveWalletCredential` encrypts under the new cipher,
       // proves the copy on disk opens with it, and only then wipes the
       // plaintext field.
-      const legacyPlaintext = !deviceStateRef.current.hasCiphertext && st.mnemonic
+      const legacyPlaintext = methods.length === 0 && st.mnemonic
         ? st.mnemonic
         : null;
-      setPhase(legacyPlaintext ? 'setup' : deviceStateRef.current.hasCiphertext ? 'wall' : 'no_wallet');
+      const coldLocked = store.isColdWallet() && !store.isColdWalletAttached();
+      setPhase(legacyPlaintext ? 'setup' : methods.length > 0 ? 'wall' : coldLocked ? 'cold_locked' : 'no_wallet');
       setPending(req);
       setPin('');
       setError(null);
@@ -96,6 +105,8 @@ export function CipherChallengeHost() {
       setLockedUntil(null);
       setRemainingSeconds(0);
       migrationMnemonicRef.current = legacyPlaintext;
+      migrationProofRef.current = null;
+      migrationAttemptRef.current = null;
     };
     mnemonicRequestBus.listeners.add(fn);
     return () => { mnemonicRequestBus.listeners.delete(fn); };
@@ -137,6 +148,8 @@ export function CipherChallengeHost() {
     pending.resolve(null);
     setPending(null);
     migrationMnemonicRef.current = null;
+    migrationProofRef.current = null;
+    migrationAttemptRef.current = null;
   };
 
   /**
@@ -148,7 +161,7 @@ export function CipherChallengeHost() {
    * here means nobody can sit at a locked screen and trickle guesses in, and
    * nobody inherits your key material.
    */
-  const burnAttempt = (serverRemaining?: number) => {
+  const burnAttempt = async (serverRemaining?: number) => {
     const nextAttempts = attempts + 1;
     setAttempts(nextAttempts);
     // The server's count and this device's bound different things: /verify-pin
@@ -166,9 +179,61 @@ export function CipherChallengeHost() {
     pending.resolve(null);
     setPending(null);
     migrationMnemonicRef.current = null;
-    store.disconnectWalletAfterFailedVerifications();
-    toast('Wallet disconnected after 3 failed verifications — reconnect with your recovery phrase', false);
+    migrationProofRef.current = null;
+    migrationAttemptRef.current = null;
+    const disconnected = await store.disconnectWalletAfterFailedVerificationsAsync();
+    toast(
+      disconnected
+        ? 'Wallet disconnected after 3 failed verifications — reconnect with your recovery phrase'
+        : `Wallet locked in this tab, but local cleanup could not be confirmed (${store.storageError || 'storage unavailable'}). Do not keep trying the cipher; clear this site’s storage or use a private window before reconnecting.`,
+      disconnected,
+    );
     window.location.hash = '#/wallet/connect';
+  };
+
+  /**
+   * Open this device's wallet with the entered secret, without asking the server.
+   *
+   * The mnemonic is only behind AES-GCM on disk, so a returned phrase is proof
+   * the secret is the right one — no strike is burned for a guess that fails,
+   * because a wrong guess simply does not decrypt. Used when the account has no
+   * server hash (backfill path) and, more importantly, when the server REJECTS a
+   * secret this browser can still open: a legacy record's bcrypt mirror can be
+   * stale relative to the key material on disk, and disconnecting the wallet on
+   * the third try over that mismatch would punish the person for a server bug.
+   */
+  // `method` is the credential slot this device held the hash/ciphertext in
+  // (legacy records can label a cipher as 'pin'); `trueMethod` is the secret's
+  // real shape — what the person actually set — and is what "active" must show.
+  const tryLocalUnlock = async (secret: string): Promise<{
+    phrase: string;
+    method: WalletProtectionMethod;
+    trueMethod: WalletProtectionMethod;
+    hash: string;
+    encryptedMnemonic: string;
+  } | null> => {
+    const methods = store.getEnrolledWalletMethods();
+    const ordered: WalletProtectionMethod[] = [];
+    const trueMethod: WalletProtectionMethod = /^\d+$/.test(secret) ? 'pin' : 'cipher';
+    if (methods.includes(trueMethod)) ordered.push(trueMethod);
+    for (const method of methods) if (!ordered.includes(method)) ordered.push(method);
+    for (const method of ordered) {
+      const credential = store.getWalletCredential(method);
+      if (!credential?.hash || !credential.encryptedMnemonic) continue;
+      const proof = await verifyPin(secret, credential.hash);
+      if (!proof.success || !proof.valid) continue;
+      const decrypted = await decryptMnemonic(credential.encryptedMnemonic, secret);
+      if (decrypted.success && decrypted.decrypted) {
+        return {
+          phrase: decrypted.decrypted,
+          method,
+          trueMethod,
+          hash: credential.hash,
+          encryptedMnemonic: credential.encryptedMnemonic,
+        };
+      }
+    }
+    return null;
   };
 
   /**
@@ -177,7 +242,7 @@ export function CipherChallengeHost() {
    * the wall submit, the legacy PIN path and the no_pin_set fallback.
    */
   const verifyAndUnlock = async (secret: string): Promise<boolean> => {
-    const encrypted = store.state.wallet.pinEncryptedMnemonic;
+    const inferredMethod: WalletProtectionMethod = /^\d+$/.test(secret) ? 'pin' : 'cipher';
     const base = config.apiBaseUrl.replace(/\/$/, '');
     const postVerify = async (csrf: string | null) => {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -206,6 +271,8 @@ export function CipherChallengeHost() {
     let verifyData: {
       ok?: boolean; code?: string; valid?: boolean; locked?: boolean;
       remainingTime?: number; attemptsRemaining?: number; error?: string;
+      method?: WalletProtectionMethod;
+      protectionVersion?: number;
     } = {};
     try { verifyData = await verifyResponse.json(); } catch { /* non-JSON body — handled below */ }
 
@@ -221,12 +288,8 @@ export function CipherChallengeHost() {
       // Branch on the server's `code`, which is the contract: routes/walletPin.js
       // advertises invalid_secret / no_pin_set / secret_locked / invalid_secret_format
       // and middleware/requireAuth.js answers an expired session with
-      // session_expired. This used to be inferred from which fields happened
-      // to be present (`valid === false || typeof attemptsRemaining === 'number'`),
-      // and inference is why a session that ran out mid-unlock could be
-      // charged as a wrong cipher: the two 401s were only distinguishable by
-      // what was *not* in the body. Only 'invalid_secret' — "this secret was
-      // compared and rejected" — may burn a strike.
+      // session_expired. Only invalid_secret means the secret was compared and
+      // rejected, so it is the only server response that may burn a strike.
       const code = verifyData.code;
 
       if (code === 'session_expired') {
@@ -262,10 +325,12 @@ export function CipherChallengeHost() {
 
       if (verifyData.code === 'no_pin_set') {
         // Accounts created before server-hash syncing existed have no
-        // server-side copy — fall back to local bcrypt verification against
-        // st.wallet.pinHash and backfill on success (self-heals per device).
-        const localHash = store.state.wallet.pinHash;
-        if (!localHash) {
+        // server-side copy — fall back to the method-specific local bcrypt
+        // hash, then backfill that existing hash through initial enrollment.
+        const credential = store.getWalletCredential(inferredMethod);
+        const localHash = credential?.hash || (deviceStateRef.current.methods.length === 0 ? store.state.wallet.pinHash : '');
+        const encrypted = credential?.encryptedMnemonic || (deviceStateRef.current.methods.length === 0 ? store.state.wallet.pinEncryptedMnemonic : '');
+        if (!localHash || !encrypted) {
           setBusy(false);
           setError('No wallet secret record found on this device. Restore your wallet or set a new cipher in Security settings.');
           return false;
@@ -273,38 +338,82 @@ export function CipherChallengeHost() {
         const localOk = await verifyPin(secret, localHash);
         if (!localOk.success || !localOk.valid) {
           setBusy(false);
-          burnAttempt();
+          await burnAttempt();
           return false;
         }
-        api.post('/api/wallet/pin/set-pin', { pinHash: localHash }).then((r) => {
-          if (!r.ok) console.warn('[CipherChallenge] secret-hash backfill failed:', r.error);
-        });
         const fallbackResult = await decryptMnemonic(encrypted, secret);
         setBusy(false);
         if (fallbackResult.success && fallbackResult.decrypted) {
           migrationMnemonicRef.current = fallbackResult.decrypted;
+          // The method that actually opened this device is the truthful "active"
+          // one — record it instead of leaving a pin-first default on screen.
+          await store.recordUnlockedWalletMethod(inferredMethod, { hash: localHash, encryptedMnemonic: encrypted });
+          // Local unlock remains usable if this best-effort repair fails; the
+          // next unlock will try the backfill again.
+          await backfillWalletProtection(secret, inferredMethod).catch((error) => {
+            console.warn('[CipherChallenge] secret-hash backfill failed:', error);
+          });
           return true;
         }
         setError('Failed to decrypt wallet. Please try again.');
         return false;
       }
 
+      // 401 invalid_secret: the server compared and rejected. Before spending
+      // a strike — and, on the third, disconnecting the wallet — check whether
+      // this device can still open it. A legacy server hash can be stale
+      // against the key material on disk, and a correct cipher that the mirror
+      // no longer recognises must not be treated as a wrong guess.
+      const local = await tryLocalUnlock(secret);
+      if (local) {
+        migrationMnemonicRef.current = local.phrase;
+        setBusy(false);
+        // Record the credential that actually opened this device as the active
+        // method, so Security settings reports what the user really unlocks with.
+        await store.recordUnlockedWalletMethod(local.trueMethod, {
+          hash: local.hash,
+          encryptedMnemonic: local.encryptedMnemonic,
+        });
+        // Best-effort: rewrite the stale mirror with the hash that matches the
+        // key material that just unlocked (v0 records are replaceable now). A
+        // failed repair does not block the unlock; the next one retries it.
+        await backfillWalletProtection(secret, local.method).catch((error) => {
+          console.warn('[CipherChallenge] stale-mirror repair failed:', error);
+        });
+        return true;
+      }
+
       // Wrong secret (401) — server tells us how many attempts are left.
       setBusy(false);
-      burnAttempt(typeof verifyData.attemptsRemaining === 'number' ? verifyData.attemptsRemaining : undefined);
+      await burnAttempt(typeof verifyData.attemptsRemaining === 'number' ? verifyData.attemptsRemaining : undefined);
       return false;
     }
 
-    // Verified server-side; decrypt locally with the same secret.
-    const result = await decryptMnemonic(encrypted, secret);
+    if (typeof verifyData.protectionVersion === 'number') {
+      store.state.wallet.protectionVersion = verifyData.protectionVersion;
+    }
+
+    // The server confirmed the secret. Open the ciphertext that the same secret
+    // actually decrypts rather than trusting verifyData.method: on a legacy
+    // record that label names the field the hash sat in, not the method the
+    // blob was saved as, so following it would send the user to a credential
+    // this device does not hold.
+    const local = await tryLocalUnlock(secret);
     setBusy(false);
-    if (result.success && result.decrypted) {
-      migrationMnemonicRef.current = result.decrypted;
+    if (local) {
+      migrationMnemonicRef.current = local.phrase;
+      // Record the credential that actually opened this device as the active
+      // method, so Security settings reports what the user really unlocks with.
+      await store.recordUnlockedWalletMethod(local.trueMethod, {
+        hash: local.hash,
+        encryptedMnemonic: local.encryptedMnemonic,
+      });
       return true;
     }
-    // The server's hash matches this secret but the local ciphertext was
-    // made with a different one (e.g. hash synced from another device).
-    setError("This device's wallet data doesn't match your account's secret. Use \"Connect existing wallet\" to re-import your recovery phrase here.");
+    const holdsAny = store.getEnrolledWalletMethods().length > 0 || !!store.state.wallet.pinEncryptedMnemonic;
+    setError(holdsAny
+      ? "This device's wallet data doesn't match your account's secret. Use \"Connect existing wallet\" to re-import your recovery phrase here."
+      : 'This device does not hold the credential that matched your account. Reconnect this wallet before unlocking.');
     return false;
   };
 
@@ -329,6 +438,8 @@ export function CipherChallengeHost() {
     // path below the wall, never forced mid-action.
     const mnemonic = migrationMnemonicRef.current;
     migrationMnemonicRef.current = null;
+    migrationProofRef.current = null;
+    migrationAttemptRef.current = null;
     pending.resolve(mnemonic);
     setPending(null);
   };
@@ -342,6 +453,7 @@ export function CipherChallengeHost() {
     setError(null);
     const ok = await verifyAndUnlock(pin);
     if (!ok) return;
+    migrationProofRef.current = { secret: pin, method: 'pin' };
     setPhase('setup');
   };
 
@@ -355,15 +467,28 @@ export function CipherChallengeHost() {
     setBusy(true);
     try {
       // Save-and-prove (features/wallet/credentialSave.ts): the cipher is only
-      // accepted once the copy on disk unlocks with it, so this modal can no
-      // longer report success for a secret that would fail on the next visit.
-      const saved = await saveWalletCredential(mnemonic, cipher);
+      // accepted once the copy on disk unlocks with it and the proofed server
+      // rotation succeeds. A legacy PIN unlock supplies the current-secret
+      // proof; a plaintext legacy wallet has no current secret to prove.
+      const priorAttempt = migrationAttemptRef.current;
+      const saved = await saveWalletCredential(mnemonic, cipher, {
+        method: 'cipher',
+        ...(migrationProofRef.current || {}),
+        ...(priorAttempt?.secret === cipher ? { idempotencyKey: priorAttempt.key } : {}),
+      });
       if (!saved.ok) {
+        if (saved.retryable && saved.idempotencyKey) {
+          migrationAttemptRef.current = { secret: cipher, key: saved.idempotencyKey };
+        } else {
+          migrationAttemptRef.current = null;
+        }
         setError(saved.error);
         setBusy(false);
         return;
       }
       migrationMnemonicRef.current = null;
+      migrationProofRef.current = null;
+      migrationAttemptRef.current = null;
       pending.resolve(mnemonic);
       setPending(null);
     } catch (error) {
@@ -375,10 +500,36 @@ export function CipherChallengeHost() {
   const gotoConnect = () => {
     pending.resolve(null);
     setPending(null);
+    migrationMnemonicRef.current = null;
+    migrationProofRef.current = null;
+    migrationAttemptRef.current = null;
     window.location.hash = '#/wallet/connect';
   };
 
   // ── render ────────────────────────────────────────────────────────────────
+
+  if (phase === 'cold_locked') {
+    const binding = store.getColdWalletBinding();
+    return (
+      <Modal title="Connect your cold-storage drive" onClose={cancel}>
+        <div style={{ padding: '4px 4px 16px', display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--txt-2)', fontSize: 13 }}>
+            <Wallet size={18} style={{ color: 'var(--gold)', flexShrink: 0 }} />
+            <p style={{ margin: 0 }}>
+              This wallet's signing key lives on a removable drive
+              {binding ? ` (${binding.deviceLabel})` : ''}, not in this browser. Plug the drive in,
+              then connect it and enter your cipher — the app verifies the wallet signature on the
+              drive before it will unlock.
+            </p>
+          </div>
+          <div style={{ display: 'flex', gap: 10 }}>
+            <button className="btn btn-ghost" style={{ flex: 1 }} onClick={cancel}>Cancel</button>
+            <button className="btn btn-primary" style={{ flex: 1 }} onClick={() => { window.location.hash = '#/wallet/settings'; }}>Open wallet settings</button>
+          </div>
+        </div>
+      </Modal>
+    );
+  }
 
   if (phase === 'no_wallet') {
     return (
@@ -387,7 +538,7 @@ export function CipherChallengeHost() {
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--txt-2)', fontSize: 13 }}>
             <Wallet size={18} style={{ color: 'var(--gold)', flexShrink: 0 }} />
             <p style={{ margin: 0 }}>
-              You're signed in{store.state.wallet.address ? `, and your address (${store.state.wallet.address.slice(0, 10)}…) is loaded` : ''},
+              You're signed in{store.state.user.walletAddress ? `, and your account wallet (${store.state.user.walletAddress.slice(0, 10)}…) is linked` : ''},
               but a wallet's signing keys live <strong>only on the device that created it</strong> — this browser doesn't hold them
               (a logout, or a fresh device, clears them by design).
             </p>
@@ -421,7 +572,7 @@ export function CipherChallengeHost() {
       <Modal title="Unlock with your old PIN" onClose={cancel}>
         <div style={{ padding: '4px 4px 16px', display: 'flex', flexDirection: 'column', gap: 14 }}>
           <p style={{ fontSize: 13, color: 'var(--txt-3)', margin: 0 }}>
-            Enter the 4-8 digit PIN this wallet was secured with — next you'll choose your cipher glyphs, and the PIN is retired for good.
+            Enter the 4-8 digit PIN this wallet was secured with — next you'll choose your cipher glyphs. The PIN stays enrolled, and either method can unlock the wallet.
           </p>
           <PINInput value={pin} onChange={setPin} error={!!error} autoFocus={true} />
           {error && (
@@ -444,7 +595,7 @@ export function CipherChallengeHost() {
     // The legacy path reaches this without ever unlocking anything: the
     // phrase was already readable on this device, so there is no secret to
     // verify first — only a cipher to engrave over it.
-    const isLegacySweep = !deviceStateRef.current.hasCiphertext;
+    const isLegacySweep = deviceStateRef.current.methods.length === 0;
     return (
       <Modal title="Choose your cipher" onClose={cancel} wide>
         <div style={{ padding: '4px 4px 8px' }}>
@@ -471,7 +622,7 @@ export function CipherChallengeHost() {
           locked={!!lockedUntil}
           error={error || (lockedUntil ? `Locked — retry in ${remainingSeconds}s` : null)}
           footer={
-            !deviceStateRef.current.isCipher ? (
+            !deviceStateRef.current.methods.includes('cipher') ? (
               <div style={{ fontSize: 12, color: 'var(--txt-3)', textAlign: 'center' }}>
                 Set up with a numeric PIN before?{' '}
                 <button
@@ -483,7 +634,7 @@ export function CipherChallengeHost() {
                 >
                   Unlock with your old PIN
                 </button>
-                {' '}and switch to a cipher.
+                {' '}and add it as another unlock method.
               </div>
             ) : undefined
           }

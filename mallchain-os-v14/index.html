@@ -3,34 +3,84 @@
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
+    <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="canonical" href="https://mallchain.network/" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="Mallchain" />
 
     <!-- Primary SEO -->
-    <title>Mallchain Network — Decentralized Operating System for Commerce &amp; Creators</title>
-    <meta name="description" content="Mallchain Network is the decentralized operating system for commerce, creators, and communities: on-chain wallet, mining rewards, marketplace, staking, KYC-verified profiles and instant M-Pesa top-up." />
-    <meta name="keywords" content="Mallchain, blockchain marketplace, decentralized commerce, Mallcoin, MLPTS, crypto wallet, M-Pesa crypto, creator economy, Web3 marketplace" />
+    <title>Mallchain Network — wallet, marketplace, Mallcoin &amp; Mallpoints</title>
+    <meta name="description" content="Mallchain Network runs a blockchain for commerce and creators: on-chain wallet, the Mallcoin (MLCNS) ledger asset, Mallpoints (MLPTS) participation credit, a public marketplace, staking and documented node software. Payment availability depends on provider and production configuration." />
+    <meta name="keywords" content="Mallchain, Mallchain Network, Mallcoin, MLCNS, MALL, Mallpoints, MLPTS, blockchain marketplace, decentralized commerce, crypto wallet, M-Pesa crypto, creator economy, Web3 marketplace" />
     <meta name="author" content="Mallchain Network" />
     <meta name="application-name" content="Mallchain Network" />
-    <meta name="theme-color" content="#050810" />
-    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#f6f3ec" />
+    <meta name="color-scheme" content="light" />
     <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1" />
+    <meta name="googlebot" content="index, follow, max-image-preview:large, max-snippet:-1" />
 
     <!-- Open Graph / Facebook / LinkedIn -->
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Mallchain Network" />
     <meta property="og:locale" content="en_US" />
     <meta property="og:url" content="https://mallchain.network/" />
-    <meta property="og:title" content="Mallchain Network — Decentralized Operating System for Commerce &amp; Creators" />
-    <meta property="og:description" content="On-chain wallet, mining rewards, marketplace, staking and instant M-Pesa top-up. Built for the next generation of digital commerce." />
-    <meta property="og:image" content="https://mallchain.network/mallchain.svg" />
-    <meta property="og:image:alt" content="Mallchain Network logo" />
+    <meta property="og:title" content="Mallchain Network — wallet, marketplace, Mallcoin &amp; Mallpoints" />
+    <meta property="og:description" content="On-chain wallet, Mallcoin (MLCNS), Mallpoints (MLPTS), marketplace, staking and documented node software. Payment availability depends on provider and production configuration." />
+    <meta property="og:image" content="https://mallchain.network/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Mallchain Network — blockchain commerce, wallet, marketplace" />
 
     <!-- Twitter -->
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="Mallchain Network — Decentralized OS for Commerce" />
-    <meta name="twitter:description" content="On-chain wallet, mining rewards, marketplace, staking and M-Pesa top-up." />
-    <meta name="twitter:image" content="https://mallchain.network/mallchain.svg" />
+    <meta name="twitter:title" content="Mallchain Network — wallet, marketplace, Mallcoin &amp; Mallpoints" />
+    <meta name="twitter:description" content="On-chain wallet, Mallcoin (MLCNS), Mallpoints (MLPTS), marketplace, staking and documented node software." />
+    <meta name="twitter:image" content="https://mallchain.network/og-image.png" />
+
+    <!--
+      First-paint shell. It is real, visible content for visitors whose browser
+      has not run the app yet, and for crawlers that do not execute JavaScript.
+      React mounts into #root and replaces these children on first render (this
+      is a createRoot render, not hydration), so the styles below are scoped to
+      .seo-shell and disappear with the markup.
+    -->
+    <style>
+      html { color-scheme: light; }
+      body { margin: 0; background: #f6f3ec; color: #1c1b18;
+             font: 16px/1.65 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+      .seo-shell { max-width: 58rem; margin: 0 auto; padding: clamp(28px, 6vw, 76px) 22px 64px; }
+      .seo-shell a { color: #8a5a06; text-decoration-thickness: 1px; text-underline-offset: 3px; }
+      .seo-brand { font: 700 12px/1 ui-monospace, "IBM Plex Mono", monospace;
+                   letter-spacing: .32em; text-transform: uppercase; color: #8a857a; margin: 0 0 22px; }
+      .seo-shell h1 { font-family: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+                      font-weight: 800; letter-spacing: -.035em; font-size: clamp(30px, 5vw, 48px);
+                      line-height: 1.04; margin: 0 0 20px; max-width: 22ch; color: #1c1b18; }
+      .seo-lead { font-size: 17px; color: #565248; max-width: 62ch; margin: 0 0 40px; }
+      .seo-shell h2 { font-family: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+                      font-weight: 700; letter-spacing: -.02em; font-size: 24px;
+                      margin: 44px 0 16px; color: #1c1b18; }
+      .seo-shell ul { list-style: none; padding: 0; margin: 0; max-width: 64ch;
+                      display: grid; gap: 14px; }
+      .seo-shell li { padding-left: 16px; border-left: 1px solid #d6ccb8;
+                      color: #565248; }
+      .seo-shell li strong { color: #1c1b18; }
+      .seo-shell details { max-width: 64ch; border-bottom: 1px solid #e3ddce;
+                           padding: 12px 0; }
+      .seo-shell summary { cursor: pointer; font-weight: 600; color: #1c1b18; }
+      .seo-shell details p { margin: 8px 0 2px; color: #565248; }
+      .seo-note { margin-top: 44px; padding-top: 18px; border-top: 1px solid #e3ddce;
+                  color: #8a857a; font-size: 14px; max-width: 64ch; }
+      /* global.css pins html/body/#root to 100%. While the first-paint shell
+         is the only content, that box would end at the viewport and clip the
+         layout below it. Scoped to the shell so the app keeps its own rules
+         the moment React replaces these nodes. */
+      html body #root:has(> .seo-shell) { height: auto; }
+    </style>
 
     <!-- Structured data -->
     <script type="application/ld+json">
@@ -41,12 +91,18 @@
             "@type": "Organization",
             "@id": "https://mallchain.network/#org",
             "name": "Mallchain Network",
+            "alternateName": ["Mallchain"],
             "url": "https://mallchain.network/",
-            "logo": "https://mallchain.network/mallchain.svg",
+            "logo": "https://mallchain.network/icons/icon-512.png",
             "sameAs": [
-              "https://x.com/mallchain",
-              "https://github.com/mallchain-network"
-            ]
+              "https://x.com/mallchain"
+            ],
+            "contactPoint": {
+              "@type": "ContactPoint",
+              "contactType": "customer support",
+              "email": "support@mallchain.network",
+              "url": "https://mallchain.network/#/help"
+            }
           },
           {
             "@type": "WebSite",
@@ -55,14 +111,162 @@
             "name": "Mallchain Network",
             "publisher": { "@id": "https://mallchain.network/#org" },
             "inLanguage": "en"
+          },
+          {
+            "@type": "WebPage",
+            "@id": "https://mallchain.network/#webpage",
+            "url": "https://mallchain.network/",
+            "name": "Mallchain Network — wallet, marketplace, Mallcoin & Mallpoints",
+            "description": "Mallchain Network runs a blockchain for commerce and creators: on-chain wallet, Mallcoin (MLCNS) ledger asset, Mallpoints (MLPTS) participation credit, marketplace, staking and documented node software.",
+            "isPartOf": { "@id": "https://mallchain.network/#site" },
+            "about": { "@id": "https://mallchain.network/#org" },
+            "inLanguage": "en",
+            "primaryImageOfPage": "https://mallchain.network/og-image.png"
+          },
+          {
+            "@type": "FAQPage",
+            "@id": "https://mallchain.network/#faq",
+            "isPartOf": { "@id": "https://mallchain.network/#site" },
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "What is Mallchain?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Mallchain is a blockchain network for commerce, creators and digital communities. It combines an on-chain wallet, the Mallcoin ledger, Mallpoints participation credit, a public marketplace and packaged node software at mallchain.network."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "What is Mallcoin (MLCNS)?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Mallcoin (MLCNS) is a six-decimal ledger asset used in Mallchain economic activity. It is distinct from MALL, the native stake asset used for gas and marketplace escrow."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "What are Mallpoints (MLPTS)?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Mallpoints (MLPTS) are a platform point balance for eligible creator activities, held at a configured peg. They are not a live market quote and do not pay automatic shopping rewards."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Can I use Mallchain without an account?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "The marketplace catalog and the landing pages can be browsed without an account. Wallet actions, checkout, orders and seller tools require signing in, and attaching a wallet to an account requires a verified identity."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Is there a Mallchain app for Android, iPhone and desktop?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Android has a signed release APK on the Mallchain site. iPhone and iPad install through Safari's Add to Home Screen, and desktop browsers can install the same web app from the address bar. An App Store listing is not published yet."
+                }
+              }
+            ]
           }
         ]
       }
     </script>
   </head>
   <body>
-    <div id="root"></div>
-    <noscript>Mallchain Network requires JavaScript. Enable it to access the decentralized commerce OS, or email support@mallchain.network.</noscript>
+    <div id="root">
+      <main class="seo-shell">
+        <p class="seo-brand">Mallchain Network</p>
+        <h1>Mallchain is a blockchain network for commerce, creators and digital communities.</h1>
+        <p class="seo-lead">
+          Mallchain combines an on-chain wallet, the Mallcoin ledger, Mallpoints participation
+          credit, a public marketplace and packaged node software in one product at
+          mallchain.network. It runs on the Mallchain mainnet and is operated by Mallchain Network.
+        </p>
+
+        <section aria-labelledby="seo-parts">
+          <h2 id="seo-parts">What is in the Mallchain ecosystem</h2>
+          <ul>
+            <li>
+              <strong><a href="/mallcoin/">Mallcoin (MLCNS)</a></strong> — a six-decimal ledger
+              asset used in Mallchain economic activity. It is distinct from MALL, the native stake
+              asset used for gas and marketplace escrow.
+            </li>
+            <li>
+              <strong><a href="/mallpoints/">Mallpoints (MLPTS)</a></strong> — a platform point
+              balance for eligible creator activities, held at a configured peg. It is not a live
+              market quote and does not pay automatic shopping rewards.
+            </li>
+            <li>
+              <strong><a href="https://mallchain.network/#/marketplace">The Market Place</a></strong>
+              — a public catalog of listings and shops. Checkout, orders and seller tools need a
+              signed-in account.
+            </li>
+            <li>
+              <strong><a href="https://mallchain.network/#/wallet">Mallchain Wallet</a></strong>
+              — a wallet for MALL, Mallpoints and USD-stable balances. Keys stay on your device and
+              sends are authorized by transaction signature.
+            </li>
+            <li>
+              <strong><a href="https://api.mallchain.network/downloads/node/">Mallchain node</a></strong>
+              — packaged node setup and documentation, so anyone can run a node and compare block
+              heights independently.
+            </li>
+          </ul>
+        </section>
+
+        <section aria-labelledby="seo-faq">
+          <h2 id="seo-faq">Mallchain frequently asked questions</h2>
+          <details>
+            <summary>What is Mallchain?</summary>
+            <p>
+              Mallchain is a blockchain network for commerce, creators and digital communities. It
+              combines an on-chain wallet, the Mallcoin ledger, Mallpoints participation credit, a
+              public marketplace and packaged node software at mallchain.network.
+            </p>
+          </details>
+          <details>
+            <summary>What is Mallcoin (MLCNS)?</summary>
+            <p>
+              Mallcoin (MLCNS) is a six-decimal ledger asset used in Mallchain economic activity.
+              It is distinct from MALL, the native stake asset used for gas and marketplace escrow.
+            </p>
+          </details>
+          <details>
+            <summary>What are Mallpoints (MLPTS)?</summary>
+            <p>
+              Mallpoints (MLPTS) are a platform point balance for eligible creator activities, held
+              at a configured peg. They are not a live market quote and do not pay automatic
+              shopping rewards.
+            </p>
+          </details>
+          <details>
+            <summary>Can I use Mallchain without an account?</summary>
+            <p>
+              The marketplace catalog and the landing pages can be browsed without an account.
+              Wallet actions, checkout, orders and seller tools require signing in, and attaching a
+              wallet to an account requires a verified identity.
+            </p>
+          </details>
+          <details>
+            <summary>Is there a Mallchain app for Android, iPhone and desktop?</summary>
+            <p>
+              Android has a signed release APK on the Mallchain site. iPhone and iPad install
+              through Safari&rsquo;s Add to Home Screen, and desktop browsers can install the same
+              web app from the address bar. An App Store listing is not published yet.
+            </p>
+          </details>
+        </section>
+
+        <p class="seo-note">
+          The interactive app (wallet, marketplace, Mines, creator campaigns and admin tools)
+          loads on this page automatically. Install options for each device are listed under
+          <a href="/#apps">Get the app</a>. Digital assets carry risk; nothing here is financial
+          advice.
+        </p>
+      </main>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

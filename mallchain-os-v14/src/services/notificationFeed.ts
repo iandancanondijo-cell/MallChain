@@ -520,6 +520,26 @@ function dayLabel(iso: string, now: number): string {
   return date.toLocaleDateString([], sameYear ? { month: 'long', day: 'numeric' } : { month: 'long', day: 'numeric', year: 'numeric' });
 }
 
+/** Keys arrive as whatever the producer called them (`txHash`, `proof_url`,
+ *  `ip`) — a detail list that reads like a database dump is not finished. */
+const FIELD_ABBREVIATIONS: Record<string, string> = {
+  ip: 'IP', id: 'ID', url: 'URL', tx: 'Transaction', kyc: 'KYC', api: 'API',
+  usd: 'USD', kes: 'KES', pin: 'Cipher', otp: 'OTP', ref: 'Reference',
+};
+
+/** Human label for a notification `data` key: snake_case and camelCase both
+ *  become "Withdrawal Id"-style headings. */
+export function notifFieldLabel(key: string): string {
+  const words = key
+    .replace(/[_-]+/g, ' ')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .trim()
+    .split(' ');
+  return words
+    .map((word) => FIELD_ABBREVIATIONS[word.toLowerCase()] ?? word[0].toUpperCase() + word.slice(1))
+    .join(' ');
+}
+
 export interface FeedSnapshot {
   state: FeedState;
   entries: FeedEntry[];

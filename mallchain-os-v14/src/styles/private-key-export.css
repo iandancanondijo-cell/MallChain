@@ -90,7 +90,8 @@
 /* Confirmation Checkbox */
 .warning-confirmation {
   padding: 1rem;
-  background: rgba(13, 17, 27, 0.5);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
   border-radius: 8px;
   margin-bottom: 1.5rem;
 }
@@ -244,8 +245,8 @@
 
 /* Download Section (Task 12.7) */
 .download-section {
-  background: rgba(13, 17, 27, 0.5);
-  border: 1px solid rgba(26, 31, 46, 0.8);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
   border-radius: 8px;
   padding: 1.25rem;
   margin-bottom: 1.5rem;
@@ -281,8 +282,8 @@
 
 /* QR Code Section (Task 12.8) */
 .qr-section {
-  background: rgba(13, 17, 27, 0.5);
-  border: 1px solid rgba(26, 31, 46, 0.8);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
   border-radius: 8px;
   padding: 1.25rem;
   text-align: center;
@@ -298,7 +299,7 @@
 
 .qr-placeholder {
   background: var(--bg-1);
-  border: 2px dashed rgba(26, 31, 46, 0.8);
+  border: 2px dashed var(--line-2);
   border-radius: 6px;
   padding: 2rem 1.5rem;
   color: var(--txt-2);
@@ -325,14 +326,14 @@
 }
 
 .modal-buttons .btn-secondary {
-  background: rgba(45, 55, 72, 0.8);
-  border: 1px solid rgba(45, 55, 72, 1);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
   color: var(--txt-1);
   transition: all 0.2s ease;
 }
 
 .modal-buttons .btn-secondary:hover:not(:disabled) {
-  background: rgba(45, 55, 72, 1);
+  background: var(--surface-2);
   border-color: var(--line-2);
 }
 
@@ -356,7 +357,7 @@
 .modal-buttons .btn-primary {
   background: linear-gradient(135deg, var(--gold), #e89e1e);
   border: 1px solid var(--gold-2);
-  color: var(--bg-0);
+  color: #ffffff;
   font-weight: 600;
   transition: all 0.2s ease;
 }

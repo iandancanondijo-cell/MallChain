@@ -3,6 +3,7 @@ import { CreditCard, Phone, Coins, CheckCircle2, Loader2, Smartphone, AlertTrian
 import { store } from '../../store/store';
 import { useStoreVersion, toast } from '../../components/ui';
 import { buyApi, type BuyConfig, type PaymentStatus } from '../../services/buyApi';
+import { normalizeBuyPriceKes } from '../../services/marketPrice';
 import { useLivePrice } from '../../hooks/useLivePrice';
 
 type Step = 'form' | 'awaiting_payment' | 'stalled' | 'crediting' | 'done';
@@ -26,7 +27,13 @@ const POLL_MS = 3000;
 export default function WalletBuy({ navigate }: { navigate: (p: string) => void }) {
   useStoreVersion();
   const st = store.state;
-  const address = st.wallet.address;
+  // Purchases credit the account-linked wallet after M-Pesa confirmation.
+  // The destination comes from account state, never from a stale local
+  // "linked" flag — but funding a wallet this device cannot sign for only
+  // moves money to a key it does not hold, so read-only sessions are refused
+  // below instead of being shown a working form.
+  const address = store.getServerLinkedAddress();
+  const canSign = store.hasLocalWalletKeys();
 
   const [config, setConfig] = useState<BuyConfig | null>(null);
   const [amount, setAmount] = useState('100');
@@ -46,11 +53,16 @@ export default function WalletBuy({ navigate }: { navigate: (p: string) => void 
     }
   };
 
-  // Live buy price from the single canonical source; /buy/config (below) is the
-  // authoritative value for the actual purchase, but until it loads we show the
-  // same live rate the rest of the platform shows instead of a hardcoded 0.62.
-  const { buyKes } = useLivePrice();
-  const buyRateKes = config?.rates?.buyPriceKes ?? buyKes ?? 0;
+  // /buy/config is authoritative for a purchase. The shared live feed can
+  // supply an honest preview while config loads, but only an explicitly
+  // on-chain config quote may enable the financial action.
+  const { buyKes, loading: priceLoading, error: priceError, estimating: priceEstimating } = useLivePrice();
+  const configuredBuyRateKes = config?.rates && !config.rates.fallback && config.rates.source === 'onchain'
+    ? normalizeBuyPriceKes(config.rates.buyPriceKes)
+    : null;
+  const liveBuyRateKes = !priceLoading && !priceError && !priceEstimating ? buyKes : null;
+  const buyRateKes = configuredBuyRateKes ?? liveBuyRateKes;
+  const purchaseRateVerified = configuredBuyRateKes !== null;
   const directBuyLocked = config?.directBuy?.locked ?? false;
 
   useEffect(() => {
@@ -67,14 +79,16 @@ export default function WalletBuy({ navigate }: { navigate: (p: string) => void 
   // changes, so the quote tracks live rate movements.
   useEffect(() => {
     const n = parseFloat(amount);
-    if (Number.isFinite(n) && buyRateKes > 0) setFiat(String(Math.round(n * buyRateKes)));
+    if (Number.isFinite(n) && buyRateKes !== null) setFiat(String(Math.round(n * buyRateKes)));
+    else if (buyRateKes === null) setFiat('');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [buyRateKes]);
 
   const onAmountChange = (v: string) => {
     setAmount(v);
     const n = parseFloat(v);
-    if (Number.isFinite(n)) setFiat(String(Math.round(n * buyRateKes)));
+    if (Number.isFinite(n) && buyRateKes !== null) setFiat(String(Math.round(n * buyRateKes)));
+    else setFiat('');
   };
 
   const pollStatus = (
@@ -124,6 +138,10 @@ export default function WalletBuy({ navigate }: { navigate: (p: string) => void 
   const submit = async () => {
     if (!address) {
       toast('Connect a wallet first', false);
+      return;
+    }
+    if (!purchaseRateVerified || buyRateKes === null) {
+      toast('Live buy rate unavailable — wait for a verified chain quote before purchasing.', false);
       return;
     }
     const mlcns = parseFloat(amount);
@@ -242,10 +260,46 @@ export default function WalletBuy({ navigate }: { navigate: (p: string) => void 
             <div style={{ width: 56, height: 56, borderRadius: '50%', background: 'color-mix(in srgb, var(--section-accent) 8%, transparent)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginBottom: 16 }}>
               <Coins size={24} style={{ color: 'var(--section-accent)', opacity: 0.5 }} />
             </div>
-            <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 6 }}>No wallet connected</div>
-            <div style={{ fontSize: 13, color: 'var(--txt-3)' }}>Connect a wallet to buy Mallcoin with M-Pesa.</div>
-            <button className="btn btn-primary" style={{ marginTop: 20 }} onClick={() => navigate('/auth')}>
+            <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 6 }}>No account wallet linked</div>
+            <div style={{ fontSize: 13, color: 'var(--txt-3)' }}>Connect and link a wallet so Mallcoin purchases can be credited to it.</div>
+            <button className="btn btn-primary" style={{ marginTop: 20 }} onClick={() => navigate('/wallet/connect')}>
               Connect a wallet
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // The account holds a linked wallet, but this device has no signing keys
+  // for it (another device set it up, or this one deliberately disconnected).
+  // Buying here would credit a key this browser cannot use, so stop before
+  // the form and point at the only action that fixes it.
+  if (!canSign) {
+    return (
+      <div>
+        <div className="wo-hero">
+          <div className="wo-hero-icon" style={{ background: 'color-mix(in srgb, var(--section-accent) 10%, transparent)', color: 'var(--section-accent)' }}>
+            <Lock size={22} />
+          </div>
+          <div className="wo-hero-body">
+            <div className="wo-hero-title text-gradient">Buy Mallcoin</div>
+            <div className="wo-hero-sub">This device can only view this wallet</div>
+          </div>
+        </div>
+        <div className="wo-card" style={{ maxWidth: 520 }}>
+          <div style={{ textAlign: 'center', padding: '32px 16px' }}>
+            <div style={{ width: 56, height: 56, borderRadius: '50%', background: 'color-mix(in srgb, var(--section-accent) 8%, transparent)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginBottom: 16 }}>
+              <Lock size={24} style={{ color: 'var(--section-accent)', opacity: 0.7 }} />
+            </div>
+            <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 6 }}>Read-only on this device</div>
+            <div style={{ fontSize: 13, color: 'var(--txt-3)', lineHeight: 1.6, maxWidth: 380, margin: '0 auto' }}>
+              Your account wallet <span className="mono">{address.slice(0, 10)}…{address.slice(-6)}</span> is linked, but this
+              device does not hold its signing keys. Buying here would add Mallcoin to a wallet you cannot spend from on this device.
+              Connect the account wallet here first.
+            </div>
+            <button className="btn btn-primary" style={{ marginTop: 20 }} onClick={() => navigate('/wallet/connect')}>
+              Connect this device
             </button>
           </div>
         </div>
@@ -335,9 +389,9 @@ export default function WalletBuy({ navigate }: { navigate: (p: string) => void 
               <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                 <Banknote size={13} style={{ color: 'var(--green-2)' }} /> You pay (KES)
               </label>
-              <input className="input" type="number" min="1" value={fiat} onChange={(e) => setFiat(e.target.value)} disabled={busy} />
+              <input className="input" type="number" min="1" value={fiat} onChange={(e) => setFiat(e.target.value)} disabled={busy || buyRateKes === null} />
               <div className="hint" style={{ fontSize: 11.5, color: 'var(--txt-3)', marginTop: 4 }}>
-                Rate ≈ {buyRateKes.toFixed(2)} KES / MALL
+                {buyRateKes === null ? 'Live rate unavailable' : `Rate ≈ ${buyRateKes.toFixed(2)} KES / MALL`}
               </div>
             </div>
 
@@ -369,13 +423,28 @@ export default function WalletBuy({ navigate }: { navigate: (p: string) => void 
                 <span className="wo-summary-label">Phone</span>
                 <span className="wo-summary-value mono">{phone || '—'}</span>
               </div>
+              <div className="wo-summary-row">
+                <span className="wo-summary-label">Credit to</span>
+                <span className="wo-summary-value mono" title={address}>{address.slice(0, 10)}…{address.slice(-6)}</span>
+              </div>
               <div className="wo-summary-row total">
                 <span className="wo-summary-label">Rate</span>
-                <span className="wo-summary-value">{buyRateKes.toFixed(2)} KES / MALL</span>
+                <span className="wo-summary-value">{buyRateKes === null ? 'Unavailable' : `${buyRateKes.toFixed(2)} KES / MALL`}</span>
               </div>
             </div>
 
-            <button className="btn btn-primary btn-block" onClick={submit} disabled={busy} style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+            {!purchaseRateVerified && (
+              <div className="wo-card wo-info--warning" style={{ padding: 12, marginBottom: 12 }}>
+                <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
+                  <AlertTriangle size={16} style={{ color: 'var(--gold)', flexShrink: 0, marginTop: 1 }} />
+                  <div style={{ fontSize: 12.5, color: 'var(--txt-2)', lineHeight: 1.5 }}>
+                    Live buy rate unavailable. Purchases are paused until the current chain quote can be verified.
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <button className="btn btn-primary btn-block" onClick={submit} disabled={busy || !purchaseRateVerified} style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
               {busy ? <><span className="wo-spinner" /> Processing…</> : <><CreditCard size={14} /> Buy Mallcoin <ArrowRight size={14} /></>}
             </button>
           </>

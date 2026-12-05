@@ -9,6 +9,8 @@ import { store } from '../store/store';
 import { useStoreVersion, toast } from '../components/ui';
 import { formatAddressForDisplay } from '../services/wallet';
 import { requestMnemonic } from '../services/mnemonicAccess';
+import { DisconnectWalletButton } from '../features/wallet/DisconnectWalletButton';
+import { ColdWalletPanel } from '../features/wallet/ColdWalletPanel';
 import '../styles/wallet-settings.css';
 
 export function WalletSettings() {
@@ -42,7 +44,7 @@ export function WalletSettings() {
     `Mallchain Wallet Backup\nAddress: ${walletAddress}\nRecovery phrase:\n${mnemonic}\n\nKeep this file private. Anyone with this phrase can access your wallet.`;
 
   const handleDownloadBackup = async () => {
-    if (!store.state.wallet.pinEncryptedMnemonic) { toast('No recovery phrase available for this wallet', false); return; }
+    if (!store.hasLocalWalletKeys()) { toast('Connect your cold-storage drive to export the phrase', false); return; }
     const mnemonic = await requestMnemonic();
     if (!mnemonic) return;
     const content = buildBackupContent(mnemonic);
@@ -59,7 +61,7 @@ export function WalletSettings() {
   };
 
   const handlePrintBackup = async () => {
-    if (!store.state.wallet.pinEncryptedMnemonic) { toast('No recovery phrase available for this wallet', false); return; }
+    if (!store.hasLocalWalletKeys()) { toast('Connect your cold-storage drive to print the phrase', false); return; }
     const mnemonic = await requestMnemonic();
     if (!mnemonic) return;
     const win = window.open('', '_blank', 'width=600,height=600');
@@ -137,8 +139,18 @@ export function WalletSettings() {
                   Print Backup
                 </button>
               </div>
+
+              <ColdWalletPanel />
             </div>
           </div>
+        </div>
+      )}
+
+      {(walletAddress || store.state.wallet.deviceDisconnected) && (
+        <div className="disconnect-wallet-section">
+          <h2>Disconnect wallet</h2>
+          <p>Remove this browser’s wallet keys while keeping your Mallchain account signed in.</p>
+          <DisconnectWalletButton className="btn btn-danger" />
         </div>
       )}
 

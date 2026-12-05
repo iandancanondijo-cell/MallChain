@@ -153,8 +153,52 @@ export default function MallpointsPurchase({ navigate }: { navigate: (p: string)
                 <div style={{ fontSize: 13, color: 'var(--txt-3)', lineHeight: 1.6, maxWidth: 360, margin: '0 auto' }}>
                   Mallpoints are credited to a Mallchain wallet. Connect one first — purchases without a wallet can't be credited to you.
                 </div>
-                <button className="btn btn-primary" style={{ marginTop: 20 }} onClick={() => navigate('/auth')} disabled={gate.state === 'checking'}>
+                <button className="btn btn-primary" style={{ marginTop: 20 }} onClick={() => navigate('/wallet/connect')} disabled={gate.state === 'checking'}>
                   {gate.state === 'checking' ? 'Checking…' : 'Connect a wallet'}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // The account has a linked wallet, but this device holds no keys for it —
+  // another device set it up, or this one deliberately disconnected. Credit
+  // would land on a wallet this browser cannot spend from, so the form is not
+  // offered; connecting the account wallet here is the only way forward.
+  if (balLoaded && walletAddress && !store.hasLocalWalletKeys()) {
+    return (
+      <div>
+        <div className="wo-hero">
+          <div className="wo-hero-icon" style={{ background: 'rgba(34, 211, 238, 0.1)', color: 'var(--cyan)' }}>
+            <Wallet size={22} />
+          </div>
+          <div className="wo-hero-body">
+            <div className="wo-hero-title">Purchase Mallpoints</div>
+            <div className="wo-hero-sub">This device can only view this wallet</div>
+          </div>
+        </div>
+        <div className="wo-card" style={{ maxWidth: 520 }}>
+          <div style={{ textAlign: 'center', padding: '32px 16px' }}>
+            <div style={{ width: 56, height: 56, borderRadius: '50%', background: 'rgba(34, 211, 238, 0.08)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginBottom: 16 }}>
+              <Wallet size={24} style={{ color: 'var(--cyan)', opacity: 0.6 }} />
+            </div>
+            {gate.blocked ? (
+              // Keeping the purchase behind the same verification door as the
+              // connect flow: the reconnect button would only be refused.
+              <WalletGateNotice gate={gate} onRetry={refreshGate} />
+            ) : (
+              <>
+                <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 6 }}>Read-only on this device</div>
+                <div style={{ fontSize: 13, color: 'var(--txt-3)', lineHeight: 1.6, maxWidth: 380, margin: '0 auto' }}>
+                  Your account wallet <span style={{ fontFamily: 'monospace' }}>{walletAddress.slice(0, 10)}…{walletAddress.slice(-6)}</span> is
+                  linked, but this device does not hold its signing keys. Mallpoints bought here would be credited to a wallet you cannot
+                  spend from on this device. Connect the account wallet here first.
+                </div>
+                <button className="btn btn-primary" style={{ marginTop: 20 }} onClick={() => navigate('/wallet/connect')} disabled={gate.state === 'checking'}>
+                  {gate.state === 'checking' ? 'Checking…' : 'Connect this device'}
                 </button>
               </>
             )}

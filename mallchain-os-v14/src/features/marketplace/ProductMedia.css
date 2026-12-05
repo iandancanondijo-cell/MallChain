@@ -1,0 +1,180 @@
+/*
+ * Product media, scoped to `.pm-*` on purpose.
+ *
+ * The last time feature CSS used bare generic names (auth.css's `.card`,
+ * `.logo`) those rules leaked into every other page after a route change,
+ * because this app has no CSS modules and the bundle is one stylesheet.
+ * Nothing here claims a class the storefront already owns.
+ */
+
+.pm-img {
+  object-fit: cover;
+  display: block;
+  background: var(--bg-3);
+  border: 1px solid var(--glass-border);
+  flex: none;
+}
+
+.pm-img-round { border-radius: 12px; }
+
+.pm-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-3);
+  border: 1px solid var(--glass-border);
+  flex: none;
+  line-height: 1;
+}
+
+.pm-glyph-fill { width: 100%; height: 100%; }
+
+.pm-gallery { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+
+.pm-stage {
+  position: relative;
+  aspect-ratio: 4 / 3;
+  width: 100%;
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--bg-3);
+  border: 1px solid var(--glass-border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pm-stage img { width: 100%; height: 100%; object-fit: contain; display: block; }
+
+.pm-stage-empty { aspect-ratio: 4 / 3; background: linear-gradient(135deg, rgba(243, 186, 47, 0.08), transparent); }
+
+.pm-stage-missing { display: flex; flex-direction: column; align-items: center; gap: 6px; color: var(--txt-3); }
+
+.pm-thumbs { display: flex; gap: 6px; flex-wrap: wrap; }
+
+.pm-thumb {
+  width: 52px;
+  height: 52px;
+  padding: 0;
+  border-radius: 9px;
+  overflow: hidden;
+  border: 1px solid var(--glass-border);
+  background: var(--bg-3);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pm-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.pm-thumb.on { border-color: var(--gold); box-shadow: 0 0 0 1px var(--gold); }
+.pm-thumb:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+
+.pm-uploader {
+  border: 1px solid var(--glass-border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin: 6px 0 14px;
+  background: rgba(28, 24, 16, 0.035);
+}
+
+.pm-uploader-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-weight: 700;
+  font-size: 12.5px;
+  margin-bottom: 8px;
+}
+
+.pm-strip { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+
+.pm-chip {
+  position: relative;
+  width: 76px;
+  border: 1px solid var(--glass-border);
+  border-radius: 10px;
+  padding: 4px;
+  background: var(--bg-3);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pm-chip img { width: 100%; height: 56px; object-fit: cover; border-radius: 7px; display: block; }
+
+.pm-chip-missing {
+  width: 100%;
+  height: 56px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 7px;
+  background: var(--bg-2);
+}
+
+.pm-chip-pending { opacity: 0.6; }
+
+.pm-chip-actions { display: flex; gap: 2px; justify-content: center; }
+.pm-chip-actions .btn { padding: 2px 5px; font-size: 10px; line-height: 1.2; }
+
+.pm-chip-tag {
+  position: absolute;
+  top: -7px;
+  left: 6px;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--gold);
+  background: var(--bg-2);
+  border: 1px solid var(--glass-border);
+  border-radius: 999px;
+  padding: 0 6px;
+}
+
+.pm-slot {
+  width: 64px;
+  height: 64px;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--glass-border);
+  background: var(--bg-3);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.pm-slot img { width: 100%; height: 100%; object-fit: cover; display: block; }
+
+.pm-shop-head {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.pm-shop-banner {
+  width: 100%;
+  height: 96px;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--glass-border);
+  background: linear-gradient(135deg, rgba(243, 186, 47, 0.1), transparent);
+  margin-bottom: 10px;
+}
+
+.pm-shop-banner img { width: 100%; height: 100%; object-fit: cover; display: block; }
+
+/* Location and contact handle are separate facts a buyer reads separately, so
+   each gets its own element and the separator is decoration: concatenating
+   them into one text node made the page unqueryable and treated a shop's
+   location as part of its name. */
+.pm-shop-meta { display: flex; flex-wrap: wrap; column-gap: 6px; }
+.pm-meta-item::before { content: '·'; }
+
+.pm-tags { display: flex; gap: 6px; flex-wrap: wrap; }

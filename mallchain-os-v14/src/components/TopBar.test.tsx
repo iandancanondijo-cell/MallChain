@@ -4,6 +4,7 @@ import TopBar from './TopBar';
 import { store } from '../store/store';
 import { toastBus } from './ui';
 import { settingsApi } from '../services/settingsApi';
+import { accentVariables, applyAccent } from '../services/theme';
 
 // The bell's feed, the socket pill and the palette each have their own tests;
 // this file is about the settings menu and nothing else.
@@ -63,9 +64,10 @@ describe('TopBar settings menu', () => {
     store.state.prefs.lang = 'EN';
     store.commit();
     for (const k of ['--accent', '--accent-2', '--accent-rgb']) document.documentElement.style.removeProperty(k);
-    document.documentElement.style.setProperty('--accent', '#f3ba2f');
-    document.documentElement.style.setProperty('--accent-2', '#f59e0b');
-    document.documentElement.style.setProperty('--accent-rgb', '243, 186, 47');
+    // The canvas starts on the account's stored accent; the palette itself is
+    // theme.ts's to own, so the seed and the expectations below both come from
+    // it rather than from hexes that go stale the moment the canvas is retuned.
+    applyAccent('gold');
     render(<TopBar navigate={() => {}} />);
   });
 
@@ -82,7 +84,7 @@ describe('TopBar settings menu', () => {
     fireEvent.click(screen.getByRole('button', { name: 'emerald' }));
 
     await waitFor(() => expect(update).toHaveBeenCalledWith({ prefs: { accent: 'emerald' } }));
-    await waitFor(() => expect(accentVars()).toEqual(['#34d399', '#10b981', '52, 211, 153']));
+    await waitFor(() => expect(accentVars()).toEqual(accentVariables('emerald')));
     expect(store.state.prefs.accent).toBe('emerald');
   });
 
@@ -93,7 +95,7 @@ describe('TopBar settings menu', () => {
     fireEvent.click(screen.getByRole('button', { name: 'purple' }));
 
     await waitFor(() => expect(store.state.prefs.accent).toBe('gold'));
-    expect(accentVars()).toEqual(['#f3ba2f', '#f59e0b', '243, 186, 47']);
+    expect(accentVars()).toEqual(accentVariables('gold'));
     expect(toasts).toContain('Your session expired.');
   });
 

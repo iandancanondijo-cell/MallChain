@@ -1,5 +1,10 @@
 node_modules/
 dist/
+
+# Signed app packages (built artifacts, staged into dist by scripts/stage-app-downloads.mjs)
+release/android/*.apk
+release/android/*.sha256
+
 .env
 .env.local
 .env.*.local
@@ -11,3 +16,9 @@ __pycache__/
 debug_*.py
 test_*.py
 inspect_*.py
+
+# Vite resolves vite.config.js BEFORE vite.config.ts, so the emit from the
+# composite tsconfig.node.json project must never reach the working tree.
+vite.config.js
+vite.config.d.ts
+*.tsbuildinfo

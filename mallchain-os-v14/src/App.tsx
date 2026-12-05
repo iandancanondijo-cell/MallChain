@@ -2,17 +2,18 @@
  * App shell — fixed sidebar + topbar + routed content + global banners +
  * toasts + command palette.
  */
-import { useEffect, useState, useRef, Suspense, lazy } from 'react';
+import { useEffect, useState, useRef, useCallback, Suspense, lazy } from 'react';
 import Sidebar from './components/Sidebar';
 import AnimatedBackground from './components/AnimatedBackground';
-const Admin = lazy(() => import('./features/admin/Admin'));
 import TopBar from './components/TopBar';
+import MobileBottomNav from './components/MobileBottomNav';
 import CommandPalette from './components/CommandPalette';
-import { ToastHost, toastKind } from './components/ui';
+import { ToastHost, toast, toastKind } from './components/ui';
 import { CipherChallengeHost } from './components/CipherChallenge';
+import WalletUnlockGate from './components/WalletUnlockGate';
 import { CookieConsentBanner } from './components/CookieConsentBanner';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { matchRoute, useHashRoute, isPublicRoute } from './router';
+import { matchRoute, useHashRoute, isPublicReadingRoute, bootRedirectTarget, resolveVisiblePath, requiresWalletUnlock } from './router';
 import { store } from './store/store';
 import { useStoreVersion } from './components/ui';
 import { storeSync } from './services/storeSync';
@@ -20,7 +21,6 @@ import { socketManager } from './services/socket';
 import { applyAccent } from './services/theme';
 import { api } from './services/api';
 import { authService } from './services/auth';
-import { chain } from './services/config';
 import { useMaintenanceStatus } from './services/maintenanceApi';
 import { 
   AgeVerificationModal, 
@@ -34,6 +34,8 @@ import { KYCGate } from './components/KYCGate';
 import { useWalletGate, invalidateWalletGate, canAttachAddress } from './features/wallet/walletGate';
 import { LoadingState } from './components/LoadingState';
 import { updateSEO, getSEOForRoute, generateCanonicalUrl } from './utils/seo';
+import { onNativeBackButton, subscribeToNetwork } from './services/platform';
+import { PwaUpdateBanner } from './components/PwaUpdateBanner';
 import './styles/auth.css';
 import './styles/wallet-data.css';
 import './styles/wallet-ops.css';
@@ -60,6 +62,7 @@ function getSectionId(path: string): string {
   if (p.startsWith('/referrals')) return 'referrals';
   if (p.startsWith('/admin')) return 'admin';
   if (p.startsWith('/help') || p.startsWith('/edu')) return 'help';
+  if (['/terms', '/privacy', '/docs', '/security-audit', '/tokenomics'].some((route) => p === route || p.startsWith(route + '/'))) return 'help';
   if (p.startsWith('/notifications')) return 'messaging';
   return 'dashboard';
 }
@@ -70,6 +73,10 @@ export default function App() {
   const st = store.state;
   const [authInitialized, setAuthInitialized] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [online, setOnline] = useState(() => typeof navigator === 'undefined' || navigator.onLine);
+  const closeMobileNav = useCallback(() => setMobileNavOpen(false), []);
+  const nativeBackContext = useRef({ mobileNavOpen, path, navigate });
+  nativeBackContext.current = { mobileNavOpen, path, navigate };
   const [expandedBanner, setExpandedBanner] = useState<'maintenance' | 'frozen' | null>(null);
   const maintenance = useMaintenanceStatus();
   // Address whose PIN-verified server link was already completed or attempted
@@ -168,23 +175,16 @@ export default function App() {
             if (typeof u.avatarUrl === 'string' || u.avatarUrl === null) {
               store.state.user.avatarUrl = u.avatarUrl || null;
             }
-            // Seed the wallet address from the account's server-side link so
-            // a connected wallet survives reloads and carries to other
-            // devices. Pages like Purchase Mallpoints gate on the linked
-            // address; without this, a fresh session on a device that never
-            // ran the connect flow looked "wallet not connected".
-            if (!store.state.wallet.address && u.walletAddress) {
-              store.state.wallet.address = u.walletAddress;
-              store.state.wallet.accountId = u.walletAddress;
-              store.state.wallet.chainId = store.state.wallet.chainId || chain.chainId;
-            }
+            // The account link and this device's signing keys are different
+            // facts. Keep the server address in account state; never copy it
+            // into wallet.address unless this browser actually holds the key.
+            // Adopt first: a wallet this device kept across sign-out is bound
+            // to one account, and /me is how boot learns whose session this is.
+            store.adoptAccount(u.id);
+            store.state.user.walletAddress = u.walletAddress ?? null;
             if (u.walletAddress) linkedAddressRef.current = u.walletAddress;
-            // Server-confirmed linkage for the "Connected" badges and the
-            // pre-send link check: true only when the account's linked
-            // address equals the wallet this device holds (the seeding just
-            // above guarantees equality in the freshly-seeded case).
-            store.state.wallet.linkedOnServer =
-              !!u.walletAddress && u.walletAddress === store.state.wallet.address;
+            else linkedAddressRef.current = null;
+            store.state.wallet.linkedOnServer = store.isLocalWalletLinked();
             store.commit();
             // subscribeUser() records the intent even if the socket hasn't
             // finished connecting yet, and the 'connect' handler applies it
@@ -247,6 +247,62 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Browser and Capacitor network changes share one honest offline state.
+  useEffect(() => {
+    let cancelled = false;
+    let unsubscribe = () => {};
+    void subscribeToNetwork((snapshot) => {
+      if (!cancelled) setOnline(snapshot.online);
+    }).then((stop) => {
+      if (cancelled) stop();
+      else unsubscribe = stop;
+    }).catch((error) => {
+      console.warn('[App] Network subscription unavailable:', error);
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, []);
+
+  // Keychain failures are security events, not ordinary save warnings.
+  useEffect(() => {
+    const onSecureStorageError = (event: Event) => {
+      const detail = (event as CustomEvent<{ message?: string }>).detail;
+      toast(detail?.message || 'The device secure store could not confirm the wallet operation.', false);
+    };
+    window.addEventListener('mallchain:secure-storage-error', onSecureStorageError);
+    return () => window.removeEventListener('mallchain:secure-storage-error', onSecureStorageError);
+  }, []);
+
+  // Android hardware back closes the drawer first, then returns to the root
+  // route. At the root it is left unhandled so the OS can exit the shell.
+  useEffect(() => {
+    let cancelled = false;
+    let unsubscribe = () => {};
+    void onNativeBackButton(() => {
+      const current = nativeBackContext.current;
+      if (current.mobileNavOpen) {
+        setMobileNavOpen(false);
+        return true;
+      }
+      if (current.path.split('?')[0] !== '/') {
+        current.navigate('/');
+        return true;
+      }
+      return false;
+    }).then((stop) => {
+      if (cancelled) stop();
+      else unsubscribe = stop;
+    }).catch((error) => {
+      console.warn('[App] Native back-button subscription unavailable:', error);
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, []);
+
   // Explain a session that ended on the 30-minute policy. Covers both the cold
   // boot (the marker was already past its expiry when the page loaded) and the
   // live lapse (storeSync's 3-second tick flips `authed` off when the marker
@@ -272,32 +328,32 @@ export default function App() {
     toastKind('Your session ended after its 30 minutes. Sign in again to continue.', 'warning', 10_000);
   }, [authInitialized, st.user.authed]);
 
-  // A client-side login (Auth page) flips st.user.authed without a page
-  // reload, so the boot-time /me seeding above never runs for that session —
-  // on a device that never ran the connect flow the app then kept showing
-  // "Wallet not connected" until an explicit refresh. Fetch /me once when
-  // auth turns on with no local wallet and seed the server-side link the
-  // same way boot does.
+  // A disconnect invalidates the "already linked during this page load" latch.
+  // Without this, deliberately reconnecting the same address would be mistaken
+  // for the link /me saw before the disconnect and no fresh signature would run.
   useEffect(() => {
-    if (!authInitialized || !st.user.authed || st.wallet.address) return;
+    if (st.wallet.deviceDisconnected) linkedAddressRef.current = null;
+  }, [st.wallet.deviceDisconnected]);
+
+  // A client-side login replaces the user object without running the boot-time
+  // /me hydration. Fetch the account link once for that session, but keep it in
+  // user.walletAddress: a server link never proves this device can sign.
+  useEffect(() => {
+    if (!authInitialized || !st.user.authed || st.user.walletAddress !== undefined) return;
     let cancelled = false;
     (async () => {
       const res = await api.get<{ user?: { walletAddress?: string | null } }>('/api/auth/me');
-      if (cancelled || !res.ok || !res.data?.user?.walletAddress) return;
-      const addr = res.data.user.walletAddress;
-      if (!store.state.wallet.address) {
-        store.state.wallet.address = addr;
-        store.state.wallet.accountId = addr;
-        store.state.wallet.chainId = store.state.wallet.chainId || chain.chainId;
-        // Seeded straight from the server's own link — it exists by definition.
-        store.state.wallet.linkedOnServer = true;
-        store.commit();
-      }
-      linkedAddressRef.current = addr;
+      if (cancelled || !res.ok || !res.data?.user) return;
+      // A client-side sign-in sets user.id without the boot /me hydration, so
+      // the kept device wallet's owner must be adopted here too.
+      store.adoptAccount(store.state.user.id);
+      store.state.user.walletAddress = res.data.user.walletAddress ?? null;
+      store.state.wallet.linkedOnServer = store.isLocalWalletLinked();
+      store.commit();
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authInitialized, st.user.authed]);
+  }, [authInitialized, st.user.authed, st.user.id, st.user.walletAddress]);
 
   // Realtime identity follows the session.
   //
@@ -363,6 +419,10 @@ export default function App() {
     // during that window prompts the PIN on every plain reload (the server
     // link already exists — linkedAddressRef only learns that from /me).
     if (!authInitialized) return;
+    if (st.wallet.deviceDisconnected || store.isWalletDisconnected()) {
+      linkedAddressRef.current = null;
+      return;
+    }
     // Verified identity comes before a wallet, on the server and therefore
     // here too. While the gate refuses — or is still being read — this effect
     // does nothing at all: linkWallet would open the cipher, ask for a
@@ -405,7 +465,7 @@ export default function App() {
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authInitialized, st.user.authed, st.wallet.address, gate.allowed, gate.state, gate.restoreAddress]);
+  }, [authInitialized, st.user.authed, st.wallet.address, st.wallet.deviceDisconnected, gate.allowed, gate.state, gate.restoreAddress]);
 
   // One-time migration nudge: an account created before secret-gating existed
   // has its recovery phrase sitting in st.wallet.mnemonic in plaintext (see
@@ -428,56 +488,54 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [st.wallet.mnemonic, st.wallet.pinHash]);
 
-  // Auth guard: redirect unauthenticated users to landing page first, then
-  // they can navigate to auth from there. Authenticated users on landing
-  // go directly to dashboard. This is a cosmetic hash-correctness effect only —
-  // matchRoute() (router.tsx) independently recomputes auth and substitutes
-  // AuthFlow for protected content regardless of what the hash says, so it
-  // remains the actual authorization boundary no matter what this effect does.
+  // Auth guard: keep the URL in step with the session. The render below picks
+  // the same destination synchronously (resolveVisiblePath), so this effect is
+  // hash-correctness only — matchRoute() remains the authorization boundary
+  // regardless of what the hash says. Both read the same helper so they cannot
+  // disagree: previously only this effect redirected, after the shell had
+  // already painted the sign-in page on the dashboard chrome.
   useEffect(() => {
     if (!authInitialized) return;
-    
-    const isAuthenticated = st.user.authed;
-
-    // Strip query string before comparing — matchRoute() (router.tsx) does
-    // the same via clean = path.split('?')[0]. Without this, a path like
-    // /auth?mode=signup fails the exact-match check below and this effect
-    // force-redirects to /landing before matchRoute's render ever shows,
-    // discarding the query string in the process.
-    const cleanPath = path.split('?')[0];
-
-    // Routes that don't require authentication — the same list matchRoute()
-    // uses, imported rather than repeated. This effect rewrites the hash before
-    // the router renders anything, so a route added to one list and not the
-    // other was silently unreachable: /explorer, /dmca and /run-node were all
-    // "public" in router.tsx and bounced to /landing from here.
-    const isPublic = isPublicRoute(path);
-
-    if (!isAuthenticated && !isPublic) {
-      // A lapsed session goes to the sign-in screen, which explains the
-      // timeout and shows a countdown only when the server actually issued one;
-      // someone who never signed in stays on the landing page they came for.
-      // Read live rather than from boot-time state: storeSync's 3-second tick
-      // flips `authed` to false when a session lapses with the tab open, and
-      // this effect re-runs on that change.
-      navigate(authService.sessionWasLapsed() ? '/auth?mode=login' : '/landing');
-    } else if (isAuthenticated && cleanPath === '/landing') {
-      // Authenticated user on landing → redirect to dashboard
-      navigate('/');
-    }
+    // Read the lapse flag live rather than from boot-time state: storeSync's
+    // 3-second tick flips `authed` off when a session lapses with the tab open,
+    // and this effect re-runs on that change.
+    const target = bootRedirectTarget(path, st.user.authed, authService.sessionWasLapsed());
+    if (target) navigate(target);
   }, [authInitialized, st.user.authed, path, navigate]);
+
+  const isAuthenticated = st.user.authed;
+  // Until the session probe finishes, render the boot state rather than a shell
+  // built from the persisted `authed` hint — that hint is what produced the
+  // "dashboard flashes, then the landing page" boot. After it finishes, render
+  // the redirect destination directly, so the sender never sees the
+  // intermediate screen the hash is about to leave.
+  const visiblePath = resolveVisiblePath(path, isAuthenticated, authInitialized, authService.sessionWasLapsed());
+  const effectivePath = visiblePath ?? path;
+  const cleanPath = effectivePath.split('?')[0];
+  const route = matchRoute(effectivePath, isAuthenticated, st.user.role);
+  // Catalog discovery is public, but a guest should not be dropped into the
+  // signed-in dashboard chrome. Marketplace renders its own public header and
+  // account-action gates; authenticated sellers keep the normal app shell.
+  const guestMarketplace = !isAuthenticated && cleanPath === '/marketplace';
+  const hiddenNav = effectivePath.startsWith('/auth') || effectivePath.startsWith('/landing') || isPublicReadingRoute(effectivePath) || guestMarketplace;
+  // Based on the RESOLVED route, not the raw hash — a non-admin's hash can
+  // still literally read "#/admin" after being redirected (matchRoute swaps
+  // what renders, not the URL), and the badge/accent must not lie about that.
+  const isAdminRoute = route.path.startsWith('/admin');
+  const showMobileNav = !hiddenNav && !isAdminRoute;
+  const hideTopBar = effectivePath.startsWith('/admin') || effectivePath.startsWith('/landing') || effectivePath.startsWith('/auth') || isPublicReadingRoute(effectivePath) || guestMarketplace;
 
   // SEO: Update meta tags and structured data on route change
   useEffect(() => {
-    const seoConfig = getSEOForRoute(path);
-    const canonicalUrl = generateCanonicalUrl(path);
+    const seoConfig = getSEOForRoute(effectivePath);
+    const canonicalUrl = generateCanonicalUrl(effectivePath);
     
     updateSEO({
       ...seoConfig,
       canonicalUrl,
       ogUrl: canonicalUrl,
     });
-  }, [path]);
+  }, [effectivePath]);
 
   // Compliance: Check age verification, TOS/privacy acceptance, geographic restrictions
   useEffect(() => {
@@ -488,8 +546,10 @@ export default function App() {
     // modals would overlay the wizard mid-flow right after registration
     // sets user.authed = true at step 1.
     // Also skip on admin routes — admins/superadmins bypass KYC and compliance
-    // gates since they need immediate access to admin functions.
-    if (path.startsWith('/auth') || path.startsWith('/landing') || path.startsWith('/admin')) {
+    // gates since they need immediate access to admin functions. Public
+    // documents stay readable even when the signed-in account has not accepted
+    // the current gates yet; reading a policy must not be blocked by that policy.
+    if (path.startsWith('/auth') || path.startsWith('/landing') || path.startsWith('/admin') || isPublicReadingRoute(path)) {
       setShowAgeVerification(false);
       setShowTOSAcceptance(false);
       setShowPrivacyAcceptance(false);
@@ -535,15 +595,6 @@ export default function App() {
     }
   }, [authInitialized, st.user.authed, complianceStatus, path, complianceSequence]);
 
-  const isAuthenticated = st.user.authed;
-  const route = matchRoute(path, isAuthenticated, st.user.role);
-  const hiddenNav = path.startsWith('/auth') || path.startsWith('/landing');
-  // Based on the RESOLVED route, not the raw hash — a non-admin's hash can
-  // still literally read "#/admin" after being redirected (matchRoute swaps
-  // what renders, not the URL), and the badge/accent must not lie about that.
-  const isAdminRoute = route.path.startsWith('/admin');
-  const hideTopBar = path.startsWith('/admin') || path.startsWith('/landing') || path.startsWith('/auth');
-
   // index.html's single static <title> never changed on navigation before
   // this — every route (and every browser tab/history entry) read
   // "Mallchain Network" regardless of what was actually open.
@@ -561,20 +612,53 @@ export default function App() {
     setMobileNavOpen(false);
   }, [path]);
 
+  // Session probe still running: show the same boot state main.tsx paints,
+  // instead of a dashboard/sign-in shell built from the persisted `authed`
+  // hint that is about to be corrected. Guests have no /me round trip, so this
+  // lasts a single frame for them; a signed-in load waits for the one /me call
+  // that hydrates the account, rather than flashing a ghost dashboard first.
+  if (visiblePath === null) {
+    return (
+      <div className="platform-boot" role="status" aria-live="polite">
+        <img src="/mallchain.svg" alt="" width={44} height={44} />
+        <span>Opening Mallchain…</span>
+      </div>
+    );
+  }
+
   return (
     <>
-      <AnimatedBackground />
-      <div className={'app-shell' + (isAdminRoute ? ' app-shell--admin' : '')}>
-        <a href="#main-content" className="skip-link">Skip to main content</a>
+      {!isAdminRoute && <AnimatedBackground />}
+      <div className={'app-shell' + (isAdminRoute ? ' app-shell--admin' : '') + (showMobileNav ? ' app-shell--mobile-nav' : '')}>
+        <a
+          href="#main-content"
+          className="skip-link"
+          onClick={(event) => {
+            // A bare fragment is an application route under hash routing. Keep
+            // the URL unchanged and move focus to the real main landmark (or
+            // the admin workspace inside it, so the admin header is skipped).
+            event.preventDefault();
+            const targetId = isAdminRoute ? 'admin-content' : 'main-content';
+            window.document.getElementById(targetId)?.focus();
+          }}
+        >
+          Skip to main content
+        </a>
       {!hiddenNav && !isAdminRoute && (
         <ErrorBoundary resetKey={path}>
-          <Sidebar path={path} mobileOpen={mobileNavOpen} onClose={() => setMobileNavOpen(false)} />
+          <Sidebar path={path} mobileOpen={mobileNavOpen} onClose={closeMobileNav} />
         </ErrorBoundary>
       )}
       {!hiddenNav && mobileNavOpen && (
-        <div className="sidebar-backdrop" onClick={() => setMobileNavOpen(false)} aria-hidden="true" />
+        <div className="sidebar-backdrop" onClick={closeMobileNav} aria-hidden="true" />
       )}
-      <main className="main" id="main-content" data-section={getSectionId(path)} style={hideTopBar ? { marginLeft: 0 } : undefined}>
+      <main
+        className={'main' + (guestMarketplace ? ' main--public-marketplace' : '')}
+        id="main-content"
+        data-section={getSectionId(effectivePath)}
+        tabIndex={-1}
+        style={hideTopBar ? { marginLeft: 0 } : undefined}
+      >
         {!hideTopBar && (
           <ErrorBoundary resetKey={path}>
             <TopBar
@@ -585,8 +669,19 @@ export default function App() {
           </ErrorBoundary>
         )}
 
+        {!online && (
+          <div className="global-banner offline" role="status">
+            You’re offline. Live balances, sends, and uploads will resume when your connection returns.
+          </div>
+        )}
+
+        {/* Installed-app build update. Never interrupts work: it waits for a click.
+            Only inside the app shell — the landing page and public documents have
+            their own fixed header that would cover a banner at the top of main. */}
+        {!hiddenNav && !isAdminRoute && <PwaUpdateBanner />}
+
         {/* global banners (admin-driven) */}
-        {!hiddenNav && (maintenance.global || Object.values(maintenance.scopes).some(Boolean)) && (
+        {!hiddenNav && !isAdminRoute && (maintenance.global || Object.values(maintenance.scopes).some(Boolean)) && (
           <div className="global-banner warn" role="status">
             <div>
               🛠 {maintenance.global
@@ -614,7 +709,7 @@ export default function App() {
             )}
           </div>
         )}
-        {!hiddenNav && st.user.frozen && (
+        {!hiddenNav && !isAdminRoute && st.user.frozen && (
           <div className="global-banner warn" role="status">
             <div>
               ❄ Your account has been frozen by an administrator. Some actions are blocked.
@@ -651,10 +746,24 @@ export default function App() {
 
         <ErrorBoundary resetKey={path}>
           <Suspense fallback={<LoadingState page />}>
-            <div key={path} className="page-enter">{route.render(navigate)}</div>
+            <div key={path} className={isAdminRoute ? undefined : 'page-enter'}>
+              {/* Decided on the route that is actually rendering, so a prefix
+                  fallback (/wallet/anything → /wallet) and an admin denial that
+                  swaps in the dashboard both get the right answer. */}
+              {requiresWalletUnlock(route.path)
+                ? <WalletUnlockGate navigate={navigate}>{route.render(navigate)}</WalletUnlockGate>
+                : route.render(navigate)}
+            </div>
           </Suspense>
         </ErrorBoundary>
       </main>
+      {showMobileNav && (
+        <MobileBottomNav
+          path={path}
+          moreOpen={mobileNavOpen}
+          onOpenMore={() => setMobileNavOpen((open) => !open)}
+        />
+      )}
       <CommandPalette navigate={navigate} isAdminRoute={isAdminRoute} />
       <ToastHost />
       <CipherChallengeHost />
@@ -671,7 +780,7 @@ export default function App() {
       )}
       
       {/* Compliance Gates */}
-      {authInitialized && st.user.authed && complianceSequence !== 'complete' && (
+      {authInitialized && st.user.authed && !isPublicReadingRoute(path) && complianceSequence !== 'complete' && (
         <>
           {showAgeVerification && complianceSequence === 'age' && (
             <AgeVerificationModal
@@ -709,7 +818,7 @@ export default function App() {
       )}
       
       {/* Geographic Restriction */}
-      {authInitialized && st.user.authed && complianceStatus.geographicRestriction && (
+      {authInitialized && st.user.authed && !isPublicReadingRoute(path) && complianceStatus.geographicRestriction && (
         <GeographicRestrictionAlert reason={complianceStatus.restrictedReason} />
       )}
       </div>

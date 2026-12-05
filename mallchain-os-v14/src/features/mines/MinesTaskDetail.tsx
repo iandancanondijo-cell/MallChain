@@ -246,17 +246,33 @@ function OpenSlot({
   const pending = detail.me.pending_open;
   const live = (released ? externalOf(released.link) : null) ?? externalOf(resolveContentLink(pending?.content_link));
   const slot = pending?.slot ?? released?.slot ?? null;
+  // `accepting: false` means the remaining budget cannot cover one reward, so
+  // POST /open would refuse and a screenshot would be refused at submission.
+  // Undefined is an older server that did not send the flag — treat it as
+  // accepting rather than inventing a block.
+  const accepting = detail.budget.accepting !== false;
   // No View button while an open is live in this window, even if the counts
   // have not caught up yet: a second click can only ever be refused, and a
   // refusal on the page that promises "one open" reads like the rule broke.
-  const canOpen = detail.link.openable && detail.me.openings_left > 0 && !pending && !released;
+  const canOpen = accepting && detail.link.openable && detail.me.openings_left > 0 && !pending && !released;
 
   return (
     <div className={`mc-task-open${live ? ' spent' : ''}`}>
       <div className="hd">
         <b>Task link</b>
-        <span className="tiny muted">{detail.link.openable ? `Opens once · ${live ? 'spent' : `${detail.me.openings_left} left`}` : 'No address published'}</span>
+        <span className="tiny muted">
+          {!accepting
+            ? 'Out of budget'
+            : detail.link.openable ? `Opens once · ${live ? 'spent' : `${detail.me.openings_left} left`}` : 'No address published'}
+        </span>
       </div>
+
+      {!accepting && (
+        <div className="note note--warn">
+          This campaign&apos;s budget can no longer cover one {fmtNum(detail.reward.rate_per_task)} MLPTS reward, so no link is being issued.
+          A screenshot filed now would be refused, not paid — it is no longer offered to participants unless its owner tops it up.
+        </div>
+      )}
 
       {!detail.link.openable && (
         <div className="note">
@@ -294,7 +310,7 @@ function OpenSlot({
         </>
       )}
 
-      {!canOpen && !live && detail.link.openable && (
+      {accepting && !canOpen && !live && detail.link.openable && (
         <div className="note">
           All {detail.me.allowance} link open{detail.me.allowance === 1 ? '' : 's'} for this campaign are spent on your account.
           A task opened without proof cannot be reopened — that is the whole cost of the rule.

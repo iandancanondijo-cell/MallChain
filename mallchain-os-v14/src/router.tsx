@@ -20,6 +20,7 @@ const TransactionHistory = lazy(() => import('./pages/TransactionHistory'));
 const BlockchainExplorer = lazy(() => import('./pages/BlockchainExplorer'));
 const MallpointsPurchase = lazy(() => import('./pages/MallpointsPurchase'));
 const Dmca = lazy(() => import('./pages/Dmca'));
+const PublicDocumentPage = lazy(() => import('./pages/PublicPages'));
 
 /* feature modules — each maps to a v14 view */
 const Dashboard = lazy(() => import('./features/dashboard/Dashboard'));
@@ -95,7 +96,7 @@ export const ROUTES: RouteDef[] = [
   { path: '/transactions', title: 'Transaction History', render: () => <TransactionHistory /> },
   { path: '/wallet/send', title: 'Send', render: () => <WalletSend /> },
   { path: '/wallet/receive', title: 'Receive', render: () => <WalletReceive /> },
-  { path: '/wallet/swap', title: 'Swap', render: () => <WalletSwap /> },
+  { path: '/wallet/swap', title: 'Swap', render: (n) => <WalletSwap navigate={n} /> },
   { path: '/wallet/history', title: 'Wallet History', render: () => <WalletHistory /> },
   { path: '/wallet/buy', title: 'Buy Mallcoin', render: (n) => <WalletBuy navigate={n} /> },
   { path: '/wallet/withdraw', title: 'Withdraw', render: () => <WalletWithdraw /> },
@@ -143,6 +144,12 @@ export const ROUTES: RouteDef[] = [
   { path: '/help', title: 'Help Center', render: () => <Help /> },
   { path: '/search', title: 'Search', render: (n) => <SearchResults navigate={n} /> },
   { path: '/dmca', title: 'DMCA Policy', render: () => <Dmca /> },
+  /* public documents — one lazy module, shared versioned content */
+  { path: '/terms', title: 'Terms of Service', render: () => <PublicDocumentPage id="terms" /> },
+  { path: '/privacy', title: 'Privacy Policy', render: () => <PublicDocumentPage id="privacy" /> },
+  { path: '/tokenomics', title: 'Tokenomics & Value Flows', render: () => <PublicDocumentPage id="tokenomics" /> },
+  { path: '/docs', title: 'Documentation', render: () => <PublicDocumentPage id="docs" /> },
+  { path: '/security-audit', title: 'Security & Disclosure', render: () => <PublicDocumentPage id="security-audit" /> },
 ];
 
 /** Routes only 'admin'/'superadmin' may reach — checked as an exact-or-prefix match, same as the public-route check below. */
@@ -166,17 +173,98 @@ export const PUBLIC_ROUTE_PATHS = [
   '/wallet',
   '/wallet/connect',
   '/run-node',
-  // Read-only chain data; every endpoint it calls answers anonymously. The
-  // landing page links here and tells visitors blocks stay verifiable
-  // on-chain, so an auth wall on this route broke that promise. /marketplace
-  // and /devhub are deliberately NOT opened — that's a product decision.
+  // Read-only chain data and catalog discovery answer anonymously. Transaction,
+  // order, listing and shop actions keep their own account/wallet gates.
   '/explorer',
+  '/marketplace',
+  // Public reading routes use their own document shell and must remain
+  // readable before account acceptance, KYC or geographic gates.
+  '/terms',
+  '/privacy',
+  '/tokenomics',
+  '/docs',
+  '/security-audit',
 ];
+
+/** Documents that render outside the signed-in app chrome and compliance gates. */
+export const PUBLIC_READING_ROUTES = ['/terms', '/privacy', '/tokenomics', '/docs', '/security-audit'];
+
+/**
+ * Wallet surfaces that stay sealed until this browser tab has confirmed its
+ * cipher — see services/walletUnlock.ts and components/WalletUnlockGate.tsx.
+ *
+ * Written as a rule over paths rather than a per-route flag so a page added
+ * under `/wallet/` later is locked by default instead of by memory.
+ *
+ * `/wallet/connect` is the only exception: it is how a wallet gets back onto a
+ * device that lost it, and it holds no key material of its own. `/wallet/settings`
+ * used to be exempt too, on the reasoning that requiring the secret to reach the
+ * page which enrolls it would make the wallet unrecoverable. That was wrong on
+ * the facts — the settings page prints the full address, the live balance and the
+ * receive QR, so the exemption was the leak rather than the rescue. Recovery
+ * needs no exemption: the seal itself offers "remove this wallet from this
+ * device", three wrong ciphers already drop the local copy, and the connect page
+ * re-imports from the recovery phrase.
+ *
+ * `/transactions` is the same account's history under a different name, so it
+ * is sealed with the rest; `/explorer` is not, because chain data is public by
+ * design and reaches no account.
+ */
+export const WALLET_UNLOCK_EXEMPT_PATHS = ['/wallet/connect'];
+
+export function requiresWalletUnlock(path: string): boolean {
+  const clean = (path || '').split('?')[0];
+  if (WALLET_UNLOCK_EXEMPT_PATHS.includes(clean)) return false;
+  return clean === '/wallet' || clean.startsWith('/wallet/') || clean === '/transactions';
+}
+
+export function isPublicReadingRoute(path: string): boolean {
+  const clean = (path || '').split('?')[0];
+  return PUBLIC_READING_ROUTES.some((route) => clean === route || clean.startsWith(route + '/'));
+}
 
 /** Exact-or-prefix match, so /explorer/329000 and /auth?mode=login count. */
 export function isPublicRoute(path: string): boolean {
   const clean = (path || '').split('?')[0];
   return PUBLIC_ROUTE_PATHS.some((p) => clean === p || clean.startsWith(p + '/'));
+}
+
+/**
+ * Where this session should be sent, or null when the current path may render.
+ *
+ * Shared by App.tsx's synchronous render decision and its hash-correctness
+ * effect so the two can never disagree: previously the effect redirected to
+ * /landing only after paint, while the shell had already rendered the sign-in
+ * page (inside the dashboard chrome) from the persisted `authed` flag — the
+ * "dashboard flashes, then the landing page" boot.
+ */
+export function bootRedirectTarget(path: string, authed: boolean, sessionLapsed: boolean): string | null {
+  const clean = (path || '').split('?')[0];
+  if (!authed && !isPublicRoute(path)) {
+    // A lapsed session goes to the sign-in screen, which explains the timeout;
+    // someone who never signed in stays on the landing page they came for.
+    return sessionLapsed ? '/auth?mode=login' : '/landing';
+  }
+  if (authed && clean === '/landing') return '/';
+  return null;
+}
+
+/**
+ * The path the app shell should render for this tick, or null while the session
+ * probe is still running. Returning null lets App show its boot state instead
+ * of a dashboard built from the persisted `authed` hint that is about to be
+ * corrected. Once the probe finishes, the redirect target is returned directly
+ * (before the hash is rewritten) so the sender never sees the intermediate
+ * screen.
+ */
+export function resolveVisiblePath(
+  path: string,
+  authed: boolean,
+  authInitialized: boolean,
+  sessionLapsed: boolean,
+): string | null {
+  if (!authInitialized) return null;
+  return bootRedirectTarget(path, authed, sessionLapsed) ?? path;
 }
 
 export function matchRoute(path: string, isAuthenticated: boolean = true, role: string = 'user'): RouteDef {

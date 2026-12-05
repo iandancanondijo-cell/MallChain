@@ -16,9 +16,9 @@ describe('applyAccent', () => {
 
   test('the deeper shade and the rgb tint follow the chosen accent', () => {
     applyAccent('emerald');
-    expect(vars()).toEqual(['#34d399', '#10b981', '52, 211, 153']);
+    expect(vars()).toEqual(['#0f7a54', '#0b5c40', '15, 122, 84']);
     applyAccent('cyan');
-    expect(vars()).toEqual(['#22d3ee', '#0ea5e9', '34, 211, 238']);
+    expect(vars()).toEqual(['#0e7490', '#0b5c72', '14, 116, 144']);
   });
 
   test('no two accents leave the theme looking the same', () => {
@@ -33,8 +33,8 @@ describe('applyAccent', () => {
   test('an unrecognised stored value falls back to gold instead of unsetting the theme', () => {
     applyAccent('cyan');
     for (const bad of ['neon', '', undefined, null]) applyAccent(bad as never);
-    expect(vars()[0]).toBe('#f3ba2f');
-    expect(vars()[2]).toBe('243, 186, 47');
+    expect(vars()[0]).toBe('#8a5a06');
+    expect(vars()[2]).toBe('138, 90, 6');
   });
 
   test('resolveAccent narrows to the union the store keeps', () => {

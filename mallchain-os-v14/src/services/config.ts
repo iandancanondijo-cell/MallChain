@@ -21,6 +21,15 @@ export interface MallchainConfig {
   apiBaseUrl: string;
   network: 'mainnet' | 'testnet';
   sessionTtlMin: number;
+  /**
+   * Absolute origin of the marketplace main website — the storefront half of
+   * TMP, where shops are created and managed. Shops are never created in this
+   * app: the shop CTA redirects there, and both sites read the same backend
+   * catalog, so a shop or listing added on either side shows up on both.
+   * Empty when this deployment was not given the address (the CTA then says
+   * so instead of opening a page that does not exist).
+   */
+  marketplaceSiteUrl: string;
 }
 
 /**
@@ -97,6 +106,28 @@ function validateApiUrl(url: string): string {
   return url;
 }
 
+/**
+ * Optional absolute http(s) URL — same rules as the API URL (no trailing
+ * slash, must parse) but unset is legal and yields ''. Used for origins this
+ * app links out to, where a deployment without the link must still boot.
+ */
+function validateOptionalUrl(raw: string | undefined, name: string): string {
+  const url = (raw || '').trim();
+  if (!url) return '';
+  if (!url.startsWith('http://') && !url.startsWith('https://')) {
+    throw new Error(`${name} must start with http:// or https://, got: ${url}`);
+  }
+  if (url.endsWith('/')) {
+    throw new Error(`${name} must not have a trailing slash, got: ${url}`);
+  }
+  try {
+    new URL(url);
+  } catch {
+    throw new Error(`${name} is not a valid URL: ${url}`);
+  }
+  return url;
+}
+
 // Read and validate API base URL from environment
 // Throws at module load if VITE_API_BASE_URL is present but invalid
 const rawApiUrl = (import.meta.env.VITE_API_BASE_URL as string) || '';
@@ -132,6 +163,15 @@ export const config: MallchainConfig = {
   // tests assert its shape — changing it here changes nothing about when a
   // session actually ends.
   sessionTtlMin: parseInt(import.meta.env.VITE_SESSION_TTL as string, 10) || 120,
+
+  // Marketplace main website (VITE_MARKETPLACE_SITE_URL): shops are created
+  // and managed there, not in this app. Empty here means the CTA that used to
+  // open a shop form explains where shops live instead of redirecting into
+  // the void.
+  marketplaceSiteUrl: validateOptionalUrl(
+    import.meta.env.VITE_MARKETPLACE_SITE_URL as string | undefined,
+    'VITE_MARKETPLACE_SITE_URL'
+  ),
 };
 
 /**

@@ -36,8 +36,10 @@ vi.mock('../store/store', () => ({
       explorer: { blocks: [] },
     },
     applyTx: vi.fn(),
-    // authService.logout() (called by handle401Error) does a full store.reset()
+    // authService.logout() (called by handle401Error) ends the session —
+    // store.resetSession() drops account state but keeps the device wallet.
     reset: vi.fn(),
+    resetSession: vi.fn(),
   },
 }));
 
@@ -203,8 +205,78 @@ describe('401 Authentication Flow Integration Test', () => {
     await new Promise(resolve => setTimeout(resolve, 1100));
   });
 
-  it('should handle 401 in transaction flow', async () => {
-    // SETUP: User has a session but it's rejected by the time the request lands
+  // A 401 is not automatically "session expired". Domain handlers answer 401
+  // to refuse the caller's proof while the session is healthy — a mistyped
+  // email verification code being the reported case. Those must reach the
+  // caller with the server's sentence and must NOT clear the session or
+  // redirect, or the user is kicked to /auth mid-flow.
+  it('does not end the session for a wrong email verification code', async () => {
+    localStorage.clear();
+    authService.setSession(Math.floor(Date.now() / 1000) + 3600);
+    (window as any).location.hash = '#/settings';
+
+    mockFetch.mockResolvedValueOnce({
+      ok: false,
+      status: 401,
+      json: async () => ({
+        error: 'That code is not correct.',
+        details: { code: 'invalid_code', attemptsRemaining: 4 },
+      }),
+    });
+
+    const result = await api.post('/api/email-management/verify-current-email', {
+      verificationCode: '000000',
+    });
+
+    expect(authService.isAuthenticated()).toBe(true);
+    expect(result).toEqual({
+      ok: false,
+      code: 401,
+      error: 'That code is not correct.',
+      serverCode: 'invalid_code',
+      details: { code: 'invalid_code', attemptsRemaining: 4 },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    expect(window.location.hash).toBe('#/settings');
+  });
+
+  it('does not end the session for a prose-only domain refusal', async () => {
+    localStorage.clear();
+    authService.setSession(Math.floor(Date.now() / 1000) + 3600);
+
+    mockFetch.mockResolvedValueOnce({
+      ok: false,
+      status: 401,
+      json: async () => ({ error: 'Current password is incorrect' }),
+    });
+
+    const result = await api.post('/api/settings/change-password', { currentPassword: 'x' });
+
+    expect(authService.isAuthenticated()).toBe(true);
+    expect(result.error).toBe('Current password is incorrect');
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    expect(authService.isAuthenticated()).toBe(true);
+  });
+
+  it('still ends the session for a genuine token failure', async () => {
+    localStorage.clear();
+    authService.setSession(Math.floor(Date.now() / 1000) + 3600);
+
+    mockFetch.mockResolvedValueOnce({
+      ok: false,
+      status: 401,
+      json: async () => ({ error: 'invalid token', code: 'invalid_token' }),
+    });
+
+    await api.get('/api/notifications');
+
+    expect(authService.isAuthenticated()).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    expect(window.location.hash).toBe('#/landing');
+  });
+
+  it('should handle 401 in transaction flow', async () => {    // SETUP: User has a session but it's rejected by the time the request lands
     authService.setSession(Math.floor(Date.now() / 1000) + 3600);
 
     // SCENARIO: User submits transaction but the session is rejected between UI and backend

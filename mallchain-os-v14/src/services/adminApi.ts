@@ -276,6 +276,11 @@ export interface LiquidityActivityItem {
   creditTxHash?: string;
   liquidityTxHash?: string;
   sellTxHash?: string;
+  // The route returns lean documents, so flow-specific detail the panel needs
+  // but has no column of its own arrives here — e.g. a swap journals its
+  // `metadata.mlptsCredited` because amountMlcns already carries the other leg.
+  metadata?: Record<string, unknown>;
+  note?: string;
   createdAt: string;
 }
 
@@ -296,6 +301,302 @@ export interface ReconciliationItem {
   resolvedAt?: string;
 }
 
+/**
+ * A cash-out whose SELL paid the seller but whose on-chain burn did not run.
+ * Outstanding until replayed (which needs the burn-enabled node — see the
+ * note in the Platform window section that renders these).
+ */
+export interface BurnBacklogItem {
+  saleId: string;
+  sellerAddress: string;
+  sellTxHash: string | null;
+  soldMlcns: number;
+  burnOwedMlcns: number;
+  burnPercentage: number;
+  lastError: string | null;
+  createdAt: string;
+}
+
+export interface BurnBacklog {
+  sales: number;
+  mlcnsOwed: number;
+  oldest: string | null;
+  newest: string | null;
+  items: BurnBacklogItem[];
+}
+
+// ------------------------------------------------------- balance parity / sync --
+
+/**
+ * The chain's own supply identity, recomputed by the backend from the raw store
+ * read rather than copied from an event the chain emitted — if the two
+ * implementations agree the number is verified, and if they disagree this says
+ * so. Every `*Base` field is in MLCNS base units (1e6 per MLCNS); `*Cents` are
+ * KES cents.
+ *
+ * `unexplainedBase` is the headline: supply that moved with no recorded activity
+ * behind it. It is measured as a delta from an anchored baseline, because the
+ * genesis allocation (160M MLCNS) has no activity at all and an absolute
+ * identity would report a permanent false imbalance.
+ */
+export interface ParityIdentity {
+  verdict: ParityVerdict;
+  mintedBase: number;
+  burnedBase: number;
+  soldBase: number;
+  settlements: number;
+  expectedDeltaBase: number;
+  actualDeltaBase?: number;
+  unexplainedBase?: number;
+  allowanceBase?: number;
+  unexplainedBps?: number;
+  baselineCirculatingBase?: number;
+  circulatingBase: number | null;
+  totalSupplyBase: number | null;
+  kesInCents: number;
+  kesOutCents: number;
+  fiatNetCents: number;
+  feesAccruedBase: number;
+  feesPaidBase: number;
+  bankMintedBase: number;
+  findings: string[];
+}
+
+/** One chain↔ledger comparison. `direct` rows are expected to agree and can
+ *  gate the verdict; `advisory` rows measure different things and only show the
+ *  relationship — e.g. a fiat purchase is settled by a treasury transfer, so it
+ *  never reaches the chain's `buy` bucket, and calling that a gap would be a
+ *  false alarm on every sale. */
+export interface ParityComparison {
+  label: string;
+  kind: 'direct' | 'advisory';
+  chain: number;
+  ledger: number;
+  delta: number;
+  divergenceBps: number;
+  note: string;
+  status: 'match' | 'gap' | 'advisory';
+}
+
+export type ParityVerdict = 'balanced' | 'needs_attention' | 'imbalanced' | 'unverified';
+
+export interface ParityReport {
+  verdict: ParityVerdict;
+  toleranceBps: number;
+  identity: ParityIdentity;
+  chain: {
+    ledgerPopulated?: boolean;
+    height?: number | null;
+    circulating?: number;
+    totalSupply?: number;
+    emittedTotal?: number;
+    burnedTotal?: number;
+    monthlyCap?: number;
+    dailyLimit?: number;
+    currentMonth?: number;
+    currentDay?: number;
+    burnRateBps?: number;
+    baseline?: Record<string, unknown>;
+    byActivity?: Record<string, {
+      recorded: boolean;
+      lifetime: Record<string, number>;
+      month: Record<string, number>;
+      day: Record<string, number>;
+    }>;
+    unknownCategories?: Array<{ key: string; error?: string }>;
+    available?: boolean;
+    reason?: string;
+  };
+  ledger: Record<string, { mlcns?: number; kes?: number; count?: number }> | null;
+  pool: {
+    inflowKes: number;
+    outflowKes: number;
+    committedKes: number;
+    availableKes: number;
+    drawableKes: number;
+    reserveFloorPct: number;
+    percent: number;
+  } | null;
+  comparisons: ParityComparison[];
+  decomposition?: { cashOutBurnMlcns: number; autoBurnFromMintsMlcns: number; totalBurnedMlcns: number };
+  findings: string[];
+  triggeredBy: string;
+  computedAt: string;
+  durationMs: number;
+  /** Only present when the snapshot could not be stored — the answer stands,
+   *  the history does not, and the operator needs to know which. */
+  snapshotPersisted?: boolean;
+  snapshotError?: string;
+  /** Set on a stored read: the report came from history, not from a fresh pass. */
+  fresh?: boolean;
+}
+
+/** One component of the flow-sync registry: did it hear about the movements
+ *  that happened in this process, and is it even able to (a component whose
+ *  target module is not loaded here reports `resident: false`). */
+export interface FlowSyncComponentHealth {
+  id: string;
+  name: string;
+  calls: number;
+  successes: number;
+  failures: number;
+  skipped: number;
+  lastAt: string | null;
+  lastDurationMs: number | null;
+  lastSuccessAt: string | null;
+  lastError: string | null;
+  resident: boolean;
+}
+
+export interface FlowSyncHealth {
+  complete: boolean;
+  components: FlowSyncComponentHealth[];
+  registered: string[];
+  totalFailures: number;
+  recentFailures: Array<{ at: string; component: string; flow?: string; error: string }>;
+  chainPosition: Record<string, unknown> | null;
+  checkedAt: string;
+  incidents?: {
+    /** null means "could not be counted", which is NOT an all-clear — `openKnown`
+     *  is what distinguishes the two. */
+    open: number | null;
+    openKnown: boolean;
+    byComponent: Array<{ component: string; incidents: number; open: number; lastAt: string; lastError: string }>;
+  };
+}
+
+export interface BalanceParityView {
+  ok: boolean;
+  toleranceBps: number;
+  latest: ParityReport | null;
+  history: Array<{
+    computedAt: string;
+    verdict: ParityVerdict;
+    height: number | null;
+    durationMs: number;
+    triggeredBy: string;
+    unexplainedBase: number | null;
+    findings: number;
+  }>;
+  flowSync: Pick<FlowSyncHealth, 'complete' | 'components' | 'totalFailures'> | null;
+}
+
+export interface BalanceParityRefresh {
+  ok: boolean;
+  report: ParityReport;
+  flowSync: FlowSyncHealth | null;
+  alertReasons: string[];
+  alerted: boolean;
+}
+
+export interface FlowSyncIncident {
+  _id: string;
+  at: string;
+  component: string;
+  componentName?: string;
+  flow: string;
+  stage?: string;
+  direction: 'in' | 'out' | 'neutral';
+  walletAddress?: string;
+  amountMlcns?: number | null;
+  fiatAmount?: number | null;
+  reference?: string;
+  error: string;
+  durationMs?: number | null;
+  resolvedAt?: string | null;
+  resolvedBy?: string | null;
+  resolutionNote?: string | null;
+}
+
+export interface FlowSyncResyncOutcome {
+  ok: boolean;
+  replayed: number;
+  failed: number;
+  since: string;
+  outcomes: Array<{ flow: string; stage: string; direction: string; synced: number; failed: number }>;
+}
+
+/** The raw chain half: what x/mlcoin's position ledger holds per activity. */
+export interface ChainPositionView {
+  ok: boolean;
+  available: boolean;
+  unavailableReason: string | null;
+  height: number | null;
+  positions: {
+    available: boolean;
+    reason: string | null;
+    populated?: boolean;
+    positions: Record<string, {
+      category: string;
+      recorded: boolean;
+      lifetime: Record<string, number>;
+      month: Record<string, number>;
+      day: Record<string, number>;
+      monthIndex: number;
+      dayIndex: number;
+      windowResets: { month: number; day: number };
+    }>;
+    totals?: Record<string, Record<string, number>>;
+    unknown?: Array<{ key: string; error?: string }>;
+  };
+  supplyBaseline: { available: boolean; captured: boolean; reason?: string | null; circulating?: number; totalSupply?: number; height_captured?: number };
+  emission: Record<string, unknown> & { available?: boolean; reason?: string };
+  fees: Record<string, unknown>;
+  intervals: Record<string, unknown>;
+  conversionWindow: Record<string, unknown>;
+  mirror: Record<string, unknown>;
+  readAt: string;
+}
+
+/** Which key store actually produced the signing key — 'env' means Vault is not in use. */
+export type SigningKeySource = 'vault' | 'env' | 'none';
+
+export interface BurnReplayRow {
+  saleId: string;
+  status: 'executed' | 'failed' | 'skipped';
+  burnTxHash?: string;
+  burnedMlcns?: number;
+  reason?: string;
+}
+
+/**
+ * The replay answers differently depending on the request: a dry run returns a
+ * plan, an applied run returns what it destroyed. Discriminate on `dryRun`.
+ */
+export type BurnReplayOutcome = {
+  dryRun: true;
+  wouldReplay: number;
+  mlcnsOwed: number;
+  items: Array<{ saleId: string; burnOwedMlcns: number; lastError: string | null }>;
+} | {
+  dryRun: false;
+  signingKeySource: SigningKeySource;
+  attempted: number;
+  burned: number;
+  mlcnsBurned: number;
+  remaining: number;
+  results: BurnReplayRow[];
+};
+
+/**
+ * The 72-hour payment ceiling for one held withdrawal — backend
+ * `services/withdrawalSlaService.js`. `held: false` means the platform is no
+ * longer the reason the user hasn't been paid, so there is nothing to count
+ * down; `resolution` then says what the ceiling actually did.
+ */
+export interface WithdrawalSlaView {
+  held: boolean;
+  maxDelayHours: number;
+  heldSince: string | null;
+  deadlineAt: string | null;
+  remainingMs: number | null;
+  overdue: boolean;
+  resolution: 'settled' | 'payout_retried' | 'cancelled_fund_returned' | 'escalated' | null;
+  resolvedAt: string | null;
+  /** The deeper floor only a payment-ceiling release may draw the pool to. */
+  slaFloorPct: number;
+}
+
 export interface AdminWithdrawalRequest {
   _id: string;
   withdrawalId: string;
@@ -304,7 +605,17 @@ export interface AdminWithdrawalRequest {
   amountMlcns: number;
   amountKes: number;
   currency?: string;
-  status: 'pending_review' | 'payout_initiated' | 'completed' | 'failed' | 'refunded';
+  status:
+    | 'pending_review'
+    | 'payout_initiated'
+    | 'completed'
+    | 'failed'
+    | 'refunded'
+    // Held by the platform rather than by the chain or Safaricom — the three
+    // states the 72-hour ceiling governs.
+    | 'queued_liquidity'
+    | 'resign_required'
+    | 'aml_rejected';
   payoutProvider?: string;
   payoutRef?: string;
   settlementMode?: 'review' | 'signed_sell';
@@ -312,7 +623,85 @@ export interface AdminWithdrawalRequest {
   sellTxHash?: string;
   burnTxHash?: string;
   notes?: string;
+  queuedAt?: string;
+  sla?: WithdrawalSlaView | null;
   createdAt: string;
+}
+
+/**
+ * GET /api/admin/treasury/pool — the liquidity pool exactly as every payout
+ * gate computes it: cumulative inflow (Mallcoin + Mallpoints buys; badge fees
+ * are excluded by construction), settled and in-flight payouts taken back off
+ * it, and the percentage reserve floor underneath it that no draw may cross.
+ */
+export interface AdminPoolState {
+  poolId: number;
+  name: string;
+  reserveSource: string;
+  inflowKes: number;
+  inflowMlcns: number;
+  mallcoinInflowKes: number;
+  mallcoinInflowCount: number;
+  mallpointsInflowKes: number;
+  mallpointsInflowCount: number;
+  badgeReceiptsExcludedFromPool: boolean;
+  outflowKes: number;
+  outflowCount: number;
+  committedKes: number;
+  committedCount: number;
+  availableKes: number;
+  uncommittedKes: number;
+  reserveFloorPct: number;
+  reserveFloorKes: number;
+  drawableKes: number;
+  slaReserveFloorPct: number;
+  slaReserveFloorKes: number;
+  slaDrawableKes: number;
+  percent: {
+    ofInflowPaidOut: number;
+    ofInflowCommitted: number;
+    ofInflowAvailable: number;
+    ofInflowFloorReserved: number;
+    ofInflowDrawable: number;
+    utilization: number;
+    ofAvailableDrawable: number;
+  };
+  computedAt: string;
+}
+
+export interface AdminAllTimeReceipts {
+  currency: string;
+  totalKes: number;
+  mallcoinPurchaseKes: number;
+  mallcoinPurchaseCount: number;
+  mallpointsPurchaseKes: number;
+  mallpointsPurchaseCount: number;
+  badgePurchaseKes: number;
+  badgePurchaseCount: number;
+  paidOutKes: number;
+  committedPayoutsKes: number;
+  netHeldKes: number;
+  percent: {
+    mallcoinOfTotal: number;
+    mallpointsOfTotal: number;
+    badgeOfTotal: number;
+    paidOutOfTotal: number;
+  };
+  poolInflowKes: number;
+  badgeExcludedFromPool: boolean;
+  computedAt: string;
+}
+
+export interface AdminPoolSnapshot {
+  pool: AdminPoolState;
+  receipts: AdminAllTimeReceipts;
+  paymentCeiling: {
+    maxDelayHours: number;
+    slaFloorPct: number;
+    heldCount: number;
+    heldKes: number;
+    held: Array<Partial<AdminWithdrawalRequest> & { withdrawalId: string; sla: WithdrawalSlaView | null }>;
+  };
 }
 
 export interface BurnPolicyEntry {
@@ -352,6 +741,120 @@ export interface TreasuryMetricTotal {
   count: number;
 }
 
+export interface TreasuryDepositBucket {
+  mallcoinKes: number;
+  mallcoinMlcns: number;
+  mallcoinCount: number;
+  mallpointsKes: number;
+  mallpointsCount: number;
+  badgeKes: number;
+  badgeCount: number;
+  totalKes: number;
+}
+
+export interface TreasuryWithdrawalBucket {
+  kes: number;
+  mlcns: number;
+  count: number;
+  committedKes: number;
+  committedMlcns: number;
+  committedCount: number;
+}
+
+export interface TreasuryWindow {
+  since: string;
+  deposits: TreasuryDepositBucket;
+  withdrawals: TreasuryWithdrawalBucket;
+}
+
+export interface TreasurySeriesRow {
+  date: string;
+  depositsKes: number;
+  depositsMlcns: number;
+  depositsCount: number;
+  mallpointsKes: number;
+  mallpointsCount: number;
+  badgeKes: number;
+  payoutsKes: number;
+  payoutsMlcns: number;
+  payoutsCount: number;
+}
+
+export interface TreasuryMetrics {
+  totals: TreasuryMetricTotal[];
+  windows: Record<'day' | 'week' | 'month' | 'year', TreasuryWindow>;
+  daily: TreasurySeriesRow[];
+  monthly: TreasurySeriesRow[];
+  allTime: { deposits: TreasuryDepositBucket; withdrawals: TreasuryWithdrawalBucket };
+}
+
+export interface MallpointsMetricsRow {
+  month: string;
+  purchaseKes: number;
+  mlptsPurchased: number;
+  purchaseCount: number;
+  conversionKes: number;
+  conversionMlcnsIssued: number;
+  conversionCount: number;
+  swapMlcnsIn: number;
+  swapMlptsCreated: number;
+  swapCount: number;
+  rewardedMlpts: number;
+  rewardCount: number;
+  spentMlpts: number;
+  spendCount: number;
+  mlcnsBoughtIn: number;
+  mlcnsBuyKes: number;
+  buyCount: number;
+  mlcnsPaidOut: number;
+  payoutKes: number;
+  payoutCount: number;
+  mlcnsRemaining: number;
+}
+
+export interface MallpointsMetrics {
+  monthly: MallpointsMetricsRow[];
+  allTime: {
+    purchases: { kes: number; mlpts: number; count: number };
+    conversions: { kesValue: number; mlcnsIssued: number; count: number };
+    swaps: { mlcnsIn: number; mlptsCreated: number; count: number };
+    rewardsIssuedMlpts: number;
+    rewardTxCount: number;
+    spentMlpts: number;
+    spendTxCount: number;
+    heldNow: { accounts: number; balance: number };
+    mlcns: {
+      boughtIn: number;
+      buyKes: number;
+      buyCount: number;
+      paidOut: number;
+      payoutKes: number;
+      payoutCount: number;
+      remaining: number;
+    };
+  };
+}
+
+export interface UncreditedSwap {
+  _id: string;
+  address: string;
+  mlcns: number;
+  points: number;
+  status: string;
+  txHash?: string | null;
+  creditError?: string | null;
+  expiresAt?: string | null;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface UncreditedSwapList {
+  count: number;
+  owedPoints: number;
+  heldMlcns: number;
+  items: UncreditedSwap[];
+}
+
 export interface ChainStatus {
   blockHeight: number;
   blockTime: string | null;
@@ -380,6 +883,112 @@ export interface ChainValidator {
   tokens: string;
   commission: string;
   jailed: boolean;
+}
+
+export interface ChainOverviewNode {
+  chainId: string | null;
+  moniker: string | null;
+  version: string | null;
+  cosmosSdk: string | null;
+  gitCommit: string | null;
+  goVersion: string | null;
+  buildTags: string | null;
+}
+
+export interface ChainOverviewSync {
+  latestHeight: number | null;
+  latestBlockTime: string | null;
+  catchingUp: boolean | null;
+  rpcPeers: number | null;
+}
+
+export interface ChainOverviewProposal {
+  id: string;
+  status: string;
+  title: string | null;
+  submitTime: string | null;
+  votingEndTime: string | null;
+  finalTallyResult: Record<string, string> | null;
+}
+
+export interface ChainOverview {
+  node: ChainOverviewNode | null;
+  sync: ChainOverviewSync | null;
+  staking: { params: Record<string, unknown> | null; pool: Record<string, unknown> | null } | null;
+  slashing: Record<string, unknown> | null;
+  distribution: Record<string, unknown> | null;
+  mint: { params: Record<string, unknown>; inflation: string | null; inflationRateChange: string | null; nextInflation: string | null } | null;
+  auth: Record<string, unknown> | null;
+  gov: {
+    voting: Record<string, unknown> | null;
+    tallying: Record<string, unknown> | null;
+    deposit: Record<string, unknown> | null;
+    proposals: ChainOverviewProposal[];
+  };
+  supply: { denom: string; amount: string }[];
+  evidenceCount: number | null;
+}
+
+export interface PanelChainValidator {
+  moniker: string;
+  operatorAddress: string;
+  consensusAddress: string;
+  status: string;
+  tokens: string;
+  delegatorShares: string;
+  commission: string;
+  commissionMaxRate: string;
+  jailed: boolean;
+  minSelfDelegation: string;
+}
+
+export interface PanelApplication {
+  _id: string;
+  userId?: string | { _id?: string };
+  applicantAddress: string;
+  validatorAddress: string;
+  moniker: string;
+  website: string;
+  details: string;
+  selfDelegationAmount: string;
+  denom: string;
+  status: 'pending' | 'approved' | 'rejected';
+  isActiveValidator: boolean;
+  submittedAt: string;
+  reviewedAt?: string | null;
+  reviewer: string;
+  reviewNotes: string;
+  onChainBonded: boolean;
+  delegationsCount: number;
+  nodeMode: string;
+}
+
+export interface PanelReviewer {
+  moniker: string;
+  email: string;
+  stakedAmount: number;
+  stakeStatus: string;
+  totalSlashed: number;
+  missedVoteStreak: number;
+  tasksAssigned: number;
+  tasksVoted: number;
+  tasksApproved: number;
+  tasksRejected: number;
+  approvalRate: number;
+  responseRate: number;
+  miningReputation: number;
+  totalEarnings: number;
+  lastVoteAt: string | null;
+  lastAssignedAt: string | null;
+  approvedApplication: boolean;
+}
+
+export interface ValidatorPanel {
+  chainValidators: PanelChainValidator[];
+  proposals: ChainOverviewProposal[];
+  applications: PanelApplication[];
+  reviewers: PanelReviewer[];
+  chainReachable: boolean;
 }
 
 class AdminApi {
@@ -418,6 +1027,10 @@ class AdminApi {
     return api.get('/api/admin/validators/applications', status ? { status } : undefined);
   }
 
+  async getValidatorPanel(): Promise<ApiResult<ValidatorPanel>> {
+    return api.get('/api/admin/validators/panel');
+  }
+
   async reviewValidatorApplication(id: string, action: 'approved' | 'rejected', notes?: string): Promise<ApiResult<{ application: AdminValidatorApplication }>> {
     return api.post(`/api/admin/validators/applications/${encodeURIComponent(id)}/review`, { action, notes });
   }
@@ -446,19 +1059,8 @@ class AdminApi {
     return api.get('/api/admin/aml-reviews/reviewed', Object.keys(query).length ? query : undefined);
   }
 
-  // Screenshot proof upload used by every admin review action below.
-  // Backend (/api/admin/proof) writes the file under PROOFS_UPLOAD_DIR
-  // with the admin's userId as filename prefix; the returned documentRef
-  // must then be sent with reviewKyc / approveSubmission / rejectSubmission
-  // or the backend 400s with "screenshotRef is required".
-  async uploadAdminProof(file: File): Promise<ApiResult<{ ok: true; documentRef: string }>> {
-    const fd = new FormData();
-    fd.append('proof', file);
-    return api.upload<{ ok: true; documentRef: string }>('/api/admin/proof', fd);
-  }
-
-  async reviewKyc(id: string, action: 'approved' | 'rejected', screenshotRef: string, notes?: string): Promise<ApiResult<{ kyc: AdminKycSubmission }>> {
-    return api.post(`/api/admin/kyc/${encodeURIComponent(id)}/review`, { action, notes, screenshotRef });
+  async reviewKyc(id: string, action: 'approved' | 'rejected', notes?: string): Promise<ApiResult<{ kyc: AdminKycSubmission }>> {
+    return api.post(`/api/admin/kyc/${encodeURIComponent(id)}/review`, { action, notes });
   }
 
   async listPendingAmlReviews(): Promise<ApiResult<{ reviews: AdminAmlReview[]; total: number }>> {
@@ -485,15 +1087,14 @@ class AdminApi {
     return api.get('/api/admin/mining/submissions/pending');
   }
 
-  async approveSubmission(id: string, screenshotRef: string, rewardAmount?: number): Promise<ApiResult<{ submission: AdminSubmission }>> {
+  async approveSubmission(id: string, rewardAmount?: number): Promise<ApiResult<{ submission: AdminSubmission }>> {
     return api.post(`/api/admin/mining/submissions/${encodeURIComponent(id)}/approve`, {
-      screenshotRef,
       ...(rewardAmount ? { rewardAmount } : {}),
     });
   }
 
-  async rejectSubmission(id: string, screenshotRef: string, note?: string): Promise<ApiResult<{ submission: AdminSubmission }>> {
-    return api.post(`/api/admin/mining/submissions/${encodeURIComponent(id)}/reject`, { screenshotRef, note });
+  async rejectSubmission(id: string, note?: string): Promise<ApiResult<{ submission: AdminSubmission }>> {
+    return api.post(`/api/admin/mining/submissions/${encodeURIComponent(id)}/reject`, { note });
   }
 
   /** Campaign creation lives on /api/mines (requireAdmin-gated), not /api/admin. */
@@ -582,6 +1183,17 @@ class AdminApi {
     return api.get('/api/liquidity/activity', query);
   }
 
+  async getMallpointsMetrics(): Promise<ApiResult<MallpointsMetrics>> {
+    return api.get('/api/liquidity/mallpoints/metrics');
+  }
+
+  // Swaps the pool still owes a credit for. The metrics count these as
+  // custodied MLCNS, so without this list the operator sees the money but has
+  // no way to find out whose quote never healed.
+  async getUncreditedSwaps(limit?: number): Promise<ApiResult<UncreditedSwapList>> {
+    return api.get('/api/liquidity/mallpoints/swaps/uncredited', limit ? { limit } : undefined);
+  }
+
   async listReconciliationItems(status?: string): Promise<ApiResult<{ items: ReconciliationItem[]; total: number }>> {
     return api.get('/api/admin/reconciliation/items', status ? { status } : undefined);
   }
@@ -595,8 +1207,104 @@ class AdminApi {
     return api.post(`/api/admin/reconciliation/${encodeURIComponent(id)}/resolve`, { note });
   }
 
-  async listWithdrawals(status?: string): Promise<ApiResult<{ withdrawals: AdminWithdrawalRequest[]; total: number }>> {
+  /**
+   * Cash-outs whose on-chain burn did not execute. The backend counts them from
+   * `burnStatus:'failed'` sales that still have no `burnTxHash`, which is the
+   * same predicate the replay uses — so this number and that action can never
+   * disagree about what is outstanding.
+   */
+  async getBurnBacklog(limit?: number): Promise<ApiResult<BurnBacklog>> {
+    return api.get('/api/admin/treasury/burn-backlog', limit ? { limit } : undefined);
+  }
+
+  /**
+   * Re-runs the outstanding burns. Dry run unless `apply:true` is passed
+   * explicitly, because destroying supply is a deliberate act: no scheduler and
+   * no button here may decide to do it on its own.
+   */
+  async replayBurnBacklog(apply: boolean, limit?: number): Promise<ApiResult<BurnReplayOutcome>> {
+    return api.post('/api/admin/treasury/burn-backlog/replay', apply ? { apply: true, limit } : { limit });
+  }
+
+  async listWithdrawals(status?: string): Promise<ApiResult<{ withdrawals: AdminWithdrawalRequest[]; total: number; paymentCeilingHours?: number }>> {
     return api.get('/api/admin/withdrawals', status ? { status } : undefined);
+  }
+
+  /**
+   * The liquidity pool and the payment ceiling behind it, as one snapshot, so
+   * the treasury window answers "can we still pay someone" from the same
+   * numbers the payout gates use rather than from a gross total that only ever
+   * goes up.
+   */
+  async getPoolSnapshot(): Promise<ApiResult<AdminPoolSnapshot>> {
+    return api.get('/api/admin/treasury/pool');
+  }
+
+  /**
+   * The stored balance-check answer plus the recent history — this never runs a
+   * check, because a screen that polls it would otherwise poll the node seven
+   * times a hit. Read `latest.fresh === false` to know it is a stored report.
+   */
+  async getBalanceParity(limit?: number): Promise<ApiResult<BalanceParityView>> {
+    return api.get('/api/admin/balance-parity', limit ? { limit } : undefined);
+  }
+
+  /**
+   * Runs one parity pass now, forcing a fresh chain read past the mirror.
+   * `viaMonitor:true` takes the whole hourly-job path including the metrics and
+   * the treasury alert — that is the way to prove the scheduled check actually
+   * reaches people, and it is a deliberate button, not a page load.
+   * Nothing here mutates money state: the only write is the snapshot.
+   */
+  async refreshBalanceParity(viaMonitor = false): Promise<ApiResult<BalanceParityRefresh>> {
+    return api.post(`/api/admin/balance-parity/refresh${viaMonitor ? '?monitor=1' : ''}`, viaMonitor ? { monitor: true } : {});
+  }
+
+  /** Did every component hear about the movements this process settled? */
+  async getFlowSyncHealth(days?: number): Promise<ApiResult<FlowSyncHealth>> {
+    return api.get('/api/admin/flow-sync/health', days ? { days } : undefined);
+  }
+
+  /** What the chain recorded per activity, read live (with `?fresh=1` past the
+   *  20-second mirror). A failed read still answers with the partial state, so
+   *  the panel can name what could not be read instead of showing an empty
+   *  table that looks like "nothing has settled". */
+  async getChainPosition(fresh = false): Promise<ApiResult<ChainPositionView>> {
+    return api.get('/api/admin/chain/position', fresh ? { fresh: '1' } : undefined);
+  }
+
+  /**
+   * Replays the sync fan-out over recent journaled rows — cache invalidations
+   * and socket pushes only. It cannot move money, which is the point: a missed
+   * component is re-told rather than re-settled. Reserve-moving rows only unless
+   * `informational` is passed.
+   */
+  async resyncFlows(params: { hours?: number; limit?: number; informational?: boolean } = {}): Promise<ApiResult<FlowSyncResyncOutcome>> {
+    return api.post('/api/admin/flow-sync/resync', params);
+  }
+
+  async getFlowSyncIncidents(params: { status?: 'open' | 'all'; limit?: number } = {}): Promise<ApiResult<{ ok: boolean; status: string; incidents: FlowSyncIncident[] }>> {
+    return api.get('/api/admin/flow-sync/incidents', params);
+  }
+
+  /**
+   * Closes an incident with a note. It does NOT re-run anything — marking a
+   * record resolved is a statement that the movement was dealt with elsewhere,
+   * which is why the note is required by the backend rather than optional here.
+   */
+  async resolveFlowSyncIncident(id: string, note: string): Promise<ApiResult<{ ok: boolean; incident: FlowSyncIncident }>> {
+    return api.post(`/api/admin/flow-sync/incidents/${encodeURIComponent(id)}/resolve`, { note });
+  }
+
+  /**
+   * Runs the 72-hour ladder for one held withdrawal immediately instead of
+   * waiting for the scheduled sweep — pay under the SLA floor, re-push a
+   * stalled payout, or close it with the user's MLCNS untouched. Same code path
+   * as the automation, so settling early cannot create a state the sweep would
+   * not itself have produced.
+   */
+  async settleWithdrawalNow(id: string): Promise<ApiResult<{ withdrawalId: string; action: string; reason?: string }>> {
+    return api.post(`/api/admin/withdrawals/${encodeURIComponent(id)}/settle-now`, {});
   }
 
   /** Re-attempts the Safaricom B2C payout for a withdrawal whose prior attempt failed. */
@@ -641,7 +1349,7 @@ class AdminApi {
     return api.get('/api/admin/treasury/ledger', query);
   }
 
-  async getTreasuryMetrics(): Promise<ApiResult<{ totals: TreasuryMetricTotal[] }>> {
+  async getTreasuryMetrics(): Promise<ApiResult<TreasuryMetrics>> {
     return api.get('/api/admin/treasury/metrics');
   }
 
@@ -676,6 +1384,10 @@ class AdminApi {
 
   async getChainValidators(): Promise<ApiResult<{ validators: ChainValidator[]; bondedTokens: string }>> {
     return api.get('/api/admin/chain/validators');
+  }
+
+  async getChainOverview(): Promise<ApiResult<{ overview: ChainOverview; failed: string[] }>> {
+    return api.get('/api/admin/chain/overview');
   }
 
   async broadcastNotification(payload: { title: string; message: string; type?: string; channels?: { email?: boolean; sms?: boolean; whatsapp?: boolean; inApp?: boolean } }): Promise<ApiResult<{ recipientCount: number }>> {

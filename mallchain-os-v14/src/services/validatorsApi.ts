@@ -71,11 +71,19 @@ export interface ApplyPayload {
 }
 
 class ValidatorsApi {
-  async list(): Promise<ApiResult<{ validators: ChainValidator[] }>> {
+  async list(): Promise<ApiResult<{ validators: ChainValidator[]; partial?: boolean; partialReasons?: string[] }>> {
     return api.get('/api/validators/list');
   }
 
-  async leaderboard(): Promise<ApiResult<{ validators: ValidatorLeaderboardEntry[] }>> {
+  /**
+   * `partial` is the completeness of the chain reads this ranking was built
+   * from: the bonded validator set, the slashing signing records and the
+   * bonded pool are three separate paged reads, and if any of them stopped
+   * early or failed, some of the terms in every reputation score are missing
+   * from it. A ranking is not the whole truth in that case, and the page has
+   * to say so rather than rendering the rows as if nothing had.
+   */
+  async leaderboard(): Promise<ApiResult<{ validators: ValidatorLeaderboardEntry[]; partial?: boolean; partialReasons?: string[] }>> {
     return api.get('/api/validators/leaderboard');
   }
 

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import { COMMAND_EXAMPLES, parseCommand, type ParsedCommand } from './commandParser';
+import { WASM_TX_UNAVAILABLE_REASON } from './wasmTx';
 
 const ADDR = 'mall1qv9pzxqlyckngw6zf9g9whn9d3eh4qvg6yv336';
 const OTHER = 'mall1qvdrzjzlw6x6fw7jayqpwtj9t3ec4gdchnnmtc';
@@ -24,7 +25,6 @@ describe('reads', () => {
     expect(c.intent).toEqual({ kind: 'balance', address: ADDR });
     expect(c.risk).toBe('read');
     expect(c.needsMnemonic).toBe(false);
-    expect(c.needsWasm).toBe(false);
     expect(c.builder).toBe('walletApi.getBalance');
     expect(c.summary).toContain('Nothing is signed');
   });
@@ -198,41 +198,28 @@ describe('marketplace', () => {
   });
 });
 
-describe('wasm', () => {
-  test('store and deploy are the only commands that need an attached module', () => {
-    const store = ok('store wasm');
-    expect(store.intent.kind).toBe('storeCode');
-    expect(store.needsWasm).toBe(true);
-    expect(store.needsMnemonic).toBe(true);
-    expect(store.risk).toBe('write');
-
-    const deploy = ok('deploy label "counter" init {"count":0}');
-    expect(deploy.intent).toEqual({ kind: 'deploy', label: 'counter', initMsg: { count: 0 } });
-    expect(deploy.needsWasm).toBe(true);
-    expect(deploy.summary).toContain('Two transactions');
-
-    expect(ok(`instantiate 41 label "counter" init {"count":0}`).needsWasm).toBe(false);
-    expect(ok(`execute ${ADDR} {"increment":{}}`).needsWasm).toBe(false);
+describe('wasm is refused before parsing transaction parameters', () => {
+  test.each([
+    'store wasm',
+    'upload the wasm bytecode file',
+    'instantiate 41 label "counter" init {"count":0}',
+    'init code 41 label "counter"',
+    'deploy label "counter" init {"count":0}',
+    'store and instantiate label "counter"',
+    'upload and instantiate label "counter"',
+    `execute ${ADDR} {"increment":{}}`,
+    `call contract ${ADDR} with msg {"a":1}`,
+    `run contract ${ADDR} {"a":1}`,
+  ])('%s fails closed with the compatibility reason', (text) => {
+    const r = bad(text);
+    expect(r.error).toBe(WASM_TX_UNAVAILABLE_REASON);
+    expect(r.hint).toContain('inspect a module locally');
   });
 
-  test('instantiate keeps the code ID and label the developer typed', () => {
-    const c = ok('instantiate code 41 label counter init {"count": 7, "owner": "ada"}');
-    expect(c.intent).toEqual({ kind: 'instantiate', codeId: '41', label: 'counter', initMsg: { count: 7, owner: 'ada' } });
-    expect(bad('instantiate 41 {"count":0}').hint).toBe('instantiate 41 label "counter" init {"count":0}');
-  });
-
-  test('deploy without a label falls back to "contract", never to a guess about funds', () => {
-    expect(ok('deploy init {"count":0}').intent).toEqual({ kind: 'deploy', label: 'contract', initMsg: { count: 0 } });
-    expect(ok('store and instantiate label "x"').intent.kind).toBe('deploy');
-  });
-
-  test('a contract call needs a JSON object message', () => {
-    const c = ok(`execute ${ADDR} {"increment":{}}`);
-    expect(c.intent).toEqual({ kind: 'execute', contractAddress: ADDR, executeMsg: { increment: {} } });
-    expect(bad(`execute ${ADDR}`).hint).toBe('execute mall1… {"increment":{}}');
-    expect(bad(`execute ${ADDR} [1,2]`).error).toContain('must be a JSON object');
-    expect(bad(`execute ${ADDR} {broken`).error).toContain('does not parse');
-    expect(ok(`call contract ${ADDR} with msg {"a":1}`).intent).toEqual({ kind: 'execute', contractAddress: ADDR, executeMsg: { a: 1 } });
+  test('malformed WASM input gets the same refusal instead of a signing preview', () => {
+    expect(bad('instantiate 41 {"count":0}').error).toBe(WASM_TX_UNAVAILABLE_REASON);
+    expect(bad(`execute ${ADDR} {broken`).error).toBe(WASM_TX_UNAVAILABLE_REASON);
+    expect(bad('deploy').error).toBe(WASM_TX_UNAVAILABLE_REASON);
   });
 });
 
@@ -268,7 +255,7 @@ describe('refusal is the default', () => {
       `send 1 MALL to ${ADDR}`, 'stake 1 MALL', 'unstake s1', `delegate 1 stake to ${VAL}`,
       'vote yes on proposal 1', 'propose "A title" : A long enough summary deposit 1 stake',
       'swap 1 stake for umall in pool 1 min 1 umall', `escrow 1 stake with ${ADDR} for "work"`,
-      'release e1', 'dispute e1', 'store wasm', 'instantiate 1 label x', 'deploy', `execute ${ADDR} {"a":{}}`,
+      'release e1', 'dispute e1',
     ];
     for (const text of signing) expect(ok(text).needsMnemonic, text).toBe(true);
     expect(ok(`balance of ${ADDR}`).needsMnemonic).toBe(false);

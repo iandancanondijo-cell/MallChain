@@ -1,77 +1,38 @@
 /**
- * CameraCapture — a one-shot camera capture widget for KYC document
- * uploads. Lets the user either take a live photo of the ID (front or
- * back, depending on `side`) with their phone or laptop camera, or fall
- * back to a regular file picker when no camera is available, the user
- * declines permission, or the captured image is unreadable.
+ * One-shot KYC document capture/upload widget.
  *
- * Why a dedicated component instead of inline in KycSession: the camera
- * lifecycle (getUserMedia stream, canvas snapshot, stream cleanup on
- * unmount, retry with a fresh stream on "Retake") is enough bookkeeping
- * that duplicating it for front + back would double the chance of
- * leaving a camera indicator on after navigation. Keeping it here means
- * the stream starts/stops on mount/unmount exactly once per side.
- *
- * Output is always a `File`, not a data URL — that matches what
- * /api/kyc/document already accepts, and lets the existing upload path
- * do MIME-byte-level validation server-side instead of trusting a base64
- * string that round-trips through TextEncoder.
- *
- * Browser caveats:
- *   - getUserMedia is only available in secure contexts (HTTPS or
- *     localhost). Production frontend is HTTPS; localhost dev works.
- *   - Permission state is "denied" after the first refusal until the user
- *     changes it in browser settings; we surface this so the file fallback
- *     is obvious instead of silently looping back to the permission
- *     prompt.
- *   - iOS Safari may report camera as "environment" only on specific OS
- *     versions; we try environment first then fall back to any camera
- *     rather than crashing if "environment" is unsupported.
+ * The video is rendered before the acquired MediaStream is attached by an
+ * effect. Attaching it inside getUserMedia's continuation used to run while
+ * videoRef.current was still null, leaving a permanently blank preview.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Camera, RefreshCw, Upload, X } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Camera, Check, FileText, RefreshCw, Upload, X } from 'lucide-react';
+import {
+  KYC_DOCUMENT_ACCEPT,
+  kycApi,
+  validateKycDocumentFile,
+} from '../services/kycApi';
 import './CameraCapture.css';
 
-type CaptureMode = 'idle' | 'streaming' | 'captured' | 'upload-fallback';
+type CaptureMode = 'idle' | 'requesting' | 'streaming' | 'ready';
 
 export interface CameraCaptureProps {
-  /** Which ID side this slot is for — drives default camera facing and
-   *  the label shown above the preview. */
   side: 'front' | 'back';
-  /** A user-supplied file (from the file-picker fallback) — kept separate
-   *  from the captured-blob path so review can show provenance. */
-  file: File | null;
-  /** A captured photo Blob (from the camera path) — non-null implies the
-   *  user pressed the shutter rather than picked a file. */
-  capturedBlob: Blob | null;
-  /** Whether the upload widget should show its loading spinner. */
-  uploading?: boolean;
-  /** Inline error message (validation/upload failure, permission denied). */
-  error?: string;
-  /** Short caption explaining what the camera should see. */
-  hint?: string;
-  /** Whether the slot has been completed (already uploaded, name known). */
+  /** Existing server ref (for a resumed draft or a successful upload). */
+  documentRef?: string;
+  /** Display-only filename persisted by the parent wizard. */
   fileName?: string;
-  onCapture: (blob: Blob, fileName: string) => void;
-  onFile: (file: File) => void;
-  onClear: () => void;
-  /** Disable interactions while the parent is sending the upload. */
+  hint?: string;
+  /** Parent-level validation message, e.g. "Back of ID is required". */
+  error?: string;
   disabled?: boolean;
-}
-
-const MAX_BYTES = 10 * 1024 * 1024;
-const ALLOWED_TYPES = ['image/png', 'image/jpeg', 'application/pdf'];
-
-function blobToFile(blob: Blob, name: string): File {
-  // Camera snapshots are always PNG by canvas.toBlob default; renaming
-  // matters for the multer fileFilter + the user-facing "what did I
-  // upload?" label later in the wizard summary.
-  return new File([blob], name, { type: blob.type || 'image/png' });
+  onUploaded: (documentRef: string, fileName: string) => void;
+  onClear: () => void;
+  /** Lets the wizard block Continue while this side is uploading. */
+  onUploadingChange?: (uploading: boolean) => void;
 }
 
 function todayStamp(): string {
-  // YYYYMMDD-HHmmss in local time — fine for a user-facing filename,
-  // collisions across seconds during one wizard are unlikely.
   const d = new Date();
   const pad = (n: number) => String(n).padStart(2, '0');
   return (
@@ -80,170 +41,319 @@ function todayStamp(): string {
   );
 }
 
+function cameraFailure(error: unknown): { message: string; permissionDenied: boolean } {
+  const name = (error as { name?: string } | null)?.name;
+  if (name === 'NotAllowedError' || name === 'SecurityError') {
+    return {
+      permissionDenied: true,
+      message: 'Camera access was denied. Allow camera permission in your browser settings and try again, or choose a saved photo.',
+    };
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return { permissionDenied: false, message: 'No camera was found on this device. Choose a saved photo or scan instead.' };
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return { permissionDenied: false, message: 'The camera is in use by another app or could not start. Close the other app and retry, or choose a saved photo.' };
+  }
+  if (name === 'OverconstrainedError') {
+    return { permissionDenied: false, message: 'The camera does not support the requested settings. Try again, or choose a saved photo.' };
+  }
+  if (name === 'AbortError') {
+    return { permissionDenied: false, message: 'Camera startup was interrupted. Try again, or choose a saved photo.' };
+  }
+  return { permissionDenied: false, message: 'The camera could not start. Try again, or choose a saved photo or scan.' };
+}
+
 export default function CameraCapture({
   side,
-  file,
-  capturedBlob,
-  uploading,
-  error,
-  hint,
+  documentRef,
   fileName,
-  onCapture,
-  onFile,
-  onClear,
+  hint,
+  error,
   disabled,
+  onUploaded,
+  onClear,
+  onUploadingChange,
 }: CameraCaptureProps) {
-  const [mode, setMode] = useState<CaptureMode>(capturedBlob || file ? 'upload-fallback' : 'idle');
-  const [permissionDenied, setPermissionDenied] = useState(false);
+  const [mode, setMode] = useState<CaptureMode>(documentRef ? 'ready' : 'idle');
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [stream, setStream] = useState<MediaStream | null>(null);
+  const [uploading, setUploading] = useState(false);
   const [streamError, setStreamError] = useState<string | null>(null);
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [permissionDenied, setPermissionDenied] = useState(false);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
-  const stopStream = useCallback(() => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
-    }
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const cameraAttemptRef = useRef(0);
+  const uploadRequestRef = useRef(0);
+  const mountedRef = useRef(false);
+  const uploadingRef = useRef(false);
+  const onUploadingChangeRef = useRef(onUploadingChange);
+  onUploadingChangeRef.current = onUploadingChange;
+
+  const detachStream = useCallback(() => {
+    const current = streamRef.current;
+    streamRef.current = null;
+    current?.getTracks().forEach((track) => track.stop());
     if (videoRef.current) videoRef.current.srcObject = null;
   }, []);
 
-  // Tear down the stream on unmount OR when transitioning away from
-  // 'streaming' — leaving a getUserMedia stream alive past component
-  // unmount leaves the camera indicator light stuck on the OS. The
-  // dependency on `mode` is what catches the "user just captured an
-  // image" transition.
-  useEffect(() => () => stopStream(), [stopStream]);
+  const stopStream = useCallback(() => {
+    detachStream();
+    setStream(null);
+  }, [detachStream]);
+
   useEffect(() => {
-    if (mode !== 'streaming') stopStream();
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cameraAttemptRef.current += 1;
+      uploadRequestRef.current += 1;
+      detachStream();
+      if (uploadingRef.current) onUploadingChangeRef.current?.(false);
+    };
+  }, [detachStream]);
+
+  useEffect(() => {
+    if (mode !== 'streaming' && mode !== 'requesting') stopStream();
   }, [mode, stopStream]);
 
-  const startStream = useCallback(async () => {
-    setStreamError(null);
-    setPermissionDenied(false);
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setStreamError('This browser does not support camera capture — use the upload option below.');
-      setMode('upload-fallback');
+  // This effect runs only after the conditionally-rendered <video> mounts.
+  // That ordering is the fix for the blank live preview.
+  useEffect(() => {
+    if (mode !== 'streaming' || !stream) return;
+    const video = videoRef.current;
+    if (!video) return;
+    video.srcObject = stream;
+    try {
+      void video.play()?.catch(() => {
+        // Muted + playsInline normally avoids autoplay rejection. Frames may
+        // still be capturable, so do not turn a play() rejection into a fatal
+        // camera error or expose the browser's raw exception text.
+      });
+    } catch {
+      // See above: capture remains available if the browser has frames.
+    }
+    return () => {
+      if (video.srcObject === stream) video.srcObject = null;
+    };
+  }, [mode, stream]);
+
+  // Object URLs are created only for images. PDFs get a safe file card, and
+  // every URL is revoked on replacement and unmount.
+  useEffect(() => {
+    if (!selectedFile || selectedFile.type === 'application/pdf') {
+      setPreviewUrl(null);
       return;
     }
+    let url: string | null = null;
     try {
-      // Prefer the rear camera on phones (the one you'd use to photograph
-      // a physical ID). On laptops the spec just returns the built-in
-      // webcam. Falling back to the user camera is what keeps iOS Safari
-      // happy when it refuses "environment".
-      const constraints: MediaStreamConstraints = {
-        video: { facingMode: { ideal: side === 'back' ? 'environment' : 'environment' } },
-        audio: false,
-      };
-      let stream: MediaStream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia(constraints);
-      } catch {
-        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-      }
-      streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play().catch(() => {});
-      }
-      setMode('streaming');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/Permission|NotAllowed/i.test(msg)) {
-        setPermissionDenied(true);
-        setStreamError('Camera permission was denied. You can still upload a saved photo or scan.');
-      } else {
-        setStreamError(`Camera unavailable: ${msg}. You can still upload a saved photo or scan.`);
-      }
-      setMode('upload-fallback');
+      url = URL.createObjectURL(selectedFile);
+      setPreviewUrl(url);
+    } catch {
+      setPreviewUrl(null);
     }
-  }, [side]);
+    return () => {
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [selectedFile]);
+
+  const uploadFile = useCallback(async (file: File) => {
+    const requestId = ++uploadRequestRef.current;
+    uploadingRef.current = true;
+    setUploading(true);
+    onUploadingChangeRef.current?.(true);
+    setUploadError(null);
+    try {
+      const result = await kycApi.uploadDocument(file, side);
+      if (!mountedRef.current || requestId !== uploadRequestRef.current) return;
+      if (!result.ok || !result.data?.documentRef) {
+        setUploadError(result.error || 'Document upload failed. Please try again.');
+        return;
+      }
+      onUploaded(result.data.documentRef, file.name);
+    } catch {
+      if (mountedRef.current && requestId === uploadRequestRef.current) {
+        setUploadError('Document upload failed. Check your connection and try again.');
+      }
+    } finally {
+      if (mountedRef.current && requestId === uploadRequestRef.current) {
+        uploadingRef.current = false;
+        setUploading(false);
+        onUploadingChangeRef.current?.(false);
+      }
+    }
+  }, [onUploaded, side]);
+
+  const startStream = useCallback(async () => {
+    if (disabled || uploading) return;
+    const attempt = ++cameraAttemptRef.current;
+    stopStream();
+    setMode('requesting');
+    setStreamError(null);
+    setUploadError(null);
+    setPermissionDenied(false);
+
+    if (window.isSecureContext === false) {
+      setStreamError('Camera access requires HTTPS (or localhost). Open this page securely, or choose a saved photo.');
+      setMode('idle');
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setStreamError('This browser does not support camera capture. Choose a saved photo or scan instead.');
+      setMode('idle');
+      return;
+    }
+
+    try {
+      let acquired: MediaStream;
+      try {
+        acquired = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
+          },
+          audio: false,
+        });
+      } catch (primaryError) {
+        // Only an over-constrained request gets a second attempt. Retrying
+        // NotAllowedError/NotFoundError doubles prompts and hides the real,
+        // actionable failure.
+        if ((primaryError as { name?: string } | null)?.name !== 'OverconstrainedError') throw primaryError;
+        acquired = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      }
+
+      if (!mountedRef.current || attempt !== cameraAttemptRef.current) {
+        acquired.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      streamRef.current = acquired;
+      setStream(acquired);
+      setMode('streaming');
+    } catch (cameraError) {
+      if (!mountedRef.current || attempt !== cameraAttemptRef.current) return;
+      const failure = cameraFailure(cameraError);
+      setPermissionDenied(failure.permissionDenied);
+      setStreamError(failure.message);
+      setMode('idle');
+    }
+  }, [disabled, stopStream, uploading]);
 
   const snap = useCallback(async () => {
     const video = videoRef.current;
-    if (!video || !streamRef.current) return;
-    const w = video.videoWidth;
-    const h = video.videoHeight;
-    if (!w || !h) {
-      setStreamError('Camera frame not ready — try again in a moment.');
+    if (!video || !streamRef.current || uploading) return;
+    const width = video.videoWidth;
+    const height = video.videoHeight;
+    if (!width || !height) {
+      setStreamError('The camera frame is not ready yet. Wait a moment and press Capture again.');
       return;
     }
-    const canvas = document.createElement('canvas');
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      setStreamError('Could not capture the frame — try again or upload a file instead.');
-      return;
+
+    let blob: Blob | null = null;
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const context = canvas.getContext('2d');
+      if (!context) throw new Error('Canvas context unavailable');
+      context.drawImage(video, 0, 0, width, height);
+      blob = await new Promise<Blob | null>((resolve, reject) => {
+        try {
+          canvas.toBlob((result) => resolve(result), 'image/png');
+        } catch (captureError) {
+          reject(captureError);
+        }
+      });
+    } catch {
+      blob = null;
     }
-    ctx.drawImage(video, 0, 0, w, h);
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob((b) => resolve(b), 'image/png', 0.92)
-    );
+
     if (!blob) {
-      setStreamError('Capture failed — try again or upload a file instead.');
+      stopStream();
+      setMode('idle');
+      setStreamError('The photo could not be created. Try Capture again, or choose a saved image.');
       return;
     }
-    if (blob.size > MAX_BYTES) {
-      setStreamError(`Image is too large (${Math.round(blob.size / 1024 / 1024)} MB) — keep each ID photo under 10 MB.`);
+
+    let file: File;
+    try {
+      file = new File([blob], `id-${side}-${todayStamp()}.png`, { type: 'image/png' });
+    } catch {
+      stopStream();
+      setMode('idle');
+      setStreamError('This browser could not prepare the captured photo. Choose a saved image instead.');
       return;
     }
-    const file = blobToFile(blob, `id-${side}-${todayStamp()}.png`);
-    onCapture(blob, file.name);
-    setMode('captured');
-  }, [onCapture, side]);
-
-  const previewUrl = useMemo(() => {
-    if (mode === 'captured' && capturedBlob) return URL.createObjectURL(capturedBlob);
-    if (mode === 'upload-fallback' && capturedBlob) return URL.createObjectURL(capturedBlob);
-    return null;
-  }, [mode, capturedBlob]);
-
-  // Revoke the object URL when it changes so we don't leak — important
-  // because each retake creates a fresh blob, and the wizard captures
-  // both front and back, so without this we'd leak 2+ URLs per wizard.
-  useEffect(() => {
-    return () => {
-      if (previewUrl) URL.revokeObjectURL(previewUrl);
-    };
-  }, [previewUrl]);
-
-  const openPicker = () => fileInputRef.current?.click();
-
-  const handleFile = (f: File | null) => {
-    if (!f) return;
-    if (!ALLOWED_TYPES.includes(f.type)) {
-      setStreamError('Unsupported format — upload a PNG, JPG, or PDF.');
+    const validation = validateKycDocumentFile(file);
+    if (!validation.file) {
+      stopStream();
+      setMode('idle');
+      setStreamError(validation.error);
       return;
     }
-    if (f.size > MAX_BYTES) {
-      setStreamError(`That file is larger than 10 MB — try a smaller copy.`);
-      return;
-    }
+
+    stopStream();
+    setSelectedFile(validation.file);
     setStreamError(null);
-    onFile(f);
-    setMode('upload-fallback');
+    setMode('ready');
+    await uploadFile(validation.file);
+  }, [side, stopStream, uploadFile, uploading]);
+
+  const handleFile = (file: File | null) => {
+    if (!file || disabled || uploading) return;
+    const validation = validateKycDocumentFile(file);
+    if (!validation.file) {
+      setUploadError(validation.error);
+      return;
+    }
+    setSelectedFile(validation.file);
+    setStreamError(null);
+    setUploadError(null);
+    setMode('ready');
+    void uploadFile(validation.file);
   };
 
-  const retake = () => {
-    onClear();
+  const clearSelection = () => {
+    if (uploading) return;
+    cameraAttemptRef.current += 1;
+    stopStream();
+    setSelectedFile(null);
+    setUploadError(null);
+    setStreamError(null);
+    setPermissionDenied(false);
     setMode('idle');
+    onClear();
+  };
+
+  const cancelCamera = () => {
+    cameraAttemptRef.current += 1;
+    stopStream();
+    setMode(documentRef || selectedFile ? 'ready' : 'idle');
     setStreamError(null);
   };
 
-  const fileChosen = !!(file || capturedBlob);
   const placeholderLabel = side === 'front' ? 'Front of ID' : 'Back of ID';
+  const hasSelection = !!selectedFile;
+  const hasDocument = !!documentRef;
+  const showFileCard = !!selectedFile && selectedFile.type === 'application/pdf';
+  const displayName = selectedFile?.name || fileName;
+  const visibleError = uploadError || streamError || error;
+  const interactionsDisabled = !!disabled || uploading;
 
   return (
-    <div className={`cam-cap${error ? ' has-error' : ''}${disabled ? ' is-disabled' : ''}`} aria-busy={uploading ? 'true' : undefined}>
+    <div className={`cam-cap${visibleError ? ' has-error' : ''}${disabled ? ' is-disabled' : ''}`} aria-busy={uploading ? 'true' : undefined}>
       <div className="cam-cap-head">
         <span className="cam-cap-label">
           <Camera size={14} aria-hidden="true" />
           {placeholderLabel}
         </span>
-        {fileChosen && !uploading && (
-          <button type="button" className="cam-cap-clear" onClick={retake} aria-label={`Replace ${placeholderLabel.toLowerCase()}`}>
-            <RefreshCw size={12} aria-hidden="true" /> Replace
+        {(hasSelection || hasDocument) && !uploading && (
+          <button type="button" className="cam-cap-clear" onClick={clearSelection} aria-label={`Remove ${placeholderLabel.toLowerCase()}`}>
+            <X size={12} aria-hidden="true" /> Remove
           </button>
         )}
       </div>
@@ -260,83 +370,105 @@ export default function CameraCapture({
           />
         )}
 
-        {mode !== 'streaming' && fileChosen && previewUrl && (
-          <img className="cam-cap-preview" src={previewUrl} alt={`Captured ${placeholderLabel.toLowerCase()} preview`} />
+        {mode !== 'streaming' && hasSelection && previewUrl && (
+          <img className="cam-cap-preview" src={previewUrl} alt={`${side} of ID preview`} />
         )}
 
-        {mode !== 'streaming' && !fileChosen && (
-          <div className="cam-cap-empty">
-            <Camera size={28} aria-hidden="true" />
-            <span className="cam-cap-empty-text">{hint || `Tap below to capture the ${placeholderLabel.toLowerCase()} of your ID, or upload a saved photo or scan.`}</span>
+        {mode !== 'streaming' && (showFileCard || (hasDocument && !hasSelection)) && (
+          <div className="cam-cap-file">
+            <FileText size={28} aria-hidden="true" />
+            <span className="cam-cap-file-text">
+              <b>{hasDocument && !hasSelection ? 'Document uploaded' : 'PDF selected'}</b>
+              {displayName && <small title={displayName}>{displayName}</small>}
+              {!hasDocument && selectedFile && <small>{Math.max(1, Math.ceil(selectedFile.size / 1024))} KB · up to 10 MB</small>}
+            </span>
+            {hasDocument && <Check size={18} aria-hidden="true" />}
           </div>
         )}
 
-        {uploading && (
+        {mode !== 'streaming' && !hasSelection && !hasDocument && (
+          <div className="cam-cap-empty">
+            <Camera size={28} aria-hidden="true" />
+            <span className="cam-cap-empty-text">{hint || `Capture the ${placeholderLabel.toLowerCase()} of your ID, or upload a saved photo or scan.`}</span>
+          </div>
+        )}
+
+        {(uploading || mode === 'requesting') && (
           <div className="cam-cap-loading" role="status">
-            <span className="cam-cap-loading-text">Uploading…</span>
+            <span className="cam-cap-loading-text">{uploading ? 'Uploading…' : 'Starting camera…'}</span>
           </div>
         )}
       </div>
 
-      {streamError && (
+      {visibleError && (
         <div className="cam-cap-error" role="alert">
-          {streamError}
+          {visibleError}
         </div>
       )}
 
-      {error && (
-        <div className="cam-cap-error" role="alert">
-          {error}
-        </div>
-      )}
+      <div className="cam-cap-actions">
+        {mode === 'idle' && !hasSelection && !hasDocument && (
+          <>
+            <button type="button" className="cam-cap-btn cam-cap-btn-primary" onClick={startStream} disabled={interactionsDisabled}>
+              <Camera size={14} aria-hidden="true" /> {permissionDenied ? 'Try camera again' : 'Open camera'}
+            </button>
+            <button type="button" className="cam-cap-btn" onClick={() => fileInputRef.current?.click()} disabled={interactionsDisabled}>
+              <Upload size={14} aria-hidden="true" /> Upload image
+            </button>
+          </>
+        )}
 
-      {!disabled && (
-        <div className="cam-cap-actions">
-          {mode === 'idle' && (
-            <>
-              <button type="button" className="cam-cap-btn cam-cap-btn-primary" onClick={startStream}>
-                <Camera size={14} aria-hidden="true" /> Open camera
-              </button>
-              <button type="button" className="cam-cap-btn" onClick={openPicker}>
-                <Upload size={14} aria-hidden="true" /> Upload image
-              </button>
-            </>
-          )}
+        {mode === 'requesting' && (
+          <button type="button" className="cam-cap-btn" onClick={cancelCamera} disabled={disabled}>
+            Cancel
+          </button>
+        )}
 
-          {mode === 'streaming' && (
-            <>
-              <button type="button" className="cam-cap-btn cam-cap-btn-primary" onClick={snap}>
-                <Camera size={14} aria-hidden="true" /> Capture
-              </button>
-              <button type="button" className="cam-cap-btn" onClick={() => { stopStream(); setMode('upload-fallback'); }}>
-                <Upload size={14} aria-hidden="true" /> Upload instead
-              </button>
-              <button type="button" className="cam-cap-btn cam-cap-btn-icon" onClick={() => { stopStream(); setMode('idle'); }} aria-label="Cancel camera">
-                <X size={14} aria-hidden="true" />
-              </button>
-            </>
-          )}
+        {mode === 'streaming' && (
+          <>
+            <button type="button" className="cam-cap-btn cam-cap-btn-primary" onClick={snap} disabled={interactionsDisabled}>
+              <Camera size={14} aria-hidden="true" /> Capture
+            </button>
+            <button type="button" className="cam-cap-btn" onClick={cancelCamera} disabled={disabled}>
+              <Upload size={14} aria-hidden="true" /> Upload instead
+            </button>
+            <button type="button" className="cam-cap-btn cam-cap-btn-icon" onClick={cancelCamera} disabled={disabled} aria-label="Cancel camera">
+              <X size={14} aria-hidden="true" />
+            </button>
+          </>
+        )}
 
-          {(mode === 'captured' || mode === 'upload-fallback') && fileChosen && (
-            <>
-              {fileName && <span className="cam-cap-filename" title={fileName}>{fileName}</span>}
-              <button type="button" className="cam-cap-btn" onClick={permissionDenied ? openPicker : startStream}>
-                <Camera size={14} aria-hidden="true" /> {permissionDenied ? 'Try upload again' : `Retake ${placeholderLabel.toLowerCase()}`}
+        {(mode === 'ready' || hasDocument) && mode !== 'streaming' && mode !== 'requesting' && (
+          <>
+            {displayName && <span className="cam-cap-filename" title={displayName}>{displayName}</span>}
+            {hasSelection && uploadError && (
+              <button type="button" className="cam-cap-btn cam-cap-btn-primary" onClick={() => void uploadFile(selectedFile!)} disabled={interactionsDisabled}>
+                <RefreshCw size={14} aria-hidden="true" /> Try upload again
               </button>
-              <button type="button" className="cam-cap-btn" onClick={openPicker}>
-                <Upload size={14} aria-hidden="true" /> Choose different file
-              </button>
-            </>
-          )}
-        </div>
-      )}
+            )}
+            <button type="button" className="cam-cap-btn" onClick={startStream} disabled={interactionsDisabled}>
+              <Camera size={14} aria-hidden="true" /> Retake {placeholderLabel.toLowerCase()}
+            </button>
+            <button type="button" className="cam-cap-btn" onClick={() => fileInputRef.current?.click()} disabled={interactionsDisabled}>
+              <Upload size={14} aria-hidden="true" /> Choose different file
+            </button>
+          </>
+        )}
+      </div>
 
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/png,image/jpeg,application/pdf"
+        accept={KYC_DOCUMENT_ACCEPT}
         className="cam-cap-hidden"
-        onChange={(e) => handleFile(e.target.files?.[0] ?? null)}
+        aria-label={`Upload ${placeholderLabel.toLowerCase()} file`}
+        disabled={interactionsDisabled}
+        onChange={(event) => {
+          const file = event.currentTarget.files?.[0] ?? null;
+          // Reset so selecting the same path again still emits change.
+          event.currentTarget.value = '';
+          handleFile(file);
+        }}
       />
     </div>
   );

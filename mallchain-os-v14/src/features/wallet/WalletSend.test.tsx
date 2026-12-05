@@ -18,6 +18,7 @@ import WalletSend from './WalletSend';
 import { store } from '../../store/store';
 import { sendMallcoinTransfer, MallcoinTxError } from '../../services/mallcoinTx';
 import { requestMnemonic } from '../../services/mnemonicAccess';
+import { receiveApi } from '../../services/receiveApi';
 import { authService } from '../../services/auth';
 import { RateLimitError } from '../../services/api';
 
@@ -60,15 +61,60 @@ vi.mock('../../services/mnemonicAccess', () => ({
   requestMnemonic: vi.fn(),
 }));
 
+/**
+ * The send page checks the recipient's stated-amount intent on every valid
+ * address and claims one-time receive codes; both hit the network. Defaults
+ * (no active intent, spendable code) are re-applied in beforeEach.
+ */
+vi.mock('../../services/receiveApi', () => ({
+  // WalletSend catches this class by instanceof after a rejected broadcast —
+  // mocking the module removes the real export, so the shape must be stubbed
+  // here or every broadcast-failure test crashes inside its own catch block.
+  ReceiveAmountMismatchError: class ReceiveAmountMismatchError extends Error {
+    readonly kind = 'receive_amount_mismatch' as const;
+    expectedAmountMlcns = 0;
+    attemptedAmountMlcns = 0;
+  },
+  receiveApi: {
+    getActive: vi.fn(),
+    claimCode: vi.fn(),
+  },
+}));
+
+vi.mock('../../hooks/useAddressBook', () => ({
+  useAddressBook: () => ({ contacts: [{ id: '1', label: 'Alice', address: RECIPIENT_ADDRESS, network: 'mainnet', createdAt: 1 }], loading: false, error: '', reload: vi.fn() }),
+}));
+
+/**
+ * The real scanner needs a camera, so the component tests stand in for a
+ * completed decode. What they pin is the hand-off: a scan must land in exactly
+ * the same two fields a typed address and amount would, no further down the
+ * flow than that.
+ */
+vi.mock('../../components/AddressScanner', () => ({
+  default: ({ onScanned }: { onScanned: (wallet: { address: string; amount: string | null; scanToken: string | null }) => void }) => (
+    <button type="button" data-testid="scanner" onClick={() => onScanned(scanned)} />
+  ),
+}));
+
 const SENDER_ADDRESS = 'mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg';
 const RECIPIENT_ADDRESS = 'mall1x9vewxjw4k748lc5sd4vgy273tka3thdyvvxm6';
 const UNIFORM_MNEMONIC = Array(12).fill('abandon').join(' ');
+const scanned: { address: string; amount: string | null; scanToken: string | null } =
+  { address: RECIPIENT_ADDRESS, amount: '12.5', scanToken: null };
 
 describe('WalletSend', () => {
   beforeEach(() => {
     store.reset();
     sessionStorage.clear();
     price = PRICE_LOADING;
+    scanned.amount = '12.5';
+    scanned.scanToken = null;
+    vi.mocked(receiveApi.getActive).mockReset().mockResolvedValue({ ok: true, data: { success: true, active: null } });
+    vi.mocked(receiveApi.claimCode).mockReset().mockResolvedValue({
+      ok: true,
+      data: { success: true, replay: false, walletAddress: RECIPIENT_ADDRESS, amountMlcns: null },
+    });
     vi.mocked(sendMallcoinTransfer).mockReset();
     vi.mocked(requestMnemonic).mockReset();
     vi.mocked(requestMnemonic).mockResolvedValue(UNIFORM_MNEMONIC);
@@ -123,6 +169,13 @@ describe('WalletSend', () => {
 
     await waitFor(() => expect(screen.getByText('REALTXHASH123')).toBeInTheDocument());
     expect(screen.getByText('Sent 10 MALL')).toBeInTheDocument();
+  });
+
+  test('choosing a contact fills the full recipient address', async () => {
+    render(<WalletSend />);
+    fireEvent.click(screen.getByRole('button', { name: 'Choose contact' }));
+    fireEvent.click(screen.getByRole('button', { name: /Alice/ }));
+    expect(screen.getByPlaceholderText(/mall1… \(bech32 address\)/i)).toHaveValue(RECIPIENT_ADDRESS);
   });
 
   test('cancelling the PIN challenge never calls sendMallcoinTransfer', async () => {
@@ -405,5 +458,73 @@ describe('WalletSend', () => {
     expect(screen.getByText('PENDINGTX7')).toBeInTheDocument();
     expect(screen.queryByText(/Timed out/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/failed/i)).not.toBeInTheDocument();
+  });
+
+  test('scanning a wallet code loads the recipient and its stated amount into the same fields', () => {
+    scanned.amount = '12.5';
+    render(<WalletSend />);
+
+    // Nothing opens until it is asked for — the camera must not start on page load.
+    expect(screen.queryByTestId('scanner')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Scan a wallet/i }));
+    expect(screen.getByTestId('scanner')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('scanner'));
+    expect(screen.getByPlaceholderText(/mall1… \(bech32 address\)/i).value).toBe(RECIPIENT_ADDRESS);
+    expect(screen.getByPlaceholderText('0.00').value).toBe('12.5');
+    // The modal closes on a good decode, so the form is usable again immediately.
+    expect(screen.queryByTestId('scanner')).not.toBeInTheDocument();
+  });
+
+  test('a scan with no stated amount fills only the recipient and leaves the amount to the sender', () => {
+    scanned.amount = null;
+    render(<WalletSend />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Scan a wallet/i }));
+    fireEvent.click(screen.getByTestId('scanner'));
+
+    expect(screen.getByPlaceholderText(/mall1… \(bech32 address\)/i).value).toBe(RECIPIENT_ADDRESS);
+    expect(screen.getByPlaceholderText('0.00').value).toBe('');
+  });
+
+  test('a one-time receive code is claimed before it pre-fills', async () => {
+    scanned.amount = null;
+    scanned.scanToken = '000000000000000000000001';
+    render(<WalletSend />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Scan a wallet/i }));
+    fireEvent.click(screen.getByTestId('scanner'));
+
+    await waitFor(() => {
+      expect(screen.getByPlaceholderText(/mall1… \(bech32 address\)/i).value).toBe(RECIPIENT_ADDRESS);
+    });
+    // The claim is the gate, not a side effect: nothing lands in the form
+    // before the server says this account may spend the code.
+    expect(vi.mocked(receiveApi.claimCode)).toHaveBeenCalledWith('000000000000000000000001');
+  });
+
+  test('a spent one-time code refuses the pre-fill and says so', async () => {
+    scanned.amount = null;
+    scanned.scanToken = 'aaaaaaaaaaaaaaaaaaaaaaaa';
+    // The backend answers 410 with a machine code in `error` and the display
+    // prose in `serverMessage` — the banner must show the prose, not the code.
+    vi.mocked(receiveApi.claimCode).mockResolvedValueOnce({
+      ok: false,
+      code: 410,
+      error: 'scan_code_spent',
+      serverMessage: 'This payment code has already been used. Ask the receiver to generate a new one, or type their wallet address.',
+    });
+    render(<WalletSend />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Scan a wallet/i }));
+    fireEvent.click(screen.getByTestId('scanner'));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toMatch(/already been used/i);
+    // The refused link must not smuggle the recipient into the form — the
+    // address stays typeable, the code is not usable.
+    expect(screen.getByPlaceholderText(/mall1… \(bech32 address\)/i).value).toBe('');
+    expect(screen.getByPlaceholderText('0.00').value).toBe('');
   });
 });

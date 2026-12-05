@@ -17,7 +17,7 @@ import { store } from '../store/store';
 import { useStoreVersion, fmtNum, StatusChip, toast } from '../components/ui';
 import { useTransactionData } from '../hooks/useTransactionData';
 import { useTxTypes } from '../hooks/useTxTypes';
-import { txIcon, txTimeText, txTitle } from '../utils/txPresentation';
+import { txBalanceText, txIcon, txTimeText, txTitle } from '../utils/txPresentation';
 import { LoadingState } from '../components/LoadingState';
 import { TransactionDetailModal } from '../features/wallet/TransactionDetailModal';
 import { AddressIdentity } from '../components/WalletIdentity';
@@ -195,14 +195,22 @@ export default function TransactionHistory() {
    * a transfer are both 'send' on the first axis alone. An unknown timestamp
    * exports as blank rather than 1970-01-01, which a spreadsheet would accept
    * as a real date.
+   *
+   * `balance_before`/`balance_after` are the wallet's own recorded state either
+   * side of the block (see txBalanceText), so a sender's change is the amount
+   * plus the fee. Both blank means the node could not give that height; a blank
+   * `balance_before` beside a filled `balance_after` means this transaction is
+   * the wallet's first recorded one — never zero.
    */
   const exportCsv = useCallback(() => {
     const cell = (value: string | number | undefined | null) => {
       const text = String(value ?? '').replace(/,/g, ' ');
       return /"/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
     };
-    const rows = [['id', 'type', 'tx_type', 'amount', 'asset', 'status', 'from', 'to', 'fee', 'note', 'timestamp', 'block'].join(',')];
-    sortedTransactions.forEach((t) =>
+    const rows = [['id', 'type', 'tx_type', 'amount', 'asset', 'status', 'from', 'to', 'fee', 'note', 'timestamp', 'block', 'balance_before', 'balance_after', 'balance_change'].join(',')];
+    sortedTransactions.forEach((t) => {
+      const b = t.balance;
+      const delta = b && b.before !== null ? Math.round((b.after - b.before) * 1e6) / 1e6 : '';
       rows.push(
         [
           t.id,
@@ -217,9 +225,12 @@ export default function TransactionHistory() {
           t.note || '',
           t.ts > 0 ? new Date(t.ts).toISOString() : '',
           t.blockNumber ?? '',
+          b?.before ?? '',
+          b?.after ?? '',
+          delta,
         ].map(cell).join(',')
-      )
-    );
+      );
+    });
     const blob = new Blob([rows.join('\n')], { type: 'text/csv' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -436,6 +447,9 @@ export default function TransactionHistory() {
               const shortHash = formatHashForDisplay(t.hash);
               // The other side of this transfer, whichever end the record names.
               const party = t.type === 'receive' ? t.from : (t.to || t.from);
+              // What this wallet held before the block and after it, read from
+              // the chain — null when the row has no window.
+              const balance = txBalanceText(t);
 
               return (
                 <div
@@ -461,6 +475,33 @@ export default function TransactionHistory() {
                           : (shortHash || '')}
                       {' · '}{txTimeText(t.ts)}
                     </div>
+                    {/* The ledger's own arithmetic: the two balances this
+                        transaction sits between. For a sender the change is the
+                        amount plus the network fee, which is what actually left
+                        the wallet. */}
+                    {balance && (
+                      <div
+                        className="tx-balance"
+                        title={`This wallet's balance at blocks ${(balance.block - 1).toLocaleString()} and ${balance.block.toLocaleString()} of the chain, read from its state rather than worked out from the amount. A change larger than the transaction's amount includes the network fee.`}
+                      >
+                        <span className="bal-lbl">balance</span>
+                        {balance.before === null ? (
+                          <span className="bal-first">
+                            first recorded at <span className="mono">{balance.after}</span>{' '}
+                            <span className="bal-unit">{t.asset}</span>
+                          </span>
+                        ) : (
+                          <span className="bal-pair">
+                            <span className="mono bal-before">{balance.before}</span>
+                            <span className="bal-arrow" aria-hidden="true">→</span>
+                            <span className="mono bal-after">{balance.after}</span>
+                            <span className="bal-unit">{t.asset}</span>
+                            <span className={`bal-delta ${balance.direction}`}>{balance.delta}</span>
+                          </span>
+                        )}
+                        <span className="bal-block">after block {balance.blockText}</span>
+                      </div>
+                    )}
                   </div>
 
                   {/* Amount column */}

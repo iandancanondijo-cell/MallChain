@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 
 /**
@@ -12,18 +12,32 @@ import react from '@vitejs/plugin-react';
  * stop — but a failed deploy step beats a blank page in front of a customer.
  * `VITE_ALLOW_LOCAL_API=1` is the opt-out for a deliberate local build (the
  * `vite preview` smoke test in package.json's README notes).
+ *
+ * The value is read from BOTH the shell and the mode's `.env` file
+ * (`.env.production` for a production build), because that is where a build
+ * machine keeps it: vite feeds `.env*` into `import.meta.env` only, never into
+ * `process.env`, so a guard that looked at `process.env` alone failed any build
+ * that followed its own instructions and put the URL in the env file. The
+ * process.env form still wins, so CI can override the checked-out file.
  */
 function guardProductionApiUrl() {
+  let apiBaseUrl = '';
+  let allowLocalApi = false;
+
   return {
     name: 'guard-production-api-url',
     apply: 'build',
+    config(_config: any, { mode }: { mode: string }) {
+      const fileEnv = loadEnv(mode, process.cwd(), 'VITE_');
+      apiBaseUrl = process.env.VITE_API_BASE_URL || fileEnv.VITE_API_BASE_URL || '';
+      allowLocalApi = (process.env.VITE_ALLOW_LOCAL_API || fileEnv.VITE_ALLOW_LOCAL_API) === '1';
+    },
     buildStart(this: any) {
-      const url = process.env.VITE_API_BASE_URL || '';
-      const allowLocal = process.env.VITE_ALLOW_LOCAL_API === '1';
+      const url = apiBaseUrl;
       if (!url) {
         this.error(
           'VITE_API_BASE_URL is not set. This build would be published pointing at nothing — ' +
-          'set it to the API origin deployed users can reach (see .env.example).'
+          'set it in the shell or in .env.production (see .env.example).'
         );
       }
       let host: string;
@@ -32,7 +46,7 @@ function guardProductionApiUrl() {
       } catch {
         this.error(`VITE_API_BASE_URL is not a valid absolute URL: ${url}`);
       }
-      if (!allowLocal && /^(localhost|127\.|0\.0\.0\.0|::1)/.test(host)) {
+      if (!allowLocalApi && /^(localhost|127\.|0\.0\.0\.0|::1)/.test(host)) {
         this.error(
           `VITE_API_BASE_URL=${url} is a loopback address. Rebuild with the public API origin, ` +
           'or pass VITE_ALLOW_LOCAL_API=1 if this build is only ever served from this machine.'

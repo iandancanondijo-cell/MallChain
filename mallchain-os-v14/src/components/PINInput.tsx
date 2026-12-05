@@ -7,6 +7,7 @@
 import { useEffect, useRef } from 'react';
 
 interface PINInputProps {
+  id?: string;
   value: string;
   onChange: (value: string) => void;
   error?: boolean;
@@ -15,6 +16,7 @@ interface PINInputProps {
 }
 
 export default function PINInput({
+  id,
   value,
   onChange,
   error = false,
@@ -73,6 +75,7 @@ export default function PINInput({
     <div style={{ position: 'relative' }}>
       {/* Hidden input for actual value */}
       <input
+        id={id}
         ref={inputRef}
         type="password"
         value={value}

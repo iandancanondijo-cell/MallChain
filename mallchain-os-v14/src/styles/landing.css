@@ -13,14 +13,14 @@
 }
 
 .landing-page {
-  --l-bg: #04050D;
+  --l-bg: #f6f3ec;
   --l-gold: var(--accent);
-  --l-red: #FF4A3D;
-  --l-blue: #3D63FF;
-  --l-mint: #5CF2C0;
-  --l-paper: #F3F1EA;
-  --l-dim: #9AA0BE;
-  --l-line: rgba(243, 241, 234, 0.13);
+  --l-red: #b42318;
+  --l-blue: #1d4ed8;
+  --l-mint: #0f7a54;
+  --l-paper: #1c1b18;
+  --l-dim: #565248;
+  --l-line: rgba(28, 24, 16, 0.14);
 
   width: 100%;
   min-height: 100vh;
@@ -32,7 +32,7 @@
   box-sizing: border-box;
   padding-top: env(safe-area-inset-top, 0px);
   padding-bottom: env(safe-area-inset-bottom, 0px);
-  color-scheme: dark;
+  color-scheme: light;
 }
 
 .landing-page *,
@@ -119,7 +119,7 @@
   /* 47.6vh = hero tagline's vertical center, so the heading sits on the ring's centre */
   top: 47.6vh;
   transform: translate(-50%, -50%);
-  opacity: 0.62;
+  opacity: 0.24;
   width: min(150vmin, 1300px);
   z-index: 0;
   pointer-events: none;
@@ -596,6 +596,88 @@
   font-size: 17px;
 }
 
+/* buyer / merchant split — a editorial two-column section, not another card grid */
+.landing-page .commerce-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
+  gap: clamp(32px, 6vw, 76px);
+  align-items: start;
+  padding-top: 34px;
+  border-top: 1px solid var(--l-line);
+}
+
+.landing-page .commerce-intro {
+  max-width: 34em;
+}
+
+.landing-page .commerce-intro h2 {
+  max-width: 15ch;
+}
+
+.landing-page .commerce-intro .bt {
+  margin-top: 30px;
+}
+
+.landing-page .commerce-sides {
+  border-left: 1px solid var(--l-line);
+}
+
+.landing-page .commerce-sides article {
+  padding: 0 0 30px 34px;
+}
+
+.landing-page .commerce-sides article + article {
+  padding-top: 30px;
+  border-top: 1px solid var(--l-line);
+}
+
+.landing-page .commerce-sides article:last-child {
+  padding-bottom: 0;
+}
+
+.landing-page .commerce-sides h3 {
+  font-size: clamp(24px, 3vw, 34px);
+  line-height: 1.05;
+  color: var(--l-gold);
+}
+
+.landing-page .commerce-sides p {
+  max-width: 58ch;
+  margin: 14px 0 0;
+  color: var(--l-dim);
+  font-size: 16px;
+  line-height: 1.7;
+}
+
+.landing-page .commerce-sides .lk.inline {
+  margin-top: 16px;
+}
+
+@media (max-width: 850px) {
+  .landing-page .commerce-layout {
+    grid-template-columns: 1fr;
+    gap: 38px;
+  }
+
+  .landing-page .commerce-intro h2 {
+    max-width: 20ch;
+  }
+
+  .landing-page .commerce-sides {
+    border-left: 0;
+    border-top: 1px solid var(--l-line);
+  }
+
+  .landing-page .commerce-sides article {
+    padding: 28px 0 0;
+  }
+
+  .landing-page .commerce-sides article + article {
+    margin-top: 28px;
+    padding-top: 28px;
+  }
+}
+
 /* tech cards */
 .landing-page .three {
   display: grid;
@@ -747,7 +829,7 @@
 
 .landing-page .say u {
   text-decoration: none;
-  color: #7d95ff;
+  color: #3b4fa0;
 }
 
 /* icon cycling */
@@ -885,7 +967,7 @@
     top: 42vh;
     /* the fixed ring scrolls behind every section — at 0.42 its "BUY IT ·
        SELL IT" letter ring fought the body copy for legibility on phones */
-    opacity: 0.24;
+    opacity: 0.14;
     filter: none;
     will-change: auto;
   }
@@ -1013,34 +1095,6 @@
 
 .landing-door:hover .door-handle {
   background: rgba(246, 220, 154, 0.35);
-}
-
-.door-plate {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-}
-
-.door-plate-icon {
-  font-size: 8px;
-  color: rgba(255, 200, 61, 0.12);
-  line-height: 1;
-}
-
-.landing-door:hover .door-plate-icon {
-  color: rgba(255, 200, 61, 0.35);
-}
-
-.door-plate-text {
-  font: 600 6px 'Bricolage Grotesque', sans-serif;
-  letter-spacing: 0.12em;
-  color: rgba(243, 241, 234, 0.08);
-  text-transform: uppercase;
-}
-
-.landing-door:hover .door-plate-text {
-  color: rgba(243, 241, 234, 0.2);
 }
 
 .door-interior {
@@ -1489,7 +1543,7 @@
 
 .landing-page .hero-title em {
   font-style: normal;
-  background: linear-gradient(135deg, var(--l-gold) 0%, var(--l-mint) 100%);
+  background: linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
   background-clip: text;
@@ -1713,14 +1767,14 @@
 
 .landing-page .devbox h2 em {
   font-style: normal;
-  background: linear-gradient(135deg, #7d95ff 0%, var(--l-mint) 100%);
+  background: linear-gradient(135deg, #3b4fa0 0%, var(--l-mint) 100%);
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
   background-clip: text;
 }
 
 .landing-page .devbox .eyebrow {
-  color: #7d95ff;
+  color: #3b4fa0;
 }
 
 .landing-page .devbox .cta {
@@ -1754,6 +1808,122 @@
   color: var(--l-dim);
   font-size: 15px;
   max-width: 52em;
+}
+
+/* get-the-app cards */
+.landing-page .apps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 18px;
+  margin-top: 38px;
+}
+
+.landing-page .app-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 26px 24px 24px;
+  border: 1px solid rgba(243, 241, 234, 0.14);
+  border-radius: 24px;
+  /* Opaque enough that the animated ring behind the section never fights the
+     body copy; the blur is only a texture, not the readability mechanism. */
+  background: rgba(8, 10, 24, 0.88);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.landing-page .app-card.mine {
+  border-color: rgba(255, 200, 61, 0.45);
+  box-shadow: 0 0 70px -34px rgba(255, 200, 61, 0.55);
+}
+
+.landing-page .app-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--l-gold);
+}
+
+.landing-page .app-head h3 {
+  margin: 0;
+  font: 700 19px/1.2 'Bricolage Grotesque', sans-serif;
+  color: var(--l-paper);
+}
+
+.landing-page .app-tag {
+  margin-left: auto;
+  font: 700 11px/1 system-ui, sans-serif;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #06070F;
+  background: var(--l-gold);
+  border-radius: 999px;
+  padding: 5px 9px;
+}
+
+.landing-page .app-card p {
+  margin: 0;
+  color: var(--l-dim);
+  font-size: 15px;
+  line-height: 1.6;
+}
+
+.landing-page .app-facts {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 6px;
+  font-size: 13.5px;
+  color: var(--l-dim);
+}
+
+.landing-page .app-facts li::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: var(--l-mint);
+  vertical-align: 2px;
+}
+
+.landing-page .app-steps {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--l-dim);
+  font-size: 14.5px;
+  line-height: 1.7;
+}
+
+.landing-page .app-steps b {
+  color: var(--l-paper);
+  font-weight: 600;
+}
+
+.landing-page .app-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: auto;
+}
+
+.landing-page .app-actions .bt {
+  padding: 11px 18px;
+  font-size: 14px;
+}
+
+.landing-page .app-card .app-note {
+  font-size: 13px;
+  line-height: 1.55;
+  opacity: 0.85;
+}
+
+@media (max-width: 980px) {
+  .landing-page .apps {
+    grid-template-columns: 1fr;
+  }
 }
 
 .landing-page .lk.inline {
@@ -1834,6 +2004,15 @@
   color: var(--l-gold);
 }
 
+.landing-page .foot-col a.lk {
+  text-decoration: none;
+}
+
+.landing-page .foot-col a.lk:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
 .landing-page .foot-risk {
   max-width: 1112px;
   margin: auto;
@@ -1888,4 +2067,276 @@
     justify-content: stretch;
   }
 }
+
+/* ============================================================
+   EDITORIAL LIGHT — repaint the bespoke dark art onto paper.
+   Doubled scope (`.landing-page.landing-page`) so these win on
+   specificity over the rules above regardless of source order.
+   ============================================================ */
+
+/* softer grain + a warm, very light vignette instead of a black one */
+.landing-page.landing-page::before {
+  opacity: 0.05;
+}
+
+.landing-page.landing-page::after {
+  background: radial-gradient(ellipse at center, transparent 55%, rgba(28, 24, 16, 0.06) 100%);
+}
+
+/* ambient blobs become faint paper tints */
+.landing-page.landing-page .landing-blob {
+  opacity: 0.10;
+}
+
+.landing-page.landing-page .landing-blob.b {
+  opacity: 0.07;
+}
+
+/* ring sits quietly on paper */
+.landing-page.landing-page .landing-ring {
+  opacity: 0.24;
+  /* Desaturate the neon band palette so the art reads as print, not candy. */
+  filter: saturate(0.5) drop-shadow(0 0 40px rgba(168, 100, 0, 0.08));
+}
+
+.landing-page.landing-page .landing-ring text {
+  fill: rgba(28, 24, 16, 0.32);
+}
+
+/* nav + overlays */
+.landing-page.landing-page nav {
+  /* Fully opaque: a translucent bar let the commerce CTA ghost through it. */
+  background: #f6f3ec;
+  border-bottom: 1px solid var(--l-line);
+}
+
+.landing-page.landing-page nav.menu-open {
+  background: #f6f3ec;
+}
+
+.landing-page.landing-page .landing-mobile-menu {
+  background: rgba(246, 243, 236, 0.98);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+
+.landing-page.landing-page .landing-nav-links .lk:hover {
+  color: var(--l-paper);
+}
+
+/* primary buttons: white type on the accent gradient, warm shadow */
+.landing-page.landing-page .bt {
+  color: #ffffff;
+  background: linear-gradient(100deg, var(--accent), var(--accent-2));
+  box-shadow: var(--shadow-gold);
+}
+
+.landing-page.landing-page .bt:hover {
+  box-shadow: var(--shadow-gold-lg);
+}
+
+.landing-page.landing-page .bt::after {
+  background: linear-gradient(100deg, transparent, rgba(255, 255, 255, 0.28), transparent);
+}
+
+.landing-page.landing-page .bt.g {
+  background: var(--surface-1);
+  color: var(--l-paper);
+  border: 1px solid var(--border);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* hero + section type */
+.landing-page.landing-page .hero .sub {
+  color: var(--l-paper);
+  background: none;
+  -webkit-text-fill-color: var(--l-paper);
+  filter: none;
+}
+
+.landing-page.landing-page .cue {
+  color: rgba(28, 24, 16, 0.32);
+}
+
+.landing-page.landing-page .lead {
+  color: var(--l-dim);
+}
+
+.landing-page.landing-page .stmts {
+  color: var(--l-dim);
+}
+
+.landing-page.landing-page .say u {
+  color: var(--l-blue);
+}
+
+/* glass cards → white paper cards */
+.landing-page.landing-page .tile,
+.landing-page.landing-page .t,
+.landing-page.landing-page .step,
+.landing-page.landing-page .lane,
+.landing-page.landing-page .status-wrap,
+.landing-page.landing-page .devbox,
+.landing-page.landing-page .landing-node,
+.landing-page.landing-page .app-card {
+  background:
+    radial-gradient(220px 110px at 25% 12%, color-mix(in srgb, var(--c, var(--accent)) 5%, transparent), transparent),
+    var(--surface-0);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+}
+
+/* Brand-coded tile accents: neon is fine as art on black, but on paper it
+   reads as candy. Deepen each hue toward ink for text, dots and borders. */
+.landing-page.landing-page .tile:hover,
+.landing-page.landing-page .tile.in:hover,
+.landing-page.landing-page .t:hover,
+.landing-page.landing-page .t.in:hover {
+  border-color: color-mix(in srgb, var(--c, var(--accent)) 58%, #1c1b18);
+  box-shadow: var(--shadow-md);
+}
+
+.landing-page.landing-page .tile .go {
+  color: color-mix(in srgb, var(--c, var(--accent)) 58%, #1c1b18);
+}
+
+.landing-page.landing-page .t p {
+  color: var(--l-dim);
+}
+
+.landing-page.landing-page .tile em,
+.landing-page.landing-page .t em {
+  background: color-mix(in srgb, var(--c, var(--accent)) 80%, #1c1b18);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--c, var(--accent)) 12%, transparent);
+}
+
+/* trust lane — quiet mint, no neon bloom */
+.landing-page.landing-page .lane {
+  background: var(--surface-0);
+  box-shadow: var(--shadow-md);
+}
+
+.landing-page.landing-page .lane:hover {
+  border-color: var(--line-2);
+  box-shadow: var(--shadow-lg);
+}
+
+.landing-page.landing-page .lane text {
+  fill: var(--l-paper);
+}
+
+/* global.css has a generic .step (form stepper) that sets colour: --txt-3;
+   the landing reuses .step for content cards, so restore ink here. */
+.landing-page.landing-page .step {
+  color: var(--l-paper);
+}
+
+/* step number badge + app tag: white on accent */
+.landing-page.landing-page .step b {
+  color: #ffffff;
+  background: linear-gradient(100deg, var(--accent), var(--accent-2));
+  box-shadow: var(--shadow-gold);
+}
+
+.landing-page.landing-page .app-tag {
+  color: #ffffff;
+  background: var(--accent);
+}
+
+.landing-page.landing-page .app-card.mine {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  box-shadow: var(--shadow-md);
+}
+
+/* status table + footer surfaces */
+.landing-page.landing-page .status-wrap {
+  background: var(--surface-0);
+}
+
+.landing-page.landing-page .status-refresh {
+  background: var(--surface-1);
+  color: var(--l-paper);
+}
+
+.landing-page.landing-page .status-foot,
+.landing-page.landing-page .foot-risk,
+.landing-page.landing-page .foot-bottom {
+  color: var(--l-dim);
+}
+
+.landing-page.landing-page footer.foot {
+  color: var(--l-paper);
+  background: var(--surface-1);
+}
+
+.landing-page.landing-page .fin-lead {
+  color: var(--l-dim);
+}
+
+/* developer + node boxes: warm tint, no blue/gold glow */
+.landing-page.landing-page .devbox {
+  border-color: color-mix(in srgb, var(--accent) 24%, var(--border));
+  background: var(--surface-0);
+}
+
+.landing-page.landing-page .devbox .eyebrow {
+  color: var(--accent);
+}
+
+.landing-page.landing-page .devbox h2 em {
+  background: linear-gradient(135deg, var(--accent) 0%, var(--l-mint) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+.landing-page.landing-page .landing-node {
+  border-color: color-mix(in srgb, var(--accent) 24%, var(--border));
+  background: var(--surface-0);
+  box-shadow: var(--shadow-md);
+}
+
+/* status pills — keep hues, deepen for paper legibility */
+.landing-page.landing-page .pill.live {
+  color: var(--l-mint);
+  border-color: color-mix(in srgb, var(--l-mint) 40%, transparent);
+  background: color-mix(in srgb, var(--l-mint) 8%, transparent);
+}
+
+.landing-page.landing-page .pill.soon {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.landing-page.landing-page .pill.dev {
+  color: var(--l-dim);
+  background: var(--surface-2);
+}
+
+.landing-page.landing-page .pill.warn {
+  color: var(--l-red);
+  border-color: color-mix(in srgb, var(--l-red) 40%, transparent);
+  background: color-mix(in srgb, var(--l-red) 8%, transparent);
+}
+
+/* the interactive door */
+.landing-page.landing-page .door-frame {
+  background: var(--surface-0);
+  border-color: var(--border);
+}
+
+.landing-page.landing-page .door-panel,
+.landing-page.landing-page .door-interior {
+  background: var(--surface-1);
+  border-color: var(--border);
+}
+
+.landing-page.landing-page .door-handle {
+  background: rgba(168, 100, 0, 0.25);
+}
+
 

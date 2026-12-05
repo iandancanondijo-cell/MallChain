@@ -25,12 +25,12 @@
 
 /* Mnemonic Warning Banner */
 .mnemonic-warning {
-  background: linear-gradient(135deg, rgba(var(--red),0.12) 0%, #2a0d0d 100%);
-  border: 1px solid var(--red-2);
+  background: linear-gradient(135deg, rgba(180, 35, 24, 0.10) 0%, rgba(180, 35, 24, 0.04) 100%);
+  border: 1px solid var(--red);
   border-radius: 8px;
   padding: 1.5rem;
   margin: 1.5rem 0;
-  color: var(--red-2);
+  color: var(--red);
 }
 
 .mnemonic-warning strong {

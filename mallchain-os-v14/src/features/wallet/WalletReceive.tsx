@@ -1,15 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   ArrowDownLeft, Copy, Share2, Bell, CheckCircle2, Wallet, QrCode, Shield,
-  ExternalLink, XCircle, Coins, Link as LinkIcon,
+  ExternalLink, XCircle, Coins, Link as LinkIcon, RefreshCw,
 } from 'lucide-react';
 import { store } from '../../store/store';
 import { useStoreVersion, toast, fmtMoney } from '../../components/ui';
 import { useWalletData } from '../../hooks/useWalletData';
 import { useLivePrice } from '../../hooks/useLivePrice';
 import { useCurrencyConverter } from '../../services/currency';
-import { receiveApi, type ReceiveIntentView } from '../../services/receiveApi';
+import { receiveApi, type ReceiveIntentView, type ReceiveCodeView } from '../../services/receiveApi';
 import { AccountPicture } from '../../components/WalletIdentity';
 
 /**
@@ -40,6 +40,16 @@ export default function WalletReceive() {
   const [sessionBusy, setSessionBusy] = useState(false);
   const [sessionError, setSessionError] = useState('');
 
+  // The one-time scan code the QR carries. Minting is the receiver's action;
+  // the first sender to scan spends it, and then the QR must be regenerated —
+  // the frame shows that state rather than a link that quietly stopped
+  // meaning anything.
+  const [code, setCode] = useState<ReceiveCodeView | null>(null);
+  const [codeSpent, setCodeSpent] = useState<ReceiveCodeView | null>(null);
+  const [minting, setMinting] = useState(false);
+  const [codeError, setCodeError] = useState('');
+  const [shouldMint, setShouldMint] = useState(false);
+
   const { midKes } = useLivePrice();
   const toDisplay = useCurrencyConverter(st.prefs.currency);
 
@@ -47,23 +57,28 @@ export default function WalletReceive() {
 
   // The live-network link the QR points at (works on mallchain.network in
   // production and on the dev origin locally — same app, same route).
+  // When a one-time scan code is live it rides along as &scan=…, so the QR
+  // and the copied link are exactly as single-use as each other.
+  const scanToken = code?.token ?? null;
   const sessionLink = useMemo(() => {
     if (!addr) return '';
     const base = `${window.location.origin}${window.location.pathname}`;
     const amt = intent && intent.status === 'active' ? intent.amountMlcns : null;
-    return `${base}#/wallet/send?to=${addr}${amt ? `&amount=${amt}` : ''}`;
-  }, [addr, intent]);
+    return `${base}#/wallet/send?to=${addr}${amt ? `&amount=${amt}` : ''}${scanToken ? `&scan=${scanToken}` : ''}`;
+  }, [addr, intent, scanToken]);
 
   useEffect(() => {
-    if (!addr) { setQrDataUrl(null); return; }
+    // The QR only exists while a one-time code is live — a frame without a
+    // token would be the old forever-reusable link this page no longer shows.
+    if (!addr || !scanToken) { setQrDataUrl(null); return; }
     let cancelled = false;
     // QR encodes the openable live-network link (the address rides along
     // inside it as ?to=…, so address-only scanners still get the wallet).
-    QRCode.toDataURL(sessionLink || addr, { width: 220, margin: 1 })
+    QRCode.toDataURL(sessionLink, { width: 220, margin: 1 })
       .then((url) => { if (!cancelled) setQrDataUrl(url); })
       .catch((err) => console.error('[WalletReceive] Failed to generate QR code:', err));
     return () => { cancelled = true; };
-  }, [addr, sessionLink]);
+  }, [addr, sessionLink, scanToken]);
 
   // Restore an already-live session for this address on mount/return.
   useEffect(() => {
@@ -75,6 +90,11 @@ export default function WalletReceive() {
         setIntent(r.data.active);
         if (r.data.active) setAwaiting(true);
         setSessionOutcome(r.data.latest);
+        setCode(r.data.code);
+        setCodeSpent(r.data.codeSpent);
+        // Opening the receive page with no code at all mints one: the QR is
+        // the point of this page, and a first visit has nothing to restore.
+        if (!r.data.code && !r.data.codeSpent) setShouldMint(true);
       })
       .catch(() => { /* offline / no session — classic receive mode */ });
     return () => { cancelled = true; };
@@ -83,14 +103,20 @@ export default function WalletReceive() {
   // While a stated-amount session is live, poll its outcome: the sender
   // matching the amount flips it to `satisfied`; a deviating send flips it
   // to `failed` — both parties' session ends, and this side must say so.
+  // The same poll watches the scan code, so the QR flips to "used" promptly
+  // after a sender has claimed it.
   const intentId = intent?.id;
   const intentStatus = intent?.status;
+  const codeToken = code?.token ?? null;
+  const intentLive = !!intentId && intentStatus === 'active';
   useEffect(() => {
-    if (!addr || !intentId || intentStatus !== 'active') return;
+    if (!addr || (!intentLive && !codeToken)) return;
     let cancelled = false;
     const poll = async () => {
       const r = await receiveApi.getSession(addr);
       if (cancelled || !r.ok || !r.data) return;
+      setCode((prev) => (prev?.token === (r.data!.code?.token ?? null) ? prev : r.data!.code));
+      setCodeSpent((prev) => (prev?.token === (r.data!.codeSpent?.token ?? null) ? prev : r.data!.codeSpent));
       if (r.data.active === null) {
         // no longer active — the finished doc (satisfied/failed) appears in latest
         if (r.data.latest && r.data.latest.id === intentId) {
@@ -113,7 +139,37 @@ export default function WalletReceive() {
     const id = window.setInterval(poll, 5000);
     return () => { cancelled = true; window.clearInterval(id); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [addr, intentId, intentStatus]);
+  }, [addr, intentId, intentStatus, codeToken]);
+
+  /** Mint (or replace) this wallet's one-time scan code; the old one dies with it. */
+  const mintCode = useCallback(async (amountMlcns?: number) => {
+    if (!addr) return;
+    setMinting(true);
+    setCodeError('');
+    // The code must carry the address this page displays and encodes in its
+    // link — a device wallet is created client-side and the account's
+    // server-linked wallet can be a different (or empty) address, so letting
+    // the backend default would bind the QR to a wallet the page never shows.
+    const r = await receiveApi.mintCode({ walletAddress: addr, ...(amountMlcns ? { amountMlcns } : {}) });
+    setMinting(false);
+    if (!r.ok || !r.data?.code) {
+      setCodeError(r.error || 'Could not generate a payment code. Check your connection and try again.');
+      return;
+    }
+    setCode(r.data.code);
+    setCodeSpent(null);
+    setShouldMint(false);
+  }, [addr]);
+
+  useEffect(() => {
+    if (!shouldMint || !addr) return;
+    // A mint is pointless when the page already shows a code — this guards the
+    // overlap between the mount restore and an explicit regeneration.
+    if (code || codeSpent) { setShouldMint(false); return; }
+    setShouldMint(false);
+    void mintCode(intent && intent.status === 'active' ? intent.amountMlcns : undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shouldMint, addr]);
 
   // Classic balance-delta detection (no stated amount, or extra safety net).
   useEffect(() => {
@@ -151,7 +207,9 @@ export default function WalletReceive() {
     if (!sessionLink) return;
     try {
       await navigator.clipboard.writeText(sessionLink);
-      toast('Live-network payment link copied');
+      // The copied link carries the same one-time token the QR does, so its
+      // honesty has to match: first scan (or first open) spends it.
+      toast(scanToken ? 'One-time payment link copied — the first scan uses it up' : 'Live-network payment link copied');
     } catch {
       toast('Copy failed — long-press the link to copy', false);
     }
@@ -200,6 +258,9 @@ export default function WalletReceive() {
       setPaid(false);
       setAwaiting(true);
       toast(`Receive session active — exact ${amtNum} MALL requested`);
+      // A fresh code whose snapshot carries the new stated amount — the one
+      // minted earlier advertised whatever the session said before.
+      void mintCode(amtNum);
       return;
     }
     // Plain watch (no stated amount): any incoming amount counts.
@@ -211,6 +272,7 @@ export default function WalletReceive() {
     setStartBalance(st.balances.MALL);
     setAwaiting(true);
     setPaid(false);
+    void mintCode();
   };
 
   const endSession = async () => {
@@ -220,6 +282,9 @@ export default function WalletReceive() {
       setSessionBusy(false);
       setIntent(null);
     }
+    // The cancel retired the code server-side; stop showing a QR that no
+    // longer spends anything.
+    setCode(null);
     setAwaiting(false);
     toast('Receive session closed');
   };
@@ -268,10 +333,39 @@ export default function WalletReceive() {
       {/* ── QR + address card ── */}
       <div className="wo-qr-section card-glow bg-gradient-card" style={{ maxWidth: 560 }}>
         <div className="wo-qr-frame">
-          {qrDataUrl ? (
-            <img src={qrDataUrl} alt="Payment QR code — opens the Mallchain network" width={220} height={220} style={{ borderRadius: 8 }} />
+          {code && qrDataUrl ? (
+            <img src={qrDataUrl} alt="One-time payment QR code — opens the Mallchain network with this wallet loaded" width={220} height={220} style={{ borderRadius: 8 }} />
           ) : (
-            <div style={{ width: 220, height: 220, background: '#fff', borderRadius: 8 }} />
+            <div
+              style={{
+                width: 220, height: 220, borderRadius: 8, background: 'rgba(255,255,255,0.04)',
+                border: '1px dashed var(--border)', display: 'flex', flexDirection: 'column',
+                alignItems: 'center', justifyContent: 'center', gap: 10, padding: 14, textAlign: 'center',
+              }}
+            >
+              {minting ? (
+                <>
+                  <QrCode size={26} style={{ color: 'var(--txt-3)' }} />
+                  <span className="tiny muted">Generating a one-time code…</span>
+                </>
+              ) : (
+                <>
+                  <QrCode size={26} style={{ color: 'var(--txt-3)' }} />
+                  <span className="tiny muted">
+                    {codeSpent
+                      ? `This code was used${codeSpent.claimedAt ? ` at ${new Date(codeSpent.claimedAt).toLocaleTimeString()}` : ''}. Generate a new one for the next payer.`
+                      : codeError || 'Generate a one-time payment code to show here.'}
+                  </span>
+                  <button
+                    className="btn btn-primary btn-sm"
+                    onClick={() => void mintCode(intent && intent.status === 'active' ? intent.amountMlcns : undefined)}
+                    disabled={minting}
+                  >
+                    <RefreshCw size={12} style={{ marginRight: 6 }} /> Generate a new code
+                  </button>
+                </>
+              )}
+            </div>
           )}
           {awaiting && !paid && (
             <div className="wo-pulse-ring" />
@@ -295,6 +389,12 @@ export default function WalletReceive() {
             )}
           </div>
         )}
+
+        <div style={{ textAlign: 'center', fontSize: 11, color: 'var(--txt-3)', marginBottom: 10 }}>
+          {code
+            ? <>One-time code — the first scan consumes it · expires {new Date(code.expiresAt).toLocaleTimeString()}</>
+            : 'No live one-time code. Copy your address below, or generate a new code.'}
+        </div>
 
         <div className="wo-address-display">
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>

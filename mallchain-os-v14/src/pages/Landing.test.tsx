@@ -17,8 +17,9 @@
  * names all four failure kinds.
  */
 import { describe, test, expect, vi, beforeEach } from 'vitest';
-import { render, fireEvent } from '@testing-library/react';
+import { render, fireEvent, screen } from '@testing-library/react';
 import Landing from './Landing';
+import indexHtml from '../../index.html?raw';
 import type { NetworkStatusState, NetworkOverview } from '../services/networkStatus';
 
 const { statusRef } = vi.hoisted(() => ({
@@ -111,6 +112,8 @@ describe('Landing network status table', () => {
     expect(t.row('Transaction index').detail).toContain('4,211 transactions in this node');
     expect(t.row('Blockchain Explorer').pill).toBe('Live');
     expect(t.row('Mallcoin (MLCNS) price').detail).toContain('read from the on-chain market');
+    expect(t.row('Mallchain Wallet').pill).toBe('App feature');
+    expect(t.row('The Market Place').pill).toBe('Public catalog');
     expect(t.body()).not.toMatch(/coming soon/i);
   });
 
@@ -246,5 +249,58 @@ describe('Landing network status table', () => {
     const button = Array.from(document.querySelectorAll('button.status-refresh'))[0];
     fireEvent.click(button!);
     expect(reload).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Landing public commerce and trust copy', () => {
+  test('asset rates name their source and do not present the Mallpoints peg as a market quote', () => {
+    statusRef.current = served(overview());
+    render(<Landing navigate={() => {}} />);
+    expect(screen.getByText(/On-chain algorithmic rate:/)).toBeTruthy();
+    const peg = screen.getByText(/Configured platform peg:/);
+    expect(peg.textContent).toContain('not a live market quote');
+    expect(screen.queryByText(/Live network price:/)).toBeNull();
+  });
+
+  test('buyers and merchants get concrete value without invented rewards or fee claims', () => {
+    statusRef.current = served(overview());
+    render(<Landing navigate={() => {}} />);
+    expect(screen.getByRole('heading', { name: 'For shoppers' })).toBeTruthy();
+    expect(screen.getByText(/Checkout locks MALL in one on-chain escrow per seller/)).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'For merchants' })).toBeTruthy();
+    expect(screen.getByText(/No automatic purchase rewards or merchant fee discount/)).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Fiat on-ramps & cash-out' })).toBeTruthy();
+    expect(screen.getByText(/production MLCNS purchase crediting and MLPTS conversion are/)).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Read the current payment limitations' }).getAttribute('href')).toBe('#/tokenomics');
+    expect(screen.queryByText(/earn on every order/i)).toBeNull();
+  });
+
+  test('node availability and the peer limitation are visible before download', () => {
+    statusRef.current = served(overview());
+    render(<Landing navigate={() => {}} />);
+    const section = document.getElementById('run-node');
+    expect(section?.textContent).toContain('no stable public peer address');
+    expect(section?.textContent).toContain('download index reports');
+    expect(section?.textContent).toContain('committed copy is used');
+    expect(section?.textContent).not.toMatch(/rolling out/i);
+  });
+
+  test('document metadata does not promise instant settlement or an unverified repository', () => {
+    expect(indexHtml).not.toMatch(/instant M-Pesa top-up/i);
+    expect(indexHtml).not.toContain('github.com/mallchain-network');
+    expect(indexHtml).toContain('Payment availability depends on provider and production configuration');
+  });
+
+  test('legal and trust pages are directly linked and the tiny door artifact is gone', () => {
+    statusRef.current = served(overview());
+    render(<Landing navigate={() => {}} />);
+    expect(screen.getByRole('link', { name: 'Terms of Service' }).getAttribute('href')).toBe('#/terms');
+    expect(screen.getByRole('link', { name: 'Privacy Policy' }).getAttribute('href')).toBe('#/privacy');
+    expect(screen.getByRole('link', { name: 'Tokenomics & Value Flows' }).getAttribute('href')).toBe('#/tokenomics');
+    expect(screen.getByRole('link', { name: 'Security & Disclosure' }).getAttribute('href')).toBe('#/security-audit');
+    expect(screen.getByRole('link', { name: 'Documentation' }).getAttribute('href')).toBe('#/docs');
+    expect(document.querySelector('.landing-door')).toBeTruthy();
+    expect(document.querySelector('.door-plate')).toBeNull();
+    expect(document.body.textContent).not.toContain('◆');
   });
 });

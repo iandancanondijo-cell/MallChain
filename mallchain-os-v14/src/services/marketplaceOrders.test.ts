@@ -39,7 +39,7 @@ function serverOrder(overrides: Partial<RecordedOrder> = {}): RecordedOrder {
     total: 65,
     amountBaseUnits: '65000000',
     denom: 'stake',
-    currency: { denom: 'stake', display: 'MAL', decimals: 6 },
+    currency: { denom: 'stake', display: 'MALL', decimals: 6 },
     status: 'processing',
     buyerAddress: 'mall1nma8m9jl3e5mscr0rrn93hq43thw7ve6xfee4f',
     sellerAddress: 'mall1e3v6mxpsdgpulr9emspwkmr2p480txr850k9dn',

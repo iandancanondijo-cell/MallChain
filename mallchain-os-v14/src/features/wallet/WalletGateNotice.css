@@ -11,7 +11,7 @@
   margin: 12px 0;
   border: 1px solid var(--line, rgba(255, 255, 255, 0.1));
   border-radius: var(--radius, 14px);
-  background: rgba(255, 255, 255, 0.02);
+  background: rgba(28, 24, 16, 0.035);
 }
 
 .wgn-ico {
@@ -75,7 +75,7 @@
 /* Nothing is known and nothing is wrong with the account — say neither. */
 .wgn-kyc_unreachable {
   border-color: rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.03);
+  background: rgba(28, 24, 16, 0.045);
 }
 .wgn-kyc_unreachable .wgn-title { color: var(--txt-1, rgba(255, 255, 255, 0.86)); }
 

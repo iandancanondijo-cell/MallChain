@@ -62,14 +62,20 @@ export default function WalletHistory() {
    * stake and a transfer both read as 'send' on the first axis alone. An
    * unknown timestamp exports as blank rather than 1970-01-01, which a
    * spreadsheet would otherwise silently accept as a date.
+   *
+   * `balance_before`/`balance_after` are the wallet's own state either side of
+   * the block as the chain recorded it (see txBalanceText); both blank means the
+   * node could not give that height, which is not the same as having held zero.
    */
   const exportCsv = useCallback(() => {
     const cell = (value: string | number | undefined | null) => {
       const text = String(value ?? '').replace(/,/g, ' ');
       return /["]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
     };
-    const rows = [['id', 'type', 'tx_type', 'amount', 'asset', 'status', 'from', 'to', 'fee', 'note', 'timestamp', 'block'].join(',')];
-    transactions.forEach((t) =>
+    const rows = [['id', 'type', 'tx_type', 'amount', 'asset', 'status', 'from', 'to', 'fee', 'note', 'timestamp', 'block', 'balance_before', 'balance_after', 'balance_change'].join(',')];
+    transactions.forEach((t) => {
+      const b = t.balance;
+      const delta = b && b.before !== null ? Math.round((b.after - b.before) * 1e6) / 1e6 : '';
       rows.push(
         [
           t.id,
@@ -84,9 +90,12 @@ export default function WalletHistory() {
           t.note || '',
           t.ts > 0 ? new Date(t.ts).toISOString() : '',
           t.blockNumber ?? '',
+          b?.before ?? '',
+          b?.after ?? '',
+          delta,
         ].map(cell).join(',')
-      )
-    );
+      );
+    });
     const blob = new Blob([rows.join('\n')], { type: 'text/csv' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);

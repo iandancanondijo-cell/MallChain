@@ -111,7 +111,7 @@
 /* Social handle display */
 .social-handle {
   padding: var(--space-2) var(--space-3);
-  background: rgba(255, 255, 255, 0.02);
+  background: rgba(28, 24, 16, 0.035);
   border-radius: var(--radius-md);
   border: 1px solid var(--line-1);
 }

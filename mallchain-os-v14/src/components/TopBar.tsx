@@ -12,11 +12,14 @@ import { savePreference } from '../services/preferences';
 import { AccountPicture } from './WalletIdentity';
 import { COMMON_CURRENCIES } from '../services/locale';
 import SocketStatus from './SocketStatus';
-import { groupByDay, timeAgo, useNotificationFeed, type FeedEntry } from '../services/notificationFeed';
+import { groupByDay, notifFieldLabel, timeAgo, useNotificationFeed, type FeedEntry } from '../services/notificationFeed';
 import { t } from '../services/i18n';
 import { useMaintenanceStatus } from '../services/maintenanceApi';
 import { openCommandPalette } from './CommandPalette';
 import { networkLabel, useNetworkSnapshot } from '../hooks/useNetworkIdentity';
+import { useWalletUnlocked } from '../services/walletUnlock';
+import { useContentProtection } from '../hooks/useContentProtection';
+import { ChevronDown, ChevronUp, Lock } from 'lucide-react';
 const LANGS = ['EN', 'FR', 'ES', 'SW'];
 const ACCENTS = ['gold', 'cyan', 'purple', 'emerald'];
 
@@ -31,6 +34,17 @@ const KIND_ICONS: Record<string, typeof Bell> = {
   system: Package,
 };
 
+/** Where a notification of this kind is acted on — the "Open" affordance that
+ *  makes a notification usable instead of merely readable. */
+const KIND_ROUTES: Record<string, string> = {
+  transaction: '/wallet',
+  security: '/settings',
+  governance: '/governance',
+  campaign: '/mines',
+  marketing: '/marketplace',
+  badge: '/profile',
+};
+
 function kindIcon(kind: string) {
   const Icon = KIND_ICONS[kind] || Bell;
   return <Icon size={14} aria-hidden="true" />;
@@ -40,9 +54,17 @@ export default function TopBar({ navigate, isAdminRoute, onToggleMobileNav }: { 
   const [q, setQ] = useState('');
   const [openPanel, setOpenPanel] = useState<'settings' | 'notifications' | null>(null);
   const [nf, setNf] = useState<'all' | 'unread'>('all');
+  /** The one notification currently showing its full body and data payload. */
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const nfPanelRef = useRef<HTMLDivElement>(null);
+  useContentProtection(nfPanelRef, openPanel === 'notifications');
   useStoreVersion();
+  const unlockedThisTab = useWalletUnlocked();
   const st = store.state;
+  // The wallet chip is wallet data like any other page, so a device that holds
+  // key material shows it only for an unlocked session.
+  const walletSealed = store.hasLocalWalletKeys() && !unlockedThisTab;
   const maintenance = useMaintenanceStatus();
   // Which network this is comes from the node, not the build flag —
   // the dashboard hero reads the same source, and the two used to
@@ -71,13 +93,20 @@ export default function TopBar({ navigate, isAdminRoute, onToggleMobileNav }: { 
 
   useEffect(() => {
     if (!openPanel) return;
-    const onDown = (e: MouseEvent) => {
+    // pointerdown, not mousedown: touch taps outside the panel never produce
+    // a synthetic mousedown on iOS/Android, which is how the panel became
+    // impossible to dismiss on phones. The toggles are excluded so tapping
+    // the gear/bell again toggles instead of closing-then-reopening — they
+    // sit outside panelRef, so they count as "outside" otherwise.
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Element | null;
+      if (target && target.closest('[data-topbar-toggle]')) return;
       if (panelRef.current && !panelRef.current.contains(e.target as Node)) setOpenPanel(null);
     };
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpenPanel(null); };
-    document.addEventListener('mousedown', onDown);
+    document.addEventListener('pointerdown', onDown);
     document.addEventListener('keydown', onKey);
-    return () => { document.removeEventListener('mousedown', onDown); document.removeEventListener('keydown', onKey); };
+    return () => { document.removeEventListener('pointerdown', onDown); document.removeEventListener('keydown', onKey); };
   }, [openPanel]);
 
   const currencyButtons = useMemo(() => COMMON_CURRENCIES, []);
@@ -162,9 +191,16 @@ export default function TopBar({ navigate, isAdminRoute, onToggleMobileNav }: { 
         </button>
       )}
       {!isAdminRoute && (
-        <a className="tb-wallet" href="#/wallet" title="Wallet selector">
+        <a
+          className="tb-wallet"
+          href="#/wallet"
+          title={walletSealed ? 'Unlock your wallet to see your balance' : 'Wallet selector'}
+        >
           <span className="lbl" style={{ fontSize: 11, color: 'var(--txt-3)' }}>MALL</span>
-          <span className="bal">{fmtNum(st.balances.MALL)}</span>
+          {/* Sealed on a device that holds the keys and has not unlocked this
+              session — otherwise the chip would publish the balance on every
+              page while the wallet pages insist on the cipher. */}
+          <span className="bal">{walletSealed ? '••••' : fmtNum(st.balances.MALL)}</span>
         </a>
       )}
       {!isAdminRoute && (st.user.role === 'admin' || st.user.role === 'superadmin') && (
@@ -179,6 +215,7 @@ export default function TopBar({ navigate, isAdminRoute, onToggleMobileNav }: { 
         <button
           type="button"
           className="tb-icon"
+          data-topbar-toggle
           title={t('Settings')}
           aria-label={t('Settings')}
           aria-haspopup="true"
@@ -193,6 +230,7 @@ export default function TopBar({ navigate, isAdminRoute, onToggleMobileNav }: { 
       <button
         type="button"
         className="tb-icon"
+        data-topbar-toggle
         title={t('Notifications')}
         aria-label={unread > 0 ? `${t('Notifications')} (${unread} ${t('unread')})` : t('Notifications')}
         aria-haspopup="true"
@@ -255,7 +293,7 @@ export default function TopBar({ navigate, isAdminRoute, onToggleMobileNav }: { 
 
         {/* ── Notifications panel ── */}
         {openPanel === 'notifications' && (
-          <div className="panel tb-notifications-panel" style={{ right: 0 }}>
+          <div className="panel tb-notifications-panel" style={{ right: 0 }} ref={nfPanelRef}>
             <div className="panel-head">
               <Bell size={14} aria-hidden="true" style={{ color: 'var(--txt-3)' }} />
               <span className="grow">{t('Notifications')}</span>
@@ -307,52 +345,86 @@ export default function TopBar({ navigate, isAdminRoute, onToggleMobileNav }: { 
               {sections.map((section) => (
                 <div key={section.label}>
                   <div className="tb-nf-day">{t(section.label)}</div>
-                  {section.entries.map((entry) => (
-                    <div
-                      key={entry.key}
-                      role="button"
-                      tabIndex={0}
-                      className={'tb-nf-item' + (entry.read ? '' : ' unread') + (entry.source === 'device' ? ' device' : '')}
-                      onClick={() => void openEntry(entry)}
-                      onKeyDown={(e) => {
-                        if (e.key !== 'Enter' && e.key !== ' ') return;
-                        e.preventDefault();
-                        void openEntry(entry);
-                      }}
-                    >
-                      <div className={'tb-nf-icon kind-' + entry.kind}>
-                        {kindIcon(entry.kind)}
-                      </div>
-                      <div className="tb-nf-content">
-                        <div className="tb-nf-title">{entry.title}</div>
-                        {entry.body && <div className="tb-nf-body">{entry.body}</div>}
-                        <div className="tb-nf-meta">
-                          <span className="tb-nf-time">{timeAgo(entry.createdAt)}</span>
-                          <span className="tb-nf-kind">{entry.kind}</span>
-                          {entry.source === 'device' && (
-                            <span
-                              className={'tb-nf-sync' + (entry.sync === 'unsynced' ? ' unsynced' : '')}
-                              title={entry.sync === 'unsynced' ? `Not saved to your account — ${entry.reason || 'the notification service did not accept it'}` : t('Saving to your account…')}
-                            >
-                              {entry.sync === 'unsynced' ? t('This device only') : t('Saving…')}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                      {!entry.read && <span className="tb-nf-dot" aria-label={t('Unread')} />}
-                      <button
-                        type="button"
-                        className="tb-nf-dismiss"
-                        aria-label={t('Dismiss')}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void dismiss(entry);
+                  {section.entries.map((entry) => {
+                    const expanded = expandedKey === entry.key;
+                    const actionRoute = KIND_ROUTES[entry.kind];
+                    return (
+                      <div
+                        key={entry.key}
+                        role="button"
+                        tabIndex={0}
+                        className={'tb-nf-item' + (entry.read ? '' : ' unread') + (entry.source === 'device' ? ' device' : '') + (expanded ? ' expanded' : '')}
+                        onClick={() => void openEntry(entry)}
+                        onKeyDown={(e) => {
+                          if (e.key !== 'Enter' && e.key !== ' ') return;
+                          e.preventDefault();
+                          void openEntry(entry);
                         }}
                       >
-                        <X size={12} />
-                      </button>
-                    </div>
-                  ))}
+                        <div className={'tb-nf-icon kind-' + entry.kind}>
+                          {kindIcon(entry.kind)}
+                        </div>
+                        <div className="tb-nf-content">
+                          <div className="tb-nf-title">{entry.title}</div>
+                          {entry.body && <div className="tb-nf-body">{entry.body}</div>}
+                          {expanded && entry.data && (
+                            <dl className="tb-nf-details">
+                              {Object.entries(entry.data)
+                                .filter(([, v]) => v === null || ['string', 'number', 'boolean'].includes(typeof v))
+                                .slice(0, 12)
+                                .map(([k, v]) => (
+                                  <div key={k}><dt>{notifFieldLabel(k)}</dt><dd>{v === null ? '—' : String(v)}</dd></div>
+                                ))}
+                            </dl>
+                          )}
+                          <div className="tb-nf-meta">
+                            <span className="tb-nf-time">{timeAgo(entry.createdAt)}</span>
+                            <span className="tb-nf-kind">{entry.kind}</span>
+                            {entry.source === 'device' && (
+                              <span
+                                className={'tb-nf-sync' + (entry.sync === 'unsynced' ? ' unsynced' : '')}
+                                title={entry.sync === 'unsynced' ? `Not saved to your account — ${entry.reason || 'the notification service did not accept it'}` : t('Saving to your account…')}
+                              >
+                                {entry.sync === 'unsynced' ? t('This device only') : t('Saving…')}
+                              </span>
+                            )}
+                          </div>
+                          <div className="tb-nf-acts">
+                            {(entry.body && entry.body.length > 90) || entry.data ? (
+                              <button
+                                type="button"
+                                className="tb-nf-more"
+                                onClick={(e) => { e.stopPropagation(); setExpandedKey(expanded ? null : entry.key); }}
+                              >
+                                {expanded ? <><ChevronUp size={11} /> {t('Hide details')}</> : <><ChevronDown size={11} /> {t('Full details')}</>}
+                              </button>
+                            ) : null}
+                            {expanded && actionRoute && (
+                              <button
+                                type="button"
+                                className="tb-nf-action"
+                                onClick={(e) => { e.stopPropagation(); setOpenPanel(null); navigate(actionRoute); }}
+                              >
+                                {t('Open')} <ArrowRight size={11} />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        {!entry.read && <span className="tb-nf-dot" aria-label={t('Unread')} />}
+                        <button
+                          type="button"
+                          className="tb-nf-dismiss"
+                          aria-label={t('Dismiss')}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void dismiss(entry);
+                          }}
+                        >
+                          <X size={12} />
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               ))}
             </div>
@@ -373,6 +445,10 @@ export default function TopBar({ navigate, isAdminRoute, onToggleMobileNav }: { 
               {t('View all notifications')}
               <ArrowRight size={14} />
             </button>
+
+            <div className="capture-note">
+              <Lock size={11} aria-hidden="true" /> {t('Content protected — copy and screenshots blocked')}
+            </div>
           </div>
         )}
       </div>

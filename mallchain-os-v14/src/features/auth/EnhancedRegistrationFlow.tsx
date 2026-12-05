@@ -38,6 +38,8 @@ import {
 } from 'lucide-react';
 import { Button, Heading, Text, Badge } from '../../components/shared';
 import { AgeVerificationModal } from '../../components/ComplianceGates';
+import { PublicDocumentModal } from '../../components/PublicDocument';
+import { PRIVACY_DOCUMENT, TERMS_DOCUMENT } from '../../content/publicContent';
 import '../../components/ComplianceGates.css';
 import './EnhancedRegistrationFlow.css';
 
@@ -137,6 +139,8 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [showAgeModal, setShowAgeModal] = useState(false);
+  const [legalDocument, setLegalDocument] = useState<'terms' | 'privacy' | null>(null);
+  const closeLegalDocument = useCallback(() => setLegalDocument(null), []);
   const [compliance, setCompliance] = useState<ComplianceConsent>({
     ageConfirmed: false,
     tosAccepted: false,
@@ -213,8 +217,8 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
     
     // Store compliance in localStorage
     localStorage.setItem('mallchain_age_verified', JSON.stringify({ timestamp: Date.now(), userConfirmed: true }));
-    localStorage.setItem('mallchain_tos_accepted', JSON.stringify({ v: '1.0', accepted: true }));
-    localStorage.setItem('mallchain_privacy_accepted', JSON.stringify({ v: '1.0', accepted: true }));
+    localStorage.setItem('mallchain_tos_accepted', JSON.stringify({ timestamp: Date.now(), version: TERMS_DOCUMENT.version }));
+    localStorage.setItem('mallchain_privacy_accepted', JSON.stringify({ timestamp: Date.now(), version: PRIVACY_DOCUMENT.version }));
     
     await nextStep();
   };
@@ -385,6 +389,11 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
     try {
       const mnemonic = generateNewMnemonic(24);
       const info = await deriveAddressFromMnemonic(mnemonic);
+      if (!store.beginWalletConnection()) {
+        setError(`This browser could not lift the previous wallet disconnect (${store.storageError || 'storage unavailable'}). Free up browser storage and try again.`);
+        setLoading(false);
+        return;
+      }
       
       store.state.wallet.address = info.address;
       store.state.wallet.accountId = info.address;
@@ -487,7 +496,7 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
                     I accept the{' '}
                     <button
                       type="button"
-                      onClick={() => toast('Terms of Service (full document)')}
+                      onClick={() => setLegalDocument('terms')}
                       className="compliance-check-label"
                     >
                       Terms of Service
@@ -516,7 +525,7 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
                     I accept the{' '}
                     <button
                       type="button"
-                      onClick={() => toast('Privacy Policy (full document)')}
+                      onClick={() => setLegalDocument('privacy')}
                       className="compliance-check-label"
                     >
                       Privacy Policy
@@ -553,6 +562,13 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
                   updated.allAccepted = updated.ageConfirmed && updated.tosAccepted && updated.privacyAccepted;
                   setCompliance(updated);
                 }}
+              />
+            )}
+
+            {legalDocument && (
+              <PublicDocumentModal
+                document={legalDocument === 'terms' ? TERMS_DOCUMENT : PRIVACY_DOCUMENT}
+                onClose={closeLegalDocument}
               />
             )}
           </motion.div>

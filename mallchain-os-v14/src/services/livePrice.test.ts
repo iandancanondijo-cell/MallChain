@@ -43,11 +43,11 @@ vi.mock('./socket', () => ({
 
 const getState = vi.mocked(economyApi.getState);
 
-function stateResponse(market: Record<string, unknown>) {
+function stateResponse(market: Record<string, unknown>, mlcnsPriceKes = 0.62) {
   return {
     ok: true,
     data: {
-      mlcnsPriceKes: 0.62,
+      mlcnsPriceKes,
       market,
       pointPriceKes: 2,
       conversion: { rate: '1 MP ≈ 3.33 MLCNS', valueRatio: 3.33, live: true, source: 'oracle', clamped: false },
@@ -70,27 +70,69 @@ beforeEach(() => {
 
 describe('subscribeLivePrice', () => {
   test('every subscriber reads one poll', async () => {
-    getState.mockResolvedValue(stateResponse({ buyPriceKes: 1.36, sellPriceKes: 1.3, midPriceKes: 1.33 }));
+    getState.mockResolvedValue(stateResponse({ buyPriceKes: 0.72, sellPriceKes: 0.7, midPriceKes: 0.71 }));
     const seen: number[] = [];
     const un1 = subscribeLivePrice(() => seen.push(1));
     const un2 = subscribeLivePrice(() => seen.push(2));
     await settle();
     expect(getState).toHaveBeenCalledTimes(1);
-    expect(getLivePrice().midKes).toBe(1.33);
+    expect(getLivePrice().midKes).toBe(0.71);
     un1();
     un2();
   });
 
   test('a second subscriber gets the current snapshot immediately', async () => {
-    getState.mockResolvedValue(stateResponse({ buyPriceKes: 1.36, sellPriceKes: 1.3, midPriceKes: 1.33 }));
+    getState.mockResolvedValue(stateResponse({ buyPriceKes: 0.72, sellPriceKes: 0.7, midPriceKes: 0.71 }));
     const un1 = subscribeLivePrice(() => {});
     await settle();
     const received: Array<number | null> = [];
     const un2 = subscribeLivePrice((p) => received.push(p.midKes));
-    expect(received).toEqual([1.33]);
+    expect(received).toEqual([0.71]);
     expect(getState).toHaveBeenCalledTimes(1);
     un1();
     un2();
+  });
+
+  test.each([
+    {
+      name: 'clamps below-floor REST quotes',
+      market: { buyPriceKes: 0.1, sellPriceKes: 0.2, midPriceKes: 0.15 },
+      buy: 0.62, sell: 0.58, mid: 0.6,
+    },
+    {
+      name: 'clamps above-ceiling REST quotes',
+      market: { buyPriceKes: 1.36, sellPriceKes: 1.3, midPriceKes: 1.33 },
+      buy: 0.93, sell: 0.87, mid: 0.9,
+    },
+    {
+      name: 'uses floors for invalid REST sides',
+      market: { buyPriceKes: Number.NaN, sellPriceKes: Number.POSITIVE_INFINITY, midPriceKes: 9.99 },
+      buy: 0.62, sell: 0.58, mid: 0.6,
+    },
+    {
+      name: 'fills a missing REST buy without discarding sell',
+      market: { sellPriceKes: 0.8, midPriceKes: 9.99 },
+      buy: 0.62, sell: 0.8, mid: 0.71,
+    },
+    {
+      name: 'fills an invalid REST buy and missing sell independently',
+      market: { buyPriceKes: '0.8', midPriceKes: 9.99 },
+      buy: 0.62, sell: 0.58, mid: 0.6,
+    },
+  ])('$name and recomputes mid', async ({ market, buy, sell, mid }) => {
+    // The top-level price and server mid are both deliberately unusable.
+    getState.mockResolvedValue(stateResponse(market, 9.99));
+    const un = subscribeLivePrice(() => {});
+    try {
+      await settle();
+      const p = getLivePrice();
+      expect(p.buyKes).toBe(buy);
+      expect(p.sellKes).toBe(sell);
+      expect(p.midKes).toBeCloseTo(mid);
+      expect(p.estimating).toBe(false);
+    } finally {
+      un();
+    }
   });
 
   test('a fallback price is reported as estimating with no numbers', async () => {
@@ -112,10 +154,10 @@ describe('subscribeLivePrice', () => {
   });
 
   test('a failed poll keeps the last verified values but marks the feed errored', async () => {
-    getState.mockResolvedValueOnce(stateResponse({ buyPriceKes: 1.36, sellPriceKes: 1.3, midPriceKes: 1.33 }));
+    getState.mockResolvedValueOnce(stateResponse({ buyPriceKes: 0.72, sellPriceKes: 0.7, midPriceKes: 0.71 }));
     const un = subscribeLivePrice(() => {});
     await settle();
-    expect(getLivePrice().midKes).toBe(1.33);
+    expect(getLivePrice().midKes).toBe(0.71);
 
     getState.mockResolvedValueOnce({ ok: false, error: 'rate limited' } as Awaited<ReturnType<typeof economyApi.getState>>);
     await refreshLivePrice();
@@ -123,14 +165,14 @@ describe('subscribeLivePrice', () => {
 
     const p = getLivePrice();
     expect(p.error).toBe(true);
-    expect(p.midKes).toBe(1.33);
+    expect(p.midKes).toBe(0.71);
     un();
   });
 
   test('once every subscriber is gone the interval stops too', async () => {
     vi.useFakeTimers();
     try {
-      getState.mockResolvedValue(stateResponse({ buyPriceKes: 1.36, sellPriceKes: 1.3, midPriceKes: 1.33 }));
+      getState.mockResolvedValue(stateResponse({ buyPriceKes: 0.72, sellPriceKes: 0.7, midPriceKes: 0.71 }));
       const un1 = subscribeLivePrice(() => {});
       const un2 = subscribeLivePrice(() => {});
       await vi.advanceTimersByTimeAsync(0);
@@ -211,6 +253,51 @@ describe('price room pushes', () => {
     expect(getState).toHaveBeenCalledTimes(before);
   });
 
+  test.each([
+    {
+      name: 'clamps below-floor socket quotes',
+      market: { buyPriceKes: 0.1, sellPriceKes: 0.2, midPriceKes: 0.15 },
+      buy: 0.62, sell: 0.58, mid: 0.6,
+    },
+    {
+      name: 'clamps above-ceiling socket quotes',
+      market: { buyPriceKes: 1.36, sellPriceKes: 1.3, midPriceKes: 1.33 },
+      buy: 0.93, sell: 0.87, mid: 0.9,
+    },
+    {
+      name: 'uses floors for invalid socket sides',
+      market: { buyPriceKes: Number.NaN, sellPriceKes: Number.POSITIVE_INFINITY, midPriceKes: 9.99 },
+      buy: 0.62, sell: 0.58, mid: 0.6,
+    },
+    {
+      name: 'fills a missing socket buy without discarding sell',
+      market: { buyPriceKes: undefined, sellPriceKes: 0.8, midPriceKes: 9.99 },
+      buy: 0.62, sell: 0.8, mid: 0.71,
+    },
+    {
+      name: 'fills a missing socket sell without discarding buy',
+      market: { buyPriceKes: 0.8, sellPriceKes: undefined, midPriceKes: 9.99 },
+      buy: 0.8, sell: 0.58, mid: 0.69,
+    },
+    {
+      name: 'recomputes an in-band socket mid',
+      market: { buyPriceKes: 0.72, sellPriceKes: 0.7, midPriceKes: 9.99 },
+      buy: 0.72, sell: 0.7, mid: 0.71,
+    },
+  ])('$name', async ({ market, buy, sell, mid }) => {
+    getState.mockResolvedValue(stateResponse({ buyPriceKes: 0.62, sellPriceKes: 0.58, midPriceKes: 0.6 }));
+    watch();
+    await settle();
+
+    socketStub.push(pushed(market));
+
+    const p = getLivePrice();
+    expect(p.buyKes).toBe(buy);
+    expect(p.sellKes).toBe(sell);
+    expect(p.midKes).toBeCloseTo(mid);
+    expect(p.estimating).toBe(false);
+  });
+
   test('a push keeps the conversion rate that only /api/economy/state carries', async () => {
     getState.mockResolvedValue(stateResponse({ buyPriceKes: 0.62, sellPriceKes: 0.58, midPriceKes: 0.6 }));
     watch();
@@ -234,9 +321,24 @@ describe('price room pushes', () => {
     expect(p.estimating).toBe(true);
     expect(p.midKes).toBeNull();
     expect(p.buyKes).toBeNull();
+    expect(p.sellKes).toBeNull();
     expect(p.conversionRate).toBeNull();
     // The Mallpoints peg is a peg, so it survives a fallback on both feeds.
     expect(p.pointPriceKes).toBe(2);
+  });
+
+  test.each([undefined, 'unknown', 'rest'])('an unverified socket source %s withholds the quote', async (source) => {
+    getState.mockResolvedValue(stateResponse({ buyPriceKes: 0.72, sellPriceKes: 0.7, midPriceKes: 0.71 }));
+    watch();
+    await settle();
+
+    socketStub.push(pushed({ source }));
+
+    const p = getLivePrice();
+    expect(p.estimating).toBe(true);
+    expect(p.midKes).toBeNull();
+    expect(p.buyKes).toBeNull();
+    expect(p.sellKes).toBeNull();
   });
 
   test('a malformed push changes nothing', async () => {
@@ -245,6 +347,7 @@ describe('price room pushes', () => {
     await settle();
 
     socketStub.push({ source: 'chain' });
+    socketStub.push({ source: 'configured-default' });
     socketStub.push(null);
 
     expect(getLivePrice().midKes).toBe(0.6);

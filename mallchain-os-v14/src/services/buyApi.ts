@@ -5,13 +5,20 @@
  */
 import { api } from './api';
 import { type ApiResult } from './api';
+import { normalizeMarketPrices, normalizeSellPriceKes } from './marketPrice';
 
 export interface BuyConfig {
   ok: boolean;
   provider: string;
   providerMode: 'live' | 'unconfigured';
   configured: { stkPush: boolean; b2cPayout: boolean };
-  rates: { buyPriceKes: number; sellPriceKes: number };
+  rates: {
+    buyPriceKes: number;
+    sellPriceKes: number;
+    fallback: boolean;
+    /** Only 'onchain' is verified; missing or unknown provenance fails closed. */
+    source: string;
+  };
   directBuy: { locked: boolean; thresholdKes: number; reserveKes: number | null };
   chainSettlement: {
     buyCreditRoute: string;
@@ -25,6 +32,8 @@ export interface SellPreview {
   amount: number;
   estimatedKes: number;
   sellPriceKes: number;
+  fallback: boolean;
+  source: string;
   burnPercentage: number;
   burnAmount: number;
   treasuryAmount: number;
@@ -38,7 +47,28 @@ export interface SellPreview {
     walletLinked: boolean;
     reviewStatus: 'none' | 'pending' | 'approved' | 'rejected';
   };
-  liquidity: { ok: boolean; reserveKes: number | null; error: string | null; wouldQueue: boolean };
+  /**
+   * The pool check, in percentages. `reserveKes` is kept as a field name but
+   * no longer means the pool's size: it is the DRAWABLE amount — what is
+   * present, not already promised, and above the pool's percentage reserve
+   * floor (backend services/poolReserveService.js). Badge money is never in
+   * these figures.
+   */
+  liquidity: {
+    ok: boolean;
+    reserveKes: number | null;
+    drawableKes?: number | null;
+    drawablePct?: number | null;
+    availableKes?: number | null;
+    inflowKes?: number | null;
+    reserveFloorPct?: number | null;
+    reserveFloorKes?: number | null;
+    requestedPctOfPool?: number | null;
+    utilizationPercent?: number | null;
+    resultingFloorPct?: number | null;
+    error: string | null;
+    wouldQueue: boolean;
+  };
   /**
    * The 29-day wallet-age cash-out rule, decided server-side
    * (backend/src/services/walletAgeService.js) from the moment this address
@@ -75,6 +105,22 @@ export interface SellResult {
   queued?: boolean;
   code?: 'queued_liquidity';
   message?: string;
+  /**
+   * The 72-hour payment ceiling, from backend services/withdrawalSlaService.js:
+   * the instant by which a held payout is paid, re-pushed, or closed with the
+   * MLCNS still in the wallet. Nothing the platform is holding may wait past it.
+   */
+  resolveBy?: string | null;
+  maxDelayHours?: number;
+  liquidity?: {
+    drawableKes?: number | null;
+    drawablePct?: number | null;
+    availableKes?: number | null;
+    inflowKes?: number | null;
+    reserveFloorPct?: number | null;
+    reserveFloorKes?: number | null;
+    requestedPctOfPool?: number | null;
+  };
 }
 
 export interface SellStatus {
@@ -150,7 +196,22 @@ export interface CreditResult {
 
 class BuyApi {
   async getConfig(): Promise<ApiResult<BuyConfig>> {
-    return api.get<BuyConfig>('/api/buy/config');
+    const res = await api.get<BuyConfig>('/api/buy/config');
+    if (!res.ok || !res.data) return res;
+    const market = normalizeMarketPrices(res.data.rates);
+    const fallback = res.data.rates?.fallback === true;
+    return {
+      ...res,
+      data: {
+        ...res.data,
+        rates: {
+          buyPriceKes: market.buyPriceKes,
+          sellPriceKes: market.sellPriceKes,
+          fallback,
+          source: typeof res.data.rates?.source === 'string' ? res.data.rates.source : 'unknown',
+        },
+      },
+    };
   }
 
   /**
@@ -193,9 +254,32 @@ class BuyApi {
    * Read-only preview for a cash-out, before the user signs anything —
    * surfaces the minimum-amount, weekly-limit, AML, and liquidity checks
    * all four rules the /sell route itself gates on, in one call.
+   *
+   * Pass `amountKes` instead of `amount` to quote in shillings: the server
+   * derives the MLCNS figure from its own verified rate, so the conversion is
+   * the same one the cash-out will settle at rather than a client-side guess.
+   * The returned `amount` is always the MLCNS amount to sign and send.
    */
-  async sellPreview(amount: number, sellerAddress?: string): Promise<ApiResult<SellPreview>> {
-    return api.get<SellPreview>('/api/buy/sell/preview', sellerAddress ? { amount, sellerAddress } : { amount });
+  async sellPreview(amount: number, sellerAddress?: string, amountKes?: number): Promise<ApiResult<SellPreview>> {
+    const query: Record<string, string | number> = amountKes != null ? { amountKes } : { amount };
+    if (sellerAddress) query.sellerAddress = sellerAddress;
+    const res = await api.get<SellPreview>('/api/buy/sell/preview', query);
+    if (!res.ok || !res.data) return res;
+    const sellPriceKes = normalizeSellPriceKes(res.data.sellPriceKes);
+    const previewAmount = Number.isFinite(res.data.amount) ? res.data.amount : Number(amount);
+    return {
+      ...res,
+      data: {
+        ...res.data,
+        sellPriceKes,
+        // Keep the payout estimate and the displayed rate on the same
+        // normalized quote, even when an older server sent a raw out-of-band
+        // rate. The server re-prices and re-checks this on submission.
+        estimatedKes: previewAmount * sellPriceKes,
+        fallback: res.data.fallback === true,
+        source: typeof res.data.source === 'string' ? res.data.source : 'unknown',
+      },
+    };
   }
 
   /** Submit a client-signed MLCNS transfer to be broadcast, burned, and cashed out via M-Pesa. */

@@ -69,7 +69,11 @@ describe('MallpointsPurchase pricing', () => {
   beforeEach(() => {
     store.reset();
     store.state.user.authed = true;
+    // A purchasing session holds the wallet's signing keys on this device;
+    // the read-only refusal below is the case where it does not.
     store.state.wallet.address = WALLET;
+    store.state.wallet.pinEncryptedMnemonic = 'encrypted.mnemonic';
+    store.state.wallet.pinHash = '$2b$10$hash';
     store.commit();
     getMock.mockReset();
     postMock.mockReset();
@@ -82,6 +86,18 @@ describe('MallpointsPurchase pricing', () => {
   afterEach(() => {
     toastBus.listeners.clear();
     vi.restoreAllMocks();
+  });
+
+  test('refuses to sell Mallpoints into a wallet this device cannot sign for', async () => {
+    store.state.wallet.pinEncryptedMnemonic = '';
+    store.state.wallet.pinHash = '';
+    store.commit();
+
+    renderPage();
+
+    expect(await screen.findByText('Read-only on this device')).toBeInTheDocument();
+    expect(screen.queryByText(/Pay with M-Pesa/)).not.toBeInTheDocument();
+    expect(postMock).not.toHaveBeenCalled();
   });
 
   test('quotes the total from the server rate, not a constant', async () => {

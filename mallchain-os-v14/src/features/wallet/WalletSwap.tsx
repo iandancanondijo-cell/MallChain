@@ -1,179 +1,289 @@
 /**
- * Swap — real x/dex pools, real on-chain MsgSwap. The keeper
- * (CreatePool/AddLiquidity/RemoveLiquidity/Swap/EstimateSwap) was already
- * fully implemented and unit-tested on-chain; this page and its backing
- * services (dexApi.ts/dexProto.ts/dexTx.ts, routes/dex.js) are what
- * actually wire it up end to end for the first time.
+ * Swap — Mallcoin → Mallpoints.
+ *
+ * This is the direction the wallet could not go before: Mallcoin back into
+ * Mallpoints. It is not the on-chain DEX. x/dex trades bank coins while wallet
+ * Mallcoin lives in the x/mlcoin ledger (the two are not linked), so a pool
+ * created today would hold coins no wallet can see — that state is reported
+ * truthfully in the "On-chain market" panel below rather than papered over.
+ *
+ * What happens here instead, in three steps the holder authorises:
+ *   1. POST /swap/quote  — the server prices the swap off the same rate oracle
+ *      the convert screen uses, less its entry spread, and books a quote row.
+ *   2. A real MsgTransferMallcoin from this wallet to the pool address, signed
+ *      locally and broadcast like any Send. The platform never moves the holder's
+ *      coins for them.
+ *   3. POST /swap/settle — the server reads that transfer back off the chain and
+ *      credits Mallpoints only if the sender, the recipient and the amount all
+ *      match the quote. One transfer credits one quote, ever.
+ *
+ * The rate is therefore not a form-field number: it is locked to the quote, which
+ * expires, and a step that fails partway leaves a recoverable record rather than
+ * lost coins.
  */
-import { useEffect, useMemo, useState } from 'react';
-import { Repeat, ArrowDownUp, AlertTriangle, CheckCircle2, Loader2, Droplets, Zap, Info, TrendingDown } from 'lucide-react';
-import { store, type Balance } from '../../store/store';
-import { useStoreVersion, toast } from '../../components/ui';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Repeat, AlertTriangle, CheckCircle2, Droplets, Zap, Info, Clock, ArrowRight, RefreshCw, History, Wallet, ShieldCheck } from 'lucide-react';
+import { store } from '../../store/store';
+import { useStoreVersion, fmtNum, toast } from '../../components/ui';
 import { requestMnemonic } from '../../services/mnemonicAccess';
-import { listPools, estimateSwap, type DexPool } from '../../services/dexApi';
-import { swap, DexTxError } from '../../services/dexTx';
+import { swapApi, type SwapQuote, type SwapRecord, type SwapStatus } from '../../services/swapApi';
+import { sendMallcoinTransfer } from '../../services/mallcoinTx';
+import { walletApi } from '../../services/walletApi';
+import { listPools, getParams, type DexPool, type DexParams } from '../../services/dexApi';
 import { Tooltip } from '../../components/Tooltip';
-import { useWalletData } from '../../hooks/useWalletData';
 
+const MICRO = 1_000_000;
 const DECIMALS = 6;
-const SLIPPAGE_PRESETS_BPS = [10, 50, 100]; // 0.1% / 0.5% / 1%
-const DEFAULT_SLIPPAGE_BPS = 100;
 
-const DENOM_TO_STORE: Record<string, keyof Balance | undefined> = {
-  umall: 'MALL', umallcoin: 'MALL',
-  umallpoints: 'MLPTS', umallpoint: 'MLPTS',
-  uusd_m: 'USD_M', uusdm: 'USD_M',
-  ukes: 'KES', ueur: 'EUR', ugbp: 'GBP',
+/**
+ * Mirrors the keeper (x/mlcoin msg_server_transfer_mallcoin.go): the sender is
+ * debited amount + fee, the pool is credited exactly amount, and the fee is
+ * 97/10,000,000 of it — floored, never zero for a non-zero transfer. Display and
+ * affordability arithmetic must use the debit, or a "Max" swap fails on chain.
+ */
+function transferFeeBase(amountBase: number): number {
+  if (!(amountBase > 0)) return 0;
+  const fee = Number((BigInt(Math.floor(amountBase)) * 97n) / 10_000_000n);
+  return fee === 0 ? 1 : fee;
+}
+
+/** Largest transfer whose amount + fee still fits in the balance. */
+function maxAffordableBase(availableBase: number): number {
+  let base = Math.floor((availableBase * 10_000_000) / 10_000_097);
+  while (base > 0 && base + transferFeeBase(base) > availableBase) base -= 1;
+  return Math.max(base, 0);
+}
+
+/** The quote engine's own arithmetic: gross at the chain rate, floored after the spread. */
+function pointsEstimate(mlcns: number, mlcnsPerPoint: number, spreadBps: number): number {
+  if (!(mlcnsPerPoint > 0)) return 0;
+  return Math.floor((mlcns / mlcnsPerPoint) * 10_000 / (10_000 + spreadBps));
+}
+
+function toBaseUnits(amount: string): number {
+  const n = parseFloat(amount);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n * MICRO) : 0;
+}
+
+function fmtMlcns(n: number): string {
+  if (!Number.isFinite(n) || n === 0) return '0';
+  return n.toFixed(DECIMALS).replace(/\.?0+$/, '');
+}
+
+function mmss(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 1000));
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
+}
+
+const RECORD_LABEL: Record<SwapRecord['status'], { text: string; color: string }> = {
+  quoted: { text: 'Awaiting your transfer', color: 'var(--gold-2, var(--gold))' },
+  crediting: { text: 'Transfer seen, crediting', color: 'var(--cyan)' },
+  credited: { text: 'Completed', color: 'var(--green)' },
+  credit_failed: { text: 'Coins safe, credit pending', color: 'var(--red)' },
+  rejected: { text: 'Transfer did not match', color: 'var(--red)' },
+  expired: { text: 'Quote expired', color: 'var(--txt-3)' },
 };
 
-function toBaseUnits(amount: string): string {
-  const n = parseFloat(amount);
-  if (!Number.isFinite(n) || n <= 0) return '0';
-  return Math.floor(n * 10 ** DECIMALS).toString();
-}
+type Phase = 'idle' | 'quoting' | 'quoted' | 'sending' | 'settling' | 'done';
 
-function fromBaseUnits(amount: string): string {
-  const n = Number(amount);
-  if (!Number.isFinite(n)) return '0';
-  return (n / 10 ** DECIMALS).toFixed(6).replace(/\.?0+$/, '');
-}
-
-export default function WalletSwap() {
+export default function WalletSwap({ navigate }: { navigate: (p: string) => void }) {
   useStoreVersion();
   const st = store.state;
-  useWalletData(st.wallet.address || null);
+  const address = st.wallet.address;
 
+  const [status, setStatus] = useState<SwapStatus | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [amount, setAmount] = useState('');
+  const [phase, setPhase] = useState<Phase>('idle');
+  const [quote, setQuote] = useState<SwapQuote | null>(null);
+  const [records, setRecords] = useState<SwapRecord[]>([]);
+  const [err, setErr] = useState<string | null>(null);
+  const [receipt, setReceipt] = useState<{
+    points: number; mlcns: number; txHash: string; height?: number | string; balanceAfter?: number;
+  } | null>(null);
+  // A settle that did not finish keeps its transaction hash, because the only
+  // correct next action is to re-settle *that* transfer: broadcasting a second one
+  // would put more Mallcoin at the pool against a quote the first already paid for.
+  const [recoverable, setRecoverable] = useState<{
+    swapId: string; txHash: string; mlcns: number; cta: string;
+  } | null>(null);
+  const [now, setNow] = useState(Date.now());
+
+  // The DEX is a separate market and mostly empty today; it is shown as chain
+  // fact, not as a swap the holder can take.
   const [pools, setPools] = useState<DexPool[] | null>(null);
-  const [poolId, setPoolId] = useState<number | null>(null);
-  const [direction, setDirection] = useState<'AtoB' | 'BtoA'>('AtoB');
-  const [amountIn, setAmountIn] = useState('');
-  const [estimate, setEstimate] = useState<{ tokenOut: string; fee: string } | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [estimating, setEstimating] = useState(false);
-  const [swapping, setSwapping] = useState(false);
-  const [err, setErr] = useState('');
-  const [txHash, setTxHash] = useState('');
-  const [slippageBps, setSlippageBps] = useState(DEFAULT_SLIPPAGE_BPS);
-  const [customSlippage, setCustomSlippage] = useState('');
+  const [dexParams, setDexParams] = useState<DexParams | null>(null);
+
+  const load = useCallback(async () => {
+    if (!address) return;
+    setLoading(true);
+    setStatusError(null);
+    const [res, recs] = await Promise.all([swapApi.getStatus(address), swapApi.records(address, 8)]);
+    if (res.ok && res.data) setStatus(res.data);
+    else setStatusError(res.error || 'Could not read the swap rate from the server');
+    if (recs.ok && recs.data) setRecords(recs.data.items);
+    setLoading(false);
+  }, [address]);
+
+  useEffect(() => { load(); }, [load]);
 
   useEffect(() => {
-    listPools().then(setPools).catch((e) => setLoadError(e instanceof Error ? e.message : 'Failed to load pools'));
+    listPools().then(setPools).catch(() => setPools(null));
+    getParams().then(setDexParams).catch(() => setDexParams(null));
   }, []);
 
+  // The quote's clock is real, so the countdown is driven rather than implied.
   useEffect(() => {
-    if (pools && pools.length > 0 && poolId === null) setPoolId(pools[0].id);
-  }, [pools, poolId]);
+    if (!quote) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [quote]);
 
-  const pool = pools?.find((p) => p.id === poolId) || null;
-  const denomIn = pool ? (direction === 'AtoB' ? pool.tokenADenom : pool.tokenBDenom) : '';
-  const denomOut = pool ? (direction === 'AtoB' ? pool.tokenBDenom : pool.tokenADenom) : '';
-  const reserveIn = pool ? Number((direction === 'AtoB' ? pool.tokenAReserve : pool.tokenBReserve).amount) : 0;
-  const reserveOut = pool ? Number((direction === 'AtoB' ? pool.tokenBReserve : pool.tokenAReserve).amount) : 0;
+  const quoteMsLeft = quote ? Date.parse(quote.expiresAt) - now : 0;
+  const quoteExpired = !!quote && quoteMsLeft <= 0;
 
-  const assetIn = useMemo<keyof Balance | null>(() => {
-    if (!denomIn) return null;
-    return DENOM_TO_STORE[denomIn.toLowerCase()] ?? null;
-  }, [denomIn]);
-  const assetOut = useMemo<keyof Balance | null>(() => {
-    if (!denomOut) return null;
-    return DENOM_TO_STORE[denomOut.toLowerCase()] ?? null;
-  }, [denomOut]);
+  const availableMlcns = useMemo(() => {
+    const fromServer = status?.wallet?.available_mlcns;
+    if (typeof fromServer === 'number' && Number.isFinite(fromServer)) return fromServer;
+    return st.balances.MALL ?? 0;
+  }, [status, st.balances.MALL]);
 
-  const balanceIn = assetIn ? st.balances[assetIn] : null;
-  const amtInNum = parseFloat(amountIn);
-  const feeNum = estimate ? Number(fromBaseUnits(estimate.fee)) : 0;
-  const balanceInsufficient = balanceIn !== null && Number.isFinite(amtInNum) && amtInNum + feeNum > balanceIn;
+  const chainRate = status?.mlcns_per_point_chain_rate ?? 0;
+  const spreadBps = status?.spread_bps ?? 0;
+  const minMlcns = status?.limits?.min_mlcns ?? 1;
+  const minForOnePoint = status?.min_mlcns_for_one_point ?? minMlcns;
 
-  const priceImpactPct = (() => {
-    if (!estimate || reserveIn <= 0 || reserveOut <= 0) return null;
-    const amountInBase = Number(toBaseUnits(amountIn));
-    if (amountInBase <= 0) return null;
-    const spotPrice = reserveOut / reserveIn;
-    const executionPrice = Number(estimate.tokenOut) / amountInBase;
-    if (!Number.isFinite(spotPrice) || !Number.isFinite(executionPrice) || spotPrice <= 0) return null;
-    return Math.max(0, (1 - executionPrice / spotPrice) * 100);
-  })();
+  const amountNum = parseFloat(amount);
+  const amountBase = toBaseUnits(amount);
+  const feeBase = transferFeeBase(amountBase);
+  const debitBase = amountBase + feeBase;
+  const availableBase = Math.floor(availableMlcns * MICRO);
+  const estimatedPoints = Number.isFinite(amountNum)
+    ? pointsEstimate(amountNum, chainRate, spreadBps)
+    : 0;
+  const tooSmall = !!amount && Number.isFinite(amountNum) && amountNum < minForOnePoint;
+  const unaffordable = amountBase > 0 && debitBase > availableBase;
+  const busy = phase === 'quoting' || phase === 'sending' || phase === 'settling';
 
-  const effectiveSlippageBps = customSlippage
-    ? Math.round(Math.max(0, Math.min(5000, parseFloat(customSlippage) || 0)) * 100)
-    : slippageBps;
+  const resetToForm = () => {
+    setQuote(null);
+    setPhase('idle');
+    setErr(null);
+  };
 
-  useEffect(() => {
-    setEstimate(null);
-    setErr('');
-    if (!pool || !amountIn || parseFloat(amountIn) <= 0) return;
-    const amount = toBaseUnits(amountIn);
-    if (amount === '0') return;
-
-    let cancelled = false;
-    setEstimating(true);
-    const t = setTimeout(() => {
-      estimateSwap(pool.id, { denom: denomIn, amount }, denomOut)
-        .then((res) => {
-          if (cancelled) return;
-          setEstimate({ tokenOut: res.tokenOut.amount, fee: res.fee.amount });
-        })
-        .catch((e) => {
-          if (!cancelled) setErr(e instanceof Error ? e.message : 'Failed to estimate swap');
-        })
-        .finally(() => { if (!cancelled) setEstimating(false); });
-    }, 400);
-    return () => { cancelled = true; clearTimeout(t); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pool?.id, amountIn, direction]);
-
-  const doSwap = async () => {
-    if (!pool || !estimate) return;
-    if (balanceInsufficient) {
-      const have = balanceIn !== null ? balanceIn.toFixed(2) : '?';
-      setErr(`Insufficient balance — you have ${have} ${assetIn || denomIn}. This swap needs ${(amtInNum + feeNum).toFixed(2)} (including fee).`);
-      return;
-    }
-    setSwapping(true);
-    setErr('');
-    try {
-      const mnemonic = await requestMnemonic();
-      if (!mnemonic) { setSwapping(false); return; }
-
-      const minTokenOut = Math.floor(Number(estimate.tokenOut) * (10000 - effectiveSlippageBps) / 10000).toString();
-
-      const result = await swap({
-        mnemonic,
-        fromAddress: st.wallet.address,
-        poolId: pool.id,
-        tokenIn: { denom: denomIn, amount: toBaseUnits(amountIn) },
-        tokenOutDenom: denomOut,
-        minTokenOut: { denom: denomOut, amount: minTokenOut },
-      });
-
-      const amountDisplay = Number.isFinite(amtInNum) ? amtInNum : 0;
-      const amountOutDisplay = estimate ? Number(fromBaseUnits(estimate.tokenOut)) : 0;
-
-      if (assetIn && amountDisplay > 0) {
-        store.applyTx({
-          type: 'swap', amount: amountDisplay + feeNum, asset: assetIn, kind: 'debit', fee: feeNum,
-          note: `Swapped ${amountDisplay} ${assetIn} for ${amountOutDisplay.toFixed(6)} ${assetOut || denomOut} on pool #${pool.id}`,
-          notifTitle: `Swapped ${amountDisplay} ${assetIn || denomIn}`, notifKind: 'transaction', notifCategory: 'transactions',
-          activityText: `Swapped ${amountDisplay} ${assetIn || denomIn} → ${amountOutDisplay.toFixed(6)} ${assetOut || denomOut}`,
-          status: 'pending',
-        });
-      }
-      if (assetOut && amountOutDisplay > 0) {
-        store.applyTx({ type: 'swap', amount: amountOutDisplay, asset: assetOut, kind: 'credit', note: `Received from swap on pool #${pool.id}`, notifCategory: 'transactions', status: 'pending' });
-      }
-
-      setTxHash(result.txHash);
-      setAmountIn('');
-      setEstimate(null);
-      toast('Swap broadcast', true);
-    } catch (e) {
-      setErr(e instanceof DexTxError || e instanceof Error ? e.message : 'Swap failed');
-    } finally {
-      setSwapping(false);
+  const doQuote = async () => {
+    if (!address || !Number.isFinite(amountNum) || amountNum <= 0) return;
+    setPhase('quoting');
+    setErr(null);
+    setReceipt(null);
+    const mnemonic = await requestMnemonic();
+    if (!mnemonic) { setPhase('idle'); return; }
+    const result = await swapApi.quote(address, mnemonic, amountNum);
+    if (result.ok && result.data) {
+      setQuote(result.data);
+      setNow(Date.now());
+      setPhase('quoted');
+    } else {
+      setErr(result.error || 'Could not price this swap');
+      setPhase('idle');
     }
   };
 
-  if (loadError) {
+  const settle = async (args: { swapId: string; txHash: string; mlcns: number }, mnemonic: string) => {
+    setPhase('settling');
+    const result = await swapApi.settle({
+      address,
+      mnemonic,
+      swapId: args.swapId,
+      txHash: args.txHash,
+      mlcnsForSignature: args.mlcns,
+    });
+    if (result.ok && result.data) {
+      setReceipt({
+        points: result.data.points,
+        mlcns: result.data.mlcns,
+        txHash: result.data.txHash || args.txHash,
+        height: result.data.blockHeight,
+        balanceAfter: result.data.pointsBalanceAfter,
+      });
+      setQuote(null);
+      setRecoverable(null);
+      setAmount('');
+      setErr(null);
+      setPhase('done');
+      toast(`Swapped ${fmtNum(result.data.mlcns)} Mallcoin → ${fmtNum(result.data.points)} Mallpoints`);
+      void refreshAmounts();
+      void load();
+      return;
+    }
+    setPhase('quoted');
+    if (result.serverCode === 'credit_failed') {
+      setRecoverable({ ...args, cta: 'Retry the Mallpoint credit for this transfer' });
+      setErr(result.error || 'The Mallcoin reached the pool but the Mallpoint credit did not complete.');
+    } else if (result.serverCode === 'transfer_not_found' || result.serverCode === 'transfer_failed') {
+      // The chain has not caught up with the broadcast (or the transfer was
+      // rejected but may be resent). The quote is still open, so the fix is to
+      // check that same hash again — never to send a second transfer.
+      setRecoverable({ ...args, cta: 'Check the chain again for this transfer' });
+      setErr(result.error || 'The chain has not recorded that transfer yet.');
+    } else if (result.serverCode === 'quote_expired') {
+      setQuote(null);
+      setRecoverable(null);
+      setPhase('idle');
+      setErr(result.error || 'That quote expired. Request a new one for the current rate.');
+    } else {
+      setErr(result.error || 'The swap could not be completed');
+    }
+  };
+
+  const refreshAmounts = useCallback(async () => {
+    if (!address) return;
+    const bal = await walletApi.getBalance(address);
+    if (bal.ok && bal.data) {
+      store.state.balances = {
+        MALL: bal.data.MALL || 0,
+        MLPTS: bal.data.MLPTS || 0,
+        USD_M: bal.data.USD_M || 0,
+        KES: bal.data.KES || 0,
+        EUR: bal.data.EUR || 0,
+        GBP: bal.data.GBP || 0,
+      };
+      store.commit();
+    }
+  }, [address]);
+
+  const doSwap = async () => {
+    if (!quote || !address) return;
+    setErr(null);
+    setPhase('sending');
+    const mnemonic = await requestMnemonic();
+    if (!mnemonic) { setPhase('quoted'); return; }
+    try {
+      const transfer = await sendMallcoinTransfer({
+        mnemonic,
+        fromAddress: address,
+        toAddress: quote.poolAddress,
+        // The quote's figure, not the form field: the fee is on top of this.
+        amountMlcns: quote.transfer.amount_mlcns,
+        memo: `mallpoints-swap:${quote.swapId}`,
+      });
+      await settle(
+        { swapId: quote.swapId, txHash: transfer.txHash, mlcns: quote.mlcns_for_signature },
+        mnemonic
+      );
+    } catch (e) {
+      setPhase('quoted');
+      const message = (e as Error).message || 'The transfer failed';
+      setErr(
+        /confirm/i.test(message)
+          ? `${message} Your Mallcoin may still be on its way to the pool — check the list below before sending again.`
+          : `${message}. No Mallpoints were credited and nothing was sent twice.`
+      );
+    }
+  };
+
+  if (!address) {
     return (
       <div>
         <div className="wo-hero">
@@ -182,44 +292,27 @@ export default function WalletSwap() {
           </div>
           <div className="wo-hero-body">
             <div className="wo-hero-title text-gradient">Swap</div>
-            <div className="wo-hero-sub">Trade tokens on Mallchain DEX pools</div>
+            <div className="wo-hero-sub">Turn Mallcoin back into Mallpoints, at the live rate</div>
           </div>
         </div>
-        <div className="wo-card wo-card--error" style={{ maxWidth: 520 }}>
-          <div style={{ textAlign: 'center', padding: 24 }}>
-            <AlertTriangle size={32} style={{ color: 'var(--red)', marginBottom: 8 }} />
-            <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 4 }}>Couldn't load pools</div>
-            <div style={{ fontSize: 13, color: 'var(--txt-3)' }}>{loadError}</div>
+        <div className="wo-card" style={{ maxWidth: 560 }}>
+          <div style={{ textAlign: 'center', padding: '32px 16px' }}>
+            <div style={{ width: 56, height: 56, borderRadius: '50%', background: 'rgba(52, 211, 153, 0.08)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginBottom: 16 }}>
+              <Wallet size={24} style={{ color: 'var(--emerald)', opacity: 0.5 }} />
+            </div>
+            <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 6 }}>No wallet connected</div>
+            <div style={{ fontSize: 13, color: 'var(--txt-3)' }}>Connect a wallet to swap Mallcoin for Mallpoints.</div>
+            <button className="btn btn-primary" style={{ marginTop: 20 }} onClick={() => navigate('/auth')}>
+              Connect a wallet
+            </button>
           </div>
         </div>
       </div>
     );
   }
 
-  if (pools && pools.length === 0) {
-    return (
-      <div>
-        <div className="wo-hero">
-          <div className="wo-hero-icon" style={{ background: 'rgba(52, 211, 153, 0.1)', color: 'var(--emerald)' }}>
-            <Repeat size={22} />
-          </div>
-          <div className="wo-hero-body">
-            <div className="wo-hero-title text-gradient">Swap</div>
-            <div className="wo-hero-sub">No liquidity pools yet</div>
-          </div>
-        </div>
-        <div className="wo-card" style={{ maxWidth: 520 }}>
-          <div style={{ textAlign: 'center', padding: 32 }}>
-            <div style={{ width: 56, height: 56, borderRadius: '50%', background: 'rgba(52, 211, 153, 0.08)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginBottom: 16 }}>
-              <Droplets size={24} style={{ color: 'var(--emerald)', opacity: 0.5 }} />
-            </div>
-            <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 6 }}>No liquidity pools exist yet</div>
-            <div style={{ fontSize: 13, color: 'var(--txt-3)' }}>Once a pool is created on-chain, it'll show up here to swap against.</div>
-          </div>
-        </div>
-      </div>
-    );
-  }
+  const unavailable = !!status && !status.available;
+  const pointsShown = quote ? quote.points : estimatedPoints;
 
   return (
     <div>
@@ -230,138 +323,318 @@ export default function WalletSwap() {
         </div>
         <div className="wo-hero-body">
           <div className="wo-hero-title text-gradient">Swap</div>
-          <div className="wo-hero-sub">Trade tokens on Mallchain DEX pools</div>
+          <div className="wo-hero-sub">Mallcoin → Mallpoints at the live rate · you sign the transfer yourself</div>
         </div>
       </div>
 
-      <div className="wo-card card-glow bg-gradient-card" style={{ maxWidth: 520 }}>
-        {!pools && <div style={{ textAlign: 'center', padding: 20, color: 'var(--txt-3)', fontSize: 13 }}>Loading pools…</div>}
+      {/* ── rate strip ── */}
+      <div className="wo-points-grid" style={{ marginBottom: 16, maxWidth: 560 }}>
+        <div className="wo-points-stat card-hover">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8 }}>
+            <Repeat size={13} style={{ color: 'var(--emerald)' }} />
+            <span className="wo-points-stat-label">Rate you get</span>
+          </div>
+          <div className="wo-points-stat-value" style={{ color: 'var(--emerald)' }}>
+            {loading ? '—' : chainRate > 0 ? `${fmtMlcns(status?.mlcns_per_point_effective ?? chainRate)} MALL` : '—'}
+            <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--txt-3)' }}> / point</span>
+          </div>
+          <div className="wo-points-stat-sub">
+            {status?.rate ? `chain rate ${fmtMlcns(chainRate)} less ${(spreadBps / 100).toFixed(2)}%` : 'reading the rate…'}
+          </div>
+        </div>
 
-        {pools && pool && (
+        <div className="wo-points-stat card-hover">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8 }}>
+            <Zap size={13} style={{ color: 'var(--gold)' }} />
+            <span className="wo-points-stat-label">Your Mallcoin</span>
+          </div>
+          <div className="wo-points-stat-value">{loading ? '—' : fmtNum(availableMlcns)}</div>
+          <div className="wo-points-stat-sub">
+            {status?.wallet && status.wallet.available_mlcns === null ? 'balance unreadable' : 'available to swap'}
+          </div>
+        </div>
+
+        <div className="wo-points-stat card-hover">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8 }}>
+            <History size={13} style={{ color: 'var(--cyan)' }} />
+            <span className="wo-points-stat-label">Swapped</span>
+          </div>
+          <div className="wo-points-stat-value">{records.length ? fmtNum(records.reduce((s, r) => s + (r.status === 'credited' ? r.points : 0), 0)) : '—'}</div>
+          <div className="wo-points-stat-sub">Mallpoints from {records.filter((r) => r.status === 'credited').length} completed swap{records.filter((r) => r.status === 'credited').length === 1 ? '' : 's'}</div>
+        </div>
+      </div>
+
+      {statusError && (
+        <div className="wo-card wo-card--error" style={{ maxWidth: 560, marginBottom: 12, display: 'flex', alignItems: 'center', gap: 10 }}>
+          <AlertTriangle size={14} style={{ color: 'var(--red)', flexShrink: 0 }} />
+          <div style={{ fontSize: 13, color: 'var(--red)', flex: 1 }}>{statusError}</div>
+          <button onClick={load} style={{ cursor: 'pointer', color: 'var(--cyan)', background: 'none', border: 'none', padding: '4px 8px', fontSize: 12, display: 'flex', alignItems: 'center', gap: 4 }}>
+            <RefreshCw size={11} /> Retry
+          </button>
+        </div>
+      )}
+
+      {/* ── the swap itself ── */}
+      <div className="wo-card card-glow bg-gradient-card" style={{ maxWidth: 560 }}>
+        {unavailable ? (
+          <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
+            <AlertTriangle size={16} style={{ color: 'var(--gold-2, var(--gold))', flexShrink: 0, marginTop: 2 }} />
+            <div>
+              <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 4 }}>Swaps are closed right now</div>
+              <div style={{ fontSize: 12.5, color: 'var(--txt-2)', lineHeight: 1.55, wordBreak: 'break-word' }}>
+                {status?.reason || 'The swap pool or its rate could not be read.'}
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 12 }}>
+                <button className="btn btn-ghost btn-sm" onClick={load}>Try again</button>
+                <button className="btn btn-ghost btn-sm" onClick={() => navigate('/wallet/buy')}>Buy Mallcoin</button>
+                <button className="btn btn-ghost btn-sm" onClick={() => navigate('/wallet/send')}>Send Mallcoin</button>
+              </div>
+            </div>
+          </div>
+        ) : (
           <>
-            {/* ── Pool selector ── */}
+            {/* ── step 1: amount ── */}
             <div className="field mb">
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Droplets size={13} style={{ color: 'var(--emerald)' }} /> Pool
+              <label htmlFor="swap-amount" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <Zap size={13} style={{ color: 'var(--gold)' }} /> Mallcoin to swap
+                <span className="tiny muted" style={{ marginLeft: 'auto', fontWeight: 400 }}>
+                  Available {fmtNum(availableMlcns)}
+                </span>
               </label>
-              <select className="input" value={pool.id} onChange={(e) => { setPoolId(Number(e.target.value)); setAmountIn(''); setEstimate(null); }}>
-                {pools.map((p) => (
-                  <option key={p.id} value={p.id}>#{p.id} · {p.tokenADenom} / {p.tokenBDenom} · {(Number(p.fee) * 100).toFixed(2)}% fee</option>
-                ))}
-              </select>
-            </div>
-
-            {/* ── Direction toggle ── */}
-            <div className="field mb">
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <ArrowDownUp size={13} style={{ color: 'var(--cyan)' }} /> Direction
-              </label>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <button className={`btn btn-sm ${direction === 'AtoB' ? 'btn-primary' : 'btn-secondary'}`} onClick={() => { setDirection('AtoB'); setAmountIn(''); setEstimate(null); }}>
-                  {pool.tokenADenom} → {pool.tokenBDenom}
-                </button>
-                <button className={`btn btn-sm ${direction === 'BtoA' ? 'btn-primary' : 'btn-secondary'}`} onClick={() => { setDirection('BtoA'); setAmountIn(''); setEstimate(null); }}>
-                  {pool.tokenBDenom} → {pool.tokenADenom}
-                </button>
-              </div>
-            </div>
-
-            {/* ── Amount in ── */}
-            <div className="field mb">
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Zap size={13} style={{ color: 'var(--gold)' }} /> Amount ({denomIn})
-                {balanceIn !== null && (
-                  <span className="tiny muted" style={{ marginLeft: 'auto', fontWeight: 400 }}>
-                    Available: {balanceIn.toFixed(2)} {assetIn || denomIn}
-                  </span>
-                )}
-              </label>
-              <input
-                className="input"
-                inputMode="decimal"
-                placeholder="0.00"
-                value={amountIn}
-                onChange={(e) => setAmountIn(e.target.value)}
-                disabled={swapping}
-                style={balanceInsufficient ? { borderColor: 'var(--red)' } : undefined}
-              />
-              {balanceInsufficient && (
-                <div style={{ fontSize: 11.5, color: 'var(--red)', marginTop: 4, display: 'flex', alignItems: 'center', gap: 4 }}>
-                  <AlertTriangle size={11} /> Insufficient — required {(amtInNum + feeNum).toFixed(2)}, you have {balanceIn?.toFixed(2) ?? '—'}
-                </div>
-              )}
-            </div>
-
-            {/* ── Slippage ── */}
-            <div className="field mb">
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Info size={13} style={{ color: 'var(--txt-3)' }} /> Slippage tolerance
-                <Tooltip text="The most the price can move against you between quote and execution before the swap is cancelled. A higher tolerance is less likely to fail but may fill at a worse rate." />
-              </label>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                {SLIPPAGE_PRESETS_BPS.map((bps) => (
-                  <button
-                    key={bps}
-                    type="button"
-                    className={`btn btn-sm ${!customSlippage && slippageBps === bps ? 'btn-primary' : 'btn-secondary'}`}
-                    onClick={() => { setSlippageBps(bps); setCustomSlippage(''); }}
-                  >
-                    {(bps / 100).toFixed(bps % 100 === 0 ? 0 : 1)}%
-                  </button>
-                ))}
+              <div style={{ display: 'flex', gap: 8, alignItems: 'stretch' }}>
                 <input
+                  id="swap-amount"
                   className="input"
-                  style={{ width: 90 }}
                   inputMode="decimal"
-                  placeholder="Custom %"
-                  aria-label="Custom slippage tolerance percent"
-                  value={customSlippage}
-                  onChange={(e) => setCustomSlippage(e.target.value)}
+                  placeholder="0.00"
+                  value={amount}
+                  disabled={busy || !!quote}
+                  onChange={(e) => { setAmount(e.target.value); resetToForm(); }}
+                  style={unaffordable || tooSmall ? { borderColor: 'var(--red)' } : undefined}
                 />
-              </div>
-            </div>
-
-            {/* ── Estimate card ── */}
-            <div className="wo-estimate" style={{ marginBottom: 14 }}>
-              <div className="wo-estimate-label">You receive (est.)</div>
-              <div className="wo-estimate-value" style={{ color: 'var(--emerald)' }}>
-                {estimating ? '…' : estimate ? `${fromBaseUnits(estimate.tokenOut)} ${denomOut}` : '—'}
-              </div>
-              {estimate && (
-                <div className="wo-estimate-detail">
-                  Fee: {fromBaseUnits(estimate.fee)} {denomIn} · min received ({(effectiveSlippageBps / 100).toFixed(2)}% slippage): {fromBaseUnits(Math.floor(Number(estimate.tokenOut) * (10000 - effectiveSlippageBps) / 10000).toString())} {denomOut}
-                </div>
-              )}
-              {priceImpactPct !== null && (
-                <div
-                  style={{
-                    fontSize: 11.5, marginTop: 8, display: 'flex', alignItems: 'center', gap: 4,
-                    color: priceImpactPct >= 10 ? 'var(--red)' : priceImpactPct >= 3 ? 'var(--gold-2)' : 'var(--txt-3)',
-                    fontWeight: priceImpactPct >= 3 ? 600 : undefined,
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ whiteSpace: 'nowrap' }}
+                  disabled={busy || !!quote || availableMlcns <= 0}
+                  onClick={() => {
+                    const base = maxAffordableBase(availableBase);
+                    setAmount(fmtMlcns(base / MICRO));
+                    resetToForm();
                   }}
                 >
-                  <TrendingDown size={12} /> Price impact
-                  <Tooltip text="How much this swap's size moves the pool's price away from the current spot rate. Larger trades relative to pool depth cause bigger impact." />
-                  : {priceImpactPct.toFixed(2)}%
-                  {priceImpactPct >= 10 && ' — very high impact'}
-                  {priceImpactPct >= 3 && priceImpactPct < 10 && ' — high for this pool'}
+                  Max
+                </button>
+              </div>
+              {tooSmall && !unaffordable && (
+                <div style={{ fontSize: 11.5, color: 'var(--red)', marginTop: 4, display: 'flex', alignItems: 'center', gap: 4 }}>
+                  <AlertTriangle size={11} /> At least {fmtMlcns(minForOnePoint)} MALL — below that a swap is worth under one Mallpoint.
+                </div>
+              )}
+              {unaffordable && (
+                <div style={{ fontSize: 11.5, color: 'var(--red)', marginTop: 4, display: 'flex', alignItems: 'center', gap: 4 }}>
+                  <AlertTriangle size={11} /> Needs {fmtMlcns(debitBase / MICRO)} including the transfer fee; you have {fmtNum(availableMlcns)}.
+                </div>
+              )}
+              {!tooSmall && !unaffordable && !!amount && estimatedPoints > 0 && (
+                <div className="tiny muted" style={{ marginTop: 4 }}>
+                  ≈ {fmtNum(estimatedPoints)} Mallpoints at the current rate, plus a {fmtMlcns(feeBase / MICRO)} MALL transfer fee.
                 </div>
               )}
             </div>
 
-            {err && <div className="wo-card wo-card--error" style={{ padding: 12, marginBottom: 12 }}>{err}</div>}
-            {txHash && (
-              <div className="wo-card wo-card--success" style={{ padding: 12, marginBottom: 12, display: 'flex', alignItems: 'center', gap: 8 }}>
-                <CheckCircle2 size={14} style={{ color: 'var(--green)', flexShrink: 0 }} />
-                <span style={{ fontSize: 12 }}>Broadcast — tx <span className="mono">{txHash}</span></span>
+            {/* ── step 2: the quote, once taken ── */}
+            {quote && (
+              <div
+                style={{
+                  marginBottom: 14, padding: '12px 14px', borderRadius: 'var(--radius-sm, 10px)',
+                  border: `1px solid ${quoteExpired ? 'rgba(239,68,68,0.35)' : 'rgba(52,211,153,0.3)'}`,
+                  background: quoteExpired ? 'rgba(239,68,68,0.06)' : 'rgba(52,211,153,0.05)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+                  <Clock size={13} style={{ color: quoteExpired ? 'var(--red)' : 'var(--emerald)' }} />
+                  <span style={{ fontSize: 13, fontWeight: 700 }}>
+                    {quoteExpired ? 'This quote expired' : `Price locked for ${mmss(quoteMsLeft)}`}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12.5, color: 'var(--txt-2)' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>You send</span>
+                    <span className="mono">{fmtMlcns(quote.transfer.amount_mlcns)} MALL</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>Transfer fee</span>
+                    <span className="mono">{fmtMlcns(quote.transfer.fee_mlcns)} MALL</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>Leaves your wallet</span>
+                    <span className="mono">{fmtMlcns(quote.transfer.total_debit_mlcns)} MALL</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, color: 'var(--emerald)' }}>
+                    <span>You receive</span>
+                    <span className="mono">{fmtNum(quote.points)} MLPTS</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>Rate applied</span>
+                    <span className="mono">{fmtMlcns(quote.mlcns_per_point_quoted)} MALL / point</span>
+                  </div>
+                  {quote.points_lost_to_spread > 0 && (
+                    <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--txt-3)' }}>
+                      <span>Entry spread ({(quote.spread_bps / 100).toFixed(2)}%)</span>
+                      <span className="mono">−{fmtNum(quote.points_lost_to_spread)} points</span>
+                    </div>
+                  )}
+                </div>
+                <div className="tiny muted" style={{ marginTop: 8, wordBreak: 'break-all' }}>
+                  Custody: <span className="mono">{quote.poolAddress}</span>
+                </div>
               </div>
             )}
 
-            <button className="btn btn-primary btn-block" onClick={doSwap} disabled={swapping || !estimate || !amountIn || balanceInsufficient} style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
-              {swapping ? <><span className="wo-spinner" /> Swapping…</> : balanceInsufficient ? 'Insufficient balance' : <><Repeat size={14} /> Swap</>}
-            </button>
+            {/* ── what the two legs mean to each other ── */}
+            <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: 11.5, color: 'var(--txt-3)', marginBottom: 14 }}>
+              <Info size={12} style={{ flexShrink: 0, marginTop: 2 }} />
+              <span>
+                Points → Mallcoin is a <button className="btn btn-link" style={{ padding: 0, border: 'none', cursor: 'pointer', color: 'var(--cyan)', fontSize: 11.5 }} onClick={() => navigate('/wallet/points')}>scheduled conversion</button>{' '}
+                because it draws on the till; Mallcoin → points is open any day, priced with the spread above.
+              </span>
+            </div>
+
+            {err && (
+              <div className="wo-card wo-card--error" style={{ padding: 12, marginBottom: 12, fontSize: 12.5, wordBreak: 'break-word' }}>
+                {err}
+              </div>
+            )}
+
+            {receipt ? (
+              <div className="wo-card wo-card--success" style={{ padding: 14 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+                  <CheckCircle2 size={16} style={{ color: 'var(--green)' }} />
+                  <span style={{ fontSize: 14, fontWeight: 700, color: 'var(--green)' }}>
+                    {fmtNum(receipt.points)} Mallpoints added
+                  </span>
+                </div>
+                <div style={{ fontSize: 12.5, color: 'var(--txt-2)', lineHeight: 1.55 }}>
+                  {fmtMlcns(receipt.mlcns)} MALL left your wallet and was verified on-chain before the credit.
+                  {receipt.balanceAfter != null && <> Your Mallpoints balance is now {fmtNum(receipt.balanceAfter)}.</>}
+                </div>
+                <div className="tiny muted" style={{ marginTop: 6, fontFamily: 'var(--font-mono, monospace)', wordBreak: 'break-all' }}>
+                  Transaction: {receipt.txHash}{receipt.height ? ` · block ${receipt.height}` : ''}
+                </div>
+                <button className="btn btn-secondary btn-sm" style={{ marginTop: 12 }} onClick={() => { setReceipt(null); resetToForm(); }}>
+                  Swap again
+                </button>
+              </div>
+            ) : (
+              <>
+                {/* A settle that did not finish keeps its transfer attached to the
+                    quote, so the only correct next action is to re-settle that hash.
+                    Offering Confirm alongside it would invite a second transfer for
+                    points the first one already bought. */}
+                {recoverable ? (
+                  <button
+                    className="btn btn-primary btn-block"
+                    style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
+                    disabled={busy}
+                    onClick={async () => {
+                      const mnemonic = await requestMnemonic();
+                      if (!mnemonic) return;
+                      void settle(recoverable, mnemonic);
+                    }}
+                  >
+                    {busy
+                      ? <><span className="wo-spinner" /> Verifying on-chain and crediting…</>
+                      : <>{recoverable.cta.startsWith('Check')
+                        ? <RefreshCw size={14} />
+                        : <ShieldCheck size={14} />} {recoverable.cta}</>}
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      className="btn btn-primary btn-block"
+                      onClick={quote && !quoteExpired ? doSwap : doQuote}
+                      disabled={busy || (!quote && (!Number.isFinite(amountNum) || amountNum <= 0 || tooSmall || unaffordable)) || quoteExpired}
+                      style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
+                    >
+                      {phase === 'quoting' && <><span className="wo-spinner" /> Pricing your quote…</>}
+                      {phase === 'sending' && <><span className="wo-spinner" /> Broadcasting your transfer…</>}
+                      {phase === 'settling' && <><span className="wo-spinner" /> Verifying on-chain and crediting…</>}
+                      {!busy && quote && !quoteExpired && <><ShieldCheck size={14} /> Confirm swap of {fmtNum(pointsShown)} Mallpoints</>}
+                      {!busy && (quoteExpired || !quote) && <><Repeat size={14} /> {quoteExpired ? 'New quote' : 'Get a quote'}</>}
+                    </button>
+                    {quote && !busy && (
+                      <button className="btn btn-ghost btn-sm btn-block" style={{ marginTop: 8 }} onClick={() => { setAmount(''); resetToForm(); }}>
+                        Cancel this quote
+                      </button>
+                    )}
+                  </>
+                )}
+              </>
+            )}
           </>
         )}
+      </div>
+
+      {/* ── the holder's own swap records ── */}
+      {records.length > 0 && (
+        <div className="wo-card" style={{ maxWidth: 560, marginTop: 16 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
+            <History size={14} style={{ color: 'var(--cyan)' }} />
+            <span style={{ fontSize: 14, fontWeight: 700 }}>Your swaps</span>
+          </div>
+          {records.map((r) => {
+            const label = RECORD_LABEL[r.status] || { text: r.status, color: 'var(--txt-3)' };
+            return (
+              <div key={r._id} style={{ display: 'flex', gap: 10, alignItems: 'baseline', padding: '8px 0', borderTop: '1px solid var(--border, rgba(255,255,255,0.08))' }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>
+                    {fmtMlcns(r.mlcns)} MALL <ArrowRight size={11} style={{ display: 'inline' }} /> {fmtNum(r.points)} MLPTS
+                  </div>
+                  <div className="tiny muted">
+                    {new Date(r.settledAt || r.createdAt).toLocaleString()}
+                    {r.txHash ? ` · ${String(r.txHash).slice(0, 12)}…` : ''}
+                  </div>
+                  {(r.creditError || r.rejectReason) && (
+                    <div className="tiny" style={{ color: 'var(--txt-3)', marginTop: 2, wordBreak: 'break-word' }}>{r.creditError || r.rejectReason}</div>
+                  )}
+                </div>
+                <span style={{ fontSize: 11.5, fontWeight: 700, color: label.color, whiteSpace: 'nowrap' }}>{label.text}</span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* ── the on-chain market, stated as chain fact ── */}
+      <div className="wo-card" style={{ maxWidth: 560, marginTop: 16 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
+          <Droplets size={14} style={{ color: 'var(--emerald)' }} />
+          <span style={{ fontSize: 14, fontWeight: 700 }}>On-chain market (x/dex)</span>
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12, color: 'var(--txt-3)' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+            <span>Pools on chain</span>
+            <span className="mono">{pools === null ? 'Reading…' : String(pools.length)}</span>
+          </div>
+          <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+            <span>Trading</span>
+            <span style={{ color: dexParams ? (dexParams.paused ? 'var(--red)' : 'var(--emerald)') : 'var(--txt-3)' }}>
+              {dexParams ? (dexParams.paused ? 'Paused by governance' : 'Open') : 'Checking chain…'}
+            </span>
+          </div>
+          {dexParams && (
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+              <span>Pool fee the chain accepts</span>
+              <span className="mono">{(Number(dexParams.minFee) * 100).toFixed(2)}% – {(Number(dexParams.maxFee) * 100).toFixed(2)}%</span>
+            </div>
+          )}
+        </div>
+        <div className="tiny muted" style={{ marginTop: 10, lineHeight: 1.55 }}>
+          x/dex moves bank coins while your Mallcoin is held in the chain's Mallcoin ledger, so a pool opened today would trade
+          coins no wallet can see. Swapping above does not touch it: your Mallcoin goes to the swap pool as an ordinary transfer
+          you sign, and the Mallpoints come back once that transfer is read off the chain.
+        </div>
       </div>
     </div>
   );

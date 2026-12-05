@@ -53,8 +53,9 @@ vi.mock('../../store/store', () => ({
       explorer: { blocks: [] },
     },
     applyTx: vi.fn(),
-    // authService.logout() (called by handle401Error) does a full store.reset()
+    // authService.logout() (called by handle401Error) ends the session.
     reset: vi.fn(),
+    resetSession: vi.fn(),
   },
 }));
 

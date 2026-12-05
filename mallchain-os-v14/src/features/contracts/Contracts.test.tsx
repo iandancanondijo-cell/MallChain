@@ -1,17 +1,15 @@
 /**
- * Smart Contracts — the two-party half: an owner offers a contract to a wallet
- * address, the account that has that address linked answers, and only an
- * acceptance gives it usage rights on the Mallchain side.
+ * Smart Contracts — the two-party half: an owner offers a contract record to a
+ * wallet address, the account that has that address linked answers, and the
+ * answer is stored by Mallchain without changing on-chain permissions.
  *
  * These pin the parts that are easy to get wrong in prose rather than in code:
  * that an offers read which FAILED is never narrated as an empty inbox, that
  * accepting is described as a record and not as a signature, that the counter-
  * party cannot be talked into thinking the wasm itself changed hands, and that
- * the server's own reason is what appears when it refuses.
- *
- * Nothing here mocks a helper the page calls while rendering. wasmTx and the
- * mnemonic prompt are stubbed only so an accidental click cannot reach for the
- * network; the offer flow itself touches neither.
+ * the server's own reason is what appears when it refuses. Browser deployment
+ * and execution controls must stay absent while the custom WASM client is
+ * incomplete.
  */
 import { describe, test, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
@@ -34,12 +32,6 @@ vi.mock('../../services/contractsApi', () => ({
     revoke: vi.fn(),
   },
 }));
-vi.mock('../../services/wasmTx', () => ({
-  deployContract: vi.fn(),
-  executeContract: vi.fn(),
-  WasmTxError: class extends Error {},
-}));
-vi.mock('../../services/mnemonicAccess', () => ({ requestMnemonic: vi.fn() }));
 
 const ADDRESS = 'mall1qv8pjfp08fz4qkmxw97g0y5a4zemajw5d9nlcy';
 const OWNER_ADDRESS = 'mall1qvdrzjzlw6x6fw7jayqpwtj9t3ec4gdchnnmtc';
@@ -156,7 +148,9 @@ describe('an offer waiting on your answer', () => {
     expect(card.textContent).toContain('Splits the payout 70/30');
     expect(card.textContent).toContain('Accept contract');
     expect(card.textContent).toContain('Decline');
-    expect(card.textContent).toContain('It does not change the contract on chain and moves no funds');
+    expect(card.textContent).toContain('It does not change the contract on chain');
+    expect(card.textContent).toContain('grant execution permission');
+    expect(card.textContent).toContain('move funds');
     expect(card.textContent).toContain('the wasm still only obeys signed transactions');
   });
 
@@ -188,17 +182,18 @@ describe('an offer waiting on your answer', () => {
     expect(screen.queryByText('Accepted Royalty splitter')).toBeNull();
   });
 
-  test('one you already accepted is an Execute card, not an Accept card', async () => {
+  test('one you already accepted is a record card with no execution control', async () => {
     await mount();
     const card = await cardFor('Distribution pool');
     expect(card.textContent).toContain(`Offered by ${OWNER_ADDRESS}`);
-    expect(inCard(card, 'Execute')).toBeTruthy();
+    expect(inCard(card, 'Execute')).toBeNull();
     expect(inCard(card, 'Accept contract')).toBeNull();
+    expect(card.textContent).toContain('It is not a signature and does not change the contract’s on-chain permissions.');
   });
 
   test('a declined offer leaves the inbox instead of sitting there greyed out', async () => {
     await mount({ incoming: [record({ _id: 'in-declined', name: 'Old splitter', offerStatus: 'declined', counterpartyAddress: ADDRESS, ownerAddress: OWNER_ADDRESS })] });
-    await screen.findByText('Deployed by you');
+    await screen.findByRole('heading', { name: 'Your contract records' });
     expect(screen.queryByText('Old splitter')).toBeNull();
     expect(screen.queryByText('Accept contract')).toBeNull();
   });
@@ -235,14 +230,14 @@ describe('the offers read itself', () => {
     await mount({ own: null });
     expect(await screen.findByText('contracts list unavailable')).toBeTruthy();
     expect(screen.getByText('This list could not be read, so the count is unknown — not zero.')).toBeTruthy();
-    expect(screen.queryByText('No contracts deployed yet')).toBeNull();
+    expect(screen.queryByText('No contract records yet')).toBeNull();
   });
 });
 
 describe('the summary cards', () => {
   test('each count states the field it is read from', async () => {
     await mount();
-    expect(screen.getByText('Deployed by you')).toBeTruthy();
+    expect(screen.getAllByText('Your contract records').length).toBeGreaterThan(0);
     expect(screen.getByText('contracts · userId = you')).toBeTruthy();
     expect(screen.getByText('contracts · counterpartyUserId = you · offerStatus')).toBeTruthy();
     expect(screen.getByText('contracts · offerStatus = accepted')).toBeTruthy();
@@ -251,16 +246,16 @@ describe('the summary cards', () => {
     expect(screen.getAllByText(textIs('1')).length).toBe(2);
   });
 
-  test('with nothing accepted yet the card says acceptance is what unlocks use', async () => {
+  test('with nothing accepted yet the card says acceptance only changes the Mallchain record', async () => {
     await mount({ incoming: [IN_OFFERED()] });
     await cardFor('Royalty splitter');
-    expect(screen.getByText('Accepting is what lets you use someone else’s contract. Nothing is handed to you without your answer.')).toBeTruthy();
+    expect(screen.getByText('No accepted offers are listed. Acceptance changes the Mallchain record, not the contract on chain.')).toBeTruthy();
   });
 
-  test('an accepted contract is described as executable with your own key', async () => {
+  test('an accepted contract is described as an off-chain record, not an execution grant', async () => {
     await mount({ incoming: [IN_ACCEPTED()] });
     await cardFor('Distribution pool');
-    expect(screen.getByText('These you may execute from your own key, the way the owner can.')).toBeTruthy();
+    expect(screen.getByText('Acceptance is an off-chain record. The contract’s own on-chain permissions still decide any call.')).toBeTruthy();
   });
 });
 
@@ -303,7 +298,7 @@ describe('an offer you sent', () => {
     expect(inCard(card, 'Share')).toBeNull();
     expect(inCard(card, 'Change offer')).toBeNull();
     expect(card.textContent).toContain('their answer is a settled fact');
-    expect(card.textContent).toContain('Deploying a new instance is how the same code is handed to someone else');
+    expect(card.textContent).toContain('Sharing another record does not transfer wasm or change on-chain permissions');
   });
 });
 
@@ -311,13 +306,13 @@ describe('a record with nothing on-chain behind it', () => {
   // The backend refuses to invent an address it cannot verify, so a record can
   // come back with address/txHash null. The page has to show that as a state
   // rather than as a blank field or a plausible-looking string.
-  test('says it was never deployed instead of guessing an address', async () => {
+  test('says no chain address is recorded instead of guessing one', async () => {
     await mount({
       own: [record({ _id: 'own-draft', name: 'Settlement draft', address: null, txHash: null, txs: 0 }), ...OWN()],
     });
     const card = await cardFor('Settlement draft');
-    expect(card.textContent).toContain('not deployed on-chain');
-    expect(card.textContent).toContain('No instantiation transaction behind this record');
+    expect(card.textContent).toContain('no recorded chain address');
+    expect(card.textContent).toContain('No instantiation transaction recorded, so this entry is metadata only');
     expect(card.textContent).not.toMatch(/0x[0-9a-f]/i);
     expect(inCard(card, 'Execute')).toBeNull();
     // Offering it is a Mallchain-side record, so that stays available.
@@ -339,7 +334,7 @@ describe('a record with nothing on-chain behind it', () => {
     });
     const card = await cardFor('Paperwork only');
     expect(inCard(card, 'Execute')).toBeNull();
-    expect(card.textContent).toContain('nothing here to execute until its owner deploys one');
+    expect(card.textContent).toContain('This record has no chain address or instantiation transaction behind it');
   });
 });
 
@@ -348,7 +343,7 @@ describe('the share dialog', () => {
     await mount();
     fireEvent.click(inCard(await cardFor('Escrow vault'), 'Share') as HTMLElement);
     expect(await screen.findByText('Wallet address to offer it to')).toBeTruthy();
-    expect(screen.getByText(/A shared contract is not public/)).toBeTruthy();
+    expect(screen.getByText(/A shared contract record is not public/)).toBeTruthy();
     expect(screen.getByText(/Their acceptance is stored by Mallchain against their own account, and it is not a signature/)).toBeTruthy();
   });
 
@@ -402,19 +397,17 @@ describe('the share dialog', () => {
   });
 });
 
-describe('calling a contract someone else deployed', () => {
-  test('the dialog says the contract’s own permissions decide the call', async () => {
+describe('browser deployment and execution stay unavailable', () => {
+  test('the page discloses the incompatibility and exposes no signing controls', async () => {
     await mount();
-    fireEvent.click(inCard(await cardFor('Distribution pool'), 'Execute') as HTMLElement);
-    await screen.findByText(/Sends a MsgExecuteContract to/);
-    expect(screen.getByText(/You are calling as the account it was offered to/)).toBeTruthy();
-  });
-
-  test('your own contract does not borrow that sentence', async () => {
-    await mount({ incoming: [] });
-    fireEvent.click(inCard(await cardFor('Escrow vault'), 'Execute') as HTMLElement);
-    await screen.findByText(/Sends a MsgExecuteContract to/);
-    expect(screen.queryByText(/You are calling as the account it was offered to/)).toBeNull();
+    await cardFor('Distribution pool');
+    expect(screen.getByText(/Browser deployment and execution are unavailable/)).toBeTruthy();
+    expect(screen.getByText(/custom WASM messages and a custom contract ABI/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /deploy contract/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^execute$/i })).toBeNull();
+    expect(contractsApi.deploy).not.toHaveBeenCalled();
+    expect(contractsApi.interact).not.toHaveBeenCalled();
+    expect(contractsApi.broadcast).not.toHaveBeenCalled();
   });
 });
 
@@ -426,6 +419,6 @@ describe('without a linked wallet', () => {
     await waitFor(() => expect(contractsApi.list).toHaveBeenCalled());
     expect(screen.getByText('No wallet connected')).toBeTruthy();
     expect(screen.queryByText('Shared with you')).toBeNull();
-    expect(screen.queryByText('Deployed by you')).toBeNull();
+    expect(screen.queryByText('Your contract records')).toBeNull();
   });
 });

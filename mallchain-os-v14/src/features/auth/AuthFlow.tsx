@@ -298,6 +298,11 @@ export default function AuthFlow({ navigate }: { navigate: (p: string) => void }
       // Derive the wallet address entirely client-side — the mnemonic never
       // leaves the browser this way, unlike the old POST /api/wallet/create.
       const info = await deriveAddressFromMnemonic(mnemonicPhrase);
+      if (!store.beginWalletConnection()) {
+        setErr(`This browser could not lift the previous wallet disconnect (${store.storageError || 'storage unavailable'}). Free up browser storage and try again.`);
+        setBusy(false);
+        return;
+      }
       setWalletAddress(info.address);
       st.wallet.address = info.address;
       st.wallet.accountId = info.address;

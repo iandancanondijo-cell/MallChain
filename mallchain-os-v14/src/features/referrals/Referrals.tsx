@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import QRCode from 'qrcode';
 import { useStoreVersion, fmtNum, toast } from '../../components/ui';
 import { referralsApi, type ReferralStats } from '../../services/referralsApi';
 import { useWalletGate } from '../wallet/walletGate';
 import WalletGateNotice from '../wallet/WalletGateNotice';
-import { Users, Gift, Copy, Sparkles, AlertTriangle, TrendingUp } from 'lucide-react';
+import { Users, Gift, Copy, Share2, Sparkles, AlertTriangle, TrendingUp } from 'lucide-react';
 
 /** Referrals — growth/social glassmorphism layout with real invite code + claimable commission. */
 export default function Referrals() {
@@ -13,6 +14,7 @@ export default function Referrals() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [claiming, setClaiming] = useState(false);
+  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
 
   // The code is earned by connecting a wallet, and a wallet is gated behind
   // verification — so this page needs the same verdict every other door uses,
@@ -34,20 +36,57 @@ export default function Referrals() {
   // honest answer before a wallet is connected. Copying a null used to build
   // `#/auth?ref=null` — an invite link that silently referred nobody.
   const code = stats?.code ?? null;
+
+  // One link, three uses (QR, copy, share) so they can never disagree. `?ref=`
+  // is what the sign-up page already reads: it switches to the Register tab and
+  // writes the code into the referral field, so scanning is enough — the person
+  // only fills their own details and confirms age and terms.
+  const inviteLink = useMemo(() => {
+    if (!code) return '';
+    return `${window.location.origin}${window.location.pathname}#/auth?ref=${encodeURIComponent(code)}`;
+  }, [code]);
+
+  useEffect(() => {
+    if (!inviteLink) { setQrDataUrl(null); return; }
+    let cancelled = false;
+    QRCode.toDataURL(inviteLink, { width: 200, margin: 1 })
+      .then((url) => { if (!cancelled) setQrDataUrl(url); })
+      .catch((err) => console.error('[Referrals] Failed to generate invite QR:', err));
+    return () => { cancelled = true; };
+  }, [inviteLink]);
+
   const copyCode = async () => {
-    if (!code) return;
-    const link = `${window.location.origin}${window.location.pathname}#/auth?ref=${code}`;
+    if (!inviteLink) return;
     try {
-      await navigator.clipboard.writeText(link);
+      await navigator.clipboard.writeText(inviteLink);
     } catch {
       const ta = document.createElement('textarea');
-      ta.value = link;
+      ta.value = inviteLink;
       document.body.appendChild(ta);
       ta.select();
       document.execCommand('copy');
       ta.remove();
     }
     toast('Referral link copied');
+  };
+
+  // Scanning face to face is the common case, and on a phone the share sheet is
+  // how a QR becomes a WhatsApp or Messages invite without a screenshot.
+  const shareInvite = async () => {
+    if (!inviteLink || !code) return;
+    if (navigator.share) {
+      try {
+        await navigator.share({
+          title: 'Join me on Mallchain',
+          text: `Sign up with my referral code ${code}.`,
+          url: inviteLink,
+        });
+        return;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+      }
+    }
+    await copyCode();
   };
 
   const claim = async () => {
@@ -68,7 +107,7 @@ export default function Referrals() {
     <div>
       <div className="view-head">
         <h1 className="text-gradient">Referrals</h1>
-        <span className="sub">Earn 10 MLPTS for every friend who signs up with your code and connects their wallet</span>
+        <span className="sub">Earn 10 MLPTS for every friend who signs up with your code and completes KYC verification</span>
       </div>
 
       {error && (
@@ -97,11 +136,36 @@ export default function Referrals() {
           </div>
         </div>
         <div className="wallet-hero-right" style={{ justifyContent: 'center' }}>
-          <div style={{ textAlign: 'center', padding: '12px 0' }}>
-            <Gift size={36} style={{ color: 'rgb(var(--section-accent-rgb))', marginBottom: 8 }} />
-            <div style={{ fontSize: 12, color: 'var(--txt-3)' }}>10 MLPTS per referral</div>
-            <div style={{ fontSize: 11, color: 'var(--txt-3)', marginTop: 2 }}>Credited when their wallet connects</div>
-          </div>
+          {code ? (
+            <div style={{ textAlign: 'center', padding: '4px 0' }}>
+              <div style={{ display: 'inline-block', padding: 8, background: '#fff', borderRadius: 12, lineHeight: 0 }}>
+                {qrDataUrl ? (
+                  <img
+                    src={qrDataUrl}
+                    alt={`Invite QR for referral code ${code}`}
+                    width={184}
+                    height={184}
+                    style={{ borderRadius: 6 }}
+                  />
+                ) : (
+                  <div style={{ width: 184, height: 184, opacity: 0.35 }} />
+                )}
+              </div>
+              <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--txt-2)', marginTop: 8 }}>Scan to join with your code</div>
+              <div style={{ fontSize: 11, color: 'var(--txt-3)', marginTop: 2 }}>
+                It opens sign-up on the Register tab with <span className="mono">{code}</span> already filled in
+              </div>
+              <button className="btn btn-ghost btn-sm" onClick={shareInvite} style={{ marginTop: 8, gap: 6, display: 'inline-flex', alignItems: 'center' }}>
+                <Share2 size={12} /> Share invite
+              </button>
+            </div>
+          ) : (
+            <div style={{ textAlign: 'center', padding: '12px 0' }}>
+              <Gift size={36} style={{ color: 'rgb(var(--section-accent-rgb))', marginBottom: 8 }} />
+              <div style={{ fontSize: 12, color: 'var(--txt-3)' }}>10 MLPTS per referral</div>
+              <div style={{ fontSize: 11, color: 'var(--txt-3)', marginTop: 2 }}>Credited once their KYC is verified</div>
+            </div>
+          )}
         </div>
       </div>
 
@@ -112,8 +176,8 @@ export default function Referrals() {
           <div style={{ flex: 1 }}>
             <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--txt-2)', marginBottom: 4 }}>No code yet</div>
             <div className="tiny" style={{ color: 'var(--txt-3)' }}>
-              A referral code is issued the moment this account connects a wallet — that is also the moment it can be paid,
-              because commissions land in your Mallpoints balance. Until then there is nothing to share, and this page says
+              A referral code is issued the moment this account connects a wallet, because commissions are claimed into
+              your Mallpoints balance and that needs a wallet. Until then there is nothing to share, and this page says
               so instead of showing a code that would credit nobody.
             </div>
             {!gate.allowed && (
@@ -142,7 +206,7 @@ export default function Referrals() {
           <div>
             <div className="card-label">Referrals</div>
             <div className="card-value">{loading ? '—' : stats?.count ?? 0}</div>
-            <div className="card-sub">friends who joined and connected a wallet</div>
+            <div className="card-sub">friends who joined and verified KYC</div>
           </div>
         </div>
         <div className="card card-glow bg-gradient-card" style={{ display: 'flex', alignItems: 'center', gap: 14, padding: 16 }}>
@@ -174,8 +238,10 @@ export default function Referrals() {
       <div className="card card-glow bg-gradient-card" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
         <Gift size={18} style={{ color: 'rgb(var(--section-accent-rgb))', flexShrink: 0 }} />
         <div className="tiny" style={{ color: 'var(--txt-2)' }}>
-          10 MLPTS is credited to you when a friend who signed up with your code connects their own wallet — the same step that
-          makes your reward spendable. Claim moves it into your Mallpoints balance.
+          Scanning the QR (or opening the copied link) takes a new person straight to sign-up with your code attached, so
+          there is nothing for them to type twice. They confirm they are 18 and accept the terms, then verify their
+          identity — and once that verification passes, 10 MLPTS is credited to you, exactly once per person. Claim moves
+          it into your Mallpoints balance; a connected wallet is required to claim.
         </div>
       </div>
     </div>

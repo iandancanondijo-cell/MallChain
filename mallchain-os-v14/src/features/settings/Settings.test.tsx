@@ -6,6 +6,7 @@ import { STEPS } from './sections/order';
 import { store } from '../../store/store';
 import { toastBus } from '../../components/ui';
 import { settingsApi, type UserSettingsData } from '../../services/settingsApi';
+import { accentVariables } from '../../services/theme';
 import { minesApi } from '../../services/minesApi';
 import { kycApi } from '../../services/kycApi';
 import { badgeApi } from '../../services/badgeApi';
@@ -294,7 +295,7 @@ describe('Profile & Settings', () => {
 
     await waitFor(() => expect(update).toHaveBeenCalledWith({ prefs: { accent: 'emerald' } }));
     expect(store.state.prefs.accent).toBe('emerald');
-    await waitFor(() => expect(accentVars()).toEqual(['#34d399', '#10b981', '52, 211, 153']));
+    await waitFor(() => expect(accentVars()).toEqual(accentVariables('emerald')));
   });
 
   test('a refused accent write rolls the theme back and says so', async () => {
@@ -304,9 +305,16 @@ describe('Profile & Settings', () => {
     fireEvent.click(screen.getByRole('button', { name: 'emerald' }));
 
     await waitFor(() => expect(store.state.prefs.accent).toBe('gold'));
-    expect(accentVars()).toEqual(['#f3ba2f', '#f59e0b', '243, 186, 47']);
-    expect(screen.getByRole('button', { name: 'gold' }).className).toContain('btn-primary');
-    expect(toasts).toContain('Only the account owner can change this.');
+    // The store rolls back before React repaints the swatch and before the
+    // refusal toast is pushed, so reading the DOM on the next line raced the
+    // commit — it failed under load and passed alone. All three are what the
+    // user must end up seeing, so they are awaited together rather than
+    // relaxed.
+    await waitFor(() => {
+      expect(accentVars()).toEqual(accentVariables('gold'));
+      expect(screen.getByRole('button', { name: 'gold' }).className).toContain('btn-primary');
+      expect(toasts).toContain('Only the account owner can change this.');
+    });
   });
 
   test('what the server stored wins over what was asked for', async () => {
@@ -316,7 +324,7 @@ describe('Profile & Settings', () => {
     fireEvent.click(screen.getByRole('button', { name: 'emerald' }));
 
     await waitFor(() => expect(store.state.prefs.accent).toBe('cyan'));
-    expect(accentVars()[0]).toBe('#22d3ee');
+    expect(accentVars()[0]).toBe(accentVariables('cyan')[0]);
     expect(toasts).toContain('Accent → cyan — the account kept that instead.');
   });
 

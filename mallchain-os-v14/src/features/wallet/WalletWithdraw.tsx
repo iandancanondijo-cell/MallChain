@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { Building2, Phone, Coins, CheckCircle2, Loader2, Shield, FileText, AlertTriangle, ArrowRight, Flame, Landmark, Clock, Upload } from 'lucide-react';
 import { store } from '../../store/store';
-import { useStoreVersion, toast } from '../../components/ui';
+import { useStoreVersion, toast, fmtMoney } from '../../components/ui';
 import { buyApi, type BuyConfig, type SellPreview, type SellResult, type SellStatus } from '../../services/buyApi';
+import { normalizeSellPriceKes } from '../../services/marketPrice';
 import { withdrawalAmlApi, NATIVE_EARNINGS_SOURCES, type FundsSource } from '../../services/withdrawalAmlApi';
 import { buildSignedTxBytes, MallcoinTxError } from '../../services/mallcoinTx';
 import { requestMnemonic } from '../../services/mnemonicAccess';
@@ -20,6 +21,16 @@ const STEP_META: { label: string; icon: typeof Building2 }[] = [
 ];
 
 const STEP_INDEX: Record<Step, number> = { form: 0, 'aml-declare': 1, confirm: 2, processing: 3, done: 4 };
+
+/** Round to a fixed number of decimals without dragging float noise into the form. */
+const roundTo = (n: number, decimals: number) => {
+  const f = 10 ** decimals;
+  return Math.round(n * f) / f;
+};
+
+/** MLCNS carries up to six decimals; two would hide what the chain will move. */
+const fmtMall = (n: number) =>
+  `${roundTo(n, 6).toLocaleString(undefined, { maximumFractionDigits: 6 })} MALL`;
 
 const FUNDS_SOURCE_OPTIONS: { value: FundsSource; label: string }[] = [
   { value: 'mining_staking_rewards', label: 'Mining / Staking rewards' },
@@ -41,6 +52,14 @@ export default function WalletWithdraw() {
 
   const [config, setConfig] = useState<BuyConfig | null>(null);
   const [amount, setAmount] = useState('');
+  /**
+   * The cash-out is priced in MALL on-chain, but people think in shillings.
+   * Either unit is an entry point; the other side is computed from the SAME
+   * verified sell rate that /sell/preview will quote, so switching the unit
+   * never changes what the withdrawal is worth. Nothing is converted while
+   * the rate is unverified — the form stays closed rather than inventing one.
+   */
+  const [unit, setUnit] = useState<'MALL' | 'KES'>('MALL');
   const [phone, setPhone] = useState('');
   const [step, setStep] = useState<Step>('form');
   const [preview, setPreview] = useState<SellPreview | null>(null);
@@ -57,12 +76,55 @@ export default function WalletWithdraw() {
   const [declareBusy, setDeclareBusy] = useState(false);
   const isNativeEarnings = NATIVE_EARNINGS_SOURCES.includes(fundsSource);
 
-  const { sellKes } = useLivePrice();
-  // Selling/cash-out is disabled for now (buy-only phase); this rate is display
-  // only and now comes from the same live source as the rest of the platform
-  // rather than a hardcoded 0.58 that could disagree with the real price.
-  const sellRateKes = config?.rates?.sellPriceKes ?? sellKes ?? 0;
+  const { sellKes, loading: priceLoading, error: priceError, estimating: priceEstimating } = useLivePrice();
+  // The form rate is only a preview. The cash-out itself is authorized by the
+  // fresh /sell/preview quote, which carries explicit on-chain provenance and
+  // is re-checked by POST /sell. Never turn a missing live quote into a floor
+  // rate that looks measurable.
+  const configuredSellRateKes = config?.rates && !config.rates.fallback && config.rates.source === 'onchain'
+    ? normalizeSellPriceKes(config.rates.sellPriceKes)
+    : null;
+  const liveSellRateKes = !priceLoading && !priceError && !priceEstimating ? sellKes : null;
+  const sellRateKes = configuredSellRateKes ?? liveSellRateKes;
   const payoutConfigured = config?.configured?.b2cPayout ?? false;
+
+  // One typed figure, two units. The MALL side is what the chain moves and
+  // what /sell quotes; the KES side is the same figure at the verified sell
+  // rate. Both are null until there is a number to convert.
+  const typed = parseFloat(amount);
+  const typedValid = Number.isFinite(typed) && typed > 0;
+  const mlcnsAmount: number | null = !typedValid
+    ? null
+    : unit === 'MALL'
+      ? typed
+      : sellRateKes === null ? null : roundTo(typed / sellRateKes, 6);
+  const kesAmount: number | null = !typedValid
+    ? null
+    : unit === 'KES'
+      ? typed
+      : sellRateKes === null ? null : roundTo(typed * sellRateKes, 2);
+
+  const rateLine = sellRateKes === null
+    ? 'Live rate unavailable'
+    : unit === 'KES' && typedValid && mlcnsAmount !== null
+      ? `≈ ${fmtMall(mlcnsAmount)} at ${sellRateKes.toFixed(2)} KES / MALL (estimate, confirmed on next step)`
+      : unit === 'MALL' && typedValid && kesAmount !== null
+        ? `≈ ${fmtMoney(kesAmount, 'KES')} at ${sellRateKes.toFixed(2)} KES / MALL (estimate, confirmed on next step)`
+        : `Rate ≈ ${sellRateKes.toFixed(2)} KES / MALL (estimate, confirmed on next step)`;
+
+  /** Carry the typed figure across so switching units keeps the same cash-out. */
+  const switchUnit = (next: 'MALL' | 'KES') => {
+    if (next === unit) return;
+    if (sellRateKes !== null && typedValid) {
+      const moved = next === 'KES' ? typed * sellRateKes : typed / sellRateKes;
+      setAmount(next === 'KES' ? roundTo(moved, 2).toFixed(2) : String(roundTo(moved, 6)));
+    } else {
+      // No verified rate to convert at, or nothing typed — start clean rather
+      // than leave a number that means a different amount in the other unit.
+      setAmount('');
+    }
+    setUnit(next);
+  };
 
   useEffect(() => {
     buyApi.getConfig().then((r) => {
@@ -75,18 +137,38 @@ export default function WalletWithdraw() {
 
   const goToConfirm = async () => {
     setErr('');
-    const mlcns = parseFloat(amount);
-    if (!mlcns || mlcns <= 0) { toast('Enter a valid MALL amount', false); return; }
-    if (mlcns > balance) { toast(`Insufficient balance — you have ${balance.toFixed(2)} MALL.`, false); return; }
+    if (mlcnsAmount === null || mlcnsAmount <= 0) {
+      toast(unit === 'KES' ? 'Enter a KES amount above zero' : 'Enter a valid MALL amount', false);
+      return;
+    }
+    if (mlcnsAmount > balance) {
+      toast(unit === 'KES'
+        ? `That is ${fmtMall(mlcnsAmount)} — you have ${fmtMall(balance)}.`
+        : `Insufficient balance — you have ${balance.toFixed(2)} MALL.`, false);
+      return;
+    }
     if (!/^254\d{9}$/.test(phone)) { toast('Enter phone as 254XXXXXXXXX', false); return; }
     if (!payoutConfigured) { toast('M-Pesa payouts are not configured in this environment — cash-out is unavailable.', false); return; }
     if (!config?.chainSettlement?.cashoutReceiverAddress) { toast('Cash-out receiving address is not configured — try again later.', false); return; }
 
     setBusy(true);
-    const res = await buyApi.sellPreview(mlcns, address);
+    // A KES entry is converted by the server against its own verified quote;
+    // the local figure is only the form's estimate.
+    const res = await buyApi.sellPreview(mlcnsAmount, address, unit === 'KES' ? typed : undefined);
     setBusy(false);
     if (!res.ok || !res.data) { toast(res.error || 'Failed to preview this cash-out', false); return; }
     const p = res.data;
+    if (p.fallback || p.source !== 'onchain') {
+      toast('Live sell rate unavailable — wait for a verified chain quote before reviewing a cash-out.', false);
+      return;
+    }
+    // The server's re-quote is what will be signed. If it moved above the
+    // balance (a fresher rate than the hint used), stop here rather than let
+    // the signature fail on-chain.
+    if (p.amount > balance) {
+      toast(`This cash-out settles at ${fmtMall(p.amount)} on the current rate — you have ${fmtMall(balance)}.`, false);
+      return;
+    }
 
     if (!p.minimum.ok) { toast(`Minimum withdrawal is ${p.minimum.minimumKes} KES-equivalent — you're short by ${p.minimum.shortfallKes} KES.`, false); return; }
     // The 29-day wallet-age cash-out rule is decided server-side
@@ -319,13 +401,34 @@ export default function WalletWithdraw() {
         {step === 'form' && (
           <>
             <div className="field mb">
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Coins size={13} style={{ color: 'var(--gold)' }} /> Amount (MALL)
-                <span className="tiny muted" style={{ marginLeft: 'auto', fontWeight: 400 }}>Balance: {balance.toFixed(2)}</span>
+              <label htmlFor="withdraw-amount" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <Coins size={13} style={{ color: 'var(--gold)' }} /> Amount ({unit === 'MALL' ? 'MALL' : 'KES'})
+                <span className="tiny muted" style={{ marginLeft: 'auto', fontWeight: 400 }}>Balance: {fmtMall(balance)}</span>
               </label>
-              <input className="input" inputMode="decimal" placeholder="0.00" value={amount} onChange={(e) => setAmount(e.target.value)} disabled={busy} />
+              <div role="group" aria-label="Amount unit" style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${unit === 'MALL' ? 'btn-primary' : 'btn-ghost'}`}
+                  aria-pressed={unit === 'MALL'}
+                  onClick={() => switchUnit('MALL')}
+                  disabled={busy}
+                >
+                  MALL
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${unit === 'KES' ? 'btn-primary' : 'btn-ghost'}`}
+                  aria-pressed={unit === 'KES'}
+                  onClick={() => switchUnit('KES')}
+                  disabled={busy || sellRateKes === null}
+                  title={sellRateKes === null ? 'KES entry needs a verified sell rate to convert at' : undefined}
+                >
+                  KES
+                </button>
+              </div>
+              <input id="withdraw-amount" className="input" inputMode="decimal" placeholder="0.00" value={amount} onChange={(e) => setAmount(e.target.value)} disabled={busy} />
               <div className="hint" style={{ fontSize: 11.5, color: 'var(--txt-3)', marginTop: 4 }}>
-                Rate ≈ {sellRateKes.toFixed(2)} KES / MALL (estimate, confirmed on next step)
+                {rateLine}
               </div>
             </div>
 
@@ -338,7 +441,18 @@ export default function WalletWithdraw() {
 
             {err && <div className="wo-card wo-card--error" style={{ padding: 12, marginBottom: 12 }}>{err}</div>}
 
-            <button className="btn btn-primary btn-block" onClick={goToConfirm} disabled={busy} style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+            {sellRateKes === null && (
+              <div className="wo-card wo-info--warning" style={{ padding: 12, marginBottom: 12 }}>
+                <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
+                  <AlertTriangle size={16} style={{ color: 'var(--gold)', flexShrink: 0, marginTop: 1 }} />
+                  <div style={{ fontSize: 12.5, color: 'var(--txt-2)', lineHeight: 1.5 }}>
+                    Live sell rate unavailable. A cash-out can be reviewed only after the current chain quote is verified.
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <button className="btn btn-primary btn-block" onClick={goToConfirm} disabled={busy || sellRateKes === null} style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
               {busy ? <><span className="wo-spinner" /> Processing…</> : <><ArrowRight size={14} /> Review cash-out</>}
             </button>
           </>
@@ -484,7 +598,18 @@ export default function WalletWithdraw() {
                 <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
                   <Clock size={14} style={{ color: 'var(--gold)', flexShrink: 0, marginTop: 1 }} />
                   <div style={{ fontSize: 12, color: 'var(--txt-2)', lineHeight: 1.5 }}>
-                    Pool liquidity is temporarily insufficient — this withdrawal will be queued and processed automatically once it recovers. Your MALL stays in your wallet until then.
+                    This cash-out is larger than the share of the liquidity pool that may safely be
+                    paid out right now
+                    {typeof preview.liquidity.drawableKes === 'number' && (
+                      <> — {fmtMoney(preview.liquidity.drawableKes, 'KES')}
+                        ({preview.liquidity.drawablePct ?? 0}% of the pool) is drawable</>
+                    )}
+                    {typeof preview.liquidity.reserveFloorPct === 'number' && (
+                      <>; its {preview.liquidity.reserveFloorPct}% reserve floor is never drawn</>
+                    )}
+                    . It will be queued and processed automatically as buys build the pool back up,
+                    and never held longer than 72 hours — at that point it is paid, re-pushed, or
+                    closed with your MALL still in your wallet. Your MALL stays in your wallet until then.
                   </div>
                 </div>
               </div>
@@ -536,7 +661,11 @@ export default function WalletWithdraw() {
                 : status?.payoutStatus === 'succeeded'
                   ? 'M-Pesa payout completed.'
                   : status?.overallStatus === 'queued_liquidity' || (result.queued && !status)
-                    ? 'Pool liquidity is temporarily insufficient — this will process automatically once it recovers. No action needed.'
+                    ? `Pool liquidity is temporarily insufficient — this will process automatically once it recovers. No action needed, and it will not be left waiting past ${
+                        result.resolveBy
+                          ? new Date(result.resolveBy).toLocaleString()
+                          : `${result.maxDelayHours ?? 72} hours from now`
+                      }, when it is either paid, pushed again, or closed with your MALL still in your wallet.`
                     : 'Your M-Pesa payout is being processed — this can take a few minutes.'}
             </div>
 

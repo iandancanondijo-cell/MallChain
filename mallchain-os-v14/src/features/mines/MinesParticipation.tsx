@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { useStoreVersion, StatusChip, fmtNum } from '../../components/ui';
+import { useStoreVersion, StatusChip, fmtNum, toastKind } from '../../components/ui';
 import { minesApi, type MinesSubmission, type PendingOpen } from '../../services/minesApi';
 import { resolveContentLink, resolveProofLink } from '../../services/proofLink';
 import MinesTaskDetailModal from './MinesTaskDetail';
@@ -37,6 +37,7 @@ export default function MinesParticipation({ navigate }: { navigate: (p: string)
   const [submissions, setSubmissions] = useState<MinesSubmission[] | null>(null);
   const [opens, setOpens] = useState<PendingOpen[]>([]);
   const [openTaskId, setOpenTaskId] = useState<string | null>(null);
+  const [forfeitBusy, setForfeitBusy] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -64,6 +65,27 @@ export default function MinesParticipation({ navigate }: { navigate: (p: string)
     load();
   }, [load]);
 
+  /**
+   * Closing an open is one-way and pays nothing — say so before doing it, not
+   * after. The attempt was already spent when the link opened; this retires
+   * the row so the page stops asking for a screenshot that is never coming
+   * (or, when the campaign is out of budget, one that would be refused).
+   */
+  const forfeitOpen = async (o: PendingOpen) => {
+    if (!window.confirm(
+      'Close this open without a screenshot?\n\nThe attempt is already spent, so nothing is returned and no Mallpoints are paid for it. This only retires the row.'
+    )) return;
+    setForfeitBusy(o.open_id);
+    const result = await minesApi.forfeitOpen(o.open_id);
+    setForfeitBusy(null);
+    if (!result.ok) {
+      setError(result.error || 'Could not close that open');
+      return;
+    }
+    toastKind('Open closed — no reward was paid for it', 'info');
+    load();
+  };
+
   return (
     <div>
       <div className="view-head"><h1 className="text-gradient">My Participation</h1><span className="sub">{opens.length} waiting on a screenshot · {submissions?.length ?? 0} submissions</span></div>
@@ -83,9 +105,16 @@ export default function MinesParticipation({ navigate }: { navigate: (p: string)
           <div className="tiny" style={{ color: 'var(--txt-2)' }}>
             You opened these and the attempt is already spent. Finish them here —
             the task is gone from Discover, and an open with no screenshot earns nothing.
+            An open you are not going to finish can be closed instead.
           </div>
           {opens.map((o) => {
             const link = resolveContentLink(o.content_link);
+            const busy = forfeitBusy === o.open_id;
+            // `campaign_fundable` is only absent from a response that predates
+            // the field; a missing value must not be painted as "out of
+            // budget", so absence reads as fundable and the screenshot path
+            // stays available.
+            const fundable = o.campaign_fundable !== false;
             return (
               <div key={o.open_id} className="row" style={{ alignItems: 'flex-start', gap: 10, marginTop: 12 }}>
                 <div className="grow">
@@ -95,6 +124,15 @@ export default function MinesParticipation({ navigate }: { navigate: (p: string)
                     {o.rate_per_task != null && <> · pays {fmtNum(o.rate_per_task)} MLPTS when reviewers approve</>}
                     {o.campaign_status !== 'active' && <> · campaign is {o.campaign_status}</>}
                   </div>
+                  {!fundable && (
+                    <div className="tiny" style={{ color: 'var(--amber)' }}>
+                      ⚠ This campaign can no longer pay
+                      {o.campaign_status !== 'active'
+                        ? ` — it is ${o.campaign_status}.`
+                        : `: the remaining budget (${fmtNum(o.budget_remaining ?? 0)} MLPTS) is under one ${fmtNum(o.rate_per_task ?? 0)} MLPTS reward.`}
+                      {' '}A screenshot filed now would be refused, so close the open.
+                    </div>
+                  )}
                   {link.kind === 'external' ? (
                     <a className="mc-link-open" href={link.href} target="_blank" rel="noopener noreferrer nofollow">
                       🔗 The task you opened{link.label ? ` · ${link.label}` : ''} <span aria-hidden>↗</span>
@@ -103,7 +141,20 @@ export default function MinesParticipation({ navigate }: { navigate: (p: string)
                     <div className="tiny" style={{ color: 'var(--txt-3)' }}>The address for this task is no longer openable — the screenshot still counts.</div>
                   )}
                 </div>
-                <button className="btn btn-primary btn-sm" onClick={() => setOpenTaskId(o.campaign_id)}>Finish the proof →</button>
+                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6, flexShrink: 0 }}>
+                  {fundable ? (
+                    <>
+                      <button className="btn btn-primary btn-sm" onClick={() => setOpenTaskId(o.campaign_id)}>Finish the proof →</button>
+                      <button className="btn btn-ghost btn-sm" onClick={() => forfeitOpen(o)} disabled={busy}>
+                        {busy ? 'Closing…' : 'Close instead'}
+                      </button>
+                    </>
+                  ) : (
+                    <button className="btn btn-ghost btn-sm" onClick={() => forfeitOpen(o)} disabled={busy}>
+                      {busy ? 'Closing…' : 'Close this open'}
+                    </button>
+                  )}
+                </div>
               </div>
             );
           })}

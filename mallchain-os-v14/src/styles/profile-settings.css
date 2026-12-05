@@ -31,6 +31,7 @@
   flex-direction: column;
   gap: 2px;
   max-height: calc(100vh - 96px);
+  max-height: calc(100dvh - 96px);
   overflow: auto;
   padding-right: 4px;
 }

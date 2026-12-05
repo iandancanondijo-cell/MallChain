@@ -145,9 +145,9 @@ export type MarketEvent =
       type: 'listing';
       title: string;
       category: string;
-      /** Price in MAL, the native denom x/marketplace escrow holds — not MALL, not fiat. */
+      /** Price in MALL (native `stake`), the denom x/marketplace escrow holds — not fiat. */
       price: number;
-      currency: 'MAL';
+      currency: 'MALL';
       timestamp: string;
     };
 

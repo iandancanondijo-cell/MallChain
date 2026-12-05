@@ -127,6 +127,70 @@ describe('getTransactions', () => {
 
     expect(tx).toMatchObject({ type: 'send', txType: 'other', txTypeLabel: 'Other on-chain activity' });
   });
+
+  /**
+   * The balance window: what this wallet held at `block - 1` and at `block`, as
+   * the node's state recorded them. The server has already divided by 10^6, so
+   * the client must not divide again, and an absent window must stay absent
+   * rather than becoming 0 — "no record at that height" and "held nothing" are
+   * different claims, and only one of them is a number.
+   */
+  describe('balance window', () => {
+    it('carries the server’s per-block balances in display units', async () => {
+      historyRows([
+        chainRow({
+          balance: {
+            denom: 'MLCNS',
+            atBlock: 173685,
+            before: '62000601',
+            after: '62000000',
+            beforeDisplay: 62.000601,
+            afterDisplay: 62,
+          },
+        }),
+      ]);
+
+      const [tx] = (await walletApi.getTransactions({ walletAddress: ADDRESS })).data!.transactions;
+
+      expect(tx.balance).toEqual({ asset: 'MALL', atBlock: 173685, before: 62.000601, after: 62 });
+    });
+
+    it('keeps a missing prior record as null, not as a balance of zero', async () => {
+      historyRows([
+        chainRow({
+          balance: { denom: 'MLCNS', atBlock: 51, before: null, after: '62000000', beforeDisplay: null, afterDisplay: 62 },
+        }),
+      ]);
+
+      const [tx] = (await walletApi.getTransactions({ walletAddress: ADDRESS })).data!.transactions;
+
+      expect(tx.balance).toMatchObject({ before: null, after: 62 });
+    });
+
+    it('leaves the field off when the server could not read the height', async () => {
+      historyRows([chainRow({ balance: null })]);
+
+      const [tx] = (await walletApi.getTransactions({ walletAddress: ADDRESS })).data!.transactions;
+
+      expect(tx.balance).toBeUndefined();
+    });
+
+    it('reaches the detail view too, which is where the pair is read', async () => {
+      apiStub.get.mockResolvedValue({
+        ok: true,
+        data: {
+          success: true,
+          transaction: chainRow({
+            balance: { denom: 'MLCNS', atBlock: 117983, before: '100000000', after: '38000000', beforeDisplay: 100, afterDisplay: 38 },
+          }),
+        },
+      });
+
+      const res = await walletApi.getTransactionDetail(HASH, ADDRESS);
+
+      expect(res.data!.balance).toMatchObject({ atBlock: 117983, before: 100, after: 38 });
+    });
+  });
 });
 
 describe('getTxTypes', () => {

@@ -269,7 +269,7 @@
 }
 
 .compliance-alert .btn--secondary {
-  background: rgba(255, 255, 255, 0.06);
+  background: rgba(28, 24, 16, 0.075);
   color: var(--accent);
   border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
 }
@@ -371,76 +371,79 @@
   }
 }
 
-/* Dark mode support */
+/* The app is always light now, so a dark-OS override would paint these
+   dialogs dark inside a paper UI. Base (light) styles always apply. */
+
+/* Shared public documents inside the acceptance dialogs. */
+.compliance-modal__document-version {
+  margin: -8px 0 16px;
+  color: #666;
+  font-size: 12px;
+}
+
+.compliance-modal__full-document {
+  display: inline-block;
+  margin-bottom: 18px;
+  color: #765800;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: underline;
+}
+
+.compliance-modal .public-document-section > h2 {
+  font-size: 16px;
+}
+
+.compliance-modal .public-document-links a {
+  color: #765800;
+}
+
+.compliance-modal .public-document-links span,
+.compliance-modal .public-document-table-wrap td {
+  color: #555;
+}
+
+.compliance-modal .public-document-table-wrap th,
+.compliance-modal .public-document-table-wrap td {
+  border-color: #ddd;
+}
+
+.compliance-modal .public-document-table-wrap thead th {
+  color: #1a1a1a;
+  background: #f5f5f5;
+}
+
+.compliance-modal .public-document-table-wrap tbody th {
+  color: #1a1a1a;
+}
+
 @media (prefers-color-scheme: dark) {
-  .compliance-modal__content {
-    background-color: #1a1a1a;
-    color: #e0e0e0;
-  }
-
-  .compliance-modal h2 {
-    color: #ffffff;
-  }
-
-  .compliance-modal p {
-    color: #b0b0b0;
-  }
-
-  .compliance-modal__error {
-    background-color: #3a1a1a;
-    border-color: #5a2a2a;
-    color: #ff6666;
-  }
-
-  .compliance-modal__checkbox label {
-    color: #e0e0e0;
-  }
-
-  .age-verify__field label {
-    color: #ffffff;
-  }
-
-  .age-verify__field select {
-    background-color: #2a2a2a;
-    border-color: #444;
-    color: #e0e0e0;
-  }
-
-  .age-verify__field select:hover {
-    border-color: var(--accent);
-  }
-
-  .tos-section {
-    border-bottom-color: #333;
-  }
-
-  .tos-section h3 {
-    color: #ffffff;
-  }
-
-  .tos-section p {
+  .compliance-modal__document-version {
     color: #a0a0a0;
   }
 
-  .compliance-modal__scroll-content::-webkit-scrollbar-track {
-    background: #333;
+  .compliance-modal__full-document,
+  .compliance-modal .public-document-links a {
+    color: #ffc83d;
   }
 
-  .compliance-modal__scroll-content::-webkit-scrollbar-thumb {
-    background: #666;
+  .compliance-modal .public-document-links span,
+  .compliance-modal .public-document-table-wrap td {
+    color: #a0a0a0;
   }
 
-  .compliance-modal__scroll-content::-webkit-scrollbar-thumb:hover {
-    background: #888;
+  .compliance-modal .public-document-table-wrap th,
+  .compliance-modal .public-document-table-wrap td {
+    border-color: #333;
   }
 
-  .btn--secondary {
-    background-color: #333;
-    color: #e0e0e0;
+  .compliance-modal .public-document-table-wrap thead th {
+    color: #fff;
+    background: #222;
   }
 
-  .btn--secondary:hover:not(:disabled) {
-    background-color: #444;
+  .compliance-modal .public-document-table-wrap tbody th {
+    color: #fff;
   }
 }
 

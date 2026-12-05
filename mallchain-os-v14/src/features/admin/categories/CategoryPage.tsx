@@ -34,22 +34,32 @@ import type {
   AdminUser,
   AdminValidatorApplication,
   AdminWithdrawalRequest,
+  AdminPoolSnapshot,
   BurnPolicyEntry,
   ChainBlock,
+  ChainOverview,
   ChainStatus,
   ChainValidator,
   DynamicBurnThresholdEntry,
   GovernanceStats,
   LiquidityActivityItem,
   TreasuryLedgerEntry,
-  TreasuryMetricTotal,
+  TreasuryMetrics,
+  TreasurySeriesRow,
+  MallpointsMetrics,
+  UncreditedSwapList,
+  ValidatorPanel,
 } from '../../../services/adminApi';
 import { fmtNum, Modal, toast } from '../../../components/ui';
 import { resolveContentLink, resolveProofLink } from '../../../services/proofLink';
-import { marketplaceCatalog, type ListingStatus, type ManagedListing } from '../../../services/marketplaceCatalog';
+import { marketplaceCatalog, type ListingKind, type ListingStatus, type ManagedListing, type ManageListResponse } from '../../../services/marketplaceCatalog';
+// The same image component the storefront card uses, so moderator and buyer
+// see the identical thing: the seller's photograph if there is one, the glyph
+// only when there is not. ProductMedia.css arrives with it.
+import { ListingImage } from '../../marketplace/ProductMedia';
 import { store } from '../../../store/store';
 import { config } from '../../../services/config';
-import { AdminErrorBanner, collectErrors, amlAmountLabel, amlProvenance, displayPii, campaignBudgetLabel, campaignRateIsSet, campaignRateLabel, useAdminPoller } from '../adminShared';
+import { AdminErrorBanner, AdminDataState, AdminTableFrame, collectErrors, amlAmountLabel, amlProvenance, displayPii, campaignBudgetLabel, campaignRateIsSet, campaignRateLabel, useAdminPoller } from '../adminShared';
 import ReportsAdmin from './ReportsAdmin';
 
 export type Category =
@@ -106,6 +116,10 @@ function formatTokens(t: string): string {
   return n.toLocaleString();
 }
 
+function errorFor(errors: ReturnType<typeof collectErrors>, endpoint: string): string | null {
+  return errors.find((error) => error.endpoint === endpoint)?.message || null;
+}
+
 /** A populated `userId` comes back as an object, but old rows / unfilled
  *  refs are plain strings — normalize to a display email + raw id. */
 function identityOf(ref: { _id: string; email: string; username: string | null } | string | null | undefined): { email: string; id: string | null } {
@@ -113,10 +127,6 @@ function identityOf(ref: { _id: string; email: string; username: string | null }
   if (typeof ref === 'string') return { email: displayPii(ref), id: ref };
   return { email: displayPii(ref.email || ref._id) || '—', id: ref._id || null };
 }
-
-/** Why the review screenshot is mandatory — surfaced inline so admins
- *  understand the compliance flow instead of treating it as UI friction. */
-const SCREENSHOT_WHY = 'Audit compliance: your decision must be backed by a capture of the evidence you reviewed. Without it a review is your word against the record and fails a compliance audit — the backend rejects approve/reject without it. Stored with your admin id and retrievable only by admins.';
 
 export default function CategoryPage({ category }: { category: Category }) {
   const me = store.state.user;
@@ -126,29 +136,21 @@ export default function CategoryPage({ category }: { category: Category }) {
   // adminCategory, surface the explanation instead of rendering the wrong UI.
   if (me.role === 'admin' && me.adminCategory !== category && me.adminCategory !== 'reports') {
     return (
-      <div className="card" style={{ padding: 32, textAlign: 'center' }}>
-        <h2 style={{ margin: 0 }}>Category mismatch</h2>
-        <p style={{ color: 'var(--txt-3)' }}>
+      <section className="admin-access-denied" aria-labelledby="category-mismatch-title">
+        <h2 id="category-mismatch-title">Category mismatch</h2>
+        <p>
           You're signed in as a <b>{me.adminCategory}</b> admin, but this window is
           for <b>{category}</b>. Each admin is scoped to their own window.
         </p>
-      </div>
+      </section>
     );
   }
 
   return (
-    <div style={{ padding: '0 0 32px' }}>
-      <div className="sec-title">
-        <h2>{CATEGORY_LABELS[category]}</h2>
-        <span className="sub">
-          {category === 'users'
-            ? `${me.role === 'admin' ? 'Your category window — only users data is shown.' : 'All accounts live from MongoDB.'}`
-            : 'Live backend data scoped to this category.'}
-        </span>
-        {isSuper && (
-          <span className="chip gold" style={{ marginLeft: 'auto' }}>superadmin view</span>
-        )}
-      </div>
+    <div className="admin-category-page">
+      <p className="admin-provenance">
+        {CATEGORY_LABELS[category]} · server-scoped category data · {isSuper ? 'superadmin access' : 'assigned admin access'}
+      </p>
       <Body category={category} />
 
       {/* Reports channel (sender side): category admins live in their
@@ -247,9 +249,10 @@ function UsersAdmin() {
           <h2>Accounts</h2>
           <span className="sub">{fmtNum(total)} users · live from MongoDB</span>
         </div>
-        <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+        <div className="admin-toolbar">
           <input
             className="input"
+            aria-label="Search users by email or username"
             placeholder="Search by email or username…"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
@@ -261,67 +264,74 @@ function UsersAdmin() {
             Search
           </button>
         </div>
-        <table className="tbl">
-          <thead>
-            <tr>
-              <th>User</th>
-              <th>Role</th>
-              <th>Joined</th>
-              <th>Status</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {users.map((u) => (
-              <tr key={u._id}>
-                <td>
-                  {/* Accounts created before the username field was optional
-                      carry their email in both columns, which rendered the
-                      same string twice per row. Show the handle only when it
-                      is actually a handle — otherwise the row is one name and
-                      one email, which is what an admin is scanning for. */}
-                  <b>{u.username && u.username !== u.email ? u.username : u.email}</b>
-                  {u.username && u.username !== u.email && <div className="tiny">{u.email}</div>}
-                </td>
-                <td>{u.role}</td>
-                <td>{new Date(u.createdAt).toLocaleDateString()}</td>
-                <td>
-                  {u.banned ? (
-                    <span className="chip red">Banned</span>
-                  ) : (
-                    <span className="chip green">Active</span>
-                  )}
-                </td>
-                <td>
-                  {u.banned ? (
-                    <button className="btn btn-ghost btn-sm" onClick={() => void unban(u)}>
-                      Unban
-                    </button>
-                  ) : u.role !== 'superadmin' ? (
-                    <button
-                      className="btn btn-danger btn-sm"
-                      onClick={() => {
-                        setBanTarget(u);
-                        setBanReason('');
-                      }}
-                    >
-                      Ban
-                    </button>
-                  ) : (
-                    <span className="tiny" style={{ color: 'var(--txt-3)' }}>
-                      —
-                    </span>
-                  )}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        {!loading && users.length === 0 && (
-          <div className="empty" style={{ color: 'var(--txt-3)', padding: 20 }}>
-            No users match this search.
-          </div>
-        )}
+        <AdminDataState
+          loading={loading && users.length === 0}
+          error={users.length === 0 ? errors[0]?.message : null}
+          empty={!loading && users.length === 0}
+          loadingLabel="Loading accounts…"
+          emptyTitle="No users match this search"
+          emptyMessage="Try a different email, username or clear the search to see all accounts."
+          onRetry={() => void load(search)}
+        >
+          <AdminTableFrame label="User accounts">
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th scope="col">User</th>
+                  <th scope="col">Role</th>
+                  <th scope="col">Joined</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {users.map((u) => (
+                  <tr key={u._id}>
+                    <td>
+                      {/* Accounts created before the username field was optional
+                          carry their email in both columns, which rendered the
+                          same string twice per row. Show the handle only when it
+                          is actually a handle — otherwise the row is one name and
+                          one email, which is what an admin is scanning for. */}
+                      <b>{u.username && u.username !== u.email ? u.username : u.email}</b>
+                      {u.username && u.username !== u.email && <div className="tiny">{u.email}</div>}
+                    </td>
+                    <td>{u.role}</td>
+                    <td>{new Date(u.createdAt).toLocaleDateString()}</td>
+                    <td>
+                      {u.banned ? (
+                        <span className="chip red">Banned</span>
+                      ) : (
+                        <span className="chip green">Active</span>
+                      )}
+                    </td>
+                    <td>
+                      {u.banned ? (
+                        <button className="btn btn-ghost btn-sm" onClick={() => void unban(u)}>
+                          Unban
+                        </button>
+                      ) : u.role !== 'superadmin' ? (
+                        <button
+                          className="btn btn-danger btn-sm"
+                          onClick={() => {
+                            setBanTarget(u);
+                            setBanReason('');
+                          }}
+                        >
+                          Ban
+                        </button>
+                      ) : (
+                        <span className="tiny" style={{ color: 'var(--txt-3)' }}>
+                          —
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </AdminTableFrame>
+        </AdminDataState>
       </div>
 
       {isSuper && <CreateCategoryAdmin onCreated={() => void load(search)} />}
@@ -331,13 +341,16 @@ function UsersAdmin() {
           <p style={{ fontSize: 13.5, color: 'var(--txt-2)' }}>
             Ban <b>{banTarget.email}</b>? They will be signed out and blocked from signing back in.
           </p>
-          <textarea
-            className="input"
-            rows={2}
-            placeholder="Reason (stored on the account)…"
-            value={banReason}
-            onChange={(e) => setBanReason(e.target.value)}
-          />
+          <label className="admin-field mt">
+            <span>Ban reason (stored on the account)</span>
+            <textarea
+              className="input"
+              rows={2}
+              placeholder="Reason (stored on the account)…"
+              value={banReason}
+              onChange={(e) => setBanReason(e.target.value)}
+            />
+          </label>
           <div className="modal-actions">
             <button className="btn btn-ghost" onClick={() => setBanTarget(null)}>
               Cancel
@@ -396,40 +409,43 @@ function CreateCategoryAdmin({ onCreated }: { onCreated: () => void }) {
           superadmin
         </span>
       </div>
-      <div className="stat-grid" style={{ marginBottom: 0 }}>
-        <div className="card" style={{ padding: 14 }}>
-          <div className="card-label">Email</div>
+      <div className="admin-form-grid">
+        <label className="admin-field">
+          <span>Email</span>
           <input
-            className="input mt"
+            className="input"
             type="email"
+            autoComplete="off"
             placeholder="kyc-admin@example.com"
             value={email}
             onChange={(e) => setEmail(e.target.value)}
           />
-        </div>
-        <div className="card" style={{ padding: 14 }}>
-          <div className="card-label">Name (optional)</div>
+        </label>
+        <label className="admin-field">
+          <span>Name (optional)</span>
           <input
-            className="input mt"
+            className="input"
+            autoComplete="off"
             placeholder="Display name"
             value={name}
             onChange={(e) => setName(e.target.value)}
           />
-        </div>
-        <div className="card" style={{ padding: 14 }}>
-          <div className="card-label">Password (≥10 chars)</div>
+        </label>
+        <label className="admin-field">
+          <span>Password (at least 10 characters)</span>
           <input
-            className="input mt"
+            className="input"
             type="password"
+            autoComplete="new-password"
             placeholder="Strong password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
           />
-        </div>
-        <div className="card" style={{ padding: 14 }}>
-          <div className="card-label">Category</div>
+        </label>
+        <label className="admin-field">
+          <span>Category</span>
           <select
-            className="input mt"
+            className="input"
             value={cat}
             onChange={(e) => setCat(e.target.value as Category)}
           >
@@ -443,7 +459,7 @@ function CreateCategoryAdmin({ onCreated }: { onCreated: () => void }) {
             <option value="mlpts">MLPTS &amp; Liquidity</option>
             <option value="reports">Reports</option>
           </select>
-        </div>
+        </label>
       </div>
       <button
         className="btn btn-primary mt"
@@ -465,6 +481,69 @@ function CreateCategoryAdmin({ onCreated }: { onCreated: () => void }) {
 // BLOCKCHAIN — /api/admin/chain/* (category:blockchain) + /api/admin/governance/stats
 // ============================================================================
 
+// Cosmos module params come back as JSON with stringified numbers ("0.5"),
+// coin objects ({denom, amount}) and lists of them; one flattener keeps the
+// param tables readable without dumping raw JSON.
+function paramStr(v: unknown): string {
+  if (v === null || v === undefined || v === '') return '—';
+  if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') return String(v);
+  if (Array.isArray(v)) return v.map((x) => paramStr(x)).join(', ');
+  const o = v as Record<string, unknown>;
+  if ('denom' in o && 'amount' in o) return `${formatTokens(String(o.amount))} ${String(o.denom)}`;
+  return Object.entries(o).map(([k, val]) => `${k}: ${paramStr(val)}`).join(' · ');
+}
+
+function ParamRows({ rows }: { rows: [string, string][] }) {
+  return (
+    <table className="tbl">
+      <tbody>
+        {rows.map(([k, v]) => (
+          <tr key={k}>
+            <th scope="row" style={{ width: 230, fontWeight: 500, textAlign: 'left', color: 'var(--txt-2)' }}>{k}</th>
+            <td className="mono">{v}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function ModuleBlock({ title, sub, rows }: { title: string; sub?: string; rows: [string, string][] | null }) {
+  return (
+    <div className="mt">
+      <div className="sec-title">
+        <h2 style={{ fontSize: 15 }}>{title}</h2>
+        {sub && <span className="sub">{sub}</span>}
+      </div>
+      {rows ? (
+        <ParamRows rows={rows} />
+      ) : (
+        <div className="m" style={{ color: 'var(--txt-3)' }}>
+          Not registered on this node — the module is not compiled into the running binary.
+        </div>
+      )}
+    </div>
+  );
+}
+
+function proposalChip(status: string) {
+  const s = status.replace(/^PROPOSAL_STATUS_/, '');
+  if (s === 'PASSED') return <span className="chip green">passed</span>;
+  if (s === 'REJECTED' || s === 'FAILED') return <span className="chip red">{s.toLowerCase()}</span>;
+  if (s === 'VOTING_PERIOD') return <span className="chip gold">voting</span>;
+  return <span className="chip">{s.toLowerCase().replace(/_/g, ' ')}</span>;
+}
+
+function tallyLabel(t: Record<string, string> | null): string {
+  if (!t) return '—';
+  const y = Number(t.yes) || 0;
+  const n = Number(t.no) || 0;
+  const ab = Number(t.abstain) || 0;
+  const ve = Number(t.no_with_veto) || 0;
+  if (!y && !n && !ab && !ve) return 'no votes yet';
+  return `yes ${y.toLocaleString()} · no ${n.toLocaleString()} · abstain ${ab.toLocaleString()} · veto ${ve.toLocaleString()}`;
+}
+
 function BlockchainAdmin() {
   const [status, setStatus] = useState<ChainStatus | null>(null);
   const [blocks, setBlocks] = useState<ChainBlock[]>([]);
@@ -474,6 +553,8 @@ function BlockchainAdmin() {
   // the blockchain category admin. /api/admin/dashboard was superadmin-only,
   // so category admins saw '—' here permanently.
   const [governance, setGovernance] = useState<GovernanceStats | null>(null);
+  const [overview, setOverview] = useState<ChainOverview | null>(null);
+  const [overviewFailed, setOverviewFailed] = useState<string[]>([]);
   const [errors, setErrors] = useState<ReturnType<typeof collectErrors>>([]);
   const [loading, setLoading] = useState(true);
 
@@ -483,11 +564,12 @@ function BlockchainAdmin() {
     // when a poll fails, so a one-off unreachable node shows stale-but-labelled
     // data instead of an empty "no blocks" panel.
     if (!refresh) setLoading(true);
-    const [s, b, v, g] = await Promise.all([
+    const [s, b, v, g, o] = await Promise.all([
       adminApi.getChainStatus(),
       adminApi.getChainBlocks(8),
       adminApi.getChainValidators(),
       adminApi.getGovernanceStats(),
+      adminApi.getChainOverview(),
     ]);
     if (s.ok && s.data) setStatus(s.data.status);
     if (b.ok && b.data) setBlocks(b.data.blocks);
@@ -496,11 +578,16 @@ function BlockchainAdmin() {
       setBonded(v.data.bondedTokens);
     }
     if (g.ok && g.data) setGovernance(g.data.stats);
+    if (o.ok && o.data) {
+      setOverview(o.data.overview);
+      setOverviewFailed(o.data.failed || []);
+    }
     setErrors(collectErrors([
       ['chain status', s],
       ['recent blocks', b],
       ['validators', v],
       ['governance stats', g],
+      ['chain overview', o],
     ]));
     setLoading(false);
   };
@@ -532,7 +619,7 @@ function BlockchainAdmin() {
         </div>
         <div className="card">
           <div className="card-label">Validators</div>
-          <div className="card-value">{validators.length}</div>
+          <div className="card-value">{loading && !validators.length ? '—' : validators.length}</div>
           <div className="card-sub">{bonded ? formatTokens(bonded) : '—'} stake bonded</div>
         </div>
         <div className="card">
@@ -548,6 +635,46 @@ function BlockchainAdmin() {
 
       <div className="card mt">
         <div className="sec-title">
+          <h2>Node &amp; build</h2>
+          <span className="sub">identity, sync state and build provenance from the running node</span>
+          <button
+            className="btn btn-ghost btn-sm"
+            style={{ marginLeft: 'auto' }}
+            onClick={() => void load()}
+          >
+            Refresh
+          </button>
+        </div>
+        {overview?.node ? (
+          <>
+            <ParamRows rows={[
+              ['Chain ID', overview.node.chainId || '—'],
+              ['Moniker', overview.node.moniker || '—'],
+              ['App version', overview.node.version || '—'],
+              ['Cosmos SDK', overview.node.cosmosSdk || '—'],
+              ['Go version', overview.node.goVersion || '—'],
+              ['Git commit', overview.node.gitCommit || '—'],
+              ['Build tags', overview.node.buildTags || '—'],
+              ['Latest height', overview.sync?.latestHeight ? overview.sync.latestHeight.toLocaleString() : '—'],
+              ['Catching up', overview.sync ? (overview.sync.catchingUp ? 'yes — node is still syncing' : 'no — node is caught up') : '—'],
+              ['RPC peers', overview.sync?.rpcPeers != null ? String(overview.sync.rpcPeers) : '—'],
+              ['Evidence records', overview.evidenceCount != null ? String(overview.evidenceCount) : '—'],
+            ]} />
+            {overviewFailed.length > 0 && (
+              <p className="tiny" style={{ color: 'var(--txt-3)' }}>
+                Queries this node did not answer: {overviewFailed.join(', ')}
+              </p>
+            )}
+          </>
+        ) : (
+          <div className="m" style={{ color: 'var(--txt-3)' }}>
+            {loading ? 'Loading node info…' : 'Node info unavailable — the chain REST endpoint did not answer.'}
+          </div>
+        )}
+      </div>
+
+      <div className="card mt">
+        <div className="sec-title">
           <h2>Recent blocks</h2>
           <span className="sub">Refreshed every 15s</span>
           <button
@@ -558,27 +685,32 @@ function BlockchainAdmin() {
             Refresh
           </button>
         </div>
-        {blocks.length === 0 && (
-          <div className="empty" style={{ color: 'var(--txt-3)', padding: 20 }}>
-            {loading ? 'loading.........' : 'No block data available.'}
-          </div>
-        )}
-        {blocks.map((b) => (
-          <div key={b.height} className="list-row">
-            <div className="grow">
-              <div className="t mono">
-                #{b.height.toLocaleString()} — {b.txCount} txs
+        <AdminDataState
+          loading={loading && blocks.length === 0}
+          error={blocks.length === 0 ? errorFor(errors, 'recent blocks') : null}
+          empty={!loading && blocks.length === 0}
+          loadingLabel="Loading finalized blocks…"
+          emptyTitle="No block data available"
+          emptyMessage="The chain returned no recent blocks. This does not mean the chain is stopped; check chain status and height."
+          onRetry={() => void load()}
+        >
+          {blocks.map((b) => (
+            <div key={b.height} className="list-row">
+              <div className="grow">
+                <div className="t mono">
+                  #{b.height.toLocaleString()} — {b.txCount} txs
+                </div>
+                <div className="m tiny mono">
+                  {b.hash.slice(0, 18)}… · {b.proposer}
+                </div>
               </div>
-              <div className="m tiny mono">
-                {b.hash.slice(0, 18)}… · {b.proposer}
-              </div>
+              <span className="chip green">finalized</span>
+              <span className="tiny" style={{ color: 'var(--txt-3)', marginLeft: 8 }}>
+                {timeAgo(b.time)}
+              </span>
             </div>
-            <span className="chip green">finalized</span>
-            <span className="tiny" style={{ color: 'var(--txt-3)', marginLeft: 8 }}>
-              {timeAgo(b.time)}
-            </span>
-          </div>
-        ))}
+          ))}
+        </AdminDataState>
       </div>
 
       <div className="card mt">
@@ -588,46 +720,227 @@ function BlockchainAdmin() {
             {validators.length} active · {bonded ? `${formatTokens(bonded)} stake` : '0'} bonded
           </span>
         </div>
-        <table className="tbl">
-          <thead>
-            <tr>
-              <th>Moniker</th>
-              <th>Status</th>
-              <th>Tokens</th>
-              <th>Commission</th>
-            </tr>
-          </thead>
-          <tbody>
-            {validators.map((v, i) => (
-              <tr key={v.operatorAddress || `${v.moniker}-${i}`}>
-                <td>
-                  <b>{v.moniker}</b>
-                  <div className="tiny mono">{v.consensusAddress}</div>
-                </td>
-                <td>
-                  {v.jailed ? (
-                    <span className="chip red">jailed</span>
-                  ) : (
-                    <span className="chip green">{statusLabel(v.status)}</span>
-                  )}
-                </td>
-                <td className="num">{formatTokens(v.tokens)}</td>
-                <td className="num">{formatCommission(v.commission)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <AdminDataState
+          loading={loading && validators.length === 0}
+          error={validators.length === 0 ? errorFor(errors, 'validators') : null}
+          empty={!loading && validators.length === 0}
+          loadingLabel="Loading validator set…"
+          emptyTitle="No validators returned"
+          emptyMessage="The staking query completed without an active validator set."
+          onRetry={() => void load()}
+        >
+          <AdminTableFrame label="Active chain validators">
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th scope="col">Moniker</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Tokens</th>
+                  <th scope="col">Commission</th>
+                </tr>
+              </thead>
+              <tbody>
+                {validators.map((v, i) => (
+                  <tr key={v.operatorAddress || `${v.moniker}-${i}`}>
+                    <td>
+                      <b>{v.moniker}</b>
+                      <div className="tiny mono">{v.consensusAddress}</div>
+                    </td>
+                    <td>
+                      {v.jailed ? (
+                        <span className="chip red">jailed</span>
+                      ) : (
+                        <span className="chip green">{statusLabel(v.status)}</span>
+                      )}
+                    </td>
+                    <td className="num">{formatTokens(v.tokens)}</td>
+                    <td className="num">{formatCommission(v.commission)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </AdminTableFrame>
+        </AdminDataState>
+      </div>
+
+      <div className="card mt">
+        <div className="sec-title">
+          <h2>Staking &amp; slashing parameters</h2>
+          <span className="sub">live module params from x/staking and x/slashing</span>
+        </div>
+        <ModuleBlock
+          title="Staking"
+          sub="x/staking"
+          rows={overview?.staking?.params ? [
+            ['Bond denom', paramStr(overview.staking.params.bond_denom)],
+            ['Unbonding time', paramStr(overview.staking.params.unbonding_time)],
+            ['Max validators', paramStr(overview.staking.params.max_validators)],
+            ['Max entries', paramStr(overview.staking.params.max_entries)],
+            ['Historical entries', paramStr(overview.staking.params.historical_entries)],
+            ['Min commission rate', paramStr(overview.staking.params.min_commission_rate)],
+            ['Bonded tokens (pool)', paramStr(overview.staking.pool?.bonded_tokens)],
+            ['Not bonded (pool)', paramStr(overview.staking.pool?.not_bonded_tokens)],
+          ] : null}
+        />
+        <ModuleBlock
+          title="Slashing"
+          sub="x/slashing"
+          rows={overview?.slashing ? [
+            ['Signed blocks window', paramStr(overview.slashing.signed_blocks_window)],
+            ['Min signed per window', paramStr(overview.slashing.min_signed_per_window)],
+            ['Downtime jail duration', paramStr(overview.slashing.downtime_jail_duration)],
+            ['Slash — double sign', paramStr(overview.slashing.slash_fraction_double_sign)],
+            ['Slash — downtime', paramStr(overview.slashing.slash_fraction_downtime)],
+          ] : null}
+        />
+      </div>
+
+      <div className="card mt">
+        <div className="sec-title">
+          <h2>Tokenomics &amp; accounts</h2>
+          <span className="sub">x/mint, x/distribution, x/auth and bank supply</span>
+        </div>
+        <ModuleBlock
+          title="Mint"
+          sub="emission schedule"
+          rows={overview?.mint ? [
+            ['Mint denom', paramStr(overview.mint.params.mint_denom)],
+            ['Current inflation', paramStr(overview.mint.inflation)],
+            ['Next inflation', paramStr(overview.mint.nextInflation)],
+            ['Inflation rate change', paramStr(overview.mint.params.inflation_rate_change)],
+            ['Inflation min / max', `${paramStr(overview.mint.params.inflation_min)} / ${paramStr(overview.mint.params.inflation_max)}`],
+            ['Goal bonded', paramStr(overview.mint.params.goal_bonded)],
+            ['Blocks per year', paramStr(overview.mint.params.blocks_per_year)],
+          ] : null}
+        />
+        <ModuleBlock
+          title="Distribution"
+          sub="reward splits"
+          rows={overview?.distribution ? [
+            ['Community tax', paramStr(overview.distribution.community_tax)],
+            ['Base proposer reward', paramStr(overview.distribution.base_proposer_reward)],
+            ['Bonus proposer reward', paramStr(overview.distribution.bonus_proposer_reward)],
+            ['Withdraw addr enabled', paramStr(overview.distribution.withdraw_addr_enabled)],
+          ] : null}
+        />
+        <ModuleBlock
+          title="Auth"
+          sub="account &amp; tx limits"
+          rows={overview?.auth ? [
+            ['Max memo characters', paramStr(overview.auth.max_memo_characters)],
+            ['Tx signature limit', paramStr(overview.auth.tx_sig_limit)],
+            ['Tx size cost per byte', paramStr(overview.auth.tx_size_cost_per_byte)],
+            ['Sig verify cost (secp256k1)', paramStr(overview.auth.sig_verify_cost_secp256k1)],
+          ] : null}
+        />
+        {overview && overview.supply.length > 0 && (
+          <div className="mt">
+            <div className="sec-title">
+              <h2 style={{ fontSize: 15 }}>Bank supply</h2>
+              <span className="sub">raw amounts as reported by the chain (base units)</span>
+            </div>
+            <AdminTableFrame label="Total supply by denom">
+              <table className="tbl">
+                <thead>
+                  <tr>
+                    <th scope="col">Denom</th>
+                    <th scope="col">Supply (base units)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {overview.supply.map((c) => (
+                    <tr key={c.denom}>
+                      <td className="mono">{c.denom}</td>
+                      <td className="num mono">{formatTokens(c.amount)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </AdminTableFrame>
+          </div>
+        )}
+      </div>
+
+      <div className="card mt">
+        <div className="sec-title">
+          <h2>Governance parameters</h2>
+          <span className="sub">x/gov voting, tallying and deposit rules</span>
+        </div>
+        <ModuleBlock
+          title="Voting"
+          sub="proposal voting window"
+          rows={overview?.gov.voting ? [
+            ['Voting period', paramStr(overview.gov.voting.voting_period)],
+            ['Expedited voting period', paramStr(overview.gov.voting.expedited_voting_period)],
+          ] : null}
+        />
+        <ModuleBlock
+          title="Tallying"
+          sub="pass / veto thresholds"
+          rows={overview?.gov.tallying ? [
+            ['Quorum', paramStr(overview.gov.tallying.quorum)],
+            ['Pass threshold', paramStr(overview.gov.tallying.threshold)],
+            ['Veto threshold', paramStr(overview.gov.tallying.veto_threshold)],
+          ] : null}
+        />
+        <ModuleBlock
+          title="Deposit"
+          sub="proposal deposit rules"
+          rows={overview?.gov.deposit ? [
+            ['Minimum deposit', paramStr(overview.gov.deposit.min_deposit)],
+            ['Max deposit period', paramStr(overview.gov.deposit.max_deposit_period)],
+          ] : null}
+        />
+        {overview && overview.gov.proposals.length > 0 && (
+          <div className="mt">
+            <div className="sec-title">
+              <h2 style={{ fontSize: 15 }}>Proposals</h2>
+              <span className="sub">{overview.gov.proposals.length} on-chain proposals</span>
+            </div>
+            <AdminTableFrame label="All proposals on this chain">
+              <table className="tbl">
+                <thead>
+                  <tr>
+                    <th scope="col">ID</th>
+                    <th scope="col">Title</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Voting ends</th>
+                    <th scope="col">Tally</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {overview.gov.proposals.map((p) => (
+                    <tr key={p.id}>
+                      <td className="mono">#{p.id}</td>
+                      <td>{p.title || <span className="tiny" style={{ color: 'var(--txt-3)' }}>no title in proposal metadata</span>}</td>
+                      <td>{proposalChip(p.status)}</td>
+                      <td className="tiny">{p.votingEndTime ? new Date(p.votingEndTime).toLocaleString() : '—'}</td>
+                      <td className="tiny">{tallyLabel(p.finalTallyResult)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </AdminTableFrame>
+          </div>
+        )}
       </div>
     </>
   );
 }
 
 // ============================================================================
-// VALIDATOR — /api/admin/validators/applications (category:validator)
+// VALIDATOR — /api/admin/validators/panel + /applications (category:validator)
+//
+// The panel aggregates what "validators" actually means here: the real
+// on-chain x/staking set, x/gov proposals, the sign-up application queue and
+// the mines reviewer pool with its reputation stats. Approve/reject remains
+// the only write — jail/unbond are validator-signed chain ops, not admin
+// buttons, so none are offered.
 // ============================================================================
 
 function ValidatorAdmin() {
   const [apps, setApps] = useState<AdminValidatorApplication[]>([]);
+  const [panel, setPanel] = useState<ValidatorPanel | null>(null);
   const [loading, setLoading] = useState(true);
   const [errors, setErrors] = useState<ReturnType<typeof collectErrors>>([]);
   const [statusFilter, setStatusFilter] = useState<'pending' | 'approved' | 'rejected'>('pending');
@@ -636,9 +949,16 @@ function ValidatorAdmin() {
 
   const load = async (status = statusFilter) => {
     setLoading(true);
-    const r = await adminApi.listValidatorApplications(status);
+    const [r, p] = await Promise.all([
+      adminApi.listValidatorApplications(status),
+      adminApi.getValidatorPanel(),
+    ]);
     if (r.ok && r.data) setApps(r.data.applications);
-    setErrors(collectErrors([[`validator applications (${status})`, r]]));
+    if (p.ok && p.data) setPanel(p.data);
+    setErrors(collectErrors([
+      [`validator applications (${status})`, r],
+      ['validator panel', p],
+    ]));
     setLoading(false);
   };
 
@@ -657,81 +977,296 @@ function ValidatorAdmin() {
         const { [id]: _, ...rest } = m;
         return rest;
       });
-      void load('pending');
+      void load(statusFilter);
     } else {
       toast(r.error || `Failed to ${action}`, false);
     }
   };
 
+  const modeById = new Map((panel?.applications || []).map((a) => [a._id, a]));
+  const bondedCount = panel?.chainValidators.filter((v) => v.status === 'BOND_STATUS_BONDED').length ?? null;
+  const pendingApps = panel?.applications.filter((a) => a.status === 'pending').length ?? null;
+  const activeReviewers = panel?.reviewers.filter((r) => r.stakeStatus === 'active').length ?? null;
+  const openProposals = panel
+    ? panel.proposals.filter((p) => p.status === 'PROPOSAL_STATUS_VOTING_PERIOD' || p.status === 'PROPOSAL_STATUS_DEPOSIT_PERIOD').length
+    : null;
+
   return (
-    <div className="card mt">
+    <>
       <AdminErrorBanner errors={errors} />
-      <div className="sec-title">
-        <h2>{statusFilter === 'pending' ? 'Pending validator applications' : `${statusFilter} validator applications`}</h2>
-        <span className="sub">{apps.length} shown · x/staking sign-up queue</span>
-        <span style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
-          {(['pending', 'approved', 'rejected'] as const).map((s) => (
-            <button
-              key={s}
-              className={`btn btn-sm ${statusFilter === s ? 'btn-primary' : 'btn-ghost'}`}
-              onClick={() => setStatusFilter(s)}
-            >
-              {s}
-            </button>
-          ))}
-        </span>
-        <button className="btn btn-ghost btn-sm" onClick={() => void load(statusFilter)}>
-          Refresh
-        </button>
+
+      <div className="stat-grid">
+        <div className="card">
+          <div className="card-label">On-chain validators</div>
+          <div className="card-value">{bondedCount ?? '—'}</div>
+          <div className="card-sub">
+            {panel ? (panel.chainReachable ? `${panel.chainValidators.length} in the staking set · live from x/staking` : 'chain did not answer') : 'loading…'}
+          </div>
+        </div>
+        <div className="card">
+          <div className="card-label">Pending applications</div>
+          <div className="card-value">{pendingApps ?? '—'}</div>
+          <div className="card-sub">x/staking sign-up queue</div>
+        </div>
+        <div className="card">
+          <div className="card-label">Active reviewers</div>
+          <div className="card-value">{activeReviewers ?? '—'}</div>
+          <div className="card-sub">{panel ? `${panel.reviewers.length} in the pool · MLPTS stake required` : 'mines review pool'}</div>
+        </div>
+        <div className="card">
+          <div className="card-label">Open proposals</div>
+          <div className="card-value">{openProposals ?? '—'}</div>
+          <div className="card-sub">{panel ? `${panel.proposals.length} total on-chain` : 'x/gov proposals'}</div>
+        </div>
       </div>
-      {!loading && apps.length === 0 && (
-        <div className="empty" style={{ color: 'var(--txt-3)', padding: 20 }}>
-          No {statusFilter} applications.
+
+      <div className="card mt">
+        <div className="sec-title">
+          <h2>On-chain validator set</h2>
+          <span className="sub">the operators actually running nodes — refresh for live state</span>
+          <button className="btn btn-ghost btn-sm" style={{ marginLeft: 'auto' }} onClick={() => void load(statusFilter)}>
+            Refresh
+          </button>
         </div>
-      )}
-      {apps.map((a) => (
-        <div key={a._id} className="list-row" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-            <div>
-              <div className="t mono">{a.moniker}</div>
-              <div className="m tiny mono">
-                {a.applicantAddress} → {a.validatorAddress}
+        <AdminDataState
+          loading={loading && !panel}
+          error={!loading && panel ? (panel.chainReachable ? null : 'The chain REST endpoint did not answer — validator set unavailable.') : null}
+          empty={!loading && !!panel && panel.chainReachable && panel.chainValidators.length === 0}
+          loadingLabel="Loading the staking set…"
+          emptyTitle="No validators on this chain"
+          emptyMessage="x/staking returned an empty validator set."
+          onRetry={() => void load(statusFilter)}
+        >
+          {panel && panel.chainValidators.length > 0 && (
+            <AdminTableFrame label="Live validator set from x/staking">
+              <table className="tbl">
+                <thead>
+                  <tr>
+                    <th scope="col">Moniker</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Tokens</th>
+                    <th scope="col">Delegator shares</th>
+                    <th scope="col">Commission</th>
+                    <th scope="col">Min self-delegation</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {panel.chainValidators.map((v) => (
+                    <tr key={v.operatorAddress || v.moniker}>
+                      <td>
+                        <b>{v.moniker}</b>
+                        <div className="tiny mono">{v.operatorAddress}</div>
+                      </td>
+                      <td>
+                        {v.jailed ? (
+                          <span className="chip red">jailed</span>
+                        ) : (
+                          <span className={`chip ${v.status === 'BOND_STATUS_BONDED' ? 'green' : 'gold'}`}>{statusLabel(v.status)}</span>
+                        )}
+                      </td>
+                      <td className="num">{formatTokens(v.tokens)}</td>
+                      <td className="num">{formatTokens(v.delegatorShares)}</td>
+                      <td className="num">{formatCommission(v.commission)} <span className="tiny" style={{ color: 'var(--txt-3)' }}>max {formatCommission(v.commissionMaxRate)}</span></td>
+                      <td className="num">{formatTokens(v.minSelfDelegation)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </AdminTableFrame>
+          )}
+        </AdminDataState>
+      </div>
+
+      <div className="card mt">
+        <div className="sec-title">
+          <h2>Governance proposals</h2>
+          <span className="sub">every proposal on this chain, from x/gov</span>
+        </div>
+        <AdminDataState
+          loading={loading && !panel}
+          error={!loading && panel ? (panel.chainReachable ? null : 'The chain REST endpoint did not answer — proposals unavailable.') : null}
+          empty={!loading && !!panel && panel.chainReachable && panel.proposals.length === 0}
+          loadingLabel="Loading proposals…"
+          emptyTitle="No proposals submitted yet"
+          emptyMessage="Nothing has been proposed on this chain. Proposals appear here the moment x/gov records one."
+          onRetry={() => void load(statusFilter)}
+        >
+          {panel && panel.proposals.length > 0 && (
+            <AdminTableFrame label="All on-chain proposals">
+              <table className="tbl">
+                <thead>
+                  <tr>
+                    <th scope="col">ID</th>
+                    <th scope="col">Title</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Voting ends</th>
+                    <th scope="col">Tally</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {panel.proposals.map((p) => (
+                    <tr key={p.id}>
+                      <td className="mono">#{p.id}</td>
+                      <td>{p.title || <span className="tiny" style={{ color: 'var(--txt-3)' }}>no title in proposal metadata</span>}</td>
+                      <td>{proposalChip(p.status)}</td>
+                      <td className="tiny">{p.votingEndTime ? new Date(p.votingEndTime).toLocaleString() : '—'}</td>
+                      <td className="tiny">{tallyLabel(p.finalTallyResult)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </AdminTableFrame>
+          )}
+        </AdminDataState>
+      </div>
+
+      <div className="card mt">
+        <div className="sec-title">
+          <h2>{statusFilter === 'pending' ? 'Pending validator applications' : `${statusFilter} validator applications`}</h2>
+          <span className="sub">{apps.length} shown · x/staking sign-up queue</span>
+          <span className="admin-inline-actions" style={{ marginLeft: 'auto' }}>
+            {(['pending', 'approved', 'rejected'] as const).map((s) => (
+              <button
+                key={s}
+                type="button"
+                aria-pressed={statusFilter === s}
+                className={`btn btn-sm ${statusFilter === s ? 'btn-primary' : 'btn-ghost'}`}
+                onClick={() => setStatusFilter(s)}
+              >
+                {s.charAt(0).toUpperCase() + s.slice(1)}
+              </button>
+            ))}
+          </span>
+          <button className="btn btn-ghost btn-sm" onClick={() => void load(statusFilter)}>
+            Refresh
+          </button>
+        </div>
+        <AdminDataState
+          loading={loading && apps.length === 0}
+          error={apps.length === 0 ? errorFor(errors, `validator applications (${statusFilter})`) : null}
+          empty={!loading && apps.length === 0}
+          loadingLabel="Loading validator applications…"
+          emptyTitle={`No ${statusFilter} applications`}
+          emptyMessage="The application queue returned no records for this status."
+          onRetry={() => void load(statusFilter)}
+        >
+          {apps.map((a) => {
+            const enriched = modeById.get(a._id);
+            return (
+              <div key={a._id} className="list-row" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
+                <div className="admin-inline-actions" style={{ justifyContent: 'space-between' }}>
+                  <div>
+                    <div className="t mono">{a.moniker}</div>
+                    <div className="m tiny mono">
+                      {a.applicantAddress} → {a.validatorAddress || 'no validator address given'}
+                    </div>
+                  </div>
+                  <span className={`chip ${a.status === 'approved' ? 'green' : a.status === 'rejected' ? 'red' : 'gold'}`}>
+                    {a.status || statusFilter}
+                  </span>
+                </div>
+                {enriched && (
+                  <div className="admin-inline-actions tiny" style={{ color: 'var(--txt-2)' }}>
+                    <span className="chip">{enriched.nodeMode}</span>
+                    {enriched.onChainBonded && <span className="chip green">bonded on-chain</span>}
+                    <span>self-delegation {formatTokens(enriched.selfDelegationAmount || '0')} {enriched.denom || ''}</span>
+                    {enriched.delegationsCount > 0 && <span>{enriched.delegationsCount} delegation{enriched.delegationsCount === 1 ? '' : 's'} on-chain</span>}
+                  </div>
+                )}
+                <label className="admin-field mt">
+                  <span>Review notes (optional)</span>
+                  <textarea
+                    className="input"
+                    rows={2}
+                    placeholder="Review notes (optional)…"
+                    value={reviewNotes[a._id] ?? ''}
+                    onChange={(e) =>
+                      setReviewNotes((m) => ({ ...m, [a._id]: e.target.value }))
+                    }
+                  />
+                </label>
+                <div className="admin-inline-actions mt">
+                  <button
+                    className="btn btn-primary btn-sm"
+                    onClick={() => void review(a._id, 'approved')}
+                    disabled={reviewing === a._id}
+                  >
+                    Approve
+                  </button>
+                  <button
+                    className="btn btn-danger btn-sm"
+                    onClick={() => void review(a._id, 'rejected')}
+                    disabled={reviewing === a._id}
+                  >
+                    Reject
+                  </button>
+                  <span className="tiny" style={{ color: 'var(--txt-3)' }}>
+                    submitted {timeAgo(a.submittedAt)}
+                  </span>
+                </div>
               </div>
-            </div>
-            <span className="chip gold">pending</span>
-          </div>
-          <textarea
-            className="input mt"
-            rows={2}
-            placeholder="Review notes (optional)…"
-            value={reviewNotes[a._id] ?? ''}
-            onChange={(e) =>
-              setReviewNotes((m) => ({ ...m, [a._id]: e.target.value }))
-            }
-            style={{ marginTop: 8 }}
-          />
-          <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
-            <button
-              className="btn btn-primary btn-sm"
-              onClick={() => void review(a._id, 'approved')}
-              disabled={reviewing === a._id}
-            >
-              Approve
-            </button>
-            <button
-              className="btn btn-danger btn-sm"
-              onClick={() => void review(a._id, 'rejected')}
-              disabled={reviewing === a._id}
-            >
-              Reject
-            </button>
-            <span className="tiny" style={{ color: 'var(--txt-3)', alignSelf: 'center' }}>
-              submitted {timeAgo(a.submittedAt)}
-            </span>
-          </div>
+            );
+          })}
+        </AdminDataState>
+      </div>
+
+      <div className="card mt">
+        <div className="sec-title">
+          <h2>Reviewer pool &amp; reputation</h2>
+          <span className="sub">mines task reviewers — stake, voting record and earnings</span>
         </div>
-      ))}
-    </div>
+        <AdminDataState
+          loading={loading && !panel}
+          error={null}
+          empty={!loading && !!panel && panel.reviewers.length === 0}
+          loadingLabel="Loading reviewer pool…"
+          emptyTitle="No reviewer accounts yet"
+          emptyMessage="Reviewers appear here once someone stakes MLPTS to join the mines review pool."
+          onRetry={() => void load(statusFilter)}
+        >
+          {panel && panel.reviewers.length > 0 && (
+            <AdminTableFrame label="Review pool sorted by reputation">
+              <table className="tbl">
+                <thead>
+                  <tr>
+                    <th scope="col">Reviewer</th>
+                    <th scope="col">Stake</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Reputation</th>
+                    <th scope="col">Assigned / voted</th>
+                    <th scope="col">Approval rate</th>
+                    <th scope="col">Response rate</th>
+                    <th scope="col">Earnings</th>
+                    <th scope="col">Last vote</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {panel.reviewers.map((r, i) => (
+                    <tr key={`${r.moniker}-${i}`}>
+                      <td>
+                        <b>{r.moniker}</b>
+                        <div className="tiny mono">{displayPii(r.email)}</div>
+                        {!r.approvedApplication && <div className="tiny" style={{ color: 'var(--gold)' }}>no approved application on file</div>}
+                      </td>
+                      <td className="num">{r.stakedAmount} MLPTS</td>
+                      <td>
+                        <span className={`chip ${r.stakeStatus === 'active' ? 'green' : r.stakeStatus === 'suspended' ? 'red' : 'gold'}`}>{r.stakeStatus}</span>
+                      </td>
+                      <td className="num">{r.miningReputation}/100</td>
+                      <td className="num">{r.tasksAssigned} / {r.tasksVoted}</td>
+                      <td className="num">{r.tasksVoted ? `${Math.round(r.approvalRate)}%` : '—'}</td>
+                      <td className="num">{r.tasksAssigned ? `${Math.round(r.responseRate)}%` : '—'}</td>
+                      <td className="num">{r.totalEarnings} MLPTS</td>
+                      <td className="tiny">{r.lastVoteAt ? timeAgo(r.lastVoteAt) : 'never'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </AdminTableFrame>
+          )}
+        </AdminDataState>
+      </div>
+    </>
   );
 }
 
@@ -753,15 +1288,12 @@ function KycAdmin() {
   const [reviewedPage, setReviewedPage] = useState(0);
   const [reviewedTotal, setReviewedTotal] = useState({ kyc: 0, aml: 0 });
   const [flags, setFlags] = useState<AdminStructuringFlag[]>([]);
+  const [loading, setLoading] = useState(true);
   const [errors, setErrors] = useState<ReturnType<typeof collectErrors>>([]);
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [expandedUser, setExpandedUser] = useState<string | null>(null);
   const [userDetail, setUserDetail] = useState<Record<string, AdminKycUserDetail | 'loading' | 'error'>>({});
-  // Backend (/api/admin/kyc/:id/review) refuses approval/rejection without a
-  // screenshotRef that was uploaded by *this* admin. Pick a file per row,
-  // upload on click, then send the returned documentRef with the decision.
-  const [screenshots, setScreenshots] = useState<Record<string, File | undefined>>({});
 
   // The two pending queues are what change underneath an admin; the reviewed
   // history only changes when this admin records a decision. They are read
@@ -816,7 +1348,9 @@ function KycAdmin() {
   };
 
   const load = async (page = 0) => {
+    setLoading(true);
     await Promise.all([loadQueues(), loadReviewed(page)]);
+    setLoading(false);
   };
 
   useEffect(() => {
@@ -824,7 +1358,7 @@ function KycAdmin() {
   }, []);
 
   // Queues only: the reviewed history keeps whatever page the admin paged to.
-  useAdminPoller(() => void loadQueues(), 30000);
+  useAdminPoller(() => void loadQueues(), 30000, [], { skipInitial: true });
 
   const toggleUserDetail = async (userId: string) => {
     if (expandedUser === userId) {
@@ -844,28 +1378,13 @@ function KycAdmin() {
   };
 
   const reviewKyc = async (id: string, action: 'approved' | 'rejected') => {
-    const file = screenshots[id];
-    if (!file) {
-      toast('Attach a review screenshot before deciding', false);
-      return;
-    }
     setBusy(id);
-    const up = await adminApi.uploadAdminProof(file);
-    if (!up.ok || !up.data?.documentRef) {
-      setBusy(null);
-      toast(up.error || 'Screenshot upload failed', false);
-      return;
-    }
-    const r = await adminApi.reviewKyc(id, action, up.data.documentRef, notes[id]?.trim() || undefined);
+    const r = await adminApi.reviewKyc(id, action, notes[id]?.trim() || undefined);
     setBusy(null);
     if (r.ok) {
       toast(`KYC ${action}`);
       setNotes((m) => {
         const { [id]: _n, ...rest } = m;
-        return rest;
-      });
-      setScreenshots((m) => {
-        const { [id]: _f, ...rest } = m;
         return rest;
       });
       void load(0);
@@ -905,7 +1424,7 @@ function KycAdmin() {
 
   return (
     <>
-      <div style={{ display: 'flex', gap: 8, marginBottom: 16, flexWrap: 'wrap' }}>
+      <div className="admin-inline-actions" style={{ marginBottom: 16 }}>
         {([
           ['kyc', `KYC submissions (${kyc.length})`],
           ['aml', `AML reviews (${aml.length})`],
@@ -914,6 +1433,8 @@ function KycAdmin() {
         ] as const).map(([key, label]) => (
           <button
             key={key}
+            type="button"
+            aria-pressed={tab === key}
             className={`btn btn-sm ${tab === key ? 'btn-primary' : 'btn-ghost'}`}
             onClick={() => setTab(key)}
           >
@@ -930,7 +1451,15 @@ function KycAdmin() {
             <h2>KYC submissions</h2>
             <span className="sub">{kyc.length} pending · every 30s</span>
           </div>
-          {!kyc.length && <div className="empty" style={{ color: 'var(--txt-3)', padding: 20 }}>No pending submissions.</div>}
+          <AdminDataState
+            loading={loading && kyc.length === 0}
+            error={kyc.length === 0 ? errorFor(errors, 'pending KYC submissions') : null}
+            empty={!loading && kyc.length === 0}
+            loadingLabel="Loading identity submissions…"
+            emptyTitle="No pending KYC submissions"
+            emptyMessage="New identity submissions will appear here for review."
+            onRetry={() => void load(0)}
+          >
           {kyc.map((k) => {
             const who = identityOf(k.userId);
             const aml = amlProvenance(k);
@@ -994,37 +1523,17 @@ function KycAdmin() {
                 <a href={docUrl(k._id, 'document')} target="_blank" rel="noreferrer">legacy single doc</a>
                 <span style={{ marginLeft: 8, color: 'var(--txt-3)' }}>(served by /api/kyc/document — access is audited)</span>
               </div>
-              <textarea
-                className="input mt"
-                rows={2}
-                placeholder="Review notes (optional)…"
-                value={notes[k._id] ?? ''}
-                onChange={(e) => setNotes((m) => ({ ...m, [k._id]: e.target.value }))}
-              />
-              <label
-                className="input mt"
-                style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', padding: '8px' }}
-                title={SCREENSHOT_WHY}
-              >
-                <input
-                  type="file"
-                  accept="image/png,image/jpeg"
-                  style={{ fontSize: 12 }}
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    setScreenshots((m) => ({ ...m, [k._id]: f }));
-                  }}
+              <label className="admin-field mt">
+                <span>Review notes (optional)</span>
+                <textarea
+                  className="input"
+                  rows={2}
+                  placeholder="Review notes (optional)…"
+                  value={notes[k._id] ?? ''}
+                  onChange={(e) => setNotes((m) => ({ ...m, [k._id]: e.target.value }))}
                 />
-                <span className="tiny" style={{ color: 'var(--txt-3)' }}>
-                  {screenshots[k._id]
-                    ? `✓ ${screenshots[k._id]!.name}`
-                    : 'Review screenshot (PNG/JPG) — required to approve or reject'}
-                  <div className="tiny" style={{ marginTop: 2 }}>
-                    Why: {SCREENSHOT_WHY}
-                  </div>
-                </span>
               </label>
-              <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+              <div className="admin-inline-actions mt">
                 <button
                   className="btn btn-primary btn-sm"
                   onClick={() => void reviewKyc(k._id, 'approved')}
@@ -1039,13 +1548,14 @@ function KycAdmin() {
                 >
                   Reject
                 </button>
-                <span className="tiny" style={{ color: 'var(--txt-3)', alignSelf: 'center' }}>
+                <span className="tiny" style={{ color: 'var(--txt-3)' }}>
                   submitted {timeAgo(k.submittedAt)}
                 </span>
               </div>
             </div>
             );
           })}
+          </AdminDataState>
         </div>
       )}
 
@@ -1055,7 +1565,15 @@ function KycAdmin() {
             <h2>AML reviews</h2>
             <span className="sub">{aml.length} pending · triggered by withdrawal cash-out checks</span>
           </div>
-          {!aml.length && <div className="empty" style={{ color: 'var(--txt-3)', padding: 20 }}>No pending AML reviews.</div>}
+          <AdminDataState
+            loading={loading && aml.length === 0}
+            error={aml.length === 0 ? errorFor(errors, 'pending AML reviews') : null}
+            empty={!loading && aml.length === 0}
+            loadingLabel="Loading AML reviews…"
+            emptyTitle="No pending AML reviews"
+            emptyMessage="Withdrawal reviews that need a decision will appear here."
+            onRetry={() => void load(0)}
+          >
           {aml.map((r) => {
             const who = identityOf(r.userId);
             return (
@@ -1078,14 +1596,17 @@ function KycAdmin() {
                   </div>
                 )}
               </div>
-              <textarea
-                className="input mt"
-                rows={2}
-                placeholder="Review notes (optional)…"
-                value={notes[r._id] ?? ''}
-                onChange={(e) => setNotes((m) => ({ ...m, [r._id]: e.target.value }))}
-              />
-              <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+              <label className="admin-field mt">
+                <span>Review notes (optional)</span>
+                <textarea
+                  className="input"
+                  rows={2}
+                  placeholder="Review notes (optional)…"
+                  value={notes[r._id] ?? ''}
+                  onChange={(e) => setNotes((m) => ({ ...m, [r._id]: e.target.value }))}
+                />
+              </label>
+              <div className="admin-inline-actions mt">
                 <button
                   className="btn btn-primary btn-sm"
                   onClick={() => void reviewAml(r._id, 'approved')}
@@ -1100,13 +1621,14 @@ function KycAdmin() {
                 >
                   Reject
                 </button>
-                <span className="tiny" style={{ color: 'var(--txt-3)', alignSelf: 'center' }}>
+                <span className="tiny" style={{ color: 'var(--txt-3)' }}>
                   submitted {timeAgo(r.submittedAt)}
                 </span>
               </div>
             </div>
             );
           })}
+          </AdminDataState>
         </div>
       )}
 
@@ -1117,35 +1639,46 @@ function KycAdmin() {
               <h2>Reviewed KYC decisions</h2>
               <span className="sub">{reviewedKyc.length} of {reviewedTotal.kyc} shown — newest first</span>
             </div>
-            {!reviewedKyc.length && <div className="empty" style={{ color: 'var(--txt-3)', padding: 20 }}>No KYC decisions recorded yet.</div>}
-            <table className="tbl">
-              <thead>
-                <tr><th>Applicant</th><th>Name</th><th>Decision</th><th>Decided by</th><th>When</th><th>Proof</th><th>Notes</th></tr>
-              </thead>
-              <tbody>
-                {reviewedKyc.map((k) => {
-                  const who = identityOf(k.userId);
-                  const by = identityOf(k.reviewedBy);
-                  return (
-                    <tr key={k._id}>
-                      <td className="tiny">{who.email}</td>
-                      <td>{k.firstName} {k.lastName}</td>
-                      <td>
-                        <span className={`chip ${k.status === 'approved' ? 'green' : 'red'}`}>{k.status}</span>
-                      </td>
-                      <td className="tiny">{by.email}</td>
-                      <td className="tiny">{k.reviewedAt ? new Date(k.reviewedAt).toLocaleString() : '—'}</td>
-                      <td className="tiny">
-                        {k.reviewedScreenshotRef ? (
-                          <a href={`${config.apiBaseUrl}/api/admin/proof/${encodeURIComponent(k.reviewedScreenshotRef)}`} target="_blank" rel="noreferrer">screenshot</a>
-                        ) : '—'}
-                      </td>
-                      <td className="tiny" style={{ maxWidth: 220 }}>{k.notes || '—'}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+            <AdminDataState
+              loading={loading && reviewedKyc.length === 0}
+              error={reviewedKyc.length === 0 ? errorFor(errors, 'reviewed KYC decisions') : null}
+              empty={!loading && reviewedKyc.length === 0}
+              loadingLabel="Loading reviewed KYC decisions…"
+              emptyTitle="No KYC decisions recorded yet"
+              emptyMessage="Completed reviews and their proof will be listed here."
+              onRetry={() => void loadReviewed(0)}
+            >
+            <AdminTableFrame label="Reviewed KYC decisions">
+              <table className="tbl">
+                <thead>
+                  <tr><th scope="col">Applicant</th><th scope="col">Name</th><th scope="col">Decision</th><th scope="col">Decided by</th><th scope="col">When</th><th scope="col">Proof</th><th scope="col">Notes</th></tr>
+                </thead>
+                <tbody>
+                  {reviewedKyc.map((k) => {
+                    const who = identityOf(k.userId);
+                    const by = identityOf(k.reviewedBy);
+                    return (
+                      <tr key={k._id}>
+                        <td className="tiny">{who.email}</td>
+                        <td>{k.firstName} {k.lastName}</td>
+                        <td>
+                          <span className={`chip ${k.status === 'approved' ? 'green' : 'red'}`}>{k.status}</span>
+                        </td>
+                        <td className="tiny">{by.email}</td>
+                        <td className="tiny">{k.reviewedAt ? new Date(k.reviewedAt).toLocaleString() : '—'}</td>
+                        <td className="tiny">
+                          {k.reviewedScreenshotRef ? (
+                            <a href={`${config.apiBaseUrl}/api/admin/proof/${encodeURIComponent(k.reviewedScreenshotRef)}`} target="_blank" rel="noreferrer">screenshot</a>
+                          ) : '—'}
+                        </td>
+                        <td className="tiny" style={{ maxWidth: 220 }}>{k.notes || '—'}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </AdminTableFrame>
+            </AdminDataState>
           </div>
 
           <div className="card mt">
@@ -1153,31 +1686,42 @@ function KycAdmin() {
               <h2>Reviewed AML decisions</h2>
               <span className="sub">{reviewedAml.length} of {reviewedTotal.aml} shown</span>
             </div>
-            {!reviewedAml.length && <div className="empty" style={{ color: 'var(--txt-3)', padding: 20 }}>No AML decisions recorded yet.</div>}
-            <table className="tbl">
-              <thead>
-                <tr><th>User</th><th>Wallet</th><th>Amount</th><th>Decision</th><th>Decided by</th><th>When</th><th>Notes</th></tr>
-              </thead>
-              <tbody>
-                {reviewedAml.map((r) => {
-                  const who = identityOf(r.userId);
-                  const by = identityOf(r.reviewedBy);
-                  return (
-                    <tr key={r._id}>
-                      <td className="tiny">{who.email}</td>
-                      <td className="tiny mono">{r.walletAddress ? `${r.walletAddress.slice(0, 12)}…${r.walletAddress.slice(-6)}` : '—'}</td>
-                      <td className="num tiny">{amlAmountLabel(r.triggerAmountKes)}</td>
-                      <td>
-                        <span className={`chip ${r.status === 'approved' ? 'green' : 'red'}`}>{r.status}</span>
-                      </td>
-                      <td className="tiny">{by.email}</td>
-                      <td className="tiny">{r.reviewedAt ? new Date(r.reviewedAt).toLocaleString() : '—'}</td>
-                      <td className="tiny" style={{ maxWidth: 220 }}>{r.reviewNotes || '—'}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+            <AdminDataState
+              loading={loading && reviewedAml.length === 0}
+              error={reviewedAml.length === 0 ? errorFor(errors, 'reviewed AML decisions') : null}
+              empty={!loading && reviewedAml.length === 0}
+              loadingLabel="Loading reviewed AML decisions…"
+              emptyTitle="No AML decisions recorded yet"
+              emptyMessage="Completed AML reviews will be listed here with the deciding administrator."
+              onRetry={() => void loadReviewed(0)}
+            >
+            <AdminTableFrame label="Reviewed AML decisions">
+              <table className="tbl">
+                <thead>
+                  <tr><th scope="col">User</th><th scope="col">Wallet</th><th scope="col">Amount</th><th scope="col">Decision</th><th scope="col">Decided by</th><th scope="col">When</th><th scope="col">Notes</th></tr>
+                </thead>
+                <tbody>
+                  {reviewedAml.map((r) => {
+                    const who = identityOf(r.userId);
+                    const by = identityOf(r.reviewedBy);
+                    return (
+                      <tr key={r._id}>
+                        <td className="tiny">{who.email}</td>
+                        <td className="tiny mono">{r.walletAddress ? `${r.walletAddress.slice(0, 12)}…${r.walletAddress.slice(-6)}` : '—'}</td>
+                        <td className="num tiny">{amlAmountLabel(r.triggerAmountKes)}</td>
+                        <td>
+                          <span className={`chip ${r.status === 'approved' ? 'green' : 'red'}`}>{r.status}</span>
+                        </td>
+                        <td className="tiny">{by.email}</td>
+                        <td className="tiny">{r.reviewedAt ? new Date(r.reviewedAt).toLocaleString() : '—'}</td>
+                        <td className="tiny" style={{ maxWidth: 220 }}>{r.reviewNotes || '—'}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </AdminTableFrame>
+            </AdminDataState>
           </div>
 
           {(reviewedKyc.length < reviewedTotal.kyc || reviewedAml.length < reviewedTotal.aml) && (
@@ -1199,10 +1743,18 @@ function KycAdmin() {
             inside a rolling window. Acknowledging here records the AML review; withdrawal-level detail
             lives in <a href="#/admin?cat=treasury">the Treasury window</a>.
           </p>
-          {!flags.length && <div className="empty" style={{ color: 'var(--txt-3)', padding: 20 }}>No active flags.</div>}
+          <AdminDataState
+            loading={loading && flags.length === 0}
+            error={flags.length === 0 ? errorFor(errors, 'structuring flags') : null}
+            empty={!loading && flags.length === 0}
+            loadingLabel="Loading structuring flags…"
+            emptyTitle="No active structuring flags"
+            emptyMessage="Automatic rolling-window cash-out checks have not raised an unacknowledged flag."
+            onRetry={() => void load(0)}
+          >
           {flags.map((f) => (
             <div key={f._id} className="list-row" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+              <div className="admin-inline-actions" style={{ justifyContent: 'space-between' }}>
                 <div>
                   <div className="t mono">{f.walletAddress}</div>
                   <div className="m tiny">
@@ -1218,6 +1770,7 @@ function KycAdmin() {
               </div>
             </div>
           ))}
+          </AdminDataState>
         </div>
       )}
     </>
@@ -1233,13 +1786,15 @@ function MiningAdmin() {
   const [subs, setSubs] = useState<AdminSubmission[]>([]);
   const [purchases, setPurchases] = useState<AdminBadgePurchase[]>([]);
   const [issuances, setIssuances] = useState<AdminBadgeIssuance[]>([]);
-  // approveSubmission / rejectSubmission now require a screenshotRef uploaded
-  // through /api/admin/proof by *this* admin — without it the backend 400s.
-  const [decisionShots, setDecisionShots] = useState<Record<string, File | undefined>>({});
   const [busySub, setBusySub] = useState<string | null>(null);
+  const [rejectTarget, setRejectTarget] = useState<AdminBadgePurchase | null>(null);
+  const [rejectReason, setRejectReason] = useState('');
+  const [busyBadge, setBusyBadge] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
   const [errors, setErrors] = useState<ReturnType<typeof collectErrors>>([]);
 
-  const load = async () => {
+  const load = async (refresh = false) => {
+    if (!refresh) setLoading(true);
     const [c, s, p, i] = await Promise.all([
       adminApi.listMiningCampaigns('active'),
       adminApi.listPendingSubmissions(),
@@ -1256,35 +1811,19 @@ function MiningAdmin() {
       ['badge purchases', p],
       ['badge issuances', i],
     ]));
+    setLoading(false);
   };
 
-  useEffect(() => {
-    void load();
-  }, []);
+  useAdminPoller((refresh) => void load(refresh), 30000);
 
   const approveSub = async (id: string) => {
-    const file = decisionShots[id];
-    if (!file) {
-      toast('Attach an approval screenshot first', false);
-      return;
-    }
     setBusySub(id);
-    const up = await adminApi.uploadAdminProof(file);
-    if (!up.ok || !up.data?.documentRef) {
-      setBusySub(null);
-      toast(up.error || 'Screenshot upload failed', false);
-      return;
-    }
-    const r = await adminApi.approveSubmission(id, up.data.documentRef);
+    const r = await adminApi.approveSubmission(id);
     setBusySub(null);
     if (r.ok) {
       // Say what the route did, not just that it succeeded: approve now
       // credits the participant's Mallpoints balance in the same transaction.
       toast(`Approved — ${fmtNum(r.data?.submission?.reward_amount ?? 0)} MLPTS credited to the participant`);
-      setDecisionShots((m) => {
-        const { [id]: _f, ...rest } = m;
-        return rest;
-      });
       void load();
     } else {
       toast(r.error || 'Failed', false);
@@ -1292,26 +1831,11 @@ function MiningAdmin() {
   };
 
   const rejectSub = async (id: string) => {
-    const file = decisionShots[id];
-    if (!file) {
-      toast('Attach a rejection screenshot first', false);
-      return;
-    }
     setBusySub(id);
-    const up = await adminApi.uploadAdminProof(file);
-    if (!up.ok || !up.data?.documentRef) {
-      setBusySub(null);
-      toast(up.error || 'Screenshot upload failed', false);
-      return;
-    }
-    const r = await adminApi.rejectSubmission(id, up.data.documentRef, 'Rejected by category admin');
+    const r = await adminApi.rejectSubmission(id, 'Rejected by category admin');
     setBusySub(null);
     if (r.ok) {
       toast('Submission rejected');
-      setDecisionShots((m) => {
-        const { [id]: _f, ...rest } = m;
-        return rest;
-      });
       void load();
     } else {
       toast(r.error || 'Failed', false);
@@ -1351,22 +1875,22 @@ function MiningAdmin() {
       <div className="stat-grid">
         <div className="card">
           <div className="card-label">Active campaigns</div>
-          <div className="card-value">{campaigns.length}</div>
+          <div className="card-value">{loading && !campaigns.length ? '—' : campaigns.length}</div>
           <div className="card-sub">live mining bounties</div>
         </div>
         <div className="card">
           <div className="card-label">Pending submissions</div>
-          <div className="card-value">{subs.length}</div>
+          <div className="card-value">{loading && !subs.length ? '—' : subs.length}</div>
           <div className="card-sub">awaiting approval</div>
         </div>
         <div className="card">
           <div className="card-label">Badges to issue</div>
-          <div className="card-value">{purchases.length}</div>
+          <div className="card-value">{loading && !purchases.length ? '—' : purchases.length}</div>
           <div className="card-sub">M-Pesa confirmed</div>
         </div>
         <div className="card">
           <div className="card-label">Issuances (total)</div>
-          <div className="card-value">{issuances.length}</div>
+          <div className="card-value">{loading && !issuances.length ? '—' : issuances.length}</div>
           <div className="card-sub">streak + purchase + manual</div>
         </div>
       </div>
@@ -1376,7 +1900,15 @@ function MiningAdmin() {
           <h2>Pending submissions</h2>
           <span className="sub">{subs.length} awaiting review</span>
         </div>
-        {!subs.length && <div className="empty" style={{ color: 'var(--txt-3)', padding: 20 }}>No pending submissions.</div>}
+        <AdminDataState
+          loading={loading && subs.length === 0}
+          error={subs.length === 0 ? errorFor(errors, 'pending submissions') : null}
+          empty={!loading && subs.length === 0}
+          loadingLabel="Loading mining submissions…"
+          emptyTitle="No pending submissions"
+          emptyMessage="Participant proof awaiting a payout decision will appear here."
+          onRetry={() => void load()}
+        >
         {subs.map((s) => {
           // The submission only stores campaign_id; the amount approving will
           // pay is the campaign's own rate_per_task (see adminPanel.js's
@@ -1423,25 +1955,6 @@ function MiningAdmin() {
               </div>
               <span className="chip gold">pending</span>
             </div>
-            <label
-              className="input mt"
-              style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', padding: '8px' }}
-            >
-              <input
-                type="file"
-                accept="image/png,image/jpeg"
-                style={{ fontSize: 12 }}
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  setDecisionShots((m) => ({ ...m, [s._id]: f }));
-                }}
-              />
-              <span className="tiny" style={{ color: 'var(--txt-3)' }}>
-                {decisionShots[s._id]
-                  ? `✓ ${decisionShots[s._id]!.name}`
-                  : 'Decision screenshot (PNG/JPG) — required to approve or reject'}
-              </span>
-            </label>
             <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
               <button className="btn btn-primary btn-sm" onClick={() => void approveSub(s._id)} disabled={busySub === s._id}>
                 {campaign
@@ -1460,6 +1973,7 @@ function MiningAdmin() {
           </div>
           );
         })}
+        </AdminDataState>
       </div>
 
       <div className="card mt">
@@ -1538,43 +2052,102 @@ function MiningAdmin() {
 // (category:treasury)
 // ============================================================================
 
+// The window tabs the deposits/payouts view is read through. Backend buckets
+// are UTC (each response carries its exact `since`), so the labels say what
+// they mean without claiming a Kenyan midnight.
+const TREASURY_FLOW_WINDOWS: { key: 'day' | 'week' | 'month' | 'year'; label: string }[] = [
+  { key: 'day', label: 'Today' },
+  { key: 'week', label: 'This week' },
+  { key: 'month', label: 'This month' },
+  { key: 'year', label: 'This year' },
+];
+
+function TreasurySeriesTable({ title, sub, rows, periodLabel }: { title: string; sub: string; rows: TreasurySeriesRow[]; periodLabel: string }) {
+  return (
+    <>
+      <div className="sec-title mt">
+        <h2 style={{ fontSize: '1em' }}>{title}</h2>
+        <span className="sub">{sub}</span>
+      </div>
+      <table className="tbl">
+        <thead>
+          <tr>
+            <th>{periodLabel}</th>
+            <th>Deposits (KES)</th>
+            <th>Mallcoin buys</th>
+            <th>Mallpoints buys</th>
+            <th>Badge fees (KES)</th>
+            <th>Payouts (KES)</th>
+            <th>Payouts count</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => {
+            const inactive = !r.depositsKes && !r.badgeKes && !r.payoutsKes;
+            return (
+              <tr key={r.date} style={inactive ? { color: 'var(--txt-3)' } : undefined}>
+                <td>{r.date}</td>
+                <td className="num">{formatKes(r.depositsKes)}</td>
+                <td className="num">{r.depositsCount}</td>
+                <td className="num">{r.mallpointsCount}</td>
+                <td className="num">{r.badgeKes ? formatKes(r.badgeKes) : '—'}</td>
+                <td className="num">{formatKes(r.payoutsKes)}</td>
+                <td className="num">{r.payoutsCount}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </>
+  );
+}
+
 function TreasuryAdmin() {
   const [withdrawals, setWithdrawals] = useState<AdminWithdrawalRequest[]>([]);
   const [ledger, setLedger] = useState<TreasuryLedgerEntry[]>([]);
-  const [metrics, setMetrics] = useState<TreasuryMetricTotal[]>([]);
+  const [metrics, setMetrics] = useState<TreasuryMetrics | null>(null);
+  const [flowWindow, setFlowWindow] = useState<'day' | 'week' | 'month' | 'year'>('month');
   const [policies, setPolicies] = useState<BurnPolicyEntry[]>([]);
   const [flags, setFlags] = useState<AdminStructuringFlag[]>([]);
+  // The pool as the payout gates compute it, plus the held-withdrawal queue it
+  // is responsible for. Null means "not read", which is shown as such — a
+  // pool is never displayed as 0 because the read failed.
+  const [pool, setPool] = useState<AdminPoolSnapshot | null>(null);
+  const [paymentCeilingHours, setPaymentCeilingHours] = useState(72);
   const [errors, setErrors] = useState<ReturnType<typeof collectErrors>>([]);
 
   const load = async () => {
-    const [w, l, m, p, f] = await Promise.all([
+    const [w, l, m, p, f, poolSnap] = await Promise.all([
       adminApi.listWithdrawals('pending_review'),
       adminApi.getTreasuryLedger({ limit: 20 }),
       adminApi.getTreasuryMetrics(),
       adminApi.listBurnPolicies(),
       adminApi.listStructuringFlags(false),
+      adminApi.getPoolSnapshot(),
     ]);
-    if (w.ok && w.data) setWithdrawals(w.data.withdrawals);
+    if (w.ok && w.data) {
+      setWithdrawals(w.data.withdrawals);
+      if (w.data.paymentCeilingHours) setPaymentCeilingHours(w.data.paymentCeilingHours);
+    }
     if (l.ok && l.data) setLedger(l.data.entries);
-    if (m.ok && m.data) setMetrics(m.data.totals);
+    if (m.ok && m.data) setMetrics(m.data);
     if (p.ok && p.data) setPolicies(p.data.policies);
     if (f.ok && f.data) setFlags(f.data.flags);
+    if (poolSnap.ok && poolSnap.data) setPool(poolSnap.data);
     setErrors(collectErrors([
       ['pending withdrawals', w],
       ['treasury ledger', l],
       ['treasury metrics', m],
       ['burn policies', p],
       ['structuring flags', f],
+      // The pool read failing is reported by the pool card itself in the
+      // language the gates use ('ledger unreadable, nothing is being paid
+      // from an unverified figure'), so it is not duplicated in the banner.
     ]));
   };
 
-  useEffect(() => {
-    void load();
-  }, []);
-
-  // Same five reads on a timer, but through the shared poller: it skips a tick
-  // while the tab is hidden and never stacks a second fan-out on a request
-  // that has not come back yet.
+  // The shared poller performs the initial load. A second mount effect here
+  // duplicated all six Treasury reads immediately after the first fan-out.
   useAdminPoller(() => void load(), 20000);
 
   const retry = async (id: string) => {
@@ -1597,18 +2170,25 @@ function TreasuryAdmin() {
     }
   };
 
-  const totalInflow = useMemo(
-    () =>
-      metrics.filter((m) => m.direction === 'inflow').reduce((acc, m) => acc + Number(m.totalAmount || 0), 0),
-    [metrics]
-  );
-  const totalOutflow = useMemo(
-    () =>
-      metrics
-        .filter((m) => m.direction === 'outflow')
-        .reduce((acc, m) => acc + Number(m.totalAmount || 0), 0),
-    [metrics]
-  );
+  // Runs the 72-hour ladder for one held withdrawal now. Not a payout button:
+  // the backend decides between paying under the SLA floor, re-pushing a
+  // stalled payout, and closing with the user's MLCNS untouched, and reports
+  // which it did.
+  const settleNow = async (id: string) => {
+    const r = await adminApi.settleWithdrawalNow(id);
+    if (r.ok && r.data) {
+      toast(`Ceiling ran: ${r.data.action.replace(/_/g, ' ')}`);
+      void load();
+    } else {
+      toast(r.error || 'Could not run the payment ceiling', false);
+    }
+  };
+
+  // Burn-ledger rows stay visible in the ledger table for what they are, but
+  // the headline money figures come from the real deposits/payouts buckets —
+  // inflow summed from the burn-only TreasuryLedger enum was always 0, which
+  // was exactly the "treasury claims inflow is 0" bug.
+  const flowWin = metrics?.windows?.[flowWindow];
 
   return (
     <>
@@ -1626,15 +2206,231 @@ function TreasuryAdmin() {
           <div className="card-sub">unacknowledged AML alerts</div>
         </div>
         <div className="card">
-          <div className="card-label">Inflow total</div>
-          <div className="card-value">{formatKes(totalInflow)}</div>
-          <div className="card-sub">cash-out inflows</div>
+          <div className="card-label">Deposits — {TREASURY_FLOW_WINDOWS.find((t) => t.key === flowWindow)?.label}</div>
+          <div className="card-value">{flowWin ? formatKes(flowWin.deposits.totalKes) : '—'}</div>
+          <div className="card-sub">
+            {flowWin
+              ? `${flowWin.deposits.mallcoinCount} Mallcoin · ${flowWin.deposits.mallpointsCount} Mallpoints · ${flowWin.deposits.badgeCount} badge buys`
+              : 'metrics not read'}
+          </div>
         </div>
         <div className="card">
-          <div className="card-label">Outflow total</div>
-          <div className="card-value">{formatKes(totalOutflow)}</div>
-          <div className="card-sub">rewards + payouts</div>
+          <div className="card-label">Paid out — {TREASURY_FLOW_WINDOWS.find((t) => t.key === flowWindow)?.label}</div>
+          <div className="card-value">{flowWin ? formatKes(flowWin.withdrawals.kes) : '—'}</div>
+          <div className="card-sub">
+            {flowWin
+              ? `${flowWin.withdrawals.count} settled · ${formatKes(flowWin.withdrawals.committedKes)} in flight`
+              : 'metrics not read'}
+          </div>
         </div>
+      </div>
+
+      <div className="card mt">
+        <div className="sec-title">
+          <h2>Deposits & payouts</h2>
+          <span className="sub">
+            {flowWin
+              ? `real money in and out · since ${new Date(flowWin.since).toLocaleString()} UTC`
+              : 'treasury metrics not read'}
+          </span>
+        </div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+          {TREASURY_FLOW_WINDOWS.map((t) => (
+            <button
+              key={t.key}
+              className={`btn btn-sm ${flowWindow === t.key ? 'btn-primary' : 'btn-ghost'}`}
+              onClick={() => setFlowWindow(t.key)}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+        {flowWin && (
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>Flow</th>
+                <th>KES</th>
+                <th>Count</th>
+                <th>Detail</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Mallcoin buys (credited)</td>
+                <td className="num">{formatKes(flowWin.deposits.mallcoinKes)}</td>
+                <td className="num">{flowWin.deposits.mallcoinCount}</td>
+                <td className="tiny muted">{flowWin.deposits.mallcoinMlcns} MLCNS sold</td>
+              </tr>
+              <tr>
+                <td>Mallpoints purchases</td>
+                <td className="num">{formatKes(flowWin.deposits.mallpointsKes)}</td>
+                <td className="num">{flowWin.deposits.mallpointsCount}</td>
+                <td className="tiny muted">M-Pesa into the same till</td>
+              </tr>
+              <tr>
+                <td>Badge fees</td>
+                <td className="num">{formatKes(flowWin.deposits.badgeKes)}</td>
+                <td className="num">{flowWin.deposits.badgeCount}</td>
+                <td className="tiny muted">platform revenue — excluded from the liquidity pool</td>
+              </tr>
+              <tr>
+                <td><b>Total deposited</b></td>
+                <td className="num"><b>{formatKes(flowWin.deposits.totalKes)}</b></td>
+                <td className="num">
+                  <b>{flowWin.deposits.mallcoinCount + flowWin.deposits.mallpointsCount + flowWin.deposits.badgeCount}</b>
+                </td>
+                <td />
+              </tr>
+              <tr>
+                <td>Payouts settled</td>
+                <td className="num" style={{ color: 'var(--red-2, #ef4444)' }}>{formatKes(flowWin.withdrawals.kes)}</td>
+                <td className="num">{flowWin.withdrawals.count}</td>
+                <td className="tiny muted">{flowWin.withdrawals.mlcns} MLCNS paid out</td>
+              </tr>
+              <tr>
+                <td>Payouts in flight</td>
+                <td className="num">{formatKes(flowWin.withdrawals.committedKes)}</td>
+                <td className="num">{flowWin.withdrawals.committedCount}</td>
+                <td className="tiny muted">Safaricom accepted, not yet confirmed</td>
+              </tr>
+            </tbody>
+          </table>
+        )}
+        {metrics && <TreasurySeriesTable title="Day by day" sub="last 30 days, UTC — a zero day reads as nothing happening, not a hole" rows={metrics.daily} periodLabel="Day" />}
+        {metrics && <TreasurySeriesTable title="Month by month" sub="last 12 months, UTC" rows={metrics.monthly} periodLabel="Month" />}
+      </div>
+
+      <div className="card mt">
+        <div className="sec-title">
+          <h2>Liquidity pool — net margin</h2>
+          <span className="sub">
+            {pool
+              ? `computed ${new Date(pool.pool.computedAt).toLocaleTimeString()} · every draw is checked as a percentage of inflow`
+              : 'pool ledger not read'}
+          </span>
+        </div>
+
+        {!pool && (
+          <div className="empty" style={{ color: 'var(--txt-3)', padding: 16 }}>
+            The pool ledger could not be read, so no figure is shown. This is not reported as an
+            empty pool: while it is unreadable, cash-outs are held rather than paid from an
+            unverified number.
+          </div>
+        )}
+
+        {pool && (
+          <>
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>Measure</th>
+                  <th>KES</th>
+                  <th>% of inflow</th>
+                  <th>Source</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td className="muted">Taken in (gross)</td>
+                  <td className="num">{formatKes(pool.pool.inflowKes)}</td>
+                  <td className="num">100%</td>
+                  <td className="tiny muted">
+                    {pool.pool.mallcoinInflowCount} Mallcoin buys {formatKes(pool.pool.mallcoinInflowKes)}
+                    {' · '}{pool.pool.mallpointsInflowCount} Mallpoints buys {formatKes(pool.pool.mallpointsInflowKes)}
+                  </td>
+                </tr>
+                <tr>
+                  <td className="muted">Paid out</td>
+                  <td className="num" style={{ color: 'var(--red-2, #ef4444)' }}>{formatKes(pool.pool.outflowKes)}</td>
+                  <td className="num">{pool.pool.percent.ofInflowPaidOut}%</td>
+                  <td className="tiny muted">{pool.pool.outflowCount} settled withdrawals</td>
+                </tr>
+                <tr>
+                  <td className="muted">Committed (payout in flight)</td>
+                  <td className="num">{formatKes(pool.pool.committedKes)}</td>
+                  <td className="num">{pool.pool.percent.ofInflowCommitted}%</td>
+                  <td className="tiny muted">{pool.pool.committedCount} awaiting Safaricom confirmation</td>
+                </tr>
+                <tr>
+                  <td className="muted">Available</td>
+                  <td className="num">{formatKes(pool.pool.availableKes)}</td>
+                  <td className="num">{pool.pool.percent.ofInflowAvailable}%</td>
+                  <td className="tiny muted">inflow − paid out</td>
+                </tr>
+                <tr>
+                  <td className="muted">Reserve floor</td>
+                  <td className="num" style={{ color: 'var(--green-2, #22c55e)' }}>{formatKes(pool.pool.reserveFloorKes)}</td>
+                  <td className="num">{pool.pool.reserveFloorPct}%</td>
+                  <td className="tiny muted">may never be drawn — the pool cannot reach empty</td>
+                </tr>
+                <tr>
+                  <td className="muted">Drawable now</td>
+                  <td className="num" style={{ fontWeight: 700 }}>{formatKes(pool.pool.drawableKes)}</td>
+                  <td className="num">{pool.pool.percent.ofInflowDrawable}%</td>
+                  <td className="tiny muted">available − committed − floor</td>
+                </tr>
+                <tr>
+                  <td className="muted">SLA break-glass floor</td>
+                  <td className="num">{formatKes(pool.pool.slaReserveFloorKes)}</td>
+                  <td className="num">{pool.pool.slaReserveFloorPct}%</td>
+                  <td className="tiny muted">
+                    deeper floor a payout older than {pool.paymentCeiling.maxDelayHours}h may use —
+                    {formatKes(pool.pool.slaDrawableKes)} drawable there
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+
+            <div className="tiny mt" style={{ color: 'var(--txt-3)' }}>
+              Badge fees ({formatKes(pool.receipts.badgePurchaseKes)} across {pool.receipts.badgePurchaseCount}{' '}
+              badges, {pool.receipts.percent.badgeOfTotal}% of all receipts) are excluded from the pool by
+              construction — they are platform revenue, not liquidity that can back a cash-out. All money
+              Mallchain has ever received, badges included, is {formatKes(pool.receipts.totalKes)}.
+            </div>
+
+            <div className="sec-title mt">
+              <h2 style={{ fontSize: '1em' }}>Held payouts</h2>
+              <span className="sub">
+                {pool.paymentCeiling.heldCount} held · {formatKes(pool.paymentCeiling.heldKes)} · ceiling{' '}
+                {pool.paymentCeiling.maxDelayHours}h
+              </span>
+            </div>
+            {!pool.paymentCeiling.heldCount && (
+              <div className="tiny" style={{ color: 'var(--txt-3)', padding: '8px 0' }}>
+                Nothing is waiting on the pool right now.
+              </div>
+            )}
+            {!!pool.paymentCeiling.heldCount && (
+              <table className="tbl">
+                <tbody>
+                  {pool.paymentCeiling.held.map((h) => (
+                    <tr key={h.withdrawalId}>
+                      <td>
+                        <div className="t mono">{h.withdrawalId}</div>
+                        <div className="tiny mono">{h.walletAddress}</div>
+                      </td>
+                      <td className="num">{formatKes(h.amountKes || 0)}</td>
+                      <td><span className="chip gold">{h.status}</span></td>
+                      <td className="tiny">
+                        {h.sla?.overdue
+                          ? <span style={{ color: 'var(--red-2, #ef4444)' }}>past the {h.sla.maxDelayHours}h ceiling — resolution {h.sla.resolution || 'not yet run'}</span>
+                          : h.sla?.deadlineAt
+                            ? <>pays or closes by {new Date(h.sla.deadlineAt).toLocaleString()} ({Math.max(0, Math.round((h.sla.remainingMs || 0) / 36e5))}h left)</>
+                            : 'no deadline recorded'}
+                      </td>
+                      <td>
+                        <button className="btn btn-ghost btn-sm" onClick={() => void settleNow(h.withdrawalId)}>
+                          Run ceiling now
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </>
+        )}
       </div>
 
       <div className="card mt">
@@ -1650,6 +2446,7 @@ function TreasuryAdmin() {
               <th>Amount</th>
               <th>Currency</th>
               <th>Status</th>
+              <th>Payment ceiling</th>
               <th>Action</th>
             </tr>
           </thead>
@@ -1665,10 +2462,34 @@ function TreasuryAdmin() {
                 <td>
                   <span className="chip gold">{w.status}</span>
                 </td>
+                <td className="tiny">
+                  {/* Same countdown the scheduled sweep enforces, per withdrawal. */}
+                  {w.sla?.held ? (
+                    w.sla.overdue ? (
+                      <span style={{ color: 'var(--red-2, #ef4444)' }}>
+                        past {w.sla.maxDelayHours}h{w.sla.resolution ? ` · ${w.sla.resolution}` : ' · awaiting sweep'}
+                      </span>
+                    ) : (
+                      <>
+                        {Math.max(0, Math.round((w.sla.remainingMs || 0) / 36e5))}h of {w.sla.maxDelayHours}h left
+                        {w.sla.deadlineAt && (
+                          <div className="muted">by {new Date(w.sla.deadlineAt).toLocaleString()}</div>
+                        )}
+                      </>
+                    )
+                  ) : (
+                    <span className="muted">not held{w.sla?.resolution ? ` · ${w.sla.resolution}` : ''}</span>
+                  )}
+                </td>
                 <td>
                   <button className="btn btn-ghost btn-sm" onClick={() => void retry(w._id)}>
                     Retry payout
                   </button>
+                  {w.sla?.held && (
+                    <button className="btn btn-ghost btn-sm" onClick={() => void settleNow(w.withdrawalId)}>
+                      Run ceiling now
+                    </button>
+                  )}
                 </td>
               </tr>
             ))}
@@ -1802,6 +2623,12 @@ function MarketplaceAdmin() {
   const [listingError, setListingError] = useState<string | null>(null);
   const [listingTotal, setListingTotal] = useState(0);
   const [listingCounts, setListingCounts] = useState<{ active: number; paused: number; removed: number } | null>(null);
+  // Kind and chain-state censuses, whole-catalog like `counts`. The two kinds
+  // need different moderation attention — a service's payout is gated on a job
+  // record the seller files, not on a parcel being handed over — and an
+  // unanchored listing is the one a buyer cannot verify for themselves.
+  const [kindCounts, setKindCounts] = useState<Record<ListingKind, number> | null>(null);
+  const [chainCounts, setChainCounts] = useState<ManageListResponse['chain_counts'] | null>(null);
   // 'all' rather than 'active' by default: the rows a moderator needs to see
   // are exactly the ones the storefront has hidden — a paused listing they
   // should restart, or a removal they should be able to spot and undo.
@@ -1809,6 +2636,10 @@ function MarketplaceAdmin() {
   // The poller's callback closes over the first render's state, so the filter
   // it queries with lives in a ref the dropdown writes through.
   const statusFilterRef = useRef<ListingStatus | 'all'>('all');
+  const [kindFilter, setKindFilter] = useState<ListingKind | 'all'>('all');
+  const kindFilterRef = useRef<ListingKind | 'all'>('all');
+  const [chainFilter, setChainFilter] = useState<'all' | 'anchored' | 'unanchored'>('all');
+  const chainFilterRef = useRef<'all' | 'anchored' | 'unanchored'>('all');
   const [busyListing, setBusyListing] = useState<string | null>(null);
   const [removeTarget, setRemoveTarget] = useState<ManagedListing | null>(null);
 
@@ -1818,7 +2649,12 @@ function MarketplaceAdmin() {
     const [r, e, l] = await Promise.all([
       adminApi.getTreasuryLedger({ activity: 'burn', limit: 30 }),
       adminApi.listMarketplaceEscrows(),
-      marketplaceCatalog.manage({ status: statusFilterRef.current, limit: 50 }),
+      marketplaceCatalog.manage({
+        status: statusFilterRef.current,
+        kind: kindFilterRef.current === 'all' ? undefined : kindFilterRef.current,
+        chain: chainFilterRef.current === 'all' ? undefined : chainFilterRef.current,
+        limit: 50,
+      }),
     ]);
     if (r.ok && r.data) {
       setLedger(r.data.entries);
@@ -1840,6 +2676,8 @@ function MarketplaceAdmin() {
       setListings(l.data.listings);
       setListingTotal(l.data.pagination.total);
       setListingCounts(l.data.counts);
+      setKindCounts(l.data.kind_counts ?? null);
+      setChainCounts(l.data.chain_counts ?? null);
       setListingError(null);
     } else {
       if (!refresh) setListings([]);
@@ -1848,9 +2686,17 @@ function MarketplaceAdmin() {
     setLoading(false);
   };
 
-  const filterListings = (next: ListingStatus | 'all') => {
-    statusFilterRef.current = next;
-    setStatusFilter(next);
+  /** One entry point for the three dropdowns: each writes through its ref first,
+   *  because the poller's callback closes over the render it started in and would
+   *  otherwise reload with a stale filter. */
+  const filterListings = (next: {
+    status?: ListingStatus | 'all';
+    kind?: ListingKind | 'all';
+    chain?: 'all' | 'anchored' | 'unanchored';
+  }) => {
+    if (next.status) { statusFilterRef.current = next.status; setStatusFilter(next.status); }
+    if (next.kind) { kindFilterRef.current = next.kind; setKindFilter(next.kind); }
+    if (next.chain) { chainFilterRef.current = next.chain; setChainFilter(next.chain); }
     void load(true);
   };
 
@@ -1930,6 +2776,32 @@ function MarketplaceAdmin() {
               : listingError ? 'query failed' : 'loading…'}
           </div>
         </div>
+        <div className="card">
+          <div className="card-label">Products / services</div>
+          <div className="card-value">{kindCounts ? `${kindCounts.product} / ${kindCounts.service}` : '—'}</div>
+          <div className="card-sub">
+            {/* The API counts both kinds across active and paused — a paused
+                listing is still a listing a moderator owns — so the card says
+                that rather than claiming they are all on the shelf. */}
+            {kindCounts
+              ? 'on the catalog, either kind — a service pays out on a recorded job, not a handed-over parcel'
+              : listingError ? 'query failed' : 'loading…'}
+          </div>
+        </div>
+        <div className="card">
+          <div className="card-label">Carrying a chain code</div>
+          {/* `anchored` counts every listing whose code the node holds, whatever
+              its status, so the denominator is the whole catalog and not the
+              active subset — a removed listing still occupies a code. */}
+          <div className="card-value">{chainCounts && listingCounts ? `${chainCounts.anchored} / ${listingCounts.active + listingCounts.paused + listingCounts.removed}` : '—'}</div>
+          <div className="card-sub">
+            {chainCounts
+              // stale_on_page is a page-scoped figure by construction (Mongo cannot
+              // compare a stored hash against the node's), so it is labelled as one.
+              ? `${chainCounts.retired} retired · ${chainCounts.stale_on_page} of these rows edited after anchoring`
+              : listingError ? 'query failed' : 'loading…'}
+          </div>
+        </div>
       </div>
 
       <div className="card mt">
@@ -1994,13 +2866,35 @@ function MarketplaceAdmin() {
             className="input"
             style={{ width: 'auto', marginLeft: 'auto' }}
             value={statusFilter}
-            onChange={(e) => filterListings(e.target.value as ListingStatus | 'all')}
+            onChange={(e) => filterListings({ status: e.target.value as ListingStatus | 'all' })}
             aria-label="Filter listings by status"
           >
             <option value="all">All statuses</option>
             <option value="active">Active only</option>
             <option value="paused">Paused only</option>
             <option value="removed">Removed only</option>
+          </select>
+          <select
+            className="input"
+            style={{ width: 'auto' }}
+            value={kindFilter}
+            onChange={(e) => filterListings({ kind: e.target.value as ListingKind | 'all' })}
+            aria-label="Filter listings by what is being sold"
+          >
+            <option value="all">Products and services</option>
+            <option value="product">Products only</option>
+            <option value="service">Services only</option>
+          </select>
+          <select
+            className="input"
+            style={{ width: 'auto' }}
+            value={chainFilter}
+            onChange={(e) => filterListings({ chain: e.target.value as 'all' | 'anchored' | 'unanchored' })}
+            aria-label="Filter listings by chain registration"
+          >
+            <option value="all">Registered or not</option>
+            <option value="unanchored">Not on the chain yet</option>
+            <option value="anchored">Has a chain code</option>
           </select>
           <button className="btn btn-ghost btn-sm" onClick={() => void load(true)}>Refresh</button>
         </div>
@@ -2009,8 +2903,8 @@ function MarketplaceAdmin() {
         )}
         {!listingError && !listings.length && !loading && (
           <div className="empty" style={{ color: 'var(--txt-3)', padding: 20 }}>
-            No listings match this filter. Sellers post them from #/marketplace — a product only appears
-            once its account has a linked wallet, because escrow pays out to that address.
+            No listings match these filters. Sellers post them from #/marketplace — a product or a service
+            only appears once its account has a linked wallet, because escrow pays out to that address.
           </div>
         )}
         {listings.length > 0 && (
@@ -2020,6 +2914,7 @@ function MarketplaceAdmin() {
                 <th>Product</th>
                 <th>Seller</th>
                 <th>Category</th>
+                <th>Chain code</th>
                 <th>Price</th>
                 <th>Qty</th>
                 <th>Status</th>
@@ -2034,18 +2929,69 @@ function MarketplaceAdmin() {
                     {/* The glyph and the name are separate elements: the card is
                         a product label a moderator reads and a test locates, and
                         fusing them into one text node makes the name unmatchable. */}
-                    <div>{l.img} <span>{l.name}</span></div>
+                    <div className="row" style={{ gap: 8, alignItems: 'center' }}>
+                      {/* The seller's own photograph when they attached one, and
+                          the glyph only when they did not — the same rule the
+                          storefront card follows, so a moderator is looking at
+                          what a buyer is being shown rather than at a fallback
+                          that hides the fact that no image was ever uploaded. */}
+                      <ListingImage media={l.media ?? []} glyph={l.img} alt={l.name} size={34} />
+                      <span>{l.name}</span>
+                      {l.kind === 'service' && <span className="chip">🔧 service</span>}
+                    </div>
                     {l.description && (
                       <div className="tiny" style={{ color: 'var(--txt-3)' }}>{l.description.slice(0, 70)}</div>
                     )}
+                    {/* The rest of the record, because a review decision is made
+                        on these: how many photographs are actually attached, and
+                        what the seller wrote for brand / condition / their own
+                        stock code. An absent field is left out rather than
+                        guessed at. The code keeps the storefront's words — SKU
+                        for a product, Ref for a job — so one field has one name
+                        across the two surfaces, and neither is confused with the
+                        chain's minted code in the next column. */}
+                    <div className="tiny" style={{ color: 'var(--txt-3)', marginTop: 2 }}>
+                      {[
+                        `${(l.media ?? []).length} image(s)`,
+                        l.brand ? `brand ${l.brand}` : '',
+                        l.condition ? l.condition.replace('_', ' ') : '',
+                        l.sku ? `${l.kind === 'service' ? 'Ref' : 'SKU'} ${l.sku}` : '',
+                      ].filter(Boolean).join(' · ')}
+                    </div>
                   </td>
                   <td className="tiny">
                     {l.seller || <span style={{ color: 'var(--txt-3)' }}>no display name</span>}
+                    {/* The shop is a live join, so this is the name buyers are
+                        shown now — not the one copied onto the listing when it
+                        was posted. */}
+                    {l.shop?.shopName && l.shop.shopName !== l.seller && (
+                      <div className="tiny" style={{ color: 'var(--txt-3)' }}>shop: {l.shop.shopName}</div>
+                    )}
                     <div className="mono" style={{ color: 'var(--txt-3)' }}>
                       {l.sellerAddress ? `${l.sellerAddress.slice(0, 10)}…${l.sellerAddress.slice(-6)}` : '—'}
                     </div>
                   </td>
                   <td className="tiny">{l.cat}</td>
+                  <td className="tiny">
+                    {/* The code the chain minted, not the seller's own reference:
+                        this is the column that says whether a buyer could verify
+                        the listing at all. */}
+                    {l.chain?.listing_id
+                      ? <>
+                        <span className="mono" style={{ color: 'var(--txt-2)' }}>{l.chain.listing_id}</span>
+                        {l.chain.sku && <div className="mono" style={{ color: 'var(--txt-3)' }}>{l.chain.sku}</div>}
+                        <div>
+                          <span className={`chip ${l.chain.state === 'active' ? 'green' : l.chain.state === 'retired' ? 'gold' : 'red'}`}>
+                            {l.chain.state === 'active' && !l.chain.hash_matches ? 'edited after anchoring' : l.chain.state}
+                          </span>
+                        </div>
+                      </>
+                      : <span style={{ color: 'var(--txt-3)' }}>
+                        {/* A backend that mints nothing shows as such rather than as
+                            an empty cell a moderator reads as "no data yet". */}
+                        {l.chain?.state === 'pending' ? 'signed, not read back' : 'not registered'}
+                      </span>}
+                  </td>
                   {/* Token price, the same unit the storefront and escrow use —
                       never a currency symbol on an amount that settles in MALL. */}
                   <td className="num tiny">{l.price.toFixed(2)} MALL</td>
@@ -2165,6 +3111,7 @@ const LIQUIDITY_FLOW_LABELS: Record<string, string> = {
   withdraw: 'Withdrawal (M-Pesa out)',
   reconciliation: 'Reconciliation',
   mallpoints_convert: 'Mallpoints → Mallcoin conversion',
+  mlcns_swap_to_points: 'Mallcoin → Mallpoints swap',
   mallpoints_purchase: 'Mallpoints purchase',
   reward: 'Reward payout',
   transfer: 'Wallet transfer',
@@ -2182,17 +3129,30 @@ function MlptsAdmin() {
   const [flowFilter, setFlowFilter] = useState<string>('all');
   const [flowsSeen, setFlowsSeen] = useState<string[]>([]);
   const [errors, setErrors] = useState<ReturnType<typeof collectErrors>>([]);
-  const [metrics, setMetrics] = useState<TreasuryMetricTotal[]>([]);
+  // Monthly MLPTS + MLCNS ledger (GET /api/liquidity/mallpoints/metrics):
+  // purchases in, rewards issued, spend, conversions out, MLCNS bought vs
+  // paid out with the running remainder — the "nothing left behind" view.
+  const [mpMetrics, setMpMetrics] = useState<MallpointsMetrics | null>(null);
   // Every MLPTS→MLCNS conversion collection, not just whatever shares the
   // latest-25 page with buy/withdraw noise — /api/liquidity/activity filters
   // server-side by flow and reports the unfiltered-by-page `total`.
   const [conversions, setConversions] = useState<{ items: LiquidityActivityItem[]; total: number }>({ items: [], total: 0 });
+  // The reverse leg (MLCNS → MLPTS) is its own collection for the same reason:
+  // it creates Mallpoints instead of redeeming them, so it belongs beside the
+  // conversion list rather than inside it.
+  const [swaps, setSwaps] = useState<{ items: LiquidityActivityItem[]; total: number }>({ items: [], total: 0 });
+  // Quotes whose credit never completed (GET /api/liquidity/mallpoints/swaps/uncredited).
+  // The metrics above count that MLCNS as custodied; this list is what the pool owes
+  // against it, so a swap that did not self-heal is not silently invisible.
+  const [swapBacklog, setSwapBacklog] = useState<UncreditedSwapList | null>(null);
 
   const load = async () => {
-    const [l, c, m] = await Promise.all([
+    const [l, c, sw, mp, sb] = await Promise.all([
       adminApi.listLiquidityActivity(flowFilter === 'all' ? { limit: 50 } : { flow: flowFilter, limit: 50 }),
       adminApi.listLiquidityActivity({ flow: 'mallpoints_convert', limit: 500 }),
-      adminApi.getTreasuryMetrics(),
+      adminApi.listLiquidityActivity({ flow: 'mlcns_swap_to_points', limit: 500 }),
+      adminApi.getMallpointsMetrics(),
+      adminApi.getUncreditedSwaps(50),
     ]);
     if (l.ok && l.data) {
       setItems(l.data.items);
@@ -2201,11 +3161,15 @@ function MlptsAdmin() {
       }
     }
     if (c.ok && c.data) setConversions({ items: c.data.items, total: c.data.total });
-    if (m.ok && m.data) setMetrics(m.data.totals);
+    if (sw.ok && sw.data) setSwaps({ items: sw.data.items, total: sw.data.total });
+    if (mp.ok && mp.data) setMpMetrics(mp.data);
+    if (sb.ok && sb.data) setSwapBacklog(sb.data);
     setErrors(collectErrors([
       ['liquidity activity', l],
       ['conversion ledger', c],
-      ['treasury metrics', m],
+      ['swap ledger', sw],
+      ['mallpoints metrics', mp],
+      ['swap backlog', sb],
     ]));
   };
 
@@ -2220,18 +3184,7 @@ function MlptsAdmin() {
     [flowsSeen]
   );
 
-  const mallpointsConversion = useMemo(
-    () =>
-      metrics
-        .filter((m) => m.activity === 'mallpoints_convert')
-        .reduce((acc, m) => acc + Number(m.totalAmount || 0), 0),
-    [metrics]
-  );
-
-  const convertedMlcns = useMemo(
-    () => conversions.items.reduce((acc, i) => acc + Number(i.amountMlcns || 0), 0),
-    [conversions.items]
-  );
+  const at = mpMetrics?.allTime;
 
   return (
     <>
@@ -2239,20 +3192,99 @@ function MlptsAdmin() {
 
       <div className="stat-grid">
         <div className="card">
-          <div className="card-label">MLPTS converted (all-time)</div>
-          <div className="card-value">{formatKes(mallpointsConversion)}</div>
-          <div className="card-sub">sum of mallpoints_convert activity</div>
+          <div className="card-label">MLPTS bought (all-time)</div>
+          <div className="card-value">{at ? formatKes(at.purchases.kes) : '—'}</div>
+          <div className="card-sub">
+            {at ? `${at.purchases.mlpts} MLPTS across ${at.purchases.count} M-Pesa purchases` : 'metrics not read'}
+          </div>
         </div>
         <div className="card">
-          <div className="card-label">Conversions recorded</div>
-          <div className="card-value">{conversions.total}</div>
-          <div className="card-sub">{fmtNum(conversions.items.length)} loaded, {fmtNum(convertedMlcns)} MLCNS issued</div>
+          <div className="card-label">MLPTS held now</div>
+          <div className="card-value">{at ? fmtNum(at.heldNow.balance) : '—'}</div>
+          <div className="card-sub">{at ? `${fmtNum(at.heldNow.accounts)} Mallpoint accounts` : 'metrics not read'}</div>
         </div>
         <div className="card">
-          <div className="card-label">Recent liquidity events</div>
-          <div className="card-value">{items.length}</div>
-          <div className="card-sub">refresh every 30s</div>
+          <div className="card-label">MLPTS issued as rewards</div>
+          <div className="card-value">{at ? fmtNum(at.rewardsIssuedMlpts) : '—'}</div>
+          <div className="card-sub">{at ? `${fmtNum(at.rewardTxCount)} credit transactions (task, review, referral, edu, admin)` : 'metrics not read'}</div>
         </div>
+        <div className="card">
+          <div className="card-label">MLPTS spent</div>
+          <div className="card-value">{at ? fmtNum(at.spentMlpts) : '—'}</div>
+          <div className="card-sub">{at ? `${fmtNum(at.spendTxCount)} debit transactions` : 'metrics not read'}</div>
+        </div>
+        <div className="card">
+          <div className="card-label">Conversions → MLCNS</div>
+          <div className="card-value">{at ? `${fmtNum(at.conversions.mlcnsIssued)}` : '—'}</div>
+          <div className="card-sub">
+            {at ? `MLCNS issued · ${formatKes(at.conversions.kesValue)} MLPTS value · ${at.conversions.count} settled` : 'metrics not read'}
+          </div>
+        </div>
+        <div className="card">
+          <div className="card-label">Swaps MLCNS → MLPTS</div>
+          <div className="card-value">{at ? fmtNum(at.swaps.mlptsCreated) : '—'}</div>
+          <div className="card-sub">
+            {at
+              ? `MLPTS created · ${fmtNum(at.swaps.mlcnsIn)} MLCNS custodied at the swap pool · ${at.swaps.count} settled`
+              : 'metrics not read'}
+          </div>
+        </div>
+        <div className="card">
+          <div className="card-label">MLCNS remaining (bought − paid)</div>
+          <div className="card-value">{at ? fmtNum(at.mlcns.remaining) : '—'}</div>
+          <div className="card-sub">
+            {at
+              ? `bought ${fmtNum(at.mlcns.boughtIn)} (${formatKes(at.mlcns.buyKes)}) · paid out ${fmtNum(at.mlcns.paidOut)} (${formatKes(at.mlcns.payoutKes)})`
+              : 'metrics not read'}
+          </div>
+        </div>
+      </div>
+
+      <div className="card mt">
+        <div className="sec-title">
+          <h2>Mallpoints & Mallcoin ledger by month</h2>
+          <span className="sub">last 12 months, UTC · remaining = bought − paid out, carried forward</span>
+        </div>
+        {!mpMetrics && (
+          <div className="empty" style={{ color: 'var(--txt-3)', padding: 20 }}>Mallpoints metrics could not be read.</div>
+        )}
+        {mpMetrics && (
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>Month</th>
+                <th>MLPTS bought</th>
+                <th>KES in</th>
+                <th>Rewarded (MLPTS)</th>
+                <th>Spent (MLPTS)</th>
+                <th>Converted → MLCNS</th>
+                <th>Swapped → MLPTS</th>
+                <th>MLCNS bought</th>
+                <th>MLCNS paid out</th>
+                <th>MLCNS remaining</th>
+              </tr>
+            </thead>
+            <tbody>
+              {mpMetrics.monthly.map((r) => {
+                const inactive = !r.purchaseCount && !r.rewardCount && !r.spendCount && !r.conversionCount && !r.swapCount && !r.buyCount && !r.payoutCount;
+                return (
+                  <tr key={r.month} style={inactive ? { color: 'var(--txt-3)' } : undefined}>
+                    <td>{r.month}</td>
+                    <td className="num">{r.purchaseCount ? `${r.mlptsPurchased} (${r.purchaseCount})` : '—'}</td>
+                    <td className="num">{r.purchaseKes ? formatKes(r.purchaseKes) : '—'}</td>
+                    <td className="num">{r.rewardCount ? `${r.rewardedMlpts} (${r.rewardCount})` : '—'}</td>
+                    <td className="num">{r.spendCount ? `${r.spentMlpts} (${r.spendCount})` : '—'}</td>
+                    <td className="num">{r.conversionCount ? `${r.conversionMlcnsIssued} (${r.conversionCount})` : '—'}</td>
+                    <td className="num">{r.swapCount ? `${r.swapMlptsCreated} (${r.swapCount})` : '—'}</td>
+                    <td className="num">{r.buyCount ? `${r.mlcnsBoughtIn} (${r.buyCount})` : '—'}</td>
+                    <td className="num">{r.payoutCount ? `${r.mlcnsPaidOut} (${r.payoutCount})` : '—'}</td>
+                    <td className="num" style={{ fontWeight: 600 }}>{r.mlcnsRemaining}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
       </div>
 
       <div className="card mt">
@@ -2292,6 +3324,100 @@ function MlptsAdmin() {
               ))}
             </tbody>
           </table>
+        )}
+      </div>
+
+      <div className="card mt">
+        <div className="sec-title">
+          <h2>Mallcoin → Mallpoints swaps</h2>
+          <span className="sub">every settled reverse leg · the Mallcoin is custodied at the pool, not cashed out · admin-only</span>
+        </div>
+        {!swaps.items.length && (
+          <div className="empty" style={{ color: 'var(--txt-3)', padding: 20 }}>No Mallcoin-to-Mallpoints swaps have been settled yet.</div>
+        )}
+        {swaps.items.length > 0 && (
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>Wallet</th>
+                <th>MLCNS in</th>
+                <th>MLPTS created</th>
+                <th>Status</th>
+                <th>Transfer</th>
+                <th>When</th>
+              </tr>
+            </thead>
+            <tbody>
+              {swaps.items.map((i) => (
+                <tr key={i._id}>
+                  <td className="tiny mono">{i.walletAddress ? `${i.walletAddress.slice(0, 12)}…${i.walletAddress.slice(-6)}` : '—'}</td>
+                  <td className="num">{i.amountMlcns != null ? `${i.amountMlcns} MLCNS` : '—'}</td>
+                  <td className="num">{typeof i.metadata?.mlptsCredited === 'number' ? `${i.metadata.mlptsCredited} MLPTS` : '—'}</td>
+                  <td>
+                    <span className={`chip ${i.status === 'success' ? 'green' : i.status === 'failed' ? 'red' : 'gold'}`}>{i.status}</span>
+                  </td>
+                  <td className="tiny mono">{i.creditTxHash ? `${i.creditTxHash.slice(0, 14)}…` : '—'}</td>
+                  <td className="tiny">{timeAgo(i.createdAt)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      <div className="card mt">
+        <div className="sec-title">
+          <h2>Swap backlog</h2>
+          <span className="sub">
+            {swapBacklog
+              ? `${swapBacklog.count} swap${swapBacklog.count === 1 ? '' : 's'} not yet credited · ${fmtNum(swapBacklog.heldMlcns)} MLCNS held at the pool · ${fmtNum(swapBacklog.owedPoints)} MLPTS owed`
+              : 'backlog not read'}
+          </span>
+        </div>
+        {swapBacklog === null && (
+          <div className="empty" style={{ color: 'var(--txt-3)', padding: 20 }}>Loading swap backlog…</div>
+        )}
+        {swapBacklog !== null && swapBacklog.count === 0 && (
+          <div className="empty" style={{ color: 'var(--txt-3)', padding: 20 }}>
+            No swap is waiting on a credit — every Mallcoin that reached the pool has had its Mallpoints minted.
+          </div>
+        )}
+        {(swapBacklog?.items.length ?? 0) > 0 && (
+          <>
+            <div style={{ color: 'var(--txt-3)', fontSize: 12, padding: '0 0 10px' }}>
+              Settling again with the same transfer hash finishes these; the credit is never counted twice for one transfer.
+            </div>
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>Wallet</th>
+                  <th>MLCNS held</th>
+                  <th>MLPTS owed</th>
+                  <th>State</th>
+                  <th>Transfer</th>
+                  <th>Why it stopped</th>
+                  <th>Age</th>
+                </tr>
+              </thead>
+              <tbody>
+                {swapBacklog!.items.map((s) => (
+                  <tr key={s._id}>
+                    <td className="tiny mono">{`${s.address.slice(0, 12)}…${s.address.slice(-6)}`}</td>
+                    <td className="num">{fmtNum(s.mlcns)}</td>
+                    <td className="num">{fmtNum(s.points)}</td>
+                    <td>
+                      <span className={`chip ${s.status === 'credit_failed' ? 'red' : 'gold'}`}>
+                        {s.status === 'crediting' ? 'interrupted mid-settle' : s.status}
+                      </span>
+                    </td>
+                    <td className="tiny mono">{s.txHash ? `${s.txHash.slice(0, 14)}…` : '— no transfer recorded'}</td>
+                    <td className="tiny">{s.creditError || (s.txHash ? 'settle did not finish' : 'quote opened, transfer never claimed')}</td>
+                    <td className="tiny">{timeAgo(s.updatedAt || s.createdAt)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </>
         )}
       </div>
 

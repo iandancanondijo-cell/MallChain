@@ -12,6 +12,7 @@
  * exactly as the builder expects.
  */
 import type { VoteOption } from './governanceTx';
+import { WASM_TX_UNAVAILABLE_REASON } from './wasmTx';
 
 export interface CoinValue { denom: string; amount: string }
 
@@ -45,8 +46,6 @@ export interface ParsedCommand {
   summary: string;
   /** The builder this runs, so the console can name it rather than imply magic. */
   builder: string;
-  /** True when the command needs a .wasm attached before it can run. */
-  needsWasm: boolean;
   needsMnemonic: boolean;
 }
 
@@ -87,8 +86,6 @@ export const COMMAND_EXAMPLES: Array<{ text: string; note: string }> = [
   { text: 'vote yes on proposal 12', note: 'Casts a governance vote.' },
   { text: 'swap 100 stake for umall in pool 1 min 90 umall', note: 'A DEX swap with a minimum output.' },
   { text: 'escrow 20 stake with mall1examplereceiveraddressxxxxxxxxxxx for "design work"', note: 'Opens a marketplace escrow.' },
-  { text: 'deploy label "counter" init {"count":0}', note: 'Stores the attached .wasm, then instantiates it.' },
-  { text: 'execute mall1examplecontractaddressxxxxxxxxxxxxxxxxx {"increment":{}}', note: 'Calls a deployed contract.' },
 ];
 
 const POLITENESS = /^(please|hey|ok|okay|can you|could you|would you|i want to|i'd like to|let's|lets)\s+/i;
@@ -108,26 +105,6 @@ function quoted(text: string, index: number): { value: string; end: number } | n
   const close = text.indexOf(open, index + 1);
   if (close === -1) return null;
   return { value: text.slice(index + 1, close), end: close + 1 };
-}
-
-/**
- * The JSON object at the end of a command. Contract messages are JSON and may
- * contain spaces and quotes, so this takes everything from the first `{` or `[`
- * to the end rather than trying to tokenise around it.
- */
-function trailingJson(text: string): { value: Record<string, unknown>; rest: string } | { error: string } | null {
-  const start = text.search(/[{[]/);
-  if (start === -1) return null;
-  const body = text.slice(start).trim();
-  try {
-    const parsed = JSON.parse(body);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { error: 'a contract message must be a JSON object, like {"increment":{}}' };
-    }
-    return { value: parsed as Record<string, unknown>, rest: text.slice(0, start).trim() };
-  } catch {
-    return { error: `that JSON does not parse: ${body.slice(0, 60)}` };
-  }
 }
 
 function amount(raw: string | undefined, what: string): { value: number } | { error: string } {
@@ -217,8 +194,6 @@ const BUILDER: Record<CommandKind, string> = {
   execute: 'wasmTx.executeContract',
 };
 
-const WASM_KINDS: CommandKind[] = ['storeCode', 'deploy'];
-
 function wrap(intent: CommandIntent, from: string): ParseResult {
   return {
     ok: true,
@@ -227,7 +202,6 @@ function wrap(intent: CommandIntent, from: string): ParseResult {
       risk: RISK[intent.kind],
       summary: describe(intent, from),
       builder: BUILDER[intent.kind],
-      needsWasm: WASM_KINDS.includes(intent.kind),
       needsMnemonic: intent.kind !== 'balance',
     },
   };
@@ -241,7 +215,7 @@ export function parseCommand(input: string, from = ''): ParseResult {
   const text = normalize(input);
   if (!text) return fail('Type a command, or pick one of the examples below.');
   if (/^(help|\?|commands|what can you do)$/i.test(text)) {
-    return fail('This console runs one command at a time.', 'Try: send 25 MALL to mall1… · stake 100 MALL · vote yes on proposal 12 · deploy label "counter" init {"count":0}');
+    return fail('This console runs one command at a time.', 'Try: send 25 MALL to mall1… · stake 100 MALL · vote yes on proposal 12 · swap 100 stake for umall in pool 1 min 90 umall');
   }
 
   let m: RegExpMatchArray | null;
@@ -383,48 +357,13 @@ export function parseCommand(input: string, from = ''): ParseResult {
     return wrap({ kind: m[1].toLowerCase() === 'release' ? 'release' : 'dispute', escrowId: id }, from);
   }
 
-  // ---- wasm --------------------------------------------------------------
-  if (/^(?:store|upload)\s+(?:the\s+|this\s+)?(?:wasm|code|contract)(?:\s+(?:code|bytecode|file))?$/i.test(text)) {
-    return wrap({ kind: 'storeCode' }, from);
+  // ---- wasm: refused before parameters, wallet checks or signing ----------
+  if (/^(?:store|upload)\s+(?:(?:the|this|my|a)\s+)?(?:wasm|code|contract)(?:\s+(?:code|bytecode|file))*$/i.test(text)
+    || /^(?:instantiate|init)\s+(?:code\s+)?\d+\b/i.test(text)
+    || /^(?:deploy|store and instantiate|upload and instantiate)\b/i.test(text)
+    || /^(?:execute|call|run)\s+(?:contract\s+)?\S+/i.test(text)) {
+    return fail(WASM_TX_UNAVAILABLE_REASON, 'The WASM lab can inspect a module locally; it does not sign or upload it.');
   }
 
-  if ((m = /^(?:instantiate|init)\s+(?:code\s+)?(\d+)(.*)$/i.exec(text))) {
-    const rest = m[2].trim();
-    const labelMatch = /^label\s+("[^"]*"|'[^']*'|\S+)(.*)$/i.exec(rest);
-    if (!labelMatch) return fail('Instantiating needs a label.', 'instantiate 41 label "counter" init {"count":0}');
-    const label = labelMatch[1].replace(/^["']|["']$/g, '');
-    const tail = labelMatch[2].trim().replace(/^init\s*/i, '');
-    const json = tail ? trailingJson(tail) : null;
-    if (json && 'error' in json) return fail(json.error);
-    if (label.length < 1 || label.length > 128) return fail('The label must be between 1 and 128 characters.');
-    return wrap({ kind: 'instantiate', codeId: m[1], label, initMsg: json && 'value' in json ? json.value : {} }, from);
-  }
-
-  if (/^deploy\b/i.test(text) || /^(?:store and instantiate|upload and instantiate)\b/i.test(text)) {
-    const body = text.replace(/^(deploy|store and instantiate|upload and instantiate)\s*/i, '').trim();
-    const labelMatch = /^label\s+("[^"]*"|'[^']*'|\S+)(.*)$/i.exec(body);
-    let label = 'contract';
-    let rest = body;
-    if (labelMatch) {
-      label = labelMatch[1].replace(/^["']|["']$/g, '');
-      rest = labelMatch[2].trim();
-    }
-    rest = rest.replace(/^init\s*/i, '').trim();
-    const json = rest ? trailingJson(rest) : null;
-    if (json && 'error' in json) return fail(json.error);
-    if (label.length < 1 || label.length > 128) return fail('The label must be between 1 and 128 characters.');
-    return wrap({ kind: 'deploy', label, initMsg: json && 'value' in json ? json.value : {} }, from);
-  }
-
-  if ((m = /^(?:execute|call|run)\s+(?:contract\s+)?(\S+)\s*(.*)$/i.exec(text))) {
-    const a = address(m[1], 'a contract call');
-    if ('error' in a) return fail(a.error);
-    const tail = m[2].trim().replace(/^(?:with|msg|message)\s*/i, '');
-    const json = tail ? trailingJson(tail) : null;
-    if (json && 'error' in json) return fail(json.error);
-    if (!json) return fail('A contract call needs a JSON message.', 'execute mall1… {"increment":{}}');
-    return wrap({ kind: 'execute', contractAddress: a.value, executeMsg: 'value' in json ? json.value : {} }, from);
-  }
-
-  return fail(`I could not map “${text.slice(0, 80)}” onto a transaction.`, 'This console understands: balance, send, stake, unstake, delegate, undelegate, vote, propose, swap, escrow, release, dispute, store wasm, instantiate, deploy, execute.');
+  return fail(`I could not map “${text.slice(0, 80)}” onto a transaction.`, 'This console understands: balance, send, stake, unstake, delegate, undelegate, vote, propose, swap, escrow, release and dispute.');
 }

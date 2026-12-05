@@ -1,0 +1,438 @@
+/**
+ * Editorial light theme — final override layer.
+ *
+ * Loaded last (after App and all feature CSS) so it can neutralize the
+ * scoped dark palettes that live in feature-level stylesheets (auth, admin,
+ * public folio, landing aesthetic) and any leftover dark-hex panels.
+ *
+ * Selectors are deliberately doubled on their scope class (e.g.
+ * `.auth-root.auth-root`) so they win on specificity alone, independent of
+ * the CSS chunk order produced by the bundler.
+ */
+
+/* ============================================================
+   Accent-filled chips, bubbles and status dots need white type
+   (the dark-theme used near-black on these fills).
+   ============================================================ */
+
+.mc-subnav button.on,
+.msg-bubble.me,
+.mc-sub-steps .ss.done .sd,
+.mc-task-steps li.done .dot,
+.mc-task-steps li.now .dot,
+.step.done .dot,
+.step.active .dot,
+.seg.active,
+.side-item .badge,
+.avatar,
+.btn-primary,
+.tb-nf-count.unread,
+.nc-chips button.on {
+  color: #ffffff;
+}
+
+/* ============================================================
+   Auth — flip the scoped palette and the dark panels
+   ============================================================ */
+
+.auth-root.auth-root {
+  --_bg: #f6f3ec;
+  --_paper: #1c1b18;
+  --_dim: #6f6a5e;
+  --_line: rgba(28, 24, 16, 0.12);
+  --_line-strong: rgba(28, 24, 16, 0.22);
+  --_glass: #fffdf9;
+  --_glass-border: rgba(28, 24, 16, 0.12);
+  --_input-bg: #ffffff;
+  color-scheme: light;
+  background:
+    radial-gradient(1100px 720px at 50% -8%, rgba(178, 106, 5, 0.06), transparent 60%),
+    var(--bg-0);
+}
+
+.auth-root.auth-root .pills span {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  color: var(--txt-2);
+}
+
+.auth-root.auth-root .card {
+  background: var(--surface-0);
+  border: 1px solid var(--border);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: var(--shadow-lg);
+}
+
+.auth-root.auth-root .switch {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.auth-root.auth-root .switch-icon.active {
+  color: #ffffff;
+}
+
+.auth-root.auth-root .field .box input {
+  background: var(--_input-bg);
+  border: 1px solid var(--line-1);
+  color: var(--txt-1);
+}
+
+.auth-root.auth-root .field .box input:focus {
+  background: #ffffff;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft, rgba(178, 106, 5, 0.14));
+}
+
+.auth-root.auth-root .field .box input::placeholder {
+  color: #9a9487;
+}
+
+.auth-root.auth-root .field .box input:-webkit-autofill,
+.auth-root.auth-root .field .box input:-webkit-autofill:hover,
+.auth-root.auth-root .field .box input:-webkit-autofill:focus {
+  -webkit-text-fill-color: var(--txt-1);
+  -webkit-box-shadow: 0 0 0 1000px #ffffff inset;
+  caret-color: var(--txt-1);
+}
+
+.auth-root.auth-root .chkcard {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  color: var(--txt-2);
+}
+
+.auth-root.auth-root .chkcard:hover {
+  background: var(--surface-2);
+}
+
+.auth-root.auth-root .google {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  color: var(--txt-1);
+}
+
+.auth-root.auth-root .google:hover {
+  background: var(--surface-2);
+  border-color: var(--line-2);
+}
+
+.auth-root.auth-root .go {
+  color: #ffffff;
+  text-shadow: none;
+}
+
+.auth-root.auth-root .go::after {
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.28), transparent);
+}
+
+.auth-root.auth-root .auth-ring {
+  /* The dark theme ran this at 0.7 with a vivid band palette; on paper it
+     needs to sit behind as a faint, desaturated watermark. */
+  opacity: 0.24;
+  filter: blur(2px) saturate(0.45) drop-shadow(0 0 60px rgba(168, 100, 0, 0.06));
+}
+
+.auth-root.auth-root .auth-ring text {
+  fill: rgba(28, 24, 16, 0.34);
+}
+
+/* The old lens vignette darkened the corners to near-black; on paper that
+   reads as a broken dark page behind a light card. Use a warm, very light
+   edge instead. */
+.auth-root.auth-root .vignette {
+  background: radial-gradient(rgba(0, 0, 0, 0) 55%, rgba(120, 84, 20, 0.05) 100%);
+}
+
+.auth-root.auth-root .blob.a {
+  background: var(--accent);
+  opacity: 0.07;
+}
+
+.auth-root.auth-root .blob.b {
+  background: #b42318;
+  opacity: 0.045;
+}
+
+.auth-root.auth-root .err,
+.auth-root.auth-root .status.bad {
+  color: var(--red);
+  border-color: rgba(180, 35, 24, 0.3);
+  background: rgba(180, 35, 24, 0.06);
+}
+
+.auth-root.auth-root .status {
+  border-color: rgba(31, 122, 61, 0.3);
+  background: rgba(31, 122, 61, 0.07);
+  color: var(--green);
+}
+
+.auth-root.auth-root .card h1 em {
+  color: var(--accent);
+  text-shadow: none;
+}
+
+/* ============================================================
+   Admin — light control bench
+   ============================================================ */
+
+.admin-shell.admin-shell {
+  --admin-line: #e3ddce;
+  --admin-line-soft: #ece6d8;
+  --admin-panel: #fffdf9;
+  --admin-panel-raised: #faf7f0;
+  background: var(--bg-0);
+  color: var(--txt-1);
+}
+
+.admin-shell.admin-shell .admin-workspace .input,
+.admin-shell.admin-shell .admin-workspace input,
+.admin-shell.admin-shell .admin-workspace textarea,
+.admin-shell.admin-shell .admin-workspace select,
+.admin-shell.admin-shell .tbl th,
+.admin-shell.admin-shell .admin-state {
+  background: #ffffff;
+  border-color: var(--border);
+  color: var(--txt-1);
+}
+
+.admin-shell.admin-shell input::placeholder,
+.admin-shell.admin-shell textarea::placeholder {
+  color: #9a9487;
+}
+
+.admin-shell.admin-shell input:focus,
+.admin-shell.admin-shell textarea:focus,
+.admin-shell.admin-shell select:focus {
+  outline: 2px solid rgba(178, 106, 5, 0.24);
+  border-color: var(--accent);
+}
+
+.admin-shell.admin-shell .tbl th {
+  color: var(--txt-2);
+}
+
+/* ============================================================
+   Public folio — paper document
+   ============================================================ */
+
+.public-folio.public-folio {
+  --folio-bg: #f6f3ec;
+  --folio-panel: #fffdf9;
+  --folio-ink: #1c1b18;
+  --folio-muted: #6f6a5e;
+  --folio-line: rgba(28, 24, 16, 0.14);
+  --folio-gold: #a86204;
+  --folio-mint: #0f7a54;
+  background: var(--folio-bg);
+  color: var(--folio-ink);
+  color-scheme: light;
+}
+
+.public-folio.public-folio .public-folio-header {
+  background: rgba(246, 243, 236, 0.92);
+  border-bottom: 1px solid var(--folio-line);
+  backdrop-filter: saturate(140%) blur(10px);
+  -webkit-backdrop-filter: saturate(140%) blur(10px);
+}
+
+.public-folio.public-folio .public-folio-skip {
+  color: #fffdf9;
+  background: var(--gold);
+}
+
+/* ============================================================
+   Loading state — surface instead of starfield void
+   ============================================================ */
+
+.loading-state.loading-state {
+  background: var(--surface-0);
+  border: 1px solid var(--border);
+}
+
+.loading-state.loading-state::before,
+.loading-state.loading-state::after {
+  opacity: 0.14;
+}
+
+.loading-state.loading-state .loading-state-text {
+  color: var(--txt-2);
+}
+
+/* ============================================================
+   Landing aesthetic — neutralize the global glass overlay
+   (surface the shared primitives, strip blur/glow/blob)
+   ============================================================ */
+
+.card.card {
+  background: var(--surface-0);
+  border: 1px solid var(--border);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: var(--shadow-md);
+}
+
+.card.card:hover {
+  background: var(--surface-0);
+  border-color: var(--line-2);
+  box-shadow: var(--shadow-lg);
+}
+
+.card-featured.card-featured {
+  background: var(--surface-0);
+  border: 1px solid var(--line-2);
+  box-shadow: var(--shadow-md);
+}
+
+.card-featured.card-featured::before {
+  opacity: 0.5;
+}
+
+.btn.btn-primary {
+  color: #ffffff;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  box-shadow: var(--shadow-gold);
+}
+
+.btn.btn-primary:hover {
+  box-shadow: var(--shadow-gold-lg);
+}
+
+.btn.btn-ghost {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  color: var(--txt-1);
+}
+
+.btn.btn-ghost:hover {
+  background: var(--surface-2);
+  border-color: var(--line-2);
+}
+
+.btn.btn-outline {
+  background: transparent;
+  border: 1px solid var(--line-2);
+  color: var(--txt-1);
+}
+
+.btn.btn-outline:hover {
+  background: var(--surface-1);
+}
+
+.input.input,
+.textarea.textarea,
+.select.select {
+  background: #ffffff;
+  border: 1px solid var(--border);
+  color: var(--txt-1);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.input.input::placeholder,
+.textarea.textarea::placeholder {
+  color: #9a9487;
+}
+
+.input.input:focus,
+.textarea.textarea:focus,
+.select.select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft, rgba(178, 106, 5, 0.14));
+}
+
+.badge.badge {
+  color: var(--accent);
+  background: var(--gold-dim);
+  border: 1px solid rgba(178, 106, 5, 0.2);
+}
+
+.view-head.view-head h1 {
+  background: none;
+  -webkit-background-clip: initial;
+  background-clip: initial;
+  -webkit-text-fill-color: currentColor;
+  color: var(--txt-1);
+}
+
+/* Kill the animated ambient blobs behind routed content. */
+.view-content.view-content::before,
+.view-content.view-content::after {
+  content: none;
+  display: none;
+}
+
+/* Section-tinted card washes → quiet paper surfaces. */
+[data-section] .card,
+[data-section] .card-featured {
+  background: var(--surface-0);
+}
+
+/* The section-tinted hover glow is a dark bloom; replace with a warm lift. */
+[data-section] .card:hover,
+[data-section] .card-featured:hover {
+  background: var(--surface-0);
+  border-color: var(--line-2);
+  box-shadow: var(--shadow-lg);
+}
+
+/* ============================================================
+   Shared Card / Button hover — warm and soft, not black glow
+   ============================================================ */
+
+.card-hover.card-hover:hover {
+  box-shadow: var(--shadow-lg);
+  border-color: var(--line-2);
+}
+
+.card-interactive.card-interactive:hover {
+  border-color: var(--line-2);
+}
+
+.btn-primary.btn-primary:hover {
+  box-shadow: var(--shadow-gold-lg);
+}
+
+/* ============================================================
+   Global light defaults
+   ============================================================ */
+
+/* The app is always light now. Pin the native colour scheme so OS-level
+   controls (buttons, inputs, scrollbars, pickers) never paint their dark
+   face on a cream page. */
+:root {
+  color-scheme: light;
+}
+
+/* Collapsible sidebar group headers are <button>s with no background of
+   their own. Left alone they render as the OS button face — a solid grey
+   pill whose muted label disappears into it. The label keeps its section's
+   colour family (--tone, set per group in global.css) so the rail reads as a
+   map rather than a wall of grey text. */
+.side-group-title.side-group-title {
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  color: var(--tone);
+}
+.side-group-title:hover {
+  background: var(--surface-1);
+  color: var(--tone);
+}
+
+/* Page headings are ink. The section-accent → ink gradient made every page
+   a different loud colour (emerald "Wallet", violet "Governance"); keep the
+   colour for accents, dots and underline bars instead. */
+.text-gradient.text-gradient {
+  background: none;
+  -webkit-text-fill-color: var(--txt-1);
+  color: var(--txt-1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .view-content.view-content::before,
+  .view-content.view-content::after {
+    animation: none;
+  }
+}

@@ -1,5 +1,6 @@
 import { networkLabel, useNetworkSnapshot } from '../../../hooks/useNetworkIdentity';
 import { Card, InfoRow } from './Shell';
+import { AppInstallRows } from './AppInstallRows';
 import type { SettingsData } from '../hooks/useSettingsData';
 
 /**
@@ -70,6 +71,7 @@ export function DeviceCard({ data, onOpenSecurityPage }: { data: SettingsData; o
         }
         tone={!data.has('settings') && !policy ? 'muted' : capped || !policy ? 'warn' : 'default'}
       />
+      <AppInstallRows />
       <InfoRow
         label="Wallet cipher, key backup, export"
         note="held on this device, so they are managed apart from account sign-in"

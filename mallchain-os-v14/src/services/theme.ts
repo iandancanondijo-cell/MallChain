@@ -13,27 +13,31 @@
 export const ACCENTS = ['gold', 'cyan', 'purple', 'emerald'] as const;
 export type Accent = (typeof ACCENTS)[number];
 
+/**
+ * Accent values are tuned for the light "paper" canvas: each BASE is dark
+ * enough to read as link/accent text on cream and to carry white type when
+ * used as a solid fill; DEEP is the darker gradient partner.
+ */
 const BASE: Record<Accent, string> = {
-  gold: '#f3ba2f',
-  cyan: '#22d3ee',
-  purple: '#a78bfa',
-  emerald: '#34d399',
+  gold: '#8a5a06',
+  cyan: '#0e7490',
+  purple: '#6b3f8a',
+  emerald: '#0f7a54',
 };
 
-/** The gradient partner of each accent; App has used these pairings all along. */
 const DEEP: Record<Accent, string> = {
-  gold: '#f59e0b',
-  cyan: '#0ea5e9',
-  purple: '#8b5cf6',
-  emerald: '#10b981',
+  gold: '#6f4804',
+  cyan: '#0b5c72',
+  purple: '#4a2a63',
+  emerald: '#0b5c40',
 };
 
 /** `rgba(var(--accent-rgb), .1)` — how components tint themselves to the theme. */
 const RGB: Record<Accent, string> = {
-  gold: '243, 186, 47',
-  cyan: '34, 211, 238',
-  purple: '167, 139, 250',
-  emerald: '52, 211, 153',
+  gold: '138, 90, 6',
+  cyan: '14, 116, 144',
+  purple: '107, 63, 138',
+  emerald: '15, 122, 84',
 };
 
 /**
@@ -48,9 +52,20 @@ export function resolveAccent(accent: string | undefined | null): Accent {
 
 /** Unknown or missing stored values fall back to the shipped accent, gold. */
 export function applyAccent(accent: string | undefined | null): void {
-  const chosen = resolveAccent(accent);
+  const [base, deep, rgb] = accentVariables(accent);
   const root = document.documentElement;
-  root.style.setProperty('--accent', BASE[chosen]);
-  root.style.setProperty('--accent-2', DEEP[chosen]);
-  root.style.setProperty('--accent-rgb', RGB[chosen]);
+  root.style.setProperty('--accent', base);
+  root.style.setProperty('--accent-2', deep);
+  root.style.setProperty('--accent-rgb', rgb);
+}
+
+/**
+ * The exact triple `applyAccent` writes for an accent. Components that preview
+ * a swatch and tests that assert a write landed both read it here, so the light
+ * palette lives in one file: hardcoding `#34d399` in a test is how three cases
+ * broke the moment the accent values were retuned for the paper canvas.
+ */
+export function accentVariables(accent: string | undefined | null): [string, string, string] {
+  const chosen = resolveAccent(accent);
+  return [BASE[chosen], DEEP[chosen], RGB[chosen]];
 }

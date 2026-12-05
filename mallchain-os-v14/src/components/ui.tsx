@@ -103,8 +103,11 @@ export function toast(text: string, ok = true) {
  * pending security migration). Previously every non-success toast (this
  * included) rendered as a red error toast, which is what "PIN migration
  * required" — a routine one-time prompt, not a failure — looked like.
+ *
+ * "success" is also accepted: it renders as `toast()` does, but with a
+ * `durationMs`, for confirmations that carry a date the user has to read.
  */
-export function toastKind(text: string, kind: 'info' | 'warning', durationMs?: number) {
+export function toastKind(text: string, kind: 'info' | 'warning' | 'success', durationMs?: number) {
   toastBus.emit({ id: toastSeq++, text, ok: kind !== 'warning', kind, durationMs });
 }
 

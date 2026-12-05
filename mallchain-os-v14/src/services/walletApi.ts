@@ -65,6 +65,24 @@ export interface Transaction {
   hash?: string;
   blockNumber?: number;
   gasUsed?: number;
+  /** What this wallet actually held either side of the block, read from the chain. */
+  balance?: TxBalanceWindow;
+}
+
+/**
+ * The wallet's own MALL balance at the two block boundaries that contain this
+ * transaction, as the chain's state recorded them.
+ *
+ * `before` is null when the wallet had no record yet at `atBlock - 1` — the
+ * transaction that funded a wallet genuinely has no prior balance, and 0 would
+ * be a different claim from "not recorded". A whole window is absent when the
+ * node no longer holds that height.
+ */
+export interface TxBalanceWindow {
+  asset: string;
+  atBlock: number;
+  before: number | null;
+  after: number;
 }
 
 /**
@@ -100,6 +118,15 @@ interface ChainTxRow {
   timestampMs: number;
   block: number;
   gasUsed?: number;
+  /** Base-unit strings; `before` is null when the wallet had no record at that height. */
+  balance?: {
+    denom: string;
+    atBlock: number;
+    before: string | null;
+    after: string;
+    beforeDisplay: number | null;
+    afterDisplay: number;
+  } | null;
 }
 
 const MLCNS_DECIMALS = 6;
@@ -134,6 +161,17 @@ function toTransaction(t: ChainTxRow): Transaction {
     hash: t.hash,
     blockNumber: Number(t.block) || 0,
     gasUsed: t.gasUsed,
+    // The server already did the /1e6 arithmetic; a missing window means the
+    // node could not give this wallet's state at that height, which is not the
+    // same as having held nothing.
+    balance: t.balance
+      ? {
+        asset: 'MALL',
+        atBlock: Number(t.balance.atBlock) || 0,
+        before: t.balance.beforeDisplay ?? null,
+        after: t.balance.afterDisplay,
+      }
+      : undefined,
   };
 }
 

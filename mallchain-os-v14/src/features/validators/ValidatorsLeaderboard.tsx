@@ -16,6 +16,12 @@ export default function ValidatorsLeaderboard() {
   useStoreVersion();
 
   const [rows, setRows] = useState<ValidatorLeaderboardEntry[] | null>(null);
+  // Why the ranking is not a full picture, when it is not one: the chain reads
+  // behind these scores are paged, and a read that stopped early or failed
+  // takes a term out of every score at once. Kept separately from `error`
+  // because both can be true of the same screen — 98 rows you can read, and a
+  // bonded set the chain would not finish describing.
+  const [partialReasons, setPartialReasons] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -25,6 +31,7 @@ export default function ValidatorsLeaderboard() {
     const result = await validatorsApi.leaderboard();
     if (result.ok && result.data) {
       setRows(result.data.validators);
+      setPartialReasons(result.data.partial ? (result.data.partialReasons || ['the chain reads behind these scores did not complete']) : []);
     } else {
       setError(result.error || 'Failed to load leaderboard');
     }
@@ -51,6 +58,23 @@ export default function ValidatorsLeaderboard() {
           <div style={{ color: 'var(--red)', fontSize: 13 }}>
             ⚠ {error}{' '}
             <button onClick={load} style={{ cursor: 'pointer', color: 'var(--cyan)', textDecoration: 'underline', background: 'none', border: 'none', padding: 0 }}>[Retry]</button>
+          </div>
+        </div>
+      )}
+
+      {partialReasons.length > 0 && (
+        <div className="card" style={{ borderColor: 'var(--gold)', backgroundColor: 'var(--bg-2)', padding: 16, marginBottom: 16 }}>
+          <div style={{ color: 'var(--gold)', fontSize: 13, fontWeight: 700 }}>This ranking is incomplete</div>
+          {/* Named rather than summarised: "some scores may be off" tells a
+              reader nothing, while "the bonded pool was unreadable, so stake
+              share counted as 0 for every row" tells them which column to
+              distrust. */}
+          {partialReasons.map((reason) => (
+            <div key={reason} className="tiny" style={{ color: 'var(--txt-2)', marginTop: 4 }}>• {reason}</div>
+          ))}
+          <div className="tiny" style={{ color: 'var(--txt-3)', marginTop: 6 }}>
+            The rows below are the ones the chain finished describing — there may be more of them, and a score missing a term is not the score that row would have in full.
+            {' '}<button onClick={load} style={{ cursor: 'pointer', color: 'var(--cyan)', textDecoration: 'underline', background: 'none', border: 'none', padding: 0 }}>[Retry]</button>
           </div>
         </div>
       )}

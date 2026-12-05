@@ -19,6 +19,10 @@ export interface PerformanceResponse {
   address: string;
   days: number;
   series: PerformancePoint[];
+  /** Decoded on-chain txs the series was computed from. */
+  txCount?: number;
+  /** True when the backend hit its 500-tx decode cap and older activity is not in the series. */
+  truncated?: boolean;
 }
 
 export async function fetchPerformance(address: string, days = 30) {

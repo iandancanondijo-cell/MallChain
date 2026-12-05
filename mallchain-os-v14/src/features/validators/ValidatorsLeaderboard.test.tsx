@@ -6,6 +6,10 @@
  * slashing signing record could not be read arrives with uptime null. The two
  * things these pin are that null is never drawn as a flattering 100%, and that
  * the summary cards average only over rows the chain actually reported.
+ *
+ * The third, added with the paging fix: the chain reads are paged, so a partial
+ * read must arrive as a board the page labels incomplete — rows and all — rather
+ * than as a shorter list that looks final.
  */
 import { describe, test, expect, vi, beforeEach } from 'vitest';
 import { render, screen, waitFor, cleanup } from '@testing-library/react';
@@ -103,6 +107,51 @@ describe('uptime the chain did not report', () => {
   test('the footnote names the rows whose score was rebuilt without uptime', async () => {
     await mount([ROW({ uptime: null, missedBlocks: null })]);
     expect(screen.getByText(/built from stake share and commission alone/)).toBeTruthy();
+  });
+});
+
+describe('a ranking the chain only half answered', () => {
+  // The chain reads behind every score here are paged (validatorCenterService.js
+  // follows pagination.next_key). A read that stops partway used to be silently
+  // defaulted — which took a term out of every row's score and still rendered a
+  // complete-looking board. `partial` is how the service is now allowed to say
+  // "these rows are real, and they are not everything".
+  test('still lists the rows it got, and says out loud that they are incomplete', async () => {
+    vi.mocked(validatorsApi.leaderboard).mockResolvedValue({
+      ok: true,
+      data: {
+        validators: [ROW()],
+        partial: true,
+        partialReasons: ['Unable to load cosmos/slashing/v1beta1/signing_infos: page 2 timed out'],
+      },
+    } as never);
+    render(<ValidatorsLeaderboard />);
+
+    await waitFor(() => expect(screen.getByText('Nairobi Node')).toBeTruthy());
+    expect(screen.getByText('This ranking is incomplete')).toBeTruthy();
+    expect(screen.getByText(/Unable to load cosmos\/slashing\/v1beta1\/signing_infos/)).toBeTruthy();
+    // The rows are not withheld — an incomplete board is still information —
+    // but a reader cannot mistake it for the whole bonded set.
+    expect(screen.getByText(/the chain finished describing/)).toBeTruthy();
+    expect(screen.getAllByText('[Retry]').length).toBeGreaterThan(0);
+  });
+
+  test('a partial flag with no reason attached still says something did not complete', async () => {
+    // Defensive: the client must not render a warning that explains nothing,
+    // and must not swallow the flag just because the server omitted the text.
+    vi.mocked(validatorsApi.leaderboard).mockResolvedValue({
+      ok: true,
+      data: { validators: [ROW()], partial: true },
+    } as never);
+    render(<ValidatorsLeaderboard />);
+
+    await waitFor(() => expect(screen.getByText('This ranking is incomplete')).toBeTruthy());
+    expect(screen.getByText(/the chain reads behind these scores did not complete/)).toBeTruthy();
+  });
+
+  test('a complete read shows no incomplete banner', async () => {
+    await mount([ROW()]);
+    expect(screen.queryByText('This ranking is incomplete')).toBeNull();
   });
 });
 

@@ -4,8 +4,8 @@
  * The point of keeping every panel mounted is that switching tabs must not cost
  * you work: a session log, an inspected module and a half-filled request all have
  * to survive. These also pin that the environment strip reads the app's real
- * chain config rather than a hardcoded banner, and that the deploy bench and the
- * console hand commands to each other.
+ * chain config rather than a hardcoded banner, and that the WASM lab keeps a
+ * local inspection available to the console without enabling a transaction.
  */
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -16,11 +16,11 @@ import { chain, config } from '../../services/config';
 import { devhubApi } from '../../services/devhubApi';
 import { runCommand } from '../../services/commandRunner';
 import { requestMnemonic } from '../../services/mnemonicAccess';
+import { WASM_TX_UNAVAILABLE_REASON } from '../../services/wasmTx';
 
 vi.mock('./devhub.css', () => ({}));
 vi.mock('../../services/commandRunner', () => ({ runCommand: vi.fn() }));
 vi.mock('../../services/mnemonicAccess', () => ({ requestMnemonic: vi.fn() }));
-vi.mock('../../services/wasmTx', () => ({ storeCode: vi.fn(), deployContract: vi.fn() }));
 vi.mock('../../services/devhubApi', () => ({
   displayApiBase: () => 'http://127.0.0.1:4000',
   devhubApi: {
@@ -55,18 +55,23 @@ const section = (id: number, body: number[]) => [id, ...leb(body.length), ...bod
 
 function moduleFile() {
   const names: Array<[string, number, number]> = [
-    ['memory', 2, 0], ['allocate', 0, 1], ['deallocate', 0, 2], ['interface_version_8', 0, 3],
-    ['instantiate', 0, 4], ['execute', 0, 5], ['query', 0, 6],
+    ['memory', 2, 0], ['allocate', 0, 1], ['_instantiate', 0, 2],
+    ['_execute', 0, 3], ['_query', 0, 4],
   ];
   const exports = [...leb(names.length)];
   for (const [name, kind, index] of names) exports.push(...str(name), kind, ...leb(index));
-  const code = [...leb(6)];
-  for (let i = 0; i < 6; i++) code.push(2, 0, 0x0b);
+  const code = [...leb(4)];
+  for (let i = 0; i < 4; i++) code.push(3, 0, 0x41, 0, 0x0b);
   const bytes = new Uint8Array([
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-    ...section(1, [1, 0x60, 0, 0]),
-    ...section(2, [1, ...str('env'), ...str('db_read'), 0, 0]),
-    ...section(3, [6, 0, 0, 0, 0, 0, 0]),
+    ...section(1, [
+      3,
+      0x60, 1, 0x7f, 1, 0x7f,
+      0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+      0x60, 0, 0,
+    ]),
+    ...section(2, [1, ...str('env'), ...str('db_read'), 0, 1]),
+    ...section(3, [4, 0, 1, 1, 1]),
     ...section(5, [1, 0, 17]),
     ...section(7, exports),
     ...section(10, code),
@@ -142,7 +147,7 @@ describe('tabs', () => {
 
   test('every tab is wired to the panel it names', () => {
     mount();
-    for (const [label, id] of [['Console', 'console'], ['Deploy', 'deploy'], ['API keys', 'keys'], ['Endpoints', 'endpoints'], ['Run a node', 'node']]) {
+    for (const [label, id] of [['Console', 'console'], ['WASM lab', 'deploy'], ['API keys', 'keys'], ['Endpoints', 'endpoints'], ['Run a node', 'node']]) {
       go(label);
       expect(tab(label).getAttribute('aria-selected')).toBe('true');
       expect(tab(label).getAttribute('aria-controls')).toBe(`dh-panel-${id}`);
@@ -157,7 +162,7 @@ describe('tabs', () => {
     fireEvent.change(screen.getByLabelText('Natural-language chain command'), { target: { value: `balance of ${FROM}` } });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Parse & run/ })); });
     expect(screen.getByRole('log').textContent).toContain('Done.');
-    for (const label of ['Deploy', 'API keys', 'Endpoints', 'Run a node', 'Console']) go(label);
+    for (const label of ['WASM lab', 'API keys', 'Endpoints', 'Run a node', 'Console']) go(label);
     expect(screen.getByRole('log').textContent).toContain('Done.');
     expect((screen.getByLabelText('Natural-language chain command') as HTMLTextAreaElement).value).toBe(`balance of ${FROM}`);
     expect(run).toHaveBeenCalledTimes(1);
@@ -176,59 +181,49 @@ describe('tabs', () => {
   });
 });
 
-describe('the module travels from the bench to the console', () => {
-  test('inspecting a module badges the Deploy tab and unblocks an upload command', async () => {
+describe('the module stays local to the WASM lab', () => {
+  test('inspecting a module badges the lab but never unblocks a WASM command', async () => {
     mount();
-    go('Deploy');
+    go('WASM lab');
     await act(async () => { fireEvent.change(screen.getByLabelText('Choose a compiled .wasm module'), { target: { files: [moduleFile()] } }); });
-    await waitFor(() => expect(screen.getByText('deployable')).toBeTruthy());
-    expect(tab('Deploy').textContent).toContain('ready');
+    await waitFor(() => expect(within(panel('deploy')).getByText('inspection passed')).toBeTruthy());
+    expect(tab('WASM lab').textContent).toContain('inspected');
     go('Console');
     fireEvent.change(screen.getByLabelText('Natural-language chain command'), { target: { value: 'store wasm' } });
-    expect((screen.getByRole('button', { name: /Parse & run/ }) as HTMLButtonElement).disabled).toBe(false);
-    const consolePanel = within(panel('console'));
-    expect(consolePanel.getByText(/counter\.wasm/)).toBeTruthy();
-    expect(consolePanel.getByText('valid')).toBeTruthy();
+    expect((screen.getByRole('button', { name: /Parse & run/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect(within(panel('console')).getByText(WASM_TX_UNAVAILABLE_REASON)).toBeTruthy();
+    expect(vi.mocked(requestMnemonic)).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
   });
 
-  test('a rejected module badges the tab as bad, never as ready', async () => {
+  test('a rejected module badges the lab as issues, never inspected', async () => {
     mount();
-    go('Deploy');
+    go('WASM lab');
     const bad = new File([new TextEncoder().encode('fn main() {}')], 'lib.rs', { type: 'text/plain' });
     await act(async () => { fireEvent.change(screen.getByLabelText('Choose a compiled .wasm module'), { target: { files: [bad] } }); });
-    await waitFor(() => expect(within(panel('deploy')).getByText('rejected')).toBeTruthy());
-    expect(tab('Deploy').textContent).toContain('bad');
-    expect(tab('Deploy').textContent).not.toContain('ready');
+    await waitFor(() => expect(within(panel('deploy')).getByText('checks failed')).toBeTruthy());
+    expect(tab('WASM lab').textContent).toContain('issues');
+    expect(tab('WASM lab').textContent).not.toContain('inspected');
   });
 
-  test('the console can send you to the bench when a module is missing', () => {
+  test('the console can open the local lab without seeding a transaction', () => {
     mount();
-    fireEvent.change(screen.getByLabelText('Natural-language chain command'), { target: { value: 'store wasm' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Open the Deploy tab' }));
+    fireEvent.click(within(panel('console')).getByRole('button', { name: 'Open WASM lab' }));
     expect(visible('deploy')).toBe(true);
-    expect(tab('Deploy').getAttribute('aria-selected')).toBe('true');
+    expect(tab('WASM lab').getAttribute('aria-selected')).toBe('true');
+    expect((screen.getByLabelText('Natural-language chain command') as HTMLTextAreaElement).value).toBe('');
   });
 
-  test('a sentence handed over from the bench lands in the console composer', async () => {
+  test('the console Open lab button returns to a module that is still attached', async () => {
     mount();
-    go('Deploy');
+    go('WASM lab');
     await act(async () => { fireEvent.change(screen.getByLabelText('Choose a compiled .wasm module'), { target: { files: [moduleFile()] } }); });
-    await waitFor(() => expect(screen.getByText('deployable')).toBeTruthy());
-    fireEvent.change(screen.getByLabelText('Instance label'), { target: { value: 'counter-eu' } });
-    fireEvent.click(screen.getByRole('button', { name: 'deploy label …' }));
-    expect(visible('console')).toBe(true);
-    expect((screen.getByLabelText('Natural-language chain command') as HTMLTextAreaElement).value).toBe('deploy label "counter-eu" init {}');
-  });
-
-  test('the bench Change button returns to a module that is still attached', async () => {
-    mount();
-    go('Deploy');
-    await act(async () => { fireEvent.change(screen.getByLabelText('Choose a compiled .wasm module'), { target: { files: [moduleFile()] } }); });
-    await waitFor(() => expect(screen.getByText('deployable')).toBeTruthy());
+    await waitFor(() => expect(within(panel('deploy')).getByText('inspection passed')).toBeTruthy());
     go('Console');
-    fireEvent.click(within(panel('console')).getByRole('button', { name: 'Change' }));
+    fireEvent.click(within(panel('console')).getByRole('button', { name: 'Open lab' }));
     expect(visible('deploy')).toBe(true);
-    expect(screen.getByText('deployable')).toBeTruthy();
+    expect(within(panel('deploy')).getByText('inspection passed')).toBeTruthy();
+    expect(screen.getByText('counter.wasm')).toBeTruthy();
   });
 });
 
@@ -253,5 +248,56 @@ describe('a key travels from the key panel to the explorer', () => {
     go('API keys');
     await waitFor(() => expect(screen.getByText('No API keys yet')).toBeTruthy());
     expect(tab('API keys').querySelector('.dh-tab-count')).toBeNull();
+  });
+});
+
+describe('node artifact availability', () => {
+  test('the live index enables present artifacts and disables each missing one', async () => {
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => String(input).endsWith('/downloads/node/')
+      ? Promise.resolve({
+        ok: true,
+        json: async () => ({
+          bundles: {
+            amd64: { fileName: 'mallchain-node-vtest-linux-amd64.zip', bytes: 1048576, sha256: 'a'.repeat(64), servedFrom: 'per-arch-bundle' },
+            arm64: { exists: false },
+          },
+          fullBundle: { exists: false },
+          setupGuide: { exists: false },
+          checksums: { exists: false },
+        }),
+      })
+      : Promise.resolve({ ok: false, status: 503 })));
+    mount();
+    go('Run a node');
+    await waitFor(() => expect(within(panel('node')).getByRole('link', { name: 'linux / amd64' })).toBeTruthy());
+    expect((within(panel('node')).getByRole('button', { name: 'linux / arm64 — unavailable' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((within(panel('node')).getByRole('button', { name: 'Combined zip — unavailable' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((within(panel('node')).getByRole('button', { name: 'SHA256 checksums — unavailable' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((within(panel('node')).getByRole('button', { name: 'Setup guide — unavailable' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  test('an architecture route served by the full bundle says so', async () => {
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => String(input).endsWith('/downloads/node/')
+      ? Promise.resolve({
+        ok: true,
+        json: async () => ({
+          bundles: { amd64: { fileName: 'mallchain-node-vtest.zip', bytes: 2097152, servedFrom: 'full-bundle-fallback' }, arm64: { exists: false } },
+          fullBundle: { fileName: 'mallchain-node-vtest.zip', bytes: 2097152 },
+          setupGuide: { exists: true },
+          checksums: { exists: true },
+        }),
+      })
+      : Promise.resolve({ ok: false, status: 503 })));
+    mount();
+    go('Run a node');
+    await waitFor(() => expect(within(panel('node')).getByRole('link', { name: 'linux / amd64 — combined bundle' })).toBeTruthy());
+    expect(within(panel('node')).getByRole('link', { name: 'Setup guide' })).toBeTruthy();
+  });
+
+  test('a failed listing leaves direct attempts available but marks availability unknown', async () => {
+    mount();
+    go('Run a node');
+    await waitFor(() => expect(within(panel('node')).getByText(/Artifact availability, build name and sizes are unknown/)).toBeTruthy());
+    expect(within(panel('node')).getByRole('link', { name: 'linux / amd64 — availability unknown' })).toBeTruthy();
   });
 });

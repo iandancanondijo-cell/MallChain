@@ -37,8 +37,9 @@ vi.mock('../store/store', () => ({
       explorer: { blocks: [] },
     },
     applyTx: vi.fn(() => ({ ok: true, tx: { id: 'tx123', amount: 100 } })),
-    // authService.logout() (called by handle401Error) does a full store.reset()
+    // authService.logout() (called by handle401Error) ends the session.
     reset: vi.fn(),
+    resetSession: vi.fn(),
   },
 }));
 
@@ -277,6 +278,40 @@ describe('API Service - Real Backend Mode', () => {
           headers: expect.objectContaining({ 'X-CSRF-Token': 'test-csrf-token' }),
         })
       );
+    });
+
+    /**
+     * The avatar control is the reason this exists. It used to call
+     * `fetch('/api/upload/avatar', { method:'POST', body: form,
+     * credentials:'include' })` by hand — right URL, right cookie, no token —
+     * and the backend's cookie-auth CSRF check answered 403 "invalid or missing
+     * CSRF token" on every attempt while all of the component's own tests stayed
+     * green, because they stubbed global fetch. So the upload half of the client
+     * is asserted here, where the header is actually formed.
+     */
+    it('should attach X-CSRF-Token on a FormData upload and send no Content-Type', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, url: '/uploads/avatars/me-1.png' }),
+      });
+
+      const form = new FormData();
+      form.append('file', new File([new Uint8Array(8)], 'me.png', { type: 'image/png' }));
+
+      const result = await api.upload<{ url: string }>('/api/upload/avatar', form);
+
+      expect(result.ok).toBe(true);
+      expect(result.data?.url).toBe('/uploads/avatars/me-1.png');
+
+      const [, init] = mockFetch.mock.calls[0];
+      expect(init.method).toBe('POST');
+      expect(init.body).toBe(form);
+      expect(init.credentials).toBe('include');
+      expect(init.headers['X-CSRF-Token']).toBe('test-csrf-token');
+      // Content-Type must be absent: the multipart boundary is the browser's to
+      // generate, and anything that hard-codes it makes multer see no file part.
+      expect(init.headers).not.toHaveProperty('Content-Type');
     });
 
     it('should attach X-CSRF-Token on PUT and DELETE requests', async () => {
@@ -588,6 +623,60 @@ describe('API Service - Real Backend Mode', () => {
       // Restore
       Storage.prototype.removeItem = originalRemoveItem;
     });
+
+    it('keeps the session when a wallet secret is rejected', async () => {
+      authService.setSession(Math.floor(Date.now() / 1000) + 3600);
+
+      mockFetch.mockResolvedValueOnce({
+        ok: false,
+        status: 401,
+        json: async () => ({
+          ok: false,
+          code: 'invalid_secret',
+          error: 'Incorrect wallet secret',
+          attemptsRemaining: 2,
+        }),
+      });
+
+      const result = await api.post('/api/wallet/pin/rotate', {
+        currentSecret: 'wrong-cipher',
+        currentMethod: 'cipher',
+      });
+
+      expect(result).toEqual(expect.objectContaining({
+        ok: false,
+        code: 401,
+        serverCode: 'invalid_secret',
+        error: 'Incorrect wallet secret',
+      }));
+      expect(authService.isAuthenticated()).toBe(true);
+      expect(window.location.hash).toBe('');
+    });
+
+    it('preserves a structured backend error code on non-401 failures', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: false,
+        status: 409,
+        json: async () => ({
+          ok: false,
+          code: 'version_conflict',
+          error: 'Wallet protection changed on another device.',
+          details: { protectionVersion: 3 },
+        }),
+      });
+
+      const result = await api.post('/api/wallet/pin/rotate', {
+        expectedVersion: 2,
+      });
+
+      expect(result).toEqual(expect.objectContaining({
+        ok: false,
+        code: 409,
+        serverCode: 'version_conflict',
+        error: 'Wallet protection changed on another device.',
+        details: { protectionVersion: 3 },
+      }));
+    });
   });
 
   describe('Transaction Mutations', () => {
@@ -702,6 +791,89 @@ describe('API Service - Real Backend Mode', () => {
         api.post('/api/resource', {}),
       ]);
 
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('should NOT deduplicate concurrent JSON writes with different bodies', async () => {
+      let resolveCount = 0;
+      mockFetch.mockImplementation(async (_url: string, init?: RequestInit) => {
+        const requestNumber = ++resolveCount;
+        await new Promise(resolve => setTimeout(resolve, 20));
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ requestNumber, body: JSON.parse(String(init?.body)) }),
+        };
+      });
+
+      const [first, second] = await Promise.all([
+        api.post('/api/wallet/pin/rotate', { newMethod: 'pin', expectedVersion: 1 }),
+        api.post('/api/wallet/pin/rotate', { newMethod: 'cipher', expectedVersion: 1 }),
+      ]);
+
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(first.data).toEqual({ requestNumber: 1, body: { newMethod: 'pin', expectedVersion: 1 } });
+      expect(second.data).toEqual({ requestNumber: 2, body: { newMethod: 'cipher', expectedVersion: 1 } });
+    });
+
+    /**
+     * Deduplication keys on METHOD:path. For an upload that identity is wrong:
+     * the path says which slot was filled, not which file went into it. Picking
+     * a second picture while the first is still in flight used to resolve the
+     * second call with the *first* file's response — the picker then confirmed
+     * and displayed a picture it had never sent. Same-class endpoints (admin
+     * proof shots, badge designs) inherit the fix.
+     */
+    it('should NOT deduplicate two concurrent FormData uploads to the same path', async () => {
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true, status: 200,
+          json: async () => ({ ok: true, url: '/uploads/avatars/first.png' }),
+        })
+        .mockResolvedValueOnce({
+          ok: true, status: 200,
+          json: async () => ({ ok: true, url: '/uploads/avatars/second.png' }),
+        });
+
+      const formA = new FormData();
+      formA.append('file', new File([new Uint8Array([1])], 'first.png', { type: 'image/png' }));
+      const formB = new FormData();
+      formB.append('file', new File([new Uint8Array([2])], 'second.png', { type: 'image/png' }));
+
+      const [a, b] = await Promise.all([
+        api.upload<{ url: string }>('/api/upload/avatar', formA),
+        api.upload<{ url: string }>('/api/upload/avatar', formB),
+      ]);
+
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(a.data?.url).toBe('/uploads/avatars/first.png');
+      expect(b.data?.url).toBe('/uploads/avatars/second.png');
+      // each request carried its own file, not whichever one arrived first
+      expect(mockFetch.mock.calls[0][1].body).toBe(formA);
+      expect(mockFetch.mock.calls[1][1].body).toBe(formB);
+    });
+
+    it('should retry a FormData upload once on a CSRF-rejected 403', async () => {
+      const form = new FormData();
+      form.append('file', new File([new Uint8Array(4)], 'me.png', { type: 'image/png' }));
+
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 403,
+          json: async () => ({ error: 'invalid or missing CSRF token' }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, url: '/uploads/avatars/me-1.png' }),
+        });
+
+      const result = await api.upload<{ url: string }>('/api/upload/avatar', form);
+
+      expect(authService.invalidateCsrfToken).toHaveBeenCalled();
+      expect(result.ok).toBe(true);
+      expect(result.data?.url).toBe('/uploads/avatars/me-1.png');
       expect(mockFetch).toHaveBeenCalledTimes(2);
     });
 

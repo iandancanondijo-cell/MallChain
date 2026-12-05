@@ -62,7 +62,6 @@ export interface SwapEstimate {
   tokenOut: RawCoin;
   fee: RawCoin;
 }
-
 export async function estimateSwap(poolId: number, tokenIn: RawCoin, tokenOutDenom: string): Promise<SwapEstimate> {
   const res = await api.get<{ success: boolean; token_out: RawCoin; fee: RawCoin }>(
     `/api/dex/pools/${poolId}/estimate`,
@@ -70,4 +69,37 @@ export async function estimateSwap(poolId: number, tokenIn: RawCoin, tokenOutDen
   );
   if (!res.ok || !res.data) throw new Error(res.error || 'Failed to estimate swap');
   return { tokenOut: res.data.token_out, fee: res.data.fee };
+}
+
+export interface DexParams {
+  defaultFee: string;
+  minFee: string;
+  maxFee: string;
+  /** Smallest initial deposit the keeper accepts, in base units per token. */
+  minLiquidity: string;
+  maxPoolDrainPercent: number;
+  paused: boolean;
+}
+
+interface RawParams {
+  default_fee: string;
+  min_fee: string;
+  max_fee: string;
+  min_liquidity: string;
+  max_pool_drain_percent: number;
+  paused: boolean;
+}
+
+export async function getParams(): Promise<DexParams> {
+  const res = await api.get<{ success: boolean; params: RawParams }>('/api/dex/params');
+  if (!res.ok || !res.data?.params) throw new Error(res.error || 'Failed to load DEX parameters');
+  const p = res.data.params;
+  return {
+    defaultFee: p.default_fee,
+    minFee: p.min_fee,
+    maxFee: p.max_fee,
+    minLiquidity: p.min_liquidity,
+    maxPoolDrainPercent: Number(p.max_pool_drain_percent),
+    paused: p.paused === true,
+  };
 }

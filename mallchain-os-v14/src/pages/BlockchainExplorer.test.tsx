@@ -31,11 +31,18 @@ type RestBlock = {
 
 const h = vi.hoisted(() => ({
   blockHandler: null as null | ((data: SocketBlockData) => void),
-  calls: { latest: 0, blocks: 0 },
+  calls: { latest: 0, blocks: 0, blockTxs: 0 },
   // Heights handed out by the mocked /api/explorer/latest, in order, so a test
   // can tell "the card shows the polled block" from "the card shows the pushed
   // one".
   restHeights: [] as number[],
+  // Rows from GET /api/explorer/transactions — the block-derived index.
+  txs: [] as Array<Record<string, unknown>>,
+  // Rows from GET /api/explorer/blocks/:height/transactions — what the index
+  // holds for whichever block the page has open.
+  blockTxs: [] as Array<Record<string, unknown>>,
+  // Blocks from GET /api/explorer/blocks; empty means the default pair below.
+  blocks: [] as RestBlock[],
 }));
 
 const MOUNTED_HEIGHT = 329241;
@@ -63,15 +70,28 @@ vi.mock('../services/explorerApi', () => ({
     height: 329241,
     chainId: 'mallchain_9100-1',
     numTxs: 2,
+    // Cumulative indexed-tx count; the controller always answers, with null
+    // when the explorer backend has no count to give.
+    totalTxs: 11043,
     averageBlockTime: 5,
   })),
-  getRecentTransactions: vi.fn(async () => []),
+  getRecentTransactions: vi.fn(async () => h.txs as never[]),
   getRecentBlocks: vi.fn(async () => {
     h.calls.blocks += 1;
-    return [restBlock(329241, 1), restBlock(329240, 0)];
+    return (h.blocks.length ? h.blocks : [restBlock(329241, 1), restBlock(329240, 0)]) as never[];
   }),
   getBlock: vi.fn(async () => restBlock(1)),
+  getBlockTransactions: vi.fn(async () => {
+    h.calls.blockTxs += 1;
+    return h.blockTxs as never[];
+  }),
   getTransaction: vi.fn(async () => restBlock(1)),
+}));
+
+// The rows print wallet addresses; whose face belongs to an address is a
+// separate lookup with its own tests, so the chip here is the bare address.
+vi.mock('../components/WalletIdentity', () => ({
+  AddressIdentity: ({ address }: { address?: string }) => <span>{address}</span>,
 }));
 
 vi.mock('../services/socket', () => ({
@@ -132,11 +152,179 @@ beforeEach(() => {
   h.blockHandler = null;
   h.calls.latest = 0;
   h.calls.blocks = 0;
+  h.calls.blockTxs = 0;
   h.restHeights = [];
+  h.txs = [];
+  h.blockTxs = [];
+  h.blocks = [];
 });
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+/** Switch to a tab by its label and let the panel render. */
+async function openTab(label: string) {
+  const tab = Array.from(document.querySelectorAll('button.tab')).find((b) =>
+    (b.textContent || '').includes(label)
+  );
+  await act(async () => {
+    tab?.click();
+  });
+}
+
+describe('BlockchainExplorer transactions', () => {
+  test('names each amount with the denom the row carries', async () => {
+    h.txs = [
+      {
+        hash: 'C'.repeat(64),
+        height: 146354,
+        timestamp: 1796303136,
+        status: 'success',
+        logs: '',
+        from: 'mall1nma8m9jl3e5mscr0rrn93hq43thw7ve6xfee4f',
+        to: 'mall1p9z4ujger6wj0gdpk2mey9x70593etu6ktz8rv',
+        amount: '33400000',
+        denom: 'MALL',
+        fee: 864,
+        feeDenom: 'stake',
+        txType: 'mlcoin.transfer_mallcoin',
+      },
+      {
+        hash: 'D'.repeat(64),
+        height: 138246,
+        timestamp: 1796200000,
+        status: 'success',
+        logs: '',
+        from: 'mall13ajr9kyyyewhtcd797xjte7jsptar49j0nlwe2',
+        to: 'mall13ajr9kyyyewhtcd797xjte7jsptar49j0nlwe2',
+        amount: '1000',
+        denom: 'stake',
+        fee: 734,
+        feeDenom: 'stake',
+        txType: 'bank.send',
+      },
+    ];
+    render(<BlockchainExplorer />);
+    await settle();
+    await openTab('Transactions');
+
+    const text = document.body.textContent || '';
+    expect(text).toContain('33.40 MALL');
+    // A bond-denom tx must not be dressed up as Mallcoin.
+    expect(text).toContain('0.001 STAKE');
+    expect(text).toContain('mlcoin.transfer_mallcoin');
+    expect(text).toContain('bank.send');
+  });
+
+  test('lists a tx with no recipient instead of dropping it', async () => {
+    h.txs = [
+      {
+        hash: 'E'.repeat(64),
+        height: 135070,
+        timestamp: 1796100000,
+        status: 'failed',
+        logs: 'failed to execute message; message index: 0: vault already exists for this account',
+        from: 'mall1nma8m9jl3e5mscr0rrn93hq43thw7ve6xfee4f',
+        txType: 'vault.setup_vault',
+      },
+    ];
+    render(<BlockchainExplorer />);
+    await settle();
+    await openTab('Transactions');
+
+    const text = document.body.textContent || '';
+    expect(text).toContain('vault.setup_vault');
+    expect(text).toContain('FAILED');
+    // Nothing on the row is Mallcoin, so nothing on the row may say MALL.
+    expect(text).not.toContain('MALL');
+  });
+
+  test('says the list is empty because no block has carried a tx', async () => {
+    render(<BlockchainExplorer />);
+    await settle();
+    await openTab('Transactions');
+    expect(document.body.textContent).toContain('No transaction has been included in a block yet.');
+  });
+});
+
+/** Clicks a block out of the Recent Blocks list so its card opens. */
+async function openBlock(height: number) {
+  const row = Array.from(document.querySelectorAll('.tx-item')).find((el) =>
+    (el.textContent || '').includes(`Block #${height.toLocaleString()}`)
+  );
+  await act(async () => {
+    row?.click();
+  });
+  await settle();
+  return row;
+}
+
+describe('BlockchainExplorer block transactions', () => {
+  test('lists the transactions a block carries, not only how many', async () => {
+    h.blockTxs = [
+      {
+        hash: 'F'.repeat(64),
+        height: 329241,
+        timestamp: 1796303136,
+        status: 'success',
+        from: 'mall1nma8m9jl3e5mscr0rrn93hq43thw7ve6xfee4f',
+        to: 'mall1p9z4ujger6wj0gdpk2mey9x70593etu6ktz8rv',
+        amount: '33400000',
+        denom: 'MALL',
+        txType: 'mlcoin.transfer_mallcoin',
+      },
+    ];
+    render(<BlockchainExplorer />);
+    await settle();
+    await openTab('Blocks');
+
+    const before = h.calls.blockTxs;
+    expect(await openBlock(329241)).toBeTruthy();
+    expect(h.calls.blockTxs).toBe(before + 1);
+
+    const text = document.body.textContent || '';
+    expect(text).toContain('Transactions in this block');
+    expect(text).toContain('33.40 MALL');
+    expect(text).toContain('mlcoin.transfer_mallcoin');
+    // Block reports 1, index has 1 — nothing to caveat.
+    expect(text).not.toContain('not in the explorer index yet');
+  });
+
+  test('says when the index holds fewer rows than the block reports', async () => {
+    h.blocks = [restBlock(329241, 2)];
+    h.blockTxs = [
+      {
+        hash: 'F'.repeat(64),
+        height: 329241,
+        timestamp: 1796303136,
+        status: 'success',
+        from: 'mall1nma8m9jl3e5mscr0rrn93hq43thw7ve6xfee4f',
+        amount: '33400000',
+        denom: 'MALL',
+        txType: 'mlcoin.transfer_mallcoin',
+      },
+    ];
+    render(<BlockchainExplorer />);
+    await settle();
+    await openTab('Blocks');
+    await openBlock(329241);
+
+    expect(document.body.textContent).toContain(
+      '1 of the 2 transactions in this block are not in the explorer index yet.'
+    );
+  });
+
+  test('confirms an empty block instead of showing nothing', async () => {
+    render(<BlockchainExplorer />);
+    await settle();
+    await openTab('Blocks');
+    await openBlock(329240);
+
+    const text = document.body.textContent || '';
+    expect(text).toContain('Transactions in this block');
+    expect(text).toContain('No transaction recorded in block 329,240.');
+  });
 });
 
 describe('BlockchainExplorer live blocks', () => {

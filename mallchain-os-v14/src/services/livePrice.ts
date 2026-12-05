@@ -31,6 +31,7 @@
  * feeds the display when the socket is down.
  */
 import { economyApi } from './economyApi';
+import { normalizeMarketPrices } from './marketPrice';
 import { socketManager, type PriceData } from './socket';
 
 const POLL_MS = 30 * 1000;
@@ -85,15 +86,15 @@ async function fetchOnce(): Promise<void> {
     const res = await economyApi.getState();
     if (res.ok && res.data) {
       const d = res.data;
-      const market = d.market as { buyPriceKes?: number; sellPriceKes?: number; midPriceKes?: number; fallback?: boolean } | undefined;
+      const market = normalizeMarketPrices(d.market);
       // Only the market feed's own flag decides this. `conversion.source`
       // describes the MLPTS→MLCNS oracle, a different feed, and must not
       // make a verified price look unverified.
-      const isFallback = market?.fallback === true;
+      const isFallback = d.market?.fallback === true;
       snapshot = {
-        buyKes: isFallback ? null : market?.buyPriceKes ?? null,
-        sellKes: isFallback ? null : market?.sellPriceKes ?? null,
-        midKes: isFallback ? null : market?.midPriceKes ?? d.mlcnsPriceKes ?? null,
+        buyKes: isFallback ? null : market.buyPriceKes,
+        sellKes: isFallback ? null : market.sellPriceKes,
+        midKes: isFallback ? null : market.midPriceKes,
         pointPriceKes: d.pointPriceKes ?? null,
         conversionRate: isFallback ? null : d.conversion?.rate ?? null,
         loading: false,
@@ -123,17 +124,26 @@ let priceRoomBound = false;
  * running whenever the socket has gone quiet.
  *
  * `source` is the push's own honesty flag and maps onto `estimating` exactly
- * the way the REST path maps `market.fallback`: a configured default is never
- * displayed as a measured price.
+ * the way the REST path maps `market.fallback`: only an explicit chain source
+ * is a measured price. Configured defaults and unknown/missing provenance are
+ * never displayed as live.
  */
 function applyPush(p: PriceData): void {
-  if (!p || typeof p.midPriceKes !== 'number') return;
-  const fallback = p.source === 'configured-default';
-  lastPushAt = Date.now();
+  if (!p || typeof p !== 'object') return;
+  // A push with no quote fields is malformed, not a request to replace a
+  // verified price with defaults. Once any side is present, missing/invalid
+  // siblings are filled by the shared normalizer.
+  if (!('buyPriceKes' in p) && !('sellPriceKes' in p) && !('midPriceKes' in p)) return;
+  const verified = p.source === 'chain';
+  const fallback = !verified;
+  const market = normalizeMarketPrices(p);
+  // An unverified push must not suppress the REST poll that can recover a
+  // verified quote. A fresh chain push, on the other hand, stands the poll down.
+  lastPushAt = verified ? Date.now() : 0;
   snapshot = {
-    buyKes: fallback ? null : p.buyPriceKes,
-    sellKes: fallback ? null : p.sellPriceKes,
-    midKes: fallback ? null : p.midPriceKes,
+    buyKes: fallback ? null : market.buyPriceKes,
+    sellKes: fallback ? null : market.sellPriceKes,
+    midKes: fallback ? null : market.midPriceKes,
     pointPriceKes: p.mlptsPriceKes ?? snapshot.pointPriceKes,
     conversionRate: fallback ? null : snapshot.conversionRate,
     loading: false,

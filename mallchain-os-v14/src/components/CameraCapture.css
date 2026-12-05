@@ -107,6 +107,33 @@
   line-height: 1.5;
 }
 
+.cam-cap-file {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: 90%;
+  padding: 16px;
+  color: var(--_dim);
+}
+
+.cam-cap-file-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cam-cap-file-text b {
+  color: var(--_paper);
+  font-size: 14px;
+}
+
+.cam-cap-file-text small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .cam-cap-loading {
   position: absolute;
   inset: 0;
@@ -175,6 +202,11 @@
 .cam-cap-btn:hover {
   background: rgba(243, 186, 47, 0.08);
   border-color: var(--_gold);
+}
+
+.cam-cap-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .cam-cap-btn-primary {

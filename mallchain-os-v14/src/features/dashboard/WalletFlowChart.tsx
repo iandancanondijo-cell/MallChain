@@ -3,6 +3,7 @@ import { LineChart, fmtMoney } from '../../components/ui';
 import { usePerformance } from '../../services/performanceApi';
 import { fetchMarketPrice, type MarketPriceResponse, type PriceWindowName } from '../../services/marketPriceApi';
 import { useCurrencyConverter } from '../../services/currency';
+import { normalizeMarketPrices } from '../../services/marketPrice';
 import type { Currency } from '../../services/currency';
 
 /** Days of wallet flow to chart. PRICE_WINDOW must name the same span. */
@@ -36,8 +37,9 @@ interface Props {
   address: string;
   /** Current MLCNS balance in whole coins (store.balances.MALL). */
   balanceCoins: number;
-  /** Current mid price in KES, from useLivePrice — the one canonical rate. */
-  midKes: number | null;
+  /** Current verified quote from useLivePrice; both sides are required. */
+  buyKes: number | null;
+  sellKes: number | null;
   currency: Currency;
   height?: number;
 }
@@ -61,9 +63,10 @@ interface Props {
  * the earliest days at the current rate, and movement older than the window is
  * invisible to the holdings walk, which can push an early point below zero.
  */
-export default function WalletFlowChart({ address, balanceCoins, midKes, currency, height = 150 }: Props) {
+export default function WalletFlowChart({ address, balanceCoins, buyKes, sellKes, currency, height = 150 }: Props) {
   const { data: perf, error: perfError } = usePerformance(address, WINDOW_DAYS);
   const [market, setMarket] = useState<MarketPriceResponse | null>(null);
+  const [marketStatus, setMarketStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const toDisplay = useCurrencyConverter(currency);
 
   useEffect(() => {
@@ -72,8 +75,18 @@ export default function WalletFlowChart({ address, balanceCoins, midKes, currenc
       // Ask for the window the chart actually draws, so the backend answers
       // with its durable one-minute-per-bucket history downsampled to fit
       // rather than with however many 15s samples this process has collected.
-      const next = await fetchMarketPrice({ window: PRICE_WINDOW, points: WINDOW_POINTS });
-      if (!cancelled) setMarket(next);
+      try {
+        const next = await fetchMarketPrice({ window: PRICE_WINDOW, points: WINDOW_POINTS });
+        if (!cancelled) {
+          setMarket(next);
+          setMarketStatus('ready');
+        }
+      } catch {
+        if (!cancelled) {
+          setMarket(null);
+          setMarketStatus('error');
+        }
+      }
     };
     load();
     const id = window.setInterval(load, PRICE_POLL_MS);
@@ -85,7 +98,19 @@ export default function WalletFlowChart({ address, balanceCoins, midKes, currenc
 
   const series = perf?.series ?? [];
   const samples = market?.history ?? [];
-  const currentMid = midKes ?? market?.market_price?.mid ?? null;
+  // A midpoint alone cannot prove the buy/sell pair. Use the verified live pair
+  // when present, otherwise the normalized current endpoint quote. Historical
+  // sample rows are left untouched.
+  const liveQuote = buyKes !== null && sellKes !== null
+    ? normalizeMarketPrices({ buyPriceKes: buyKes, sellPriceKes: sellKes })
+    : null;
+  const endpointQuote = market?.market_price && (market.market_price.buy_price != null || market.market_price.sell_price != null)
+    ? normalizeMarketPrices({
+      buyPriceKes: market.market_price.buy_price,
+      sellPriceKes: market.market_price.sell_price,
+    })
+    : null;
+  const currentMid = liveQuote?.midPriceKes ?? endpointQuote?.midPriceKes ?? null;
 
   const model = useMemo(() => {
     const days = lastNDays(WINDOW_DAYS);
@@ -144,12 +169,18 @@ export default function WalletFlowChart({ address, balanceCoins, midKes, currenc
   const coveredLabel = win?.covered
     ? PRICE_WINDOW
     : spanMs > 0 ? humanSpan(spanMs) : 'no samples yet';
-  const trendText = aggregate === null
-    ? `No ${PRICE_WINDOW} trend recorded`
-    : `${aggregate.pct >= 0 ? '+' : ''}${aggregate.pct.toFixed(2)}% MALL · ${coveredLabel}`;
+  const trendText = marketStatus === 'loading'
+    ? 'Loading 7d price history…'
+    : marketStatus === 'error'
+      ? '7d price history unavailable'
+      : aggregate === null
+        ? `No ${PRICE_WINDOW} trend recorded`
+        : `${aggregate.pct >= 0 ? '+' : ''}${aggregate.pct.toFixed(2)}% MALL · ${coveredLabel}`;
 
   const notes: string[] = [];
-  if (!priced) notes.push('No MALL rate for every day in the window — the line shows your coin balance, not its value.');
+  if (marketStatus === 'error') notes.push('Price history could not be loaded. The chart can still use a verified live quote where available.');
+  else if (marketStatus === 'loading') notes.push('Loading recorded price history before stating a trend.');
+  else if (!priced) notes.push('No MALL rate for every day in the window — the line shows your coin balance, not its value.');
   else if (aggregate === null) notes.push(samples.length === 0
     ? 'The backend has no recorded MALL price samples yet, so no trend can be stated.'
     : `Recorded MALL price history covers ${coveredLabel}, not the full ${WINDOW_DAYS} days, so no weekly trend is stated.`);

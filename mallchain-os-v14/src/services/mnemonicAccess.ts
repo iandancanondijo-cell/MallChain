@@ -16,6 +16,8 @@
  * the wallet action, instead of having the rest of the app interrupted.
  */
 
+import { getColdSessionMnemonic } from './coldSession';
+
 export interface MnemonicRequest {
   resolve: (mnemonic: string | null) => void;
 }
@@ -26,6 +28,14 @@ export const mnemonicRequestBus = {
 
 /** Resolves with the decrypted mnemonic, or null if the user cancels. */
 export function requestMnemonic(): Promise<string | null> {
+  // A cold wallet that has been attached this session already put its phrase
+  // in memory after verifying the drive's signature and decrypting it with the
+  // cipher. There is no local ciphertext to challenge, and re-asking would be
+  // asking the person to re-prove what the drive just proved. Detach/reload
+  // clears this, and the wallet becomes watch-only again.
+  const coldMnemonic = getColdSessionMnemonic();
+  if (coldMnemonic) return Promise.resolve(coldMnemonic);
+
   return new Promise((resolve) => {
     if (mnemonicRequestBus.listeners.size === 0) {
       // No <CipherChallengeHost/> mounted (shouldn't happen outside tests) —

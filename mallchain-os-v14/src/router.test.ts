@@ -6,12 +6,21 @@
  * promises visitors that blocks stay verifiable on-chain, while
  * `matchRoute('/explorer', false)` answered with the sign-in page. So these
  * assertions are about the *set* of anonymous surfaces, and they pin the
- * deliberate exclusions too — /marketplace and /devhub stay behind login until
- * the product decides otherwise, and /admin must never render for a signed-in
- * non-admin rather than 404-ing.
+ * deliberate exclusions too — /devhub stays behind login, while /marketplace
+ * is public discovery with action-level account gates, and /admin must never
+ * render for a signed-in non-admin rather than 404-ing.
  */
 import { describe, test, expect } from 'vitest';
-import { matchRoute, isPublicRoute, PUBLIC_ROUTE_PATHS } from './router';
+import {
+  matchRoute,
+  isPublicRoute,
+  isPublicReadingRoute,
+  PUBLIC_ROUTE_PATHS,
+  bootRedirectTarget,
+  resolveVisiblePath,
+  requiresWalletUnlock,
+  WALLET_UNLOCK_EXEMPT_PATHS,
+} from './router';
 
 describe('the single public-route list', () => {
   test('matches exact paths, query strings and sub-paths', () => {
@@ -38,6 +47,18 @@ describe('the single public-route list', () => {
     expect(PUBLIC_ROUTE_PATHS).toContain('/explorer');
     expect(PUBLIC_ROUTE_PATHS).toContain('/run-node');
     expect(PUBLIC_ROUTE_PATHS).toContain('/dmca');
+    for (const path of ['/terms', '/privacy', '/tokenomics', '/docs', '/security-audit']) {
+      expect(PUBLIC_ROUTE_PATHS).toContain(path);
+      expect(isPublicReadingRoute(path)).toBe(true);
+      expect(matchRoute(path, false, 'user').path).toBe(path);
+    }
+  });
+
+  test('reading routes recognise section queries but not loose prefixes', () => {
+    expect(isPublicReadingRoute('/terms?section=wallet')).toBe(true);
+    expect(isPublicReadingRoute('/docs/guide')).toBe(true);
+    expect(isPublicReadingRoute('/terms-and-conditions')).toBe(false);
+    expect(isPublicReadingRoute('/security')).toBe(false);
   });
 });
 
@@ -62,11 +83,50 @@ describe('anonymous (logged-out) routing', () => {
     expect(matchRoute('/settings', false, 'user').path).toBe('/auth');
   });
 
-  test('marketplace and the developer console remain authenticated', () => {
-    // Not a defect claim — an explicit record of the current product decision,
-    // so opening either one is a deliberate change with a failing test first.
-    expect(matchRoute('/marketplace', false, 'user').path).toBe('/auth');
+  test('marketplace discovery is public but the developer console remains authenticated', () => {
+    expect(matchRoute('/marketplace', false, 'user').path).toBe('/marketplace');
+    expect(matchRoute('/marketplace?category=all', false, 'user').path).toBe('/marketplace');
     expect(matchRoute('/devhub', false, 'user').path).toBe('/auth');
+  });
+});
+
+describe('boot routing (no dashboard flash before the session is known)', () => {
+  test('renders the boot state until the session probe finishes', () => {
+    // Whatever the persisted `authed` hint says, nothing is rendered while
+    // authInitialized is false — this is what stops the ghost dashboard.
+    expect(resolveVisiblePath('/', true, false, false)).toBeNull();
+    expect(resolveVisiblePath('/', false, false, false)).toBeNull();
+    expect(resolveVisiblePath('/settings', true, false, false)).toBeNull();
+  });
+
+  test('a first-time visitor is rendered on the landing page, not the sign-in page', () => {
+    // matchRoute('/', false) is the sign-in page; the visible path must be the
+    // landing page directly so App never paints sign-in on the dashboard chrome
+    // before the redirect.
+    expect(resolveVisiblePath('/', false, true, false)).toBe('/landing');
+    expect(resolveVisiblePath('/settings', false, true, false)).toBe('/landing');
+    expect(bootRedirectTarget('/', false, false)).toBe('/landing');
+  });
+
+  test('a lapsed session is rendered on the sign-in screen', () => {
+    expect(resolveVisiblePath('/', false, true, true)).toBe('/auth?mode=login');
+    // /settings is a private account surface (unlike /wallet/*, which the public
+    // list admits by prefix), so a lapsed session there goes to the login screen.
+    expect(bootRedirectTarget('/settings', false, true)).toBe('/auth?mode=login');
+  });
+
+  test('public surfaces render in place without a redirect', () => {
+    expect(resolveVisiblePath('/explorer', false, true, false)).toBe('/explorer');
+    expect(resolveVisiblePath('/marketplace', false, true, false)).toBe('/marketplace');
+    expect(resolveVisiblePath('/terms', false, true, false)).toBe('/terms');
+    expect(bootRedirectTarget('/terms', false, false)).toBeNull();
+  });
+
+  test('a signed-in session on the landing page is rendered on the dashboard', () => {
+    expect(resolveVisiblePath('/landing', true, true, false)).toBe('/');
+    expect(resolveVisiblePath('/', true, true, false)).toBe('/');
+    expect(bootRedirectTarget('/landing', true, false)).toBe('/');
+    expect(bootRedirectTarget('/wallet/send', true, false)).toBeNull();
   });
 });
 
@@ -83,5 +143,29 @@ describe('authenticated routing', () => {
 
   test('an unknown path falls back to the dashboard rather than a blank page', () => {
     expect(matchRoute('/definitely-not-a-route', true, 'user').path).toBe('/');
+  });
+});
+
+describe('wallet unlock sealing', () => {
+  const SEALED = ['/wallet', '/wallet/send', '/wallet/receive', '/wallet/swap', '/wallet/history',
+    '/wallet/buy', '/wallet/withdraw', '/wallet/points', '/wallet/performance', '/wallet/address-book',
+    '/wallet/settings', '/wallet/a-route-added-tomorrow', '/transactions'];
+
+  test('every wallet surface is sealed, including paths added later', () => {
+    expect(SEALED.filter((path) => !requiresWalletUnlock(path))).toEqual([]);
+  });
+
+  test('only the connect page stays open, and it is the whole exemption list', () => {
+    expect(WALLET_UNLOCK_EXEMPT_PATHS).toEqual(['/wallet/connect']);
+    expect(requiresWalletUnlock('/wallet/connect')).toBe(false);
+    // Sealed because it prints the address, balance and receive QR; the seal
+    // itself carries the no-cipher escape, so recovery needs no exemption.
+    expect(requiresWalletUnlock('/wallet/settings')).toBe(true);
+  });
+
+  test('non-wallet surfaces are untouched', () => {
+    const OPEN = ['/', '/dashboard', '/explorer/329000', '/marketplace', '/auth?mode=login', '/kyc',
+      '/wallet/connect?from=hub'];
+    expect(OPEN.filter((path) => requiresWalletUnlock(path))).toEqual([]);
   });
 });

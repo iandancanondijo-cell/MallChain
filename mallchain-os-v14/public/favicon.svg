@@ -1,14 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800" width="800" height="800">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="240" height="240" role="img" aria-label="Mallchain">
   <defs>
-    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#f6dc9a"/>
-      <stop offset=".5" stop-color="#c8963a"/>
-      <stop offset="1" stop-color="#8a5f1d"/>
+    <linearGradient id="fvBronze" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#a86400"/>
+      <stop offset="1" stop-color="#6f4804"/>
     </linearGradient>
   </defs>
-  <rect width="800" height="800" rx="140" fill="#121317"/>
-  <path d="M0,-100 L87,-50 L87,50 L0,100 L-87,50 L-87,-50Z M-87,-50 L0,0 L87,-50 M0,0 L0,100" fill="#121317" stroke="#3fd6c6" stroke-width="14" stroke-linecap="round" stroke-linejoin="round" transform="translate(400,390) scale(2.2)"/>
-  <circle cx="400" cy="420" r="62" fill="url(#gold)"/>
-  <circle cx="400" cy="420" r="42" fill="#1c1c1f"/>
-  <path d="M385,440 V404 H393 L400,414 L407,404 H415 V440 H407 V418 L400,428 L393,418 V440Z" fill="#f0c15a"/>
+  <rect x="4" y="4" width="232" height="232" rx="56" fill="#f6f3ec" stroke="#d6ccb8" stroke-width="6"/>
+  <path d="M120 38 188 77v86l-68 39-68-39V77z" fill="#1c1b18"/>
+  <circle cx="120" cy="116" r="54" fill="url(#fvBronze)"/>
+  <path d="M101 139V93l19 26 19-26v46" fill="none" stroke="#f6f3ec" stroke-width="20" stroke-linejoin="round"/>
 </svg>

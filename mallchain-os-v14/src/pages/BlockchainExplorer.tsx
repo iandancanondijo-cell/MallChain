@@ -7,7 +7,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import { toast } from '../components/ui';
 import { AddressIdentity } from '../components/WalletIdentity';
-import { getLatestBlock, getBlockchainStats, getRecentTransactions, getRecentBlocks, getBlock, getTransaction } from '../services/explorerApi';
+import { getLatestBlock, getBlockchainStats, getRecentTransactions, getRecentBlocks, getBlock, getBlockTransactions, getTransaction } from '../services/explorerApi';
 import type { BlockData, BlockStats, TransactionData } from '../services/explorerApi';
 import { socketManager, type BlockData as SocketBlockData } from '../services/socket';
 
@@ -24,6 +24,62 @@ const fmtNum = (n: number | string | undefined | null) => {
 const fmtTime = (ts: number) => new Date(ts * 1000).toLocaleString();
 const fmtHash = (h: string) => h ? `${h.slice(0, 8)}...${h.slice(-8)}` : '—';
 
+// Explorer amounts are base units: 1e6 of any denom this chain records is one
+// display unit, and the denom itself comes from the row, never from a guess.
+const fmtAmount = (amount: string | number | undefined | null, denom?: string) => {
+  if (amount === undefined || amount === null || amount === '') return '—';
+  const num = Number(amount);
+  if (!Number.isFinite(num)) return '—';
+  const display = num / 1e6;
+  const value = display === 0 ? '0' : display >= 1 ? fmtNum(display) : parseFloat(display.toFixed(6)).toString();
+  return denom ? `${value} ${denom.toUpperCase()}` : value;
+};
+
+function TxRow({ tx, onSelect }: { tx: TransactionData; onSelect: () => void }) {
+  return (
+    <div
+      className="tx-item card-hover"
+      onClick={onSelect}
+      style={{ cursor: 'pointer', padding: '12px', borderBottom: '1px solid var(--bg-2)' }}
+    >
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div>
+          <div className="mono" style={{ fontSize: '12px' }}>
+            {fmtHash(tx.hash)}
+          </div>
+          <div style={{ fontSize: '11px', color: 'var(--txt-3)' }}>
+            Block {tx.height} · {tx.timestamp ? new Date(tx.timestamp * 1000).toLocaleString() : '—'}
+          </div>
+          {tx.from && (
+            <div style={{ fontSize: '11px', color: 'var(--txt-3)', display: 'flex', alignItems: 'center', gap: 6 }}>
+              <AddressIdentity address={tx.from} label="From" size={16} />
+              {tx.to && (
+                <>
+                  <span aria-hidden="true">→</span>
+                  <AddressIdentity address={tx.to} label="To" size={16} />
+                </>
+              )}
+            </div>
+          )}
+        </div>
+        <div style={{ textAlign: 'right' }}>
+          {tx.amount && <div style={{ fontSize: '12px' }}>{fmtAmount(tx.amount, tx.denom)}</div>}
+          {tx.txType && <div style={{ fontSize: '11px', color: 'var(--txt-3)' }}>{tx.txType}</div>}
+          <div
+            style={{
+              color: tx.status === 'success' ? 'var(--green)' : 'var(--red)',
+              fontSize: '12px',
+              fontWeight: 'bold',
+            }}
+          >
+            {(tx.status || 'unknown').toUpperCase()}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function BlockchainExplorer() {
   const [latestBlock, setLatestBlock] = useState<BlockData | null>(null);
   const [stats, setStats] = useState<BlockStats | null>(null);
@@ -31,6 +87,9 @@ export default function BlockchainExplorer() {
   const [recentBlocks, setRecentBlocks] = useState<BlockData[]>([]);
   const [selectedBlock, setSelectedBlock] = useState<BlockData | null>(null);
   const [selectedTx, setSelectedTx] = useState<TransactionData | null>(null);
+  const [blockTxs, setBlockTxs] = useState<TransactionData[]>([]);
+  const [blockTxsError, setBlockTxsError] = useState('');
+  const [blockTxsLoading, setBlockTxsLoading] = useState(false);
   const [blockSearch, setBlockSearch] = useState('');
   const [txSearch, setTxSearch] = useState('');
   const [loading, setLoading] = useState(true);
@@ -206,6 +265,34 @@ export default function BlockchainExplorer() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // A block card that prints a transaction count but lists nothing leaves the
+  // count unverifiable. Fetch the block's rows from the explorer index whenever
+  // a block is opened, including blocks with zero transactions — an empty list
+  // is the evidence that the count is right, not a reason to skip the call.
+  useEffect(() => {
+    const height = selectedBlock?.height;
+    if (!height) return;
+    let cancelled = false;
+    setBlockTxs([]);
+    setBlockTxsError('');
+    setBlockTxsLoading(true);
+    getBlockTransactions(height)
+      .then((rows) => {
+        if (!cancelled) setBlockTxs(rows);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setBlockTxsError(err instanceof Error ? err.message : 'Failed to load transactions in this block');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setBlockTxsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedBlock?.height]);
+
   // Loading state
   if (loading && !stats) {
     return (
@@ -263,7 +350,7 @@ export default function BlockchainExplorer() {
           <div className="stat-card">
             <div className="stat-label">Transactions in Block</div>
             <div className="stat-value">{stats.numTxs ?? '—'}</div>
-            <div className="stat-detail">Total: {stats.totalTxs === null ? '—' : fmtNum(stats.totalTxs)}</div>
+            <div className="stat-detail">Total: {stats.totalTxs === null ? '—' : stats.totalTxs.toLocaleString()}</div>
           </div>
 
           <div className="stat-card">
@@ -360,7 +447,7 @@ export default function BlockchainExplorer() {
 
           {selectedBlock && (
             <div className="card card-glow bg-gradient-card">
-              <div className="card-title">Block #{selectedBlock.height}</div>
+              <div className="card-title">Block #{selectedBlock.height.toLocaleString()}</div>
               <div className="block-info">
                 <div className="info-row">
                   <span className="label">Hash:</span>
@@ -382,6 +469,46 @@ export default function BlockchainExplorer() {
                   <span className="label">Gas Used/Wanted:</span>
                   <span className="value">{fmtNum(selectedBlock.gasUsed)} / {fmtNum(selectedBlock.gasWanted)}</span>
                 </div>
+              </div>
+
+              <div style={{ borderTop: '1px solid var(--bg-2)', marginTop: '12px', paddingTop: '12px' }}>
+                <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--txt-2)', marginBottom: '8px' }}>
+                  Transactions in this block
+                </div>
+                {blockTxsLoading ? (
+                  <div style={{ padding: '12px', textAlign: 'center', color: 'var(--txt-3)', fontSize: '12px' }}>
+                    Loading…
+                  </div>
+                ) : blockTxsError ? (
+                  <div style={{ padding: '12px', textAlign: 'center', color: 'var(--red)', fontSize: '12px' }}>
+                    {blockTxsError}
+                  </div>
+                ) : blockTxs.length === 0 ? (
+                  <div style={{ padding: '12px', textAlign: 'center', color: 'var(--txt-3)', fontSize: '12px' }}>
+                    No transaction recorded in block {selectedBlock.height.toLocaleString()}.
+                  </div>
+                ) : (
+                  <>
+                    <div className="tx-list">
+                      {blockTxs.map((tx) => (
+                        <TxRow
+                          key={tx.hash}
+                          tx={tx}
+                          onSelect={() => {
+                            setSelectedTx(tx);
+                            setActiveTab('txs');
+                          }}
+                        />
+                      ))}
+                    </div>
+                    {blockTxs.length < selectedBlock.numTxs && (
+                      <div style={{ padding: '10px 12px 0', fontSize: '11px', color: 'var(--txt-3)' }}>
+                        {selectedBlock.numTxs - blockTxs.length} of the {selectedBlock.numTxs} transactions in this
+                        block are not in the explorer index yet.
+                      </div>
+                    )}
+                  </>
+                )}
               </div>
             </div>
           )}
@@ -460,6 +587,12 @@ export default function BlockchainExplorer() {
                   <span className="label">Height:</span>
                   <span className="value">{selectedTx.height}</span>
                 </div>
+                {selectedTx.txType && (
+                  <div className="info-row">
+                    <span className="label">Type:</span>
+                    <span className="value mono">{selectedTx.txType}</span>
+                  </div>
+                )}
                 <div className="info-row">
                   <span className="label">Status:</span>
                   <span className="value" style={{ color: selectedTx.status === 'success' ? 'var(--green)' : 'var(--red)' }}>
@@ -474,6 +607,12 @@ export default function BlockchainExplorer() {
                   <span className="label">Gas Used/Wanted:</span>
                   <span className="value">{selectedTx.gasUsed !== undefined ? fmtNum(selectedTx.gasUsed) : '—'} / {selectedTx.gasWanted !== undefined ? fmtNum(selectedTx.gasWanted) : '—'}</span>
                 </div>
+                {selectedTx.fee !== undefined && (
+                  <div className="info-row">
+                    <span className="label">Fee:</span>
+                    <span className="value">{fmtAmount(selectedTx.fee, selectedTx.feeDenom)}</span>
+                  </div>
+                )}
                 {selectedTx.from && (
                   <div className="info-row">
                     <span className="label">From:</span>
@@ -489,7 +628,7 @@ export default function BlockchainExplorer() {
                 {selectedTx.amount && (
                   <div className="info-row">
                     <span className="label">Amount:</span>
-                    <span className="value">{fmtNum(Number(selectedTx.amount) / 1e6)} MALL</span>
+                    <span className="value">{fmtAmount(selectedTx.amount, selectedTx.denom)}</span>
                   </div>
                 )}
                 {selectedTx.memo && (
@@ -507,46 +646,11 @@ export default function BlockchainExplorer() {
             <div className="tx-list">
               {recentTxs.length === 0 ? (
                 <div style={{ padding: '16px', textAlign: 'center', color: 'var(--txt-3)' }}>
-                  No transactions available
+                  No transaction has been included in a block yet.
                 </div>
               ) : (
                 recentTxs.map((tx) => (
-                  <div
-                    key={tx.hash}
-                    className="tx-item card-hover"
-                    onClick={() => setSelectedTx(tx)}
-                    style={{ cursor: 'pointer', padding: '12px', borderBottom: '1px solid var(--bg-2)' }}
-                  >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <div>
-                        <div className="mono" style={{ fontSize: '12px' }}>
-                          {fmtHash(tx.hash)}
-                        </div>
-                        <div style={{ fontSize: '11px', color: 'var(--txt-3)' }}>
-                          Block {tx.height} · {tx.timestamp ? new Date(tx.timestamp * 1000).toLocaleString() : '—'}
-                        </div>
-                        {tx.from && tx.to && (
-                          <div style={{ fontSize: '11px', color: 'var(--txt-3)', display: 'flex', alignItems: 'center', gap: 6 }}>
-                            <AddressIdentity address={tx.from} label="From" size={16} />
-                            <span aria-hidden="true">→</span>
-                            <AddressIdentity address={tx.to} label="To" size={16} />
-                          </div>
-                        )}
-                      </div>
-                      <div style={{ textAlign: 'right' }}>
-                        {tx.amount && <div style={{ fontSize: '12px' }}>{fmtNum(Number(tx.amount) / 1e6)} MALL</div>}
-                        <div
-                          style={{
-                            color: tx.status === 'success' ? 'var(--green)' : 'var(--red)',
-                            fontSize: '12px',
-                            fontWeight: 'bold',
-                          }}
-                        >
-                          {(tx.status || 'unknown').toUpperCase()}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
+                  <TxRow key={tx.hash} tx={tx} onSelect={() => setSelectedTx(tx)} />
                 ))
               )}
             </div>

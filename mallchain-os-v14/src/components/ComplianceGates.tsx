@@ -16,6 +16,8 @@ import { store } from '../store/store';
 import { api } from '../services/api';
 import { kycApi } from '../services/kycApi';
 import { KYC_VERDICT, resolveKycVerdict, type KycServerVerdict } from '../services/kycVerdict';
+import { PRIVACY_DOCUMENT, TERMS_DOCUMENT } from '../content/publicContent';
+import { PublicDocumentBody } from './PublicDocument';
 import './ComplianceGates.css';
 
 interface ComplianceStatus {
@@ -167,7 +169,7 @@ export function TOSAcceptanceModal({ onAccept }: { onAccept: () => void }) {
 
     localStorage.setItem('mallchain_tos_accepted', JSON.stringify({
       timestamp: Date.now(),
-      version: '1.0',
+      version: TERMS_DOCUMENT.version,
     }));
 
     onAccept();
@@ -178,59 +180,15 @@ export function TOSAcceptanceModal({ onAccept }: { onAccept: () => void }) {
       <div className="compliance-modal__content">
         <h2>Terms of Service</h2>
 
+        <p className="compliance-modal__document-version">
+          Version {TERMS_DOCUMENT.version} · Updated {TERMS_DOCUMENT.updatedAt}
+        </p>
         <div className="compliance-modal__scroll-content">
-          <div className="tos-section">
-            <h3>1. Acceptance of Terms</h3>
-            <p>
-              By accessing and using Mallchain, you accept and agree to be bound by the terms
-              and provision of this agreement.
-            </p>
-          </div>
-
-          <div className="tos-section">
-            <h3>2. User Responsibilities</h3>
-            <p>
-              You are responsible for maintaining the confidentiality of your account and password
-              and for restricting access to your computer. You agree to accept responsibility for all
-              activities that occur under your account or password.
-            </p>
-          </div>
-
-          <div className="tos-section">
-            <h3>3. Prohibited Activities</h3>
-            <p>
-              You agree not to engage in any of the following prohibited activities: (a) violating
-              laws or regulations; (b) infringing intellectual property rights; (c) harassing or
-              abusing others; (d) engaging in fraud or deception.
-            </p>
-          </div>
-
-          <div className="tos-section">
-            <h3>4. Financial Risk Disclosure</h3>
-            <p>
-              Cryptocurrency trading involves substantial risk of loss. Past performance is not
-              indicative of future results. You acknowledge and accept all risks associated with
-              trading digital assets.
-            </p>
-          </div>
-
-          <div className="tos-section">
-            <h3>5. Limitation of Liability</h3>
-            <p>
-              IN NO EVENT SHALL MALLCHAIN BE LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL,
-              CONSEQUENTIAL, OR PUNITIVE DAMAGES, REGARDLESS OF THE CAUSE OF ACTION.
-            </p>
-          </div>
-
-          <div className="tos-section">
-            <h3>6. Compliance with Laws</h3>
-            <p>
-              You agree to comply with all applicable laws and regulations in your jurisdiction.
-              Mallchain reserves the right to restrict access to users in jurisdictions where
-              operations are prohibited or restricted.
-            </p>
-          </div>
+          <PublicDocumentBody document={TERMS_DOCUMENT} />
         </div>
+        <a className="compliance-modal__full-document" href="#/terms" target="_blank" rel="noreferrer">
+          Open the full Terms of Service in a new tab
+        </a>
 
         <div className="compliance-modal__checkbox">
           <input
@@ -495,7 +453,7 @@ export function PrivacyPolicyModal({ onAccept }: { onAccept: () => void }) {
 
     localStorage.setItem('mallchain_privacy_accepted', JSON.stringify({
       timestamp: Date.now(),
-      version: '1.0',
+      version: PRIVACY_DOCUMENT.version,
     }));
 
     onAccept();
@@ -506,39 +464,15 @@ export function PrivacyPolicyModal({ onAccept }: { onAccept: () => void }) {
       <div className="compliance-modal__content">
         <h2>Privacy Policy</h2>
 
+        <p className="compliance-modal__document-version">
+          Version {PRIVACY_DOCUMENT.version} · Updated {PRIVACY_DOCUMENT.updatedAt}
+        </p>
         <div className="compliance-modal__scroll-content">
-          <div className="tos-section">
-            <h3>Data Collection</h3>
-            <p>
-              We collect personal information necessary to provide our services, including your
-              name, email, and transaction data.
-            </p>
-          </div>
-
-          <div className="tos-section">
-            <h3>Data Protection</h3>
-            <p>
-              Your data is protected with industry-standard encryption and security measures.
-              We never sell your personal information to third parties.
-            </p>
-          </div>
-
-          <div className="tos-section">
-            <h3>Cookies and Tracking</h3>
-            <p>
-              We use cookies and similar technologies to improve your experience. You can control
-              these settings in your browser preferences.
-            </p>
-          </div>
-
-          <div className="tos-section">
-            <h3>Third-Party Disclosure</h3>
-            <p>
-              We may share information with regulatory authorities as required by law, and with
-              trusted service providers who assist in delivering our services.
-            </p>
-          </div>
+          <PublicDocumentBody document={PRIVACY_DOCUMENT} />
         </div>
+        <a className="compliance-modal__full-document" href="#/privacy" target="_blank" rel="noreferrer">
+          Open the full Privacy Policy in a new tab
+        </a>
 
         <div className="compliance-modal__checkbox">
           <input

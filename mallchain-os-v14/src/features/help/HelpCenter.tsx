@@ -205,7 +205,7 @@ const CATEGORIES: HelpCategory[] = [
         tags: ['withdraw', 'cash out', 'mpesa', 'payout', 'review', '29 days', 'waiting period'],
         updated: UPDATED,
         body: [
-          { kind: 'p', text: 'Cashing out runs the buy flow in reverse: your MALL is burned on-chain first, then a KES payout is sent to your registered M-Pesa number.' },
+          { kind: 'p', text: 'Cashing out is a sale: your MALL moves to the platform\'s cash-out wallet on-chain, its burn share is destroyed there, and the KES payout is sent to your registered M-Pesa number.' },
           { kind: 'h', text: 'The 29-day waiting period' },
           { kind: 'p', text: 'A wallet can cash out 29 days after it joins the platform — that is, after it is linked to your verified account. The rule is about how long the wallet has been here, not how much it holds: a large balance in a fresh wallet does not shorten it, and a small one does not excuse it.' },
           { kind: 'list', items: [
@@ -216,9 +216,10 @@ const CATEGORIES: HelpCategory[] = [
           ] },
           { kind: 'h', text: 'How it works' },
           { kind: 'list', items: [
-            'Request the payout from the withdraw screen and confirm the burn with your PIN.',
-            'The burn is an on-chain transaction — if it fails, nothing has been deducted; retry when the issue is resolved.',
-            'Once the burn confirms, the payout is dispatched to M-Pesa. Small amounts usually arrive quickly.',
+            'On the withdraw screen you enter the amount and the M-Pesa number, declare the source of funds for the anti-money-laundering check, then sign the sale with your wallet key. That signature moves the MALL to the platform\'s cash-out wallet on-chain — nothing is sold until the chain accepts it.',
+            'The burn share is destroyed after that, by the platform\'s own burn wallet, in a separate on-chain step. It is not something you sign or confirm, and your payout does not wait for it.',
+            'The KES payout is dispatched to the M-Pesa number on your verified account as soon as the sale is confirmed. The screen keeps polling and shows the settlement reference when it lands; small amounts usually arrive quickly.',
+            'If the sale transaction fails — a stale signature because your account made another transaction while it was queued, or a rejected broadcast — nothing has been sold and the screen asks you to re-sign rather than charging you for it.',
           ] },
           { kind: 'note', tone: 'warn', text: 'Large amounts may be held for a manual compliance review before the payout is sent. This is normal for financial platforms — the hold is on the payout, and the notification center tells you when it clears.' },
           { kind: 'links', items: [

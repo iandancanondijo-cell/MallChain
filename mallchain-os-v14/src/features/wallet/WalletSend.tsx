@@ -13,10 +13,12 @@ import { useWalletData } from '../../hooks/useWalletData';
 import { useLivePrice } from '../../hooks/useLivePrice';
 import { useCurrencyConverter } from '../../services/currency';
 import { AddressIdentity } from '../../components/WalletIdentity';
-import { loadAddressBook } from '../../services/addressBookStore';
+import { useAddressBook } from '../../hooks/useAddressBook';
+import { RecipientPicker } from '../../components/RecipientPicker';
+import AddressScanner, { type ScannedWallet } from '../../components/AddressScanner';
 import {
   ArrowUpRight, Send, CheckCircle2, AlertTriangle, Shield,
-  ArrowRight, User, Hash, Coins, Zap, ChevronRight, ExternalLink
+  ArrowRight, User, Hash, Coins, Zap, ChevronRight, ExternalLink, QrCode
 } from 'lucide-react';
 
 const SEND_STEPS = ['recipient', 'review', 'authorize', 'broadcast'] as const;
@@ -66,6 +68,7 @@ export default function WalletSend() {
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   const [txHash, setTxHash] = useState('');
+  const [scanning, setScanning] = useState(false);
   const [gasError, setGasError] = useState(false);
   // Confirmation truth for the Sent step: what waitForConfirmation actually
   // resolved with (block height / timestamp), or that the broadcast settled
@@ -114,7 +117,7 @@ export default function WalletSend() {
 
   const validAddr = isValidMallAddress(addr);
   const max = st.balances.MALL;
-  const addressBook = useMemo(() => loadAddressBook(), []);
+  const { contacts: addressBook } = useAddressBook();
 
   // Live value of what's being inserted (amount + network fee), same
   // KES-oracle → display-currency path as the Wallet asset cards. Null
@@ -146,15 +149,48 @@ export default function WalletSend() {
   // Deep links from Receive QR codes / session links:
   // #/wallet/send?to=mall1…&amount=X opens the live network and pre-fills
   // this form. The URL always wins over whatever the persisted wizard held.
+  //
+  // A one-time receive code rides along as &scan=<token> and must be claimed
+  // before anything is pre-filled: the code is spent by its first scanner and
+  // is bound to that account, so a reload re-claims silently while a second
+  // holder of the same code gets the refusal and a blank form. The address is
+  // still typeable — what is refused is this link as a payment instruction.
+  const [scanBlocked, setScanBlocked] = useState<string | null>(null);
+
   useEffect(() => {
     const h = window.location.hash;
     const linkTo = h.match(/[?&]to=(mall1[a-z0-9]{38,58})/)?.[1];
     const linkAmt = h.match(/[?&]amount=([0-9]+(?:\.[0-9]+)?)/)?.[1];
-    if (!linkTo && !linkAmt) return;
-    const patch: Partial<SendData> = {};
-    if (linkTo) patch.addr = linkTo;
-    if (linkAmt && parseFloat(linkAmt) > 0) patch.amount = linkAmt;
-    if (Object.keys(patch).length) wizard.setData(patch);
+    const linkScan = h.match(/[?&]scan=([0-9a-f]{24})/i)?.[1] ?? null;
+    let cancelled = false;
+
+    const prefill = (patch: Partial<SendData>) => {
+      if (Object.keys(patch).length) wizard.setData(patch);
+    };
+
+    if (!linkScan) {
+      prefill({
+        ...(linkTo ? { addr: linkTo } : {}),
+        ...(linkAmt && parseFloat(linkAmt) > 0 ? { amount: linkAmt } : {}),
+      });
+      return;
+    }
+
+    receiveApi.claimCode(linkScan.toLowerCase()).then((r) => {
+      if (cancelled) return;
+      if (!r.ok) {
+        setScanBlocked(r.serverMessage || r.error || 'This payment code can no longer be used. Ask the receiver to generate a new one, or type their address.');
+        return;
+      }
+      const amt = linkAmt && parseFloat(linkAmt) > 0 ? linkAmt : r.data?.amountMlcns ? String(r.data.amountMlcns) : null;
+      prefill({
+        ...(linkTo ? { addr: linkTo } : {}),
+        ...(amt ? { amount: amt } : {}),
+      });
+    }).catch(() => {
+      if (!cancelled) setScanBlocked("The payment code could not be checked. Type the receiver's address instead.");
+    });
+    return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -182,6 +218,40 @@ export default function WalletSend() {
     if (!amt || amt <= 0) { setErr('Enter a valid amount.'); return; }
     if (amt + fee > max) { setErr(`Insufficient balance — you have ${max.toFixed(2)} MALL.`); return; }
     wizard.next();
+  };
+
+  /**
+   * A scanned code fills the same fields the deep link does, so scanning on this
+   * device and being scanned by another one reach the identical form state. The
+   * scanned recipient is still an input, not an instruction: it goes through
+   * Review (which prints the full address) and the cipher before a signature.
+   */
+  const applyScan = async (scan: ScannedWallet) => {
+    // A one-time receive code must be spent by its first scanner — the same
+    // gate the deep-link path applies — or scanning the QR inside the app
+    // would leave it reusable by whoever scans next. A bare address or an
+    // old link without &scan= stays claim-free.
+    if (scan.scanToken) {
+      try {
+        const r = await receiveApi.claimCode(scan.scanToken);
+        if (!r.ok) {
+          setScanning(false);
+          setScanBlocked(r.serverMessage || r.error || 'This payment code can no longer be used. Ask the receiver to generate a new one, or type their address.');
+          return;
+        }
+      } catch {
+        setScanning(false);
+        setScanBlocked("The payment code could not be checked. Type the receiver's address instead.");
+        return;
+      }
+    }
+    const amt = scan.amount ? parseFloat(scan.amount) : NaN;
+    wizard.setData(Number.isFinite(amt) && amt > 0 ? { addr: scan.address, amount: scan.amount! } : { addr: scan.address });
+    setScanning(false);
+    setErr('');
+    toast(Number.isFinite(amt) && amt > 0
+      ? `Recipient and ${scan.amount} MALL loaded from the code`
+      : 'Recipient loaded from the code');
   };
 
   /** True for the backend's requireWalletOwnership 403 (send.js `wallet_not_linked`). */
@@ -460,6 +530,19 @@ export default function WalletSend() {
       <div className="wo-card card-glow bg-gradient-card">
         {step === 'recipient' && (
           <>
+            {scanBlocked && (
+              <div
+                role="alert"
+                style={{
+                  display: 'flex', gap: 8, alignItems: 'flex-start', padding: 12, borderRadius: 10,
+                  background: 'rgba(193, 88, 77, 0.08)', border: '1px solid rgba(193, 88, 77, 0.35)',
+                  color: 'var(--red-2)', fontSize: 13, lineHeight: 1.5, marginBottom: 12,
+                }}
+              >
+                <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+                <span>{scanBlocked}</span>
+              </div>
+            )}
             <div className="field">
               <label htmlFor="send-recipient">
                 <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -473,7 +556,6 @@ export default function WalletSend() {
                 placeholder="mall1… (bech32 address)"
                 value={addr}
                 onChange={(e) => setAddr(e.target.value)}
-                list={addressBook.length > 0 ? 'send-address-book' : undefined}
                 aria-invalid={addr ? !validAddr : undefined}
                 aria-describedby="send-recipient-hint"
                 autoComplete="off"
@@ -481,12 +563,19 @@ export default function WalletSend() {
                 autoCorrect="off"
                 spellCheck={false}
               />
-              {addressBook.length > 0 && (
-                <datalist id="send-address-book">
-                  {addressBook.map((a) => (
-                    <option key={a.id} value={a.address}>{a.label}</option>
-                  ))}
-                </datalist>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setScanning(true)}
+                  style={{ gap: 6, display: 'inline-flex', alignItems: 'center' }}
+                >
+                  <QrCode size={13} /> Scan a wallet
+                </button>
+                <RecipientPicker contacts={addressBook} value={addr} onChange={setAddr} label="Choose contact" />
+              </div>
+              {scanning && (
+                <AddressScanner open={scanning} onClose={() => setScanning(false)} onScanned={applyScan} />
               )}
               <div id="send-recipient-hint">
                 {addr && !validAddr && (

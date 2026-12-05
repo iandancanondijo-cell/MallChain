@@ -1,9 +1,10 @@
 /**
- * Sidebar — fixed 252px, never moves (desktop). 8 collapsible groups mirroring the
- * v14 OS navigation: Home, Wallet, Marketplace, Staking, Governance,
- * Mines, Validators, Explorer, Ecosystem. Admin access isn't listed here —
- * admin credentials are routed straight to the dedicated admin shell
- * (#/admin) on login instead.
+ * Sidebar — fixed 252px, never moves (desktop). Collapsible colour-coded groups
+ * mirroring the v14 OS navigation: Home, Wallet, Marketplace, Staking (which
+ * carries governance alongside the stake, since voting power comes from the
+ * same stake), Mines, Creator Space, Validators, Explorer, Ecosystem. Admin
+ * access isn't listed here — admin credentials are routed straight to the
+ * dedicated admin shell (#/admin) on login instead.
  *
  * Below 768px this becomes an off-canvas drawer (see styles/global.css's
  * .sidebar.open transform) instead of the old permanent icon-only rail,
@@ -11,14 +12,16 @@
  * `mobileOpen`/`onClose` are driven from App.tsx, which also owns the
  * hamburger toggle (TopBar) and the backdrop.
  */
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import type { CSSProperties } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import {
   Home, Bell, Wallet, Send, Download, Repeat, History, List,
   ShoppingBag, Layers, Scale, Vote, SlidersHorizontal, Compass, Megaphone,
   CheckCircle, DollarSign, Trophy, BarChart3, ShieldCheck, Lock, Shield,
   ClipboardEdit, User, Search, MessageCircle, Link as LinkIcon, FileCode,
-  Code, Briefcase, Settings as SettingsIcon, PieChart, GraduationCap, Sparkles, Server,
+  Code, Briefcase, Settings as SettingsIcon, PieChart, GraduationCap, Sparkles, Server, X,
+  ChevronDown,
 } from 'lucide-react';
 import { store, type AppState } from '../store/store';
 import { useStoreVersion } from './ui';
@@ -31,16 +34,22 @@ export interface NavEntry {
   badge?: (s: AppState) => number;
   /** Restricts visibility to these roles — absent means visible to every authenticated user. */
   roles?: ('admin' | 'superadmin')[];
+  /** Overrides the group's colour family — used where one group spans two sections. */
+  tone?: string;
 }
 
+/** `tone` names a colour family declared in global.css (.side-group[data-tone=…])
+ *  so each section of the OS reads as its own colour instead of a wall of grey. */
 interface NavGroup {
   title: string;
+  tone: string;
   items: NavEntry[];
 }
 
 const GROUPS: NavGroup[] = [
   {
     title: 'Home',
+    tone: 'home',
     items: [
       { label: 'Dashboard', path: '/', icon: Home },
       { label: 'Notifications', path: '/notifications', icon: Bell },
@@ -48,6 +57,7 @@ const GROUPS: NavGroup[] = [
   },
   {
     title: 'Wallet',
+    tone: 'wallet',
     items: [
       { label: 'Overview', path: '/wallet', icon: Wallet },
       { label: 'Send', path: '/wallet/send', icon: Send },
@@ -61,21 +71,21 @@ const GROUPS: NavGroup[] = [
   },
   {
     title: 'Marketplace',
+    tone: 'marketplace',
     items: [{ label: 'Browse', path: '/marketplace', icon: ShoppingBag }],
   },
   {
     title: 'Staking',
-    items: [{ label: 'Stake MALL', path: '/staking', icon: Layers }],
-  },
-  {
-    title: 'Governance',
+    tone: 'staking',
     items: [
-      { label: 'Proposals', path: '/governance', icon: Scale },
-      { label: 'Voting', path: '/governance/voting', icon: Vote },
+      { label: 'Stake MALL', path: '/staking', icon: Layers },
+      { label: 'Proposals', path: '/governance', icon: Scale, tone: 'governance' },
+      { label: 'Voting', path: '/governance/voting', icon: Vote, tone: 'governance' },
     ],
   },
   {
     title: 'Mines',
+    tone: 'mines',
     items: [
       { label: 'Command Center', path: '/mines', icon: SlidersHorizontal },
       { label: 'Discover', path: '/mines/discover', icon: Compass },
@@ -90,6 +100,7 @@ const GROUPS: NavGroup[] = [
   },
   {
     title: 'Creator Space',
+    tone: 'creator',
     items: [
       /* campaigns are managed on the Mines My Campaigns page (2-step wizard + escrowed budgets) — sole sidebar entry lives here in Creator Space */
       { label: 'My Campaigns', path: '/mines/my-campaigns', icon: Megaphone },
@@ -98,6 +109,7 @@ const GROUPS: NavGroup[] = [
   },
   {
     title: 'Validators',
+    tone: 'validators',
     items: [
       { label: 'Become a Validator', path: '/validators', icon: Shield },
       { label: 'Run a Node', path: '/run-node', icon: Server },
@@ -108,6 +120,7 @@ const GROUPS: NavGroup[] = [
   },
   {
     title: 'Explorer',
+    tone: 'explorer',
     items: [
       { label: 'Blocks & Txs', path: '/explorer', icon: Search },
       { label: 'Economy', path: '/economy', icon: PieChart },
@@ -115,6 +128,7 @@ const GROUPS: NavGroup[] = [
   },
   {
     title: 'Ecosystem',
+    tone: 'ecosystem',
     items: [
       { label: 'Messaging', path: '/messaging', icon: MessageCircle, badge: (s) => s.messaging.conversations.reduce((a, c) => a + c.unread, 0) },
       { label: 'EDU', path: '/edu', icon: GraduationCap },
@@ -129,53 +143,123 @@ const GROUPS: NavGroup[] = [
 
 export default function Sidebar({ path, mobileOpen, onClose }: { path: string; mobileOpen?: boolean; onClose?: () => void }) {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const asideRef = useRef<HTMLElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
   useStoreVersion();
   const st = store.state;
   const isActive = (p: string) => (p === '/' ? path === '/' : path.startsWith(p));
 
+  useEffect(() => {
+    if (!mobileOpen || !onClose) return;
+    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const frame = window.requestAnimationFrame(() => closeRef.current?.focus());
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onClose();
+        return;
+      }
+      if (event.key !== 'Tab' || !asideRef.current) return;
+      const focusable = Array.from(asideRef.current.querySelectorAll<HTMLElement>(
+        'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      )).filter((element) => element.getClientRects().length > 0);
+      if (focusable.length === 0) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    const desktop = window.matchMedia('(min-width: 768px)');
+    const onDesktop = (event: MediaQueryListEvent) => { if (event.matches) onClose(); };
+    document.addEventListener('keydown', onKeyDown);
+    desktop.addEventListener('change', onDesktop);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      document.removeEventListener('keydown', onKeyDown);
+      desktop.removeEventListener('change', onDesktop);
+      document.body.style.overflow = previousOverflow;
+      if (previouslyFocused?.isConnected) previouslyFocused.focus();
+    };
+  }, [mobileOpen, onClose]);
+
   return (
-    <aside className={'sidebar' + (mobileOpen ? ' open' : '')}>
+    <aside
+      ref={asideRef}
+      id="mobile-navigation-drawer"
+      className={'sidebar' + (mobileOpen ? ' open' : '')}
+      role={mobileOpen ? 'dialog' : undefined}
+      aria-modal={mobileOpen ? true : undefined}
+      aria-label="Mallchain navigation"
+    >
+      <button ref={closeRef} type="button" className="side-close" aria-label="Close navigation menu" onClick={() => onClose?.()}>
+        <X size={18} aria-hidden="true" />
+      </button>
       <a href="#/" className="side-logo" onClick={() => onClose?.()}>
         <span className="hex" aria-hidden="true">
           <img src="/mallchain.svg" alt="Mallchain" width={28} height={28} />
         </span>
         <span className="txt">Mallchain</span>
       </a>
-      <nav aria-label="Main navigation">
-        {GROUPS.map((g) => (
-          <div key={g.title} className={'side-group' + (collapsed[g.title] ? ' collapsed' : '')}>
-            <button
-              type="button"
-              className="side-group-title"
-              aria-expanded={!collapsed[g.title]}
-              onClick={() => setCollapsed((c) => ({ ...c, [g.title]: !c[g.title] }))}
+      {/* The list lives in its own scroller so the brand row stays put and the
+          nav rows animate against this one scrollport (see .side-scroll). */}
+      <div className="side-scroll">
+        <nav aria-label="Main navigation">
+        {GROUPS.map((g) => {
+          const items = g.items.filter((it) => !it.roles || it.roles.includes(st.user.role as 'admin' | 'superadmin'));
+          const isCollapsed = !!collapsed[g.title];
+          return (
+            <div
+              key={g.title}
+              data-tone={g.tone}
+              className={'side-group' + (isCollapsed ? ' collapsed' : '')}
             >
-              {t(g.title)}
-              <span className="caret" aria-hidden="true">▼</span>
-            </button>
-            <div className="side-item-wrap">
-              {g.items.filter((it) => !it.roles || it.roles.includes(st.user.role as 'admin' | 'superadmin')).map((it) => {
-                const badge = it.badge?.(st) ?? 0;
-                const Icon = it.icon;
-                const active = isActive(it.path);
-                return (
-                  <a
-                    key={it.path}
-                    href={'#' + it.path}
-                    className={'side-item' + (active ? ' active' : '')}
-                    aria-current={active ? 'page' : undefined}
-                    onClick={() => onClose?.()}
-                  >
-                    <span className="ic" aria-hidden="true"><Icon size={16} /></span>
-                    <span className="txt">{t(it.label)}</span>
-                    {badge > 0 && <span className="badge">{badge}<span className="sr-only"> unread</span></span>}
-                  </a>
-                );
-              })}
+              <button
+                type="button"
+                className="side-group-title"
+                aria-expanded={!isCollapsed}
+                onClick={() => setCollapsed((c) => ({ ...c, [g.title]: !c[g.title] }))}
+              >
+                {t(g.title)}
+                <ChevronDown className="caret" size={13} aria-hidden="true" />
+              </button>
+              <div className="side-group-body" inert={isCollapsed}>
+                <div className="side-items">
+                  {items.map((it, i) => {
+                    const badge = it.badge?.(st) ?? 0;
+                    const Icon = it.icon;
+                    const active = isActive(it.path);
+                    return (
+                      <a
+                        key={it.path}
+                        href={'#' + it.path}
+                        data-tone={it.tone}
+                        style={{ '--i': i } as CSSProperties}
+                        className={'side-item' + (active ? ' active' : '')}
+                        aria-current={active ? 'page' : undefined}
+                        onClick={() => onClose?.()}
+                      >
+                        <span className="ic" aria-hidden="true"><Icon size={16} /></span>
+                        <span className="txt">{t(it.label)}</span>
+                        {badge > 0 && <span className="badge">{badge}<span className="sr-only"> unread</span></span>}
+                      </a>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
-          </div>
-        ))}
-      </nav>
+          );
+        })}
+        </nav>
+      </div>
     </aside>
   );
 }

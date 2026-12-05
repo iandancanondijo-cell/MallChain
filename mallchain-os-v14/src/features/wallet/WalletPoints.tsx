@@ -2,9 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 import { Sparkles, Lock, Unlock, Coins, ArrowRight, CheckCircle2, Loader2, Wallet, RefreshCw } from 'lucide-react';
 import { store } from '../../store/store';
 import { useStoreVersion, fmtNum, toast } from '../../components/ui';
-import { mallpointsApi, type MallpointsBalance } from '../../services/mallpointsApi';
+import { mallpointsApi, type MallpointsBalance, type MallpointsPrice } from '../../services/mallpointsApi';
 import { walletApi } from '../../services/walletApi';
-import { useLivePrice } from '../../hooks/useLivePrice';
 import { requestMnemonic } from '../../services/mnemonicAccess';
 
 /** Mallpoints balance + convert-to-Mallcoin (real API, gated by the on-chain conversion window). */
@@ -14,25 +13,57 @@ export default function WalletPoints({ navigate }: { navigate: (p: string) => vo
   const address = st.wallet.address;
 
   const [data, setData] = useState<MallpointsBalance | null>(null);
-  const { buyKes: mlcnsPriceKes } = useLivePrice();
+  // The rate a conversion actually settles at, read from the same oracle the
+  // server uses. Previewing it from the live MALL buy price instead (the old
+  // (points × pointPrice) ÷ buyKes) quoted ≈3.23 MALL per point while
+  // /convert paid 3.33, because the oracle settles on the mid price.
+  const [quote, setQuote] = useState<MallpointsPrice | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [converting, setConverting] = useState(false);
+  // A failed conversion is not transient — the server debits the points,
+  // credits MALL, and rolls the debit back if the credit fails. The toast
+  // disappears long before a user can act on it, so the reason stays on card.
+  const [failure, setFailure] = useState<string | null>(null);
+  // Held as text so clearing the field while editing doesn't fight the input.
+  const [amount, setAmount] = useState('');
   // Persistent receipt of the last successful conversion — shown after the
   // toast disappears so the user can see exactly what they received and the
   // credit reference (tx hash).
-  const [success, setSuccess] = useState<{ points: number; mallcoins: number; reference: string } | null>(null);
+  const [success, setSuccess] = useState<{ points: number; mallcoins: number; reference: string; remaining: number; nextAllowed: string | null } | null>(null);
+
+  // ── how much this conversion spends ──────────────────────────────────────
+  // One payout is capped server-side, so a balance above it cannot convert in
+  // one go, and /convert refuses to pick silently: conversion is once per
+  // window, and quietly spending a month's window on the first tranche would be
+  // the server's decision, not the holder's. Below the ceiling the whole
+  // balance still converts, so most screens never see the field.
+  const convertiblePoints = data?.convertiblePoints ?? 0;
+  const pointsCap = quote?.conversion?.maxPointsPerConversion ?? null;
+  const mustChoose = pointsCap != null && convertiblePoints > pointsCap;
+  const cap = pointsCap ?? convertiblePoints;
+  const parsedAmount = Number(amount);
+  const selectedPoints = mustChoose
+    ? (Number.isInteger(parsedAmount) && parsedAmount > 0 ? Math.min(parsedAmount, cap) : cap)
+    : convertiblePoints;
+  const leftoverPoints = Math.max(convertiblePoints - selectedPoints, 0);
 
   const load = useCallback(async () => {
     if (!address) return;
     setLoading(true);
     setError(null);
-    const result = await mallpointsApi.getBalance(address);
+    const [result, price] = await Promise.all([
+      mallpointsApi.getBalance(address),
+      mallpointsApi.getPrice(),
+    ]);
     if (result.ok && result.data) {
       setData(result.data);
     } else {
       setError(result.error || 'Failed to load Mallpoints balance');
     }
+    // A missing quote costs only the preview line. The balance above stays
+    // readable, and the rate is never replaced with a guessed number.
+    setQuote(price.ok && price.data?.conversion ? price.data : null);
     setLoading(false);
   }, [address]);
 
@@ -81,8 +112,12 @@ export default function WalletPoints({ navigate }: { navigate: (p: string) => vo
     if (!mnemonic) return;
     setConverting(true);
     setSuccess(null);
+    setFailure(null);
     try {
-      const result = await mallpointsApi.convert(address, mnemonic);
+      // Only send an amount when the balance does not fit in one payout; below
+      // the ceiling the server's own default (the whole balance) is what the
+      // screen shows, so there is nothing to override.
+      const result = await mallpointsApi.convert(address, mnemonic, mustChoose ? selectedPoints : undefined);
       if (result.ok && result.data) {
         const reference =
           (result.data.credit as { transfer?: { txHash?: string } } | null | undefined)?.transfer?.txHash ?? 'pending';
@@ -90,16 +125,23 @@ export default function WalletPoints({ navigate }: { navigate: (p: string) => vo
           points: result.data.convertedPoints,
           mallcoins: result.data.mallcoins,
           reference,
+          remaining: result.data.remainingPoints ?? 0,
+          nextAllowed: result.data.nextAllowedConversionAt ?? null,
         });
         toast(`Converted ${fmtNum(result.data.convertedPoints)} Mallpoints → ${fmtNum(result.data.mallcoins)} Mallcoin`);
+        setAmount('');
         const prevMall = store.state.balances.MALL;
         await refreshWalletAmounts();
         void waitForCredit(prevMall);
       } else {
-        toast(result.error || 'Conversion failed', false);
+        const message = result.error || 'Conversion failed';
+        setFailure(`${message} Your Mallpoints were not deducted.`);
+        toast(message, false);
       }
     } catch (err) {
-      toast((err as Error).message || 'Conversion failed', false);
+      const message = (err as Error).message || 'Conversion failed';
+      setFailure(`${message} Your Mallpoints were not deducted.`);
+      toast(message, false);
     } finally {
       setConverting(false);
       load();
@@ -227,24 +269,83 @@ export default function WalletPoints({ navigate }: { navigate: (p: string) => vo
           </div>
         )}
 
-        <p style={{ fontSize: 12.5, color: 'var(--txt-3)', lineHeight: 1.6, marginBottom: 16 }}>
-          Converting exchanges your full Mallpoints balance for Mallcoin at the live MALL/KES rate
-          {data && mlcnsPriceKes ? (
-            <> — ≈ <b style={{ color: 'var(--gold)' }}>{fmtNum((data.convertiblePoints * data.pointPrice) / mlcnsPriceKes)} MALL</b> at
-            current rates</>
-          ) : null}. This can only be done once per eligibility window (monthly for badge holders, yearly otherwise).
-        </p>
+        {/* ── amount chooser: only when the balance is bigger than one payout ── */}
+        {mustChoose && (
+          <div
+            style={{
+              marginBottom: 14, padding: '12px 14px', borderRadius: 'var(--radius-sm, 10px)',
+              border: '1px solid rgba(34, 211, 238, 0.25)', background: 'rgba(34, 211, 238, 0.05)',
+            }}
+          >
+            <label htmlFor="mlpts-convert-amount" style={{ display: 'block', fontSize: 12.5, fontWeight: 700, marginBottom: 8 }}>
+              Mallpoints to convert now
+            </label>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'stretch' }}>
+              <input
+                id="mlpts-convert-amount"
+                type="number"
+                inputMode="numeric"
+                min={1}
+                max={cap}
+                step={1}
+                value={amount}
+                placeholder={String(cap)}
+                onChange={(e) => setAmount(e.target.value.replace(/[^\d]/g, ''))}
+                aria-describedby="mlpts-convert-amount-hint"
+                style={{
+                  flex: 1, minWidth: 0, padding: '10px 12px', fontSize: 15, fontWeight: 600,
+                  borderRadius: 'var(--radius-sm, 10px)', border: '1px solid var(--border, rgba(255,255,255,0.12))',
+                  background: 'rgba(0,0,0,0.25)', color: 'var(--txt-1)', minHeight: 44,
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => setAmount(String(cap))}
+                style={{
+                  cursor: 'pointer', padding: '0 14px', minHeight: 44, fontSize: 12.5, fontWeight: 700,
+                  borderRadius: 'var(--radius-sm, 10px)', border: '1px solid rgba(34,211,238,0.4)',
+                  background: 'transparent', color: 'var(--cyan)', whiteSpace: 'nowrap',
+                }}
+              >
+                Maximum
+              </button>
+            </div>
+            <div id="mlpts-convert-amount-hint" style={{ fontSize: 11.5, color: 'var(--txt-3)', marginTop: 8, lineHeight: 1.5 }}>
+              One conversion pays out at most {fmtNum(quote?.conversion?.payoutMaxMlcns ?? 0)} Mallcoin
+              {' '}— about {fmtNum(cap)} Mallpoints at today's rate.{' '}
+              {leftoverPoints > 0
+                ? `${fmtNum(leftoverPoints)} Mallpoints stay unused for the next window.`
+                : 'This uses the whole balance.'}
+            </div>
+          </div>
+        )}
+
+        {failure && (
+          <div
+            style={{
+              marginBottom: 14, display: 'flex', gap: 10, alignItems: 'flex-start',
+              padding: '12px 14px', borderRadius: 'var(--radius-sm, 10px)',
+              background: 'rgba(239, 68, 68, 0.08)', border: '1px solid rgba(239, 68, 68, 0.25)',
+            }}
+          >
+            <Lock size={16} style={{ color: 'var(--red)', flexShrink: 0, marginTop: 2 }} />
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 13.5, fontWeight: 700, color: 'var(--red)' }}>Conversion did not complete</div>
+              <div style={{ fontSize: 12, color: 'var(--txt-2)', marginTop: 3, wordBreak: 'break-word' }}>{failure}</div>
+            </div>
+          </div>
+        )}
 
         <button
           className="btn btn-primary btn-block"
           onClick={doConvert}
-          disabled={converting || loading || !data || !status?.canConvert || (data?.convertiblePoints ?? 0) <= 0}
+          disabled={converting || loading || !data || !status?.canConvert || selectedPoints <= 0}
           style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
         >
           {converting ? (
             <><span className="wo-spinner" /> Converting…</>
           ) : (
-            <><Sparkles size={14} /> Convert {data ? fmtNum(data.convertiblePoints) : ''} Mallpoints <ArrowRight size={14} /> Mallcoin</>
+            <><Sparkles size={14} /> Convert {data ? fmtNum(selectedPoints) : ''} Mallpoints <ArrowRight size={14} /> Mallcoin</>
           )}
         </button>
 
@@ -266,6 +367,14 @@ export default function WalletPoints({ navigate }: { navigate: (p: string) => vo
                 <span style={{ fontFamily: 'var(--font-mono, monospace)' }}>{address.slice(0, 12)}…{address.slice(-6)}</span>.
                 Your wallet balance and Mallpoints amount above are updated.
               </div>
+              {success.remaining > 0 && (
+                <div style={{ fontSize: 12, color: 'var(--txt-2)', marginTop: 4 }}>
+                  {fmtNum(success.remaining)} Mallpoints were left unconverted and stay in your balance.
+                  {success.nextAllowed
+                    ? <> Convert them once the window opens again, {new Date(success.nextAllowed).toLocaleDateString()}.</>
+                    : ' Conversion is once per eligibility window.'}
+                </div>
+              )}
               <div style={{ fontSize: 11.5, color: 'var(--txt-3)', marginTop: 4, fontFamily: 'var(--font-mono, monospace)', wordBreak: 'break-all' }}>
                 Reference: {success.reference}
               </div>

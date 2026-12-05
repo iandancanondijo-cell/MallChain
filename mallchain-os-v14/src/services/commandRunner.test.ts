@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { runCommand, type LogFn, type RunContext } from './commandRunner';
-import { parseCommand, type ParsedCommand } from './commandParser';
+import { parseCommand, type CommandIntent, type ParsedCommand } from './commandParser';
 import { walletApi } from './walletApi';
 import { sendMallcoinTransfer } from './mallcoinTx';
 import { stakeMlcns, unstake } from './stakingTx';
@@ -8,7 +8,7 @@ import { delegate, undelegate } from './stakingDelegateTx';
 import { castVote, submitProposal } from './governanceTx';
 import { swap } from './dexTx';
 import { createEscrow, releaseFunds, openDispute } from './marketplaceTx';
-import { storeCode, instantiateContract, executeContract, deployContract } from './wasmTx';
+import { WASM_TX_UNAVAILABLE_REASON } from './wasmTx';
 
 vi.mock('./walletApi', () => ({ walletApi: { getBalance: vi.fn() } }));
 vi.mock('./mallcoinTx', () => ({ sendMallcoinTransfer: vi.fn() }));
@@ -17,13 +17,11 @@ vi.mock('./stakingDelegateTx', () => ({ delegate: vi.fn(), undelegate: vi.fn() }
 vi.mock('./governanceTx', () => ({ castVote: vi.fn(), submitProposal: vi.fn() }));
 vi.mock('./dexTx', () => ({ swap: vi.fn() }));
 vi.mock('./marketplaceTx', () => ({ createEscrow: vi.fn(), releaseFunds: vi.fn(), openDispute: vi.fn() }));
-vi.mock('./wasmTx', () => ({ storeCode: vi.fn(), instantiateContract: vi.fn(), executeContract: vi.fn(), deployContract: vi.fn() }));
 
 const ADDR = 'mall1qv9pzxqlyckngw6zf9g9whn9d3eh4qvg6yv336';
 const VAL = 'mallvaloper1qvdrzjzlw6x6fw7jayqpwtj9t3ec4gdchnnmtc';
 const FROM = 'mall1qvdrzjzlw6x6fw7jayqpwtj9t3ec4gdchnnmtc';
 const PHRASE = 'twelve word recovery phrase that must never reach the log';
-const WASM = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
 
 const builders = {
   sendMallcoinTransfer: vi.mocked(sendMallcoinTransfer),
@@ -32,8 +30,6 @@ const builders = {
   castVote: vi.mocked(castVote), submitProposal: vi.mocked(submitProposal),
   swap: vi.mocked(swap),
   createEscrow: vi.mocked(createEscrow), releaseFunds: vi.mocked(releaseFunds), openDispute: vi.mocked(openDispute),
-  storeCode: vi.mocked(storeCode), instantiateContract: vi.mocked(instantiateContract),
-  executeContract: vi.mocked(executeContract), deployContract: vi.mocked(deployContract),
   getBalance: vi.mocked(walletApi.getBalance),
 };
 
@@ -46,7 +42,7 @@ function command(text: string): ParsedCommand {
 function context(over: Partial<RunContext> = {}): RunContext & { lines: Array<[string, string]> } {
   const lines: Array<[string, string]> = [];
   const log: LogFn = (level, msg) => { lines.push([level, msg]); };
-  return { fromAddress: FROM, mnemonic: PHRASE, wasm: WASM, wasmName: 'counter.wasm', log, lines, ...over };
+  return { fromAddress: FROM, mnemonic: PHRASE, log, lines, ...over };
 }
 
 beforeEach(() => {
@@ -57,9 +53,6 @@ beforeEach(() => {
     data: { address: ADDR, MALL: '12.5', MLPTS: 300, MALL_LOCKED: '2', USD_M: '1.25' },
   } as never);
   builders.createEscrow.mockResolvedValue({ txHash: 'ESCROWTX', escrowId: 'esc-77' } as never);
-  builders.storeCode.mockResolvedValue({ txHash: 'STORETX', codeId: '41' } as never);
-  builders.instantiateContract.mockResolvedValue({ txHash: 'INITTX', address: ADDR } as never);
-  builders.deployContract.mockResolvedValue({ storeTxHash: 'STORETX', codeId: '41', instantiateTxHash: 'INITTX', address: ADDR } as never);
 });
 
 describe('the gates before anything is signed', () => {
@@ -96,25 +89,33 @@ describe('the gates before anything is signed', () => {
     expect(builders.sendMallcoinTransfer).not.toHaveBeenCalled();
   });
 
-  test('store and deploy refuse to run without an attached module', async () => {
-    for (const text of ['store wasm', 'deploy label "counter" init {"count":0}']) {
-      const r = await runCommand(command(text), context({ wasm: null }));
-      expect(r.ok === false && r.error, text).toContain('Attach a compiled .wasm');
+  test('every manually constructed WASM intent is refused before wallet or mnemonic checks', async () => {
+    const intents: CommandIntent[] = [
+      { kind: 'storeCode' },
+      { kind: 'instantiate', codeId: '41', label: 'counter', initMsg: {} },
+      { kind: 'deploy', label: 'counter', initMsg: {} },
+      { kind: 'execute', contractAddress: ADDR, executeMsg: {} },
+    ];
+    for (const intent of intents) {
+      const manual: ParsedCommand = {
+        intent,
+        risk: 'write',
+        summary: 'A manually constructed command must not reach a builder.',
+        builder: 'must.not.run',
+        needsMnemonic: true,
+      };
+      const ctx = context({ fromAddress: '', mnemonic: null });
+      const r = await runCommand(manual, ctx);
+      expect(r, intent.kind).toEqual({ ok: false, error: WASM_TX_UNAVAILABLE_REASON });
+      expect(ctx.lines, intent.kind).toEqual([['error', WASM_TX_UNAVAILABLE_REASON]]);
     }
-    expect(builders.storeCode).not.toHaveBeenCalled();
-    expect(builders.deployContract).not.toHaveBeenCalled();
+    for (const fn of Object.values(builders)) expect(fn).not.toHaveBeenCalled();
   });
 
   test('a cancelled cipher wall sends nothing and says so', async () => {
     const r = await runCommand(command(`send 5 MALL to ${ADDR}`), context({ mnemonic: null }));
     expect(r.ok === false && r.error).toContain('cancelled at the cipher wall');
     expect(builders.sendMallcoinTransfer).not.toHaveBeenCalled();
-  });
-
-  test('instantiate and execute do not need a module, only a signature', async () => {
-    const ctx = context({ wasm: null });
-    expect((await runCommand(command('instantiate 41 label "counter"'), ctx)).ok).toBe(true);
-    expect((await runCommand(command(`execute ${ADDR} {"increment":{}}`), ctx)).ok).toBe(true);
   });
 });
 
@@ -131,10 +132,6 @@ describe('each command reaches its real builder with exactly the parsed paramete
     [`escrow 20 stake with ${ADDR} for "design work"`, 'createEscrow', { mnemonic: PHRASE, buyer: FROM, seller: ADDR, amount: '20', denom: 'stake', description: 'design work', disputeWindowSeconds: 604800 }],
     ['release escrow esc-9', 'releaseFunds', { mnemonic: PHRASE, buyer: FROM, escrowId: 'esc-9' }],
     ['dispute esc-9', 'openDispute', { mnemonic: PHRASE, buyer: FROM, escrowId: 'esc-9' }],
-    ['store wasm', 'storeCode', { mnemonic: PHRASE, sender: FROM, wasmByteCode: WASM }],
-    ['instantiate 41 label "counter" init {"count":0}', 'instantiateContract', { mnemonic: PHRASE, sender: FROM, codeId: '41', label: 'counter', initMsg: { count: 0 } }],
-    ['deploy label "counter" init {"count":0}', 'deployContract', { mnemonic: PHRASE, sender: FROM, wasmByteCode: WASM, label: 'counter', initMsg: { count: 0 } }],
-    [`execute ${ADDR} {"increment":{}}`, 'executeContract', { mnemonic: PHRASE, sender: FROM, contractAddress: ADDR, executeMsg: { increment: {} } }],
   ];
 
   for (const [text, name, expected] of cases) {
@@ -147,21 +144,6 @@ describe('each command reaches its real builder with exactly the parsed paramete
       expect(ctx.lines.some(([level, msg]) => level === 'info' && msg.includes('(…)') && msg.includes(`from ${FROM}`))).toBe(true);
     });
   }
-
-  test('the uploaded bytes are the inspected bytes, not a re-read of the file', async () => {
-    const bytes = new Uint8Array([1, 2, 3, 4]);
-    await runCommand(command('store wasm'), context({ wasm: bytes, wasmName: 'other.wasm' }));
-    expect(builders.storeCode.mock.calls[0][0].wasmByteCode).toBe(bytes);
-  });
-
-  test('deploy reports both transactions and the resulting address', async () => {
-    const ctx = context();
-    const r = await runCommand(command('deploy label "counter" init {"count":0}'), ctx);
-    expect(r.ok && r.data).toEqual({ storeTxHash: 'STORETX', codeId: '41', instantiateTxHash: 'INITTX', address: ADDR });
-    expect(ctx.lines.filter(([level]) => level === 'ok')).toHaveLength(2);
-    expect(ctx.lines.some(([, msg]) => msg.includes('Step 1 of 2'))).toBe(true);
-    expect(ctx.lines.some(([, msg]) => msg.includes('Step 2 of 2'))).toBe(true);
-  });
 });
 
 describe('what the console prints', () => {
@@ -182,7 +164,7 @@ describe('what the console prints', () => {
   });
 
   test('the recovery phrase never appears in a single log line', async () => {
-    for (const text of [`send 5 MALL to ${ADDR}`, 'store wasm', 'deploy', `execute ${ADDR} {"a":1}`, 'stake 1 MALL']) {
+    for (const text of [`send 5 MALL to ${ADDR}`, 'stake 1 MALL']) {
       const ctx = context();
       await runCommand(command(text), ctx);
       for (const [, msg] of ctx.lines) expect(msg).not.toContain(PHRASE);
@@ -205,8 +187,8 @@ describe('what the console prints', () => {
   });
 
   test('result rows keep scalars, stringify booleans and drop nested objects', async () => {
-    builders.executeContract.mockResolvedValue({ txHash: 'T1', height: 42, success: true, events: [{ a: 1 }], nothing: null } as never);
-    const r = await runCommand(command(`execute ${ADDR} {"a":1}`), context());
+    builders.delegate.mockResolvedValue({ txHash: 'T1', height: 42, success: true, events: [{ a: 1 }], nothing: null } as never);
+    const r = await runCommand(command(`delegate 1 stake to ${VAL}`), context());
     expect(r.ok && r.data).toEqual({ txHash: 'T1', height: 42, success: 'yes' });
   });
 });

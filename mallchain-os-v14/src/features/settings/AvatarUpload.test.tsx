@@ -4,19 +4,27 @@ import { useState } from 'react';
 import { AvatarPicker } from './AvatarUpload';
 import { api } from '../../services/api';
 
-// The picker posts the file with fetch — a FormData request the app's JSON
-// helper cannot build — and then re-reads the account through the normal api
-// client, so both halves are driven from here.
+// The picker posts the file through `api.upload` — the same client every other
+// mutating call in the app uses, because it is the layer that prefixes
+// config.apiBaseUrl and attaches X-CSRF-Token — and then re-reads the account
+// through `api.get`, so both halves are driven from here.
+//
+// This used to stub global fetch instead, which is how the bug survived its own
+// test suite: the component called `fetch('/api/upload/avatar')` by hand,
+// sending no CSRF token and, in the production bundle, hitting the page origin
+// rather than the API. Every test passed while real users got a 403. Asserting
+// the client call is the regression guard; see the "no raw fetch" test below.
 vi.mock('../../services/api', () => ({
-  api: { get: vi.fn(), put: vi.fn(), post: vi.fn() },
+  api: { get: vi.fn(), put: vi.fn(), post: vi.fn(), upload: vi.fn() },
 }));
 
 const readMe = vi.mocked(api.get);
+const upload = vi.mocked(api.upload);
 
 const UPLOAD = '/api/upload/avatar';
 const STORED = '/uploads/avatars/abc-1700000000000-me.png';
 
-let fetchMock: ReturnType<typeof vi.fn>;
+let rawFetch: ReturnType<typeof vi.fn>;
 let previewCount = 0;
 const revoked: string[] = [];
 
@@ -59,12 +67,25 @@ const pickAndSettle = async (container: HTMLElement, file: File) => {
   await act(async () => { pick(container, file); });
 };
 
-async function respondOk(url = STORED) {
-  fetchMock.mockResolvedValueOnce({
+/** The upload endpoint answering 200 with the stored path, as
+ *  backend/src/controllers/uploadController.js does. */
+function uploadOk(url = STORED) {
+  upload.mockResolvedValueOnce({
     ok: true,
-    status: 200,
-    json: async () => ({ ok: true, url, filename: url.split('/').pop(), size: 64 }),
+    data: { ok: true, url, filename: url.split('/').pop(), size: 64 },
   } as never);
+}
+
+/** HTTP refusal: the api client surfaces the status as `code`, multer's or the
+ *  controller's own text as `error`. */
+function uploadRefused(code: number, error: string) {
+  upload.mockResolvedValueOnce({ ok: false, code, error } as never);
+}
+
+/** The request never landed — no status at all, which is how the picker tells a
+ *  dead connection apart from a rejected file. */
+function uploadUnreachable() {
+  upload.mockResolvedValueOnce({ ok: false, error: 'Failed to fetch' } as never);
 }
 
 function meAnswers(avatarUrl: string | null, ok = true) {
@@ -104,8 +125,11 @@ function restoreBlobUrls() {
 
 describe('AvatarPicker', () => {
   beforeEach(() => {
-    fetchMock = vi.fn();
-    vi.stubGlobal('fetch', fetchMock);
+    // global fetch is stubbed with a recorder, not as the transport: the
+    // picker must not reach it directly. See 'no request goes out through a
+    // hand-rolled fetch' below.
+    rawFetch = vi.fn();
+    vi.stubGlobal('fetch', rawFetch);
     previewCount = 0;
     revoked.length = 0;
     installBlobUrls();
@@ -144,8 +168,8 @@ describe('AvatarPicker', () => {
 
   test('the picked file previews locally and only then posts', async () => {
     let release: (() => void) | null = null;
-    fetchMock.mockReturnValue(new Promise((r) => {
-      release = () => r({ ok: true, status: 200, json: async () => ({ ok: true, url: STORED }) });
+    upload.mockReturnValue(new Promise((r) => {
+      release = () => r({ ok: true, data: { ok: true, url: STORED } } as never);
     }));
     // Controlled the way ProfileCard has it: the picker never keeps the stored
     // path itself, it hands it up and renders whatever comes back down.
@@ -157,11 +181,11 @@ describe('AvatarPicker', () => {
     // the control says so instead of pretending the picture is already saved.
     await vi.waitFor(() => expect(shownImage()?.getAttribute('src')).toBe('blob:preview-1'));
     expect(screen.getAllByText('Uploading…').length).toBeGreaterThan(0);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(String(fetchMock.mock.calls[0][0])).toBe(UPLOAD);
-    const init = fetchMock.mock.calls[0][1] as RequestInit;
-    expect(init.credentials).toBe('include');
-    expect(init.body).toBeInstanceOf(FormData);
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(upload.mock.calls[0][0]).toBe(UPLOAD);
+    const form = upload.mock.calls[0][1] as FormData;
+    expect(form).toBeInstanceOf(FormData);
+    expect((form.get('file') as File).name).toBe('me.png');
 
     await releaseInto(() => { release?.(); });
     await vi.waitFor(() => expect(screen.getByText('Your picture is up. It shows in the menu bar and on your profile.')).toBeTruthy());
@@ -173,7 +197,7 @@ describe('AvatarPicker', () => {
 
   test('the file is only called saved once the account record shows it', async () => {
     const onStored = vi.fn();
-    await respondOk();
+    uploadOk();
     meAnswers(STORED);
     const { container } = render(<AvatarPicker storedUrl={null} name="Ada" initial="A" onStored={onStored} />);
 
@@ -186,7 +210,7 @@ describe('AvatarPicker', () => {
 
   test('a file that uploads but never lands on the account is a failure, not a picture', async () => {
     const onStored = vi.fn();
-    await respondOk('/uploads/avatars/abc-1-me.png');
+    uploadOk('/uploads/avatars/abc-1-me.png');
     meAnswers(null);
     const { container } = render(<AvatarPicker storedUrl={null} name="Ada" initial="A" onStored={onStored} />);
 
@@ -200,16 +224,52 @@ describe('AvatarPicker', () => {
   });
 
   test('the server’s own reason is shown when it refuses the file', async () => {
-    fetchMock.mockResolvedValueOnce({
-      ok: false,
-      status: 413,
-      json: async () => ({ error: 'Avatar image must be 2MB or smaller' }),
-    } as never);
+    uploadRefused(413, 'Avatar image must be 2MB or smaller');
     const { container } = render(<AvatarPicker storedUrl={null} name="Ada" initial="A" onStored={vi.fn()} />);
 
     await pickAndSettle(container, makeFile('big.png', 'image/png', 1024));
 
     await vi.waitFor(() => expect(alertText()).toBe('Avatar image must be 2MB or smaller'));
+    expect(readMe).not.toHaveBeenCalled();
+  });
+
+  test('no request goes out through a hand-rolled fetch', async () => {
+    // The exact regression: a direct fetch() skips the api client's CSRF header
+    // and its API-origin prefix, so the backend answers 403 in dev and the
+    // request 404s in the production bundle — while a suite that stubbed global
+    // fetch stayed green. Anything sent here means the transport moved back out
+    // from under services/api.ts, where those two headers belong.
+    uploadOk();
+    const { container } = render(<AvatarPicker storedUrl={null} name="Ada" initial="A" onStored={vi.fn()} />);
+
+    await pickAndSettle(container, makeFile('me.png', 'image/png'));
+
+    await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+    expect(rawFetch).not.toHaveBeenCalled();
+  });
+
+  test('a CSRF refusal is reported as a refusal, not as a saved picture', async () => {
+    // The client retries a stale token once; when it still comes back 403 the
+    // picker must not fall through to the account re-read.
+    uploadRefused(403, 'invalid or missing CSRF token');
+    const onStored = vi.fn();
+    const { container } = render(<AvatarPicker storedUrl={null} name="Ada" initial="A" onStored={onStored} />);
+
+    await pickAndSettle(container, makeFile('me.png', 'image/png'));
+
+    await vi.waitFor(() => expect(alertText()).toBe('invalid or missing CSRF token'));
+    expect(onStored).not.toHaveBeenCalled();
+    expect(readMe).not.toHaveBeenCalled();
+    expect(shownImage()).toBeNull();
+  });
+
+  test('an upload the server accepted without a path is a failure', async () => {
+    upload.mockResolvedValueOnce({ ok: true, data: {} } as never);
+    const { container } = render(<AvatarPicker storedUrl={null} name="Ada" initial="A" onStored={vi.fn()} />);
+
+    await pickAndSettle(container, makeFile('me.png', 'image/png'));
+
+    await vi.waitFor(() => expect(alertText()).toMatch(/gave back no picture path/));
     expect(readMe).not.toHaveBeenCalled();
   });
 
@@ -224,12 +284,12 @@ describe('AvatarPicker', () => {
     await vi.waitFor(() => expect(alertText()).toMatch(/not accepted/));
     expect(shownImage()).toBeNull();
 
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(upload).not.toHaveBeenCalled();
     expect(revoked).toEqual(['blob:preview-1', 'blob:preview-2']);
   });
 
   test('a dropped file takes the same path as a picked one', async () => {
-    await respondOk();
+    uploadOk();
     const { container } = render(<AvatarPicker storedUrl={null} name="Ada" initial="A" onStored={vi.fn()} />);
     const stage = container.querySelector<HTMLElement>('.ps-avatar-stage');
     if (!stage) throw new Error('no drop stage rendered');
@@ -238,13 +298,13 @@ describe('AvatarPicker', () => {
       fireEvent.drop(stage, { dataTransfer: { files: [makeFile('drop.png', 'image/png')] } });
     });
 
-    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-    const form = (fetchMock.mock.calls[0][1] as RequestInit).body as FormData;
+    await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+    const form = upload.mock.calls[0][1] as FormData;
     expect((form.get('file') as File).name).toBe('drop.png');
   });
 
   test('leaving the page while a preview is pending gives the blob back', () => {
-    fetchMock.mockReturnValue(new Promise(() => {}));
+    upload.mockReturnValue(new Promise(() => {}));
     const { container, unmount } = render(<AvatarPicker storedUrl={null} name="Ada" initial="A" onStored={vi.fn()} />);
     pick(container, makeFile('me.png', 'image/png'));
     unmount();
@@ -252,7 +312,7 @@ describe('AvatarPicker', () => {
   });
 
   test('no answer at all says nothing was saved', async () => {
-    fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    uploadUnreachable();
     const { container } = render(<AvatarPicker storedUrl={null} name="Ada" initial="A" onStored={vi.fn()} />);
 
     await pickAndSettle(container, makeFile('me.png', 'image/png'));
@@ -262,7 +322,7 @@ describe('AvatarPicker', () => {
 
   test('when the account cannot be re-read the upload response is what shows', async () => {
     const onStored = vi.fn();
-    await respondOk();
+    uploadOk();
     readMe.mockResolvedValue({ ok: false, error: 'session expired' } as never);
     const { container } = render(<AvatarPicker storedUrl={null} name="Ada" initial="A" onStored={onStored} />);
 
@@ -274,7 +334,7 @@ describe('AvatarPicker', () => {
 
   test('a picture the account stored under another name is reported, not hidden', async () => {
     const onStored = vi.fn();
-    await respondOk('/uploads/avatars/abc-1-new.png');
+    uploadOk('/uploads/avatars/abc-1-new.png');
     meAnswers('/uploads/avatars/abc-0-older.png');
     const { container } = render(<AvatarPicker storedUrl={null} name="Ada" initial="A" onStored={onStored} />);
 

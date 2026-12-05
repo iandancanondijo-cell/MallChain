@@ -399,8 +399,9 @@ class AuthService {
       }
       if (store.state.wallet.address === address) {
         store.state.wallet.linkedOnServer = true;
-        store.commit();
       }
+      store.state.user.walletAddress = address;
+      store.commit();
       const body = (res.data || {}) as { referralCode?: string | null; referralActivated?: boolean };
       // The reward clock starts here, not at signup: the backend mints the
       // account's referral code in this same response (activateReferralCode),
@@ -451,10 +452,14 @@ class AuthService {
 
   /**
    * Canonical logout: revokes the session (server clears the cookie and
-   * denylists the JWT's jti), clears the local session marker, fully
-   * resets the app store (balances, wallet, in-progress flows —
-   * everything), and navigates to the landing page. The single source of
-   * truth for both manual "sign out" actions and forced logout on a 401.
+   * denylists the JWT's jti), clears the local session marker, ends the
+   * account session in the store, and navigates to the landing page. The
+   * device's encrypted wallet survives (store.resetSession) — a session
+   * ending, including the server's 30-minute expiry, must not delete keys
+   * the person set up here. The wallet is bound to its owner account, so a
+   * different account signing in drops it instead of inheriting it.
+   * The single source of truth for both manual "sign out" actions and
+   * forced logout on a 401.
    * Pass `navigate` when called from within a routed component; otherwise
    * falls back to setting the hash directly (the app's router is itself
    * just a `hashchange` listener, so this is equivalent).
@@ -473,7 +478,7 @@ class AuthService {
       });
     }
     this.clearSession();
-    store.reset();
+    store.resetSession();
     if (navigate) {
       navigate('/landing');
     } else {

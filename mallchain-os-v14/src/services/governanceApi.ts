@@ -36,12 +36,35 @@ export interface DepositParams {
 export interface VotingPower {
   address: string;
   totalStaked: string;
+  /** Bank (spendable) balance of the bond denom — what can still be delegated.
+   * null means the node could not be asked, which the UI must show as unknown
+   * rather than as a zero that blocks delegating. */
+  liquidStake: string | null;
   denom: string;
   delegations: Array<{ validatorAddress: string; amount: string; denom: string }>;
 }
 
+/** The chain's own governance rules, read live rather than assumed. */
+export interface GovRules {
+  available: boolean;
+  denom: string;
+  minDeposit: string | null;
+  maxDepositPeriod: string | null;
+  votingPeriod: string | null;
+  expeditedVotingPeriod: string | null;
+  expeditedMinDeposit: string | null;
+  quorum: string | null;
+  threshold: string | null;
+  vetoThreshold: string | null;
+  burnVoteVeto: boolean | null;
+  unbondingPeriod: string | null;
+  bondedStake: string | null;
+  /** quorum × bonded stake, in base units — the tally floor in tokens. */
+  quorumStake: string | null;
+}
+
 class GovernanceApi {
-  async listProposals(status?: string): Promise<ApiResult<{ proposals: Proposal[]; stats: { total: number; active: number } }>> {
+  async listProposals(status?: string): Promise<ApiResult<{ proposals: Proposal[]; stats: { total: number; active: number }; source?: 'v1' | 'v1beta1' | 'unavailable' }>> {
     return api.get('/api/governance/proposals', status ? { status } : undefined);
   }
 
@@ -55,6 +78,10 @@ class GovernanceApi {
 
   async getDepositParams(): Promise<ApiResult<{ params: DepositParams }>> {
     return api.get('/api/governance/deposit-params');
+  }
+
+  async getRules(): Promise<ApiResult<{ rules: GovRules }>> {
+    return api.get('/api/governance/params');
   }
 
   async getVotingPower(address: string): Promise<ApiResult<VotingPower>> {

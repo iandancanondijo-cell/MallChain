@@ -19,7 +19,7 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { CipherChallengeHost } from './CipherChallenge';
 import { requestMnemonic } from '../services/mnemonicAccess';
 import { store, WALLET_VAULT_STORAGE_KEY } from '../store/store';
-import { decryptMnemonic, encryptMnemonic } from '../services/security';
+import { decryptMnemonic, encryptMnemonic, hashPin } from '../services/security';
 import { notificationFeed } from '../services/notificationFeed';
 import { notificationsApi } from '../services/notificationsApi';
 
@@ -59,6 +59,10 @@ function deviceEvent(title: RegExp) {
 describe('CipherChallengeHost', () => {
   beforeEach(() => {
     localStorage.clear();
+    // A forced disconnect is durable now. Reset the singleton between cases so
+    // the next legacy-wallet fixture is not immediately stripped by the prior
+    // test's account tombstone.
+    store.reset();
     notificationFeed.reset();
     // Producers only raise feed events for a signed-in account, and the store
     // is a module singleton — so the previous test's "wallet disconnected"
@@ -89,6 +93,11 @@ describe('CipherChallengeHost', () => {
   });
 
   it('migrates a plaintext phrase to a cipher at the wallet gate, not by moving the user', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => (
+      String(input).includes('/api/wallet/pin/set-pin')
+        ? jsonResponse(200, { ok: true, methods: ['cipher'], activeMethod: 'cipher', protectionVersion: 1, hasSecretSet: true })
+        : jsonResponse(200, { ok: true, csrfToken: 'test-csrf' })
+    )));
     render(<CipherChallengeHost />);
     const granted = requestMnemonic();
 
@@ -111,6 +120,174 @@ describe('CipherChallengeHost', () => {
     const unlocked = await decryptMnemonic(onDisk!.pinEncryptedMnemonic, 'riverstone');
     expect(unlocked.decrypted).toBe(PHRASE);
     expect(JSON.parse(localStorage.getItem(OS_KEY)!).wallet.mnemonic).toBe('');
+  }, 30000);
+
+  it('unlocks with either enrolled method and opens that method\'s ciphertext', async () => {
+    const pinHash = await hashPin('13579246');
+    const cipherHash = await hashPin('riverstone19');
+    const pinEncrypted = await encryptMnemonic(PHRASE, '13579246');
+    const cipherEncrypted = await encryptMnemonic(PHRASE, 'riverstone19');
+    const w = store.state.wallet;
+    w.mnemonic = '';
+    w.credentials = {
+      pin: { hash: pinHash.hash!, encryptedMnemonic: pinEncrypted.encrypted! },
+      cipher: { hash: cipherHash.hash!, encryptedMnemonic: cipherEncrypted.encrypted! },
+    };
+    // Legacy mirrors follow the active cipher, but the PIN must remain usable.
+    w.pinHash = cipherHash.hash!;
+    w.pinEncryptedMnemonic = cipherEncrypted.encrypted!;
+    w.secretMode = 'cipher';
+    w.activeProtectionMethod = 'cipher';
+    w.protectionVersion = 2;
+    w.linkedOnServer = true;
+    store.commit();
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => (
+      String(input).includes('/verify-pin')
+        ? jsonResponse(200, {
+            ok: true,
+            valid: true,
+            method: 'pin',
+            methods: ['pin', 'cipher'],
+            activeMethod: 'cipher',
+            protectionVersion: 2,
+          })
+        : jsonResponse(200, { ok: true, csrfToken: 'test-csrf' })
+    )));
+
+    render(<CipherChallengeHost />);
+    const granted = requestMnemonic();
+    await screen.findByText(/Tap the glyphs of the cipher/i);
+    carve('13579246');
+    fireEvent.click(screen.getByRole('button', { name: /^Unlock$/i }));
+
+    await expect(granted).resolves.toBe(PHRASE);
+    expect(store.getEnrolledWalletMethods()).toEqual(['pin', 'cipher']);
+  }, 30000);
+
+  it('unlocks with a correct cipher the server rejects, without spending a strike', async () => {
+    // The stale-mirror case: the device holds a ciphertext this secret opens,
+    // but the server's bcrypt mirror is from a legacy record and no longer
+    // matches. Burning a strike here — and disconnecting on the third try —
+    // would punish the person for the server's stale hash.
+    const cipherHash = await hashPin('riverstone');
+    const encrypted = await encryptMnemonic(PHRASE, 'riverstone');
+    const w = store.state.wallet;
+    w.address = 'mallchain1qlegacylegacylegacylegacylegxk3';
+    w.mnemonic = '';
+    w.credentials = { cipher: { hash: cipherHash.hash!, encryptedMnemonic: encrypted.encrypted! } };
+    w.pinHash = cipherHash.hash!;
+    w.pinEncryptedMnemonic = encrypted.encrypted!;
+    w.secretMode = 'cipher';
+    w.activeProtectionMethod = 'cipher';
+    w.protectionVersion = 0;
+    w.linkedOnServer = true;
+    store.commit();
+
+    let setPinCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/verify-pin')) {
+        return jsonResponse(401, { ok: false, code: 'invalid_secret', valid: false, locked: false, attemptsRemaining: 2, error: 'Incorrect wallet secret' });
+      }
+      if (url.includes('/pin-status')) {
+        return jsonResponse(200, { ok: true, hasSecretSet: true, protectionVersion: 0, methods: [], activeMethod: '' });
+      }
+      if (url.includes('/set-pin')) {
+        setPinCalls += 1;
+        return jsonResponse(200, { ok: true, methods: ['cipher'], activeMethod: 'cipher', protectionVersion: 1, hasSecretSet: true });
+      }
+      return jsonResponse(200, { ok: true, csrfToken: 'test-csrf' });
+    }));
+
+    render(<CipherChallengeHost />);
+    const granted = requestMnemonic();
+    await screen.findByText(/Tap the glyphs of the cipher/i);
+    carve('riverstone');
+    fireEvent.click(screen.getByRole('button', { name: /^Unlock$/i }));
+
+    await expect(granted).resolves.toBe(PHRASE);
+    // No strike, no disconnect, and the stale mirror was repaired by replacing
+    // the legacy version-0 record with the hash that just unlocked.
+    expect(store.state.wallet.address).toBe('mallchain1qlegacylegacylegacylegacylegxk3');
+    expect(screen.queryByText(/Wrong cipher/i)).toBeNull();
+    await waitFor(() => expect(setPinCalls).toBe(1));
+  }, 30000);
+
+  it('opens the cipher blob even when the server labels the match as pin', async () => {
+    // A legacy record can name a cipher match 'pin' (its hash sat in pinHash),
+    // but this device has no pin credential — only the cipher one. Selecting the
+    // blob by the server's label would report the device as missing its own keys.
+    const cipherHash = await hashPin('riverstone19');
+    const encrypted = await encryptMnemonic(PHRASE, 'riverstone19');
+    const w = store.state.wallet;
+    w.address = 'mallchain1qlegacylegacylegacylegacylegxk3';
+    w.mnemonic = '';
+    w.credentials = { cipher: { hash: cipherHash.hash!, encryptedMnemonic: encrypted.encrypted! } };
+    w.pinHash = cipherHash.hash!;
+    w.pinEncryptedMnemonic = encrypted.encrypted!;
+    w.secretMode = 'cipher';
+    w.activeProtectionMethod = 'cipher';
+    w.protectionVersion = 2;
+    w.linkedOnServer = true;
+    store.commit();
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => (
+      String(input).includes('/verify-pin')
+        ? jsonResponse(200, { ok: true, valid: true, locked: false, method: 'pin', methods: ['pin'], activeMethod: 'pin', protectionVersion: 2 })
+        : jsonResponse(200, { ok: true, csrfToken: 'test-csrf' })
+    )));
+
+    render(<CipherChallengeHost />);
+    const granted = requestMnemonic();
+    await screen.findByText(/Tap the glyphs of the cipher/i);
+    carve('riverstone19');
+    fireEvent.click(screen.getByRole('button', { name: /^Unlock$/i }));
+
+    await expect(granted).resolves.toBe(PHRASE);
+  }, 30000);
+
+  it('records the method that actually unlocked as active, overriding a pin-first default', async () => {
+    // Both methods enrolled, but nothing was ever recorded as active, so the
+    // store falls back to "pin" and Security settings reported PIN active even
+    // though the user unlocks with the cipher. The unlock itself is the
+    // authoritative signal and must persist the cipher as the active method.
+    const pinHash = await hashPin('13579246');
+    const cipherHash = await hashPin('riverstone19');
+    const pinEncrypted = await encryptMnemonic(PHRASE, '13579246');
+    const cipherEncrypted = await encryptMnemonic(PHRASE, 'riverstone19');
+    const w = store.state.wallet;
+    w.mnemonic = '';
+    w.address = 'mallchain1qlegacylegacylegacylegacylegxk3';
+    w.credentials = {
+      pin: { hash: pinHash.hash!, encryptedMnemonic: pinEncrypted.encrypted! },
+      cipher: { hash: cipherHash.hash!, encryptedMnemonic: cipherEncrypted.encrypted! },
+    };
+    w.pinHash = pinHash.hash!;
+    w.pinEncryptedMnemonic = pinEncrypted.encrypted!;
+    w.secretMode = '';
+    w.activeProtectionMethod = '';
+    w.protectionVersion = 2;
+    w.linkedOnServer = true;
+    store.commit();
+    // The pin-first default is exactly the wrong label this test is fixing.
+    expect(store.getActiveWalletMethod()).toBe('pin');
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => (
+      String(input).includes('/verify-pin')
+        ? jsonResponse(200, { ok: true, valid: true, locked: false, method: 'pin', methods: ['pin', 'cipher'], activeMethod: 'pin', protectionVersion: 2 })
+        : jsonResponse(200, { ok: true, csrfToken: 'test-csrf' })
+    )));
+
+    render(<CipherChallengeHost />);
+    const granted = requestMnemonic();
+    await screen.findByText(/Tap the glyphs of the cipher/i);
+    carve('riverstone19');
+    fireEvent.click(screen.getByRole('button', { name: /^Unlock$/i }));
+
+    await expect(granted).resolves.toBe(PHRASE);
+    await waitFor(() => expect(store.getActiveWalletMethod()).toBe('cipher'));
+    expect(store.readPersistedWalletSecrets()?.activeProtectionMethod).toBe('cipher');
   }, 30000);
 
   it('offers create-or-connect rather than an import for a device that holds no keys', async () => {
@@ -212,9 +389,10 @@ describe('CipherChallengeHost', () => {
       carve(`zzzz${i}`);
       fireEvent.click(screen.getByRole('button', { name: /Unlock/i }));
       if (i < strikes && afterStrike) await afterStrike(i);
-      // Give an unsettled strike (no follow-up text to wait on) its chance to
-      // render before the next carve, the way a real finger does.
-      else if (i < strikes) await new Promise((r) => setTimeout(r, 0));
+      // Wait for the wall to become actionable again before the next carve. A
+      // wrong secret now runs a local bcrypt/AES check before it burns a strike,
+      // so the button reads "Verifying…" for a beat longer than one tick.
+      else if (i < strikes) await waitFor(() => expect(screen.getByRole('button', { name: /Unlock/i })).toBeTruthy());
     }
     // Wrapped, so `await driveWall(...)` cannot resolve the wallet promise for
     // the caller — the test has to decide when to look at it.

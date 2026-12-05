@@ -38,6 +38,7 @@ vi.mock('../../services/minesApi', () => ({
     uploadProof: vi.fn(),
     campaignTask: vi.fn(),
     openCampaignLink: vi.fn(),
+    forfeitOpen: vi.fn(),
   },
 }));
 
@@ -381,6 +382,8 @@ function pendingOpen(over: Partial<PendingOpen>): PendingOpen {
     platform: 'x',
     rate_per_task: 8,
     campaign_status: 'active',
+    campaign_fundable: true,
+    budget_remaining: 392,
     ...over,
   };
 }
@@ -427,6 +430,44 @@ describe('MinesParticipation — the attempt Discover no longer shows', () => {
     expect(await screen.findByText('Task link')).toBeInTheDocument();
     expect(minesApi.campaignTask).toHaveBeenCalledWith('c1');
     expect(screen.getByLabelText('Screenshot of you doing it')).toBeInTheDocument();
+  });
+
+  // When a payout drained the campaign, the screenshot the participant is
+  // about to upload would be refused on arrival. The row must say why and
+  // offer the only action that is still honest: retiring the spent open.
+  test('an open on a campaign that can no longer pay is close-only, with the reason shown', async () => {
+    vi.mocked(minesApi.pendingOpens).mockResolvedValue({
+      ok: true,
+      data: [pendingOpen({ campaign_fundable: false, budget_remaining: 2 })],
+    });
+    render(<MinesParticipation navigate={vi.fn()} />);
+
+    expect(await screen.findByText(/This campaign can no longer pay/)).toBeInTheDocument();
+    expect(screen.getByText(/remaining budget \(2 MLPTS\) is under one 8 MLPTS reward/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Finish the proof/ })).toBeNull();
+    expect(screen.getByRole('button', { name: /Close this open/ })).toBeInTheDocument();
+  });
+
+  // Closing is one-way and returns nothing, so it is confirmed first — and a
+  // declined confirm must not call the server.
+  test('closing an open is confirmed before it retires the row', async () => {
+    vi.mocked(minesApi.pendingOpens).mockResolvedValue({
+      ok: true,
+      data: [pendingOpen({ campaign_fundable: false, budget_remaining: 0 })],
+    });
+    // happy-dom ships no window.confirm, so stub one that records the ask.
+    const confirm = vi.fn(() => false);
+    vi.stubGlobal('confirm', confirm);
+    render(<MinesParticipation navigate={vi.fn()} />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /Close this open/ }));
+    expect(confirm).toHaveBeenCalled();
+    expect(minesApi.forfeitOpen).not.toHaveBeenCalled();
+
+    confirm.mockReturnValue(true);
+    vi.mocked(minesApi.forfeitOpen).mockResolvedValue({ ok: true, data: { forfeited: true, open_id: 'o1', slot: 1 } });
+    fireEvent.click(screen.getByRole('button', { name: /Close this open/ }));
+    await waitFor(() => expect(minesApi.forfeitOpen).toHaveBeenCalledWith('o1'));
   });
 
   // A rejected proof must not point back at a screen the server has already

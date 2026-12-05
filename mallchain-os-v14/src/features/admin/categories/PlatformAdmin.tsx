@@ -7,6 +7,10 @@
  *   • broadcast announcements     — /api/admin/notifications/broadcast
  *   • audit log viewer            — /api/admin/audit
  *   • reconciliation items + run  — /api/admin/reconciliation/*
+ *   • burn backlog + replay       — /api/admin/treasury/burn-backlog[/replay]
+ *   • balance parity + flow sync  — /api/admin/balance-parity, /api/admin/flow-sync/*
+ *     (rendered by PlatformBalance.tsx — see that file for why the report is read
+ *     from storage rather than re-computed on a poll)
  *   • role & category management  — /api/admin/users/:id/role, /:id/category
  *   • badge design upload         — /api/admin/badges/design
  *   • cross-category KPI overview — /api/admin/dashboard (superadmin-only,
@@ -23,6 +27,8 @@ import type {
   AdminUser,
   AuditLogEntry,
   BadgeDesignRecord,
+  BurnBacklog,
+  BurnReplayOutcome,
   IntegrityStatus,
   IntegrityVerifyResult,
   MaintenanceState,
@@ -31,6 +37,7 @@ import type {
 import { fmtNum, Modal, toast } from '../../../components/ui';
 import { store } from '../../../store/store';
 import { AdminErrorBanner, collectErrors, displayPii, useAdminPoller } from '../adminShared';
+import BalanceSection from './PlatformBalance';
 
 const MAINTENANCE_SCOPES = ['send', 'withdraw', 'buy', 'payment', 'marketplace', 'staking', 'vault', 'key-vault', 'badge', 'dex'];
 
@@ -67,6 +74,8 @@ export default function PlatformAdmin() {
       <MaintenanceSection />
       <BroadcastSection />
       <ReconciliationSection />
+      <BurnBacklogSection />
+      <BalanceSection />
       <AuditSection />
       <IntegritySection />
       <RolesSection />
@@ -426,7 +435,218 @@ function ReconciliationSection() {
   );
 }
 
+// ---------------------------------------------------------------- burn backlog --
+
+/**
+ * Cash-outs whose on-chain burn did not execute.
+ *
+ * Why this section exists at all: a SELL pays the seller through M-Pesa and the
+ * burn runs afterwards from the operator key, so a burn that fails does NOT fail
+ * the payout — it silently stops supply from being destroyed. The numbers stay
+ * in Mongo unless someone surfaces them, so this is that surface.
+ *
+ * What it deliberately does not do:
+ *   • "Preview" is the only automatic action, and it is a dry run that changes
+ *     nothing. Destroying supply never happens on a page load or a poll tick.
+ *   • Applying requires a second click inside a modal, and the button is hidden
+ *     when there is nothing outstanding.
+ *   • No deployment claims. Whether the node currently accepts MsgBurnMallcoin is
+ *     checked at the chain, not asserted here — this panel reports what the
+ *     backend recorded, and a rejection will arrive in `results[].reason`.
+ */
+function BurnBacklogSection() {
+  const [backlog, setBacklog] = useState<BurnBacklog | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [errors, setErrors] = useState<ReturnType<typeof collectErrors>>([]);
+  const [plan, setPlan] = useState<BurnReplayOutcome | null>(null);
+  const [busy, setBusy] = useState<'preview' | 'apply' | null>(null);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+
+  const load = async () => {
+    if (!backlog) setLoading(true);
+    const r = await adminApi.getBurnBacklog();
+    if (r.ok && r.data) {
+      setBacklog(r.data);
+      setErrors([]);
+    } else {
+      setErrors(collectErrors([['burn backlog', r]]));
+    }
+    setLoading(false);
+  };
+
+  useAdminPoller(() => void load(), 90000);
+
+  const preview = async () => {
+    setBusy('preview');
+    const r = await adminApi.replayBurnBacklog(false);
+    setBusy(null);
+    if (r.ok && r.data) {
+      setPlan(r.data);
+      setConfirmOpen(false);
+    } else {
+      toast(r.error || 'Could not build the replay plan', false);
+    }
+  };
+
+  const apply = async () => {
+    setBusy('apply');
+    const r = await adminApi.replayBurnBacklog(true);
+    setBusy(null);
+    if (r.ok && r.data) {
+      setPlan(r.data);
+      setConfirmOpen(false);
+      // Narrowed rather than cast: `apply:true` answers with the executed plan,
+      // but the union still has to be discriminated before any field of the
+      // applied branch is read.
+      if (!r.data.dryRun) {
+        toast(r.data.burned > 0
+          ? `${r.data.burned} burn(s) executed · ${r.data.mlcnsBurned} MLCNS destroyed · ${r.data.remaining} still outstanding`
+          : `Nothing burned — ${r.data.remaining} still outstanding`, r.data.burned > 0);
+      }
+      void load();
+    } else {
+      toast(r.error || 'Replay failed', false);
+    }
+  };
+
+  const outstanding = backlog?.sales ?? 0;
+  const owed = backlog?.mlcnsOwed ?? 0;
+
+  return (
+    <div className="card mt">
+      <div className="sec-title">
+        <h2>Burn backlog</h2>
+        <span className="sub">
+          cash-outs whose supply reduction did not run — the payout already went
+          out, so this is money that left circulation and did not leave supply
+        </span>
+        <button className="btn btn-ghost btn-sm" style={{ marginLeft: 'auto' }} onClick={() => void load()}>Refresh</button>
+      </div>
+      <AdminErrorBanner errors={errors} />
+
+      <div className="stat-grid" style={{ marginBottom: 12 }}>
+        <div className="card">
+          <div className="card-label">Sales awaiting burn</div>
+          <div className="card-value" style={{ color: outstanding ? 'var(--red)' : undefined }}>
+            {backlog ? fmtNum(outstanding) : '—'}
+          </div>
+          <div className="card-sub">{backlog ? (backlog.oldest ? `oldest ${timeAgo(backlog.oldest)}` : 'nothing recorded') : 'live from /treasury/burn-backlog'}</div>
+        </div>
+        <div className="card">
+          <div className="card-label">MLCNS owed to circulation</div>
+          <div className="card-value">{backlog ? fmtNum(owed) : '—'}</div>
+          <div className="card-sub">Σ burnAmount over the outstanding sales</div>
+        </div>
+        <div className="card">
+          <div className="card-label">Last replay this session</div>
+          <div className="card-value" style={{ fontSize: 15 }}>
+            {plan ? (plan.dryRun ? 'previewed only' : `${plan.burned} burned`) : 'none this session'}
+          </div>
+          <div className="card-sub">
+            {plan && !plan.dryRun
+              ? `signed with the ${plan.signingKeySource} operator key`
+              : 'nothing has been replayed from this page load'}
+          </div>
+        </div>
+      </div>
+
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+        <button className="btn btn-ghost btn-sm" disabled={busy !== null} onClick={() => void preview()}>
+          {busy === 'preview' ? 'Checking…' : 'Preview replay (dry run)'}
+        </button>
+        {outstanding > 0 && (
+          <button className="btn btn-primary btn-sm" disabled={busy !== null} onClick={() => setConfirmOpen(true)}>
+            Replay {outstanding} burn(s)…
+          </button>
+        )}
+        <span className="tiny" style={{ color: 'var(--txt-3)' }}>
+          burns are only ever replayed by a person, from this button — nothing schedules it
+        </span>
+      </div>
+
+      {plan && plan.dryRun && (
+        <div className="tiny" style={{ marginTop: 10, color: 'var(--txt-3)' }}>
+          Dry run: {plan.wouldReplay} sale(s), {fmtNum(plan.mlcnsOwed)} MLCNS would be destroyed. Nothing was sent to the chain.
+        </div>
+      )}
+      {plan && !plan.dryRun && (
+        <table className="tbl" style={{ marginTop: 12 }}>
+          <thead>
+            <tr><th>Sale</th><th>Outcome</th><th>Burn tx</th><th>Detail</th></tr>
+          </thead>
+          <tbody>
+            {plan.results.map((row) => (
+              <tr key={row.saleId}>
+                <td className="tiny mono">{row.saleId.slice(0, 14)}…</td>
+                <td><span className={`chip ${row.status === 'executed' ? 'green' : 'red'}`}>{row.status}</span></td>
+                <td className="tiny mono">{row.burnTxHash ? `${row.burnTxHash.slice(0, 16)}…` : '—'}</td>
+                <td className="tiny" style={{ maxWidth: 320 }}>{row.reason ?? (row.burnedMlcns ? `${row.burnedMlcns} MLCNS destroyed` : '—')}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+
+      {loading && !backlog && (
+        <div className="admin-state admin-state--loading" role="status">
+          <span className="admin-state__mark" aria-hidden="true" />
+          <strong>Loading burn backlog…</strong>
+        </div>
+      )}
+
+      {backlog && !backlog.items.length && !errors.length && (
+        <div className="empty" style={{ color: 'var(--txt-3)', padding: 20 }}>
+          No failed burns on record. That means no cash-out has left an
+          un-executed burn behind — not that burns are known to work in
+          production; with no cash-outs yet there is nothing to have failed.
+        </div>
+      )}
+      {backlog && backlog.items.length > 0 && (
+        <table className="tbl" style={{ marginTop: 12 }}>
+          <thead>
+            <tr><th>Sold</th><th>Seller</th><th>Burn owed</th><th>%</th><th>Last error recorded</th><th>When</th></tr>
+          </thead>
+          <tbody>
+            {backlog.items.map((item) => (
+              <tr key={item.saleId}>
+                <td className="num">{fmtNum(item.soldMlcns)}</td>
+                <td className="tiny mono">{item.sellerAddress.slice(0, 12)}…</td>
+                <td className="num">{fmtNum(item.burnOwedMlcns)}</td>
+                <td className="num">{item.burnPercentage}%</td>
+                <td className="tiny" style={{ maxWidth: 340 }}>{item.lastError || '—'}</td>
+                <td className="tiny">{timeAgo(item.createdAt)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+
+      {confirmOpen && (
+        <Modal title="Replay the outstanding burns" onClose={() => setConfirmOpen(false)}>
+          <p style={{ fontSize: 13.5, color: 'var(--txt-2)' }}>
+            This signs <b>{outstanding}</b> <code>MsgBurnMallcoin</code> transaction(s) from the
+            operator wallet and <b>permanently destroys {fmtNum(owed)} MLCNS</b> from circulation.
+            It cannot be undone, and it is recorded in the treasury ledger and the tamper-evident
+            audit chain against your account.
+          </p>
+          <p style={{ fontSize: 13.5, color: 'var(--txt-2)' }}>
+            Run <b>Preview replay (dry run)</b> first if you have not already — it reports the same
+            plan without sending anything.
+          </p>
+          <div className="modal-actions">
+            <button className="btn btn-ghost" onClick={() => setConfirmOpen(false)}>Cancel</button>
+            <button className="btn btn-primary" disabled={busy !== null} onClick={() => void apply()}>
+              {busy === 'apply' ? 'Replaying…' : `Destroy ${fmtNum(owed)} MLCNS`}
+            </button>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}
+
 // ------------------------------------------------------------------- audit log --
+
 
 function AuditSection() {
   const [logs, setLogs] = useState<AuditLogEntry[]>([]);

@@ -67,12 +67,13 @@ afterEach(() => {
   cleanup();
 });
 
-function renderChart() {
+function renderChart(buyKes: number | null = 0.72, sellKes: number | null = 0.7) {
   render(
     <WalletFlowChart
       address="mall1nma8m9jl3e5mscr0rrn93hq43thw7ve6xfee4f"
       balanceCoins={100}
-      midKes={2}
+      buyKes={buyKes}
+      sellKes={sellKes}
       currency="KES"
     />
   );
@@ -124,6 +125,31 @@ describe('7-day trend chip', () => {
     expect(await screen.findByText('No 7d trend recorded')).toBeTruthy();
     expect(screen.queryByText(/% MALL/)).toBeNull();
     expect(screen.getByText(/Recorded MALL price history covers 11h,/)).toBeTruthy();
+  });
+
+  test('uses the decimal endpoint quote when no verified live pair is supplied', async () => {
+    await priceResponse({
+      market_price: { buy_price: 0.72, sell_price: 0.7, mid: 0.71 },
+      history: [],
+      aggregates: { '7d': null },
+      window: { requested: '7d', covered: false, firstTs: null, lastTs: null },
+    });
+
+    renderChart(null, null);
+
+    expect(await screen.findByText('No 7d trend recorded')).toBeTruthy();
+    const chart = screen.getByRole('img', { name: /Line chart, 7 points:/ });
+    expect(chart.getAttribute('aria-label')).toContain('KES\u00a071.00');
+  });
+
+  test('says price history is unavailable when the request fails', async () => {
+    vi.mocked(fetchMarketPrice).mockRejectedValue(new Error('offline'));
+
+    renderChart();
+
+    expect(await screen.findByText('7d price history unavailable')).toBeTruthy();
+    expect(screen.getByText(/Price history could not be loaded/)).toBeTruthy();
+    expect(screen.queryByText(/no recorded MALL price samples/)).toBeNull();
   });
 
   test('says no samples rather than inventing a span when the store is empty', async () => {

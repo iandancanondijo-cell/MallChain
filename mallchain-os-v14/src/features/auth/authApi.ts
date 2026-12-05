@@ -1,10 +1,12 @@
 import { authService } from '../../services/auth';
+import { api } from '../../services/api';
 import { store } from '../../store/store';
 import { isRateLimited, getRateLimitErrorMessage, resetRateLimit } from '../../services/rateLimit';
 import { config } from '../../services/config';
+import { signInWithPasskey as passkeyCeremony } from '../../services/webauthnApi';
 
-export type Result = { ok: boolean; message?: string; /** Set on a 423 login_cooldown response — seconds until sign-in is allowed again. */ cooldownSeconds?: number };
-export type SignInData = { email: string; password: string; remember: boolean };
+export type Result = { ok: boolean; message?: string; /** False when registration succeeded but the verification email could not be sent. */ verificationSent?: boolean; /** Set on a 423 login_cooldown response — seconds until sign-in is allowed again. */ cooldownSeconds?: number; /** Set when the password was accepted but a second factor is still required. */ requires2fa?: boolean };
+export type SignInData = { email: string; password: string; remember: boolean; /** 6-digit authenticator code or a single-use backup code. */ otp?: string };
 export type SignUpData = { email: string; password: string; referral: string };
 
 const API_BASE = `${config.apiBaseUrl}/api`;
@@ -46,6 +48,10 @@ type AuthUser = {
   banned?: boolean;
   banReason?: string | null;
   kycLevel?: number;
+  // The address the account already holds on the server (User.walletAddress).
+  // Mapped into the store on sign-in so the dashboard/wallet/economy doors see
+  // the linked wallet immediately instead of only after the next full reload.
+  walletAddress?: string | null;
   // Set on the /api/auth/login + /api/auth/me responses when the user is a
   // category admin. null for superadmin/users. AdminApp uses it to land
   // the user directly in their category window.
@@ -66,6 +72,9 @@ function applyAuthUser(u?: AuthUser | null) {
   store.state.user.avatarUrl = u.avatarUrl || null;
   store.state.user.role = u.role || 'user';
   store.state.user.kycLevel = u.kycLevel ?? 1;
+  // Only overwrite when the payload carries the field: adoptAccount() may have
+  // already restored an address, and a payload without the key must not wipe it.
+  if (u.walletAddress !== undefined) store.state.user.walletAddress = u.walletAddress || null;
   store.state.user.frozen = !!u.banned;
   store.state.user.frozenReason = u.banned ? (u.banReason || null) : null;
   // adminCategory is null for superadmin (sees all) and for non-admins.
@@ -73,6 +82,62 @@ function applyAuthUser(u?: AuthUser | null) {
   // in the correct window on first paint.
   store.state.user.adminCategory = u.role === 'admin' ? (u.adminCategory || null) : null;
   store.commit();
+}
+
+/**
+ * Shared tail of every successful sign-in (password or passkey): adopt the
+ * returned identity, drop another account's device state, remember the session
+ * lifetime, then route by role — after one /me check so KYC level is fresh.
+ */
+async function completeSignIn(loginBody: { user?: AuthUser; expiresAt?: number }): Promise<Result> {
+  // Signing in over an account that is still live in this browser must not
+  // inherit its wallet, vault or address book. Same-account re-login keeps
+  // them, so a personal device doesn't lose its encrypted phrase.
+  const incomingId = loginBody?.user?.id;
+  if (incomingId && store.state.user.id && store.state.user.id !== incomingId) {
+    store.reset();
+  }
+  // The wallet kept across the last sign-out belongs to exactly one account.
+  // Re-adopting it here keeps a session lapse from costing the user their
+  // encrypted phrase, while a different account signing in drops it instead of
+  // inheriting it. Runs before applyAuthUser() so its commit persists the
+  // resolved owner.
+  if (incomingId) store.adoptAccount(incomingId);
+  if (typeof loginBody?.expiresAt === 'number') {
+    authService.setSession(loginBody.expiresAt);
+  }
+  applyAuthUser(loginBody?.user);
+
+  // Determine redirect based on role — admin/superadmin go to admin panel,
+  // regular users go to dashboard
+  const role = store.state.user.role;
+  const adminRedirect = (role === 'admin' || role === 'superadmin') ? '/admin' : '/';
+
+  // Check KYC status after login
+  const meRes = await fetch(`${API_BASE}/auth/me`, { credentials: "include" });
+  if (meRes.ok) {
+    const meBody = await meRes.json();
+    if (typeof meBody?.expiresAt === 'number') {
+      authService.setSession(meBody.expiresAt);
+    }
+    // /me is authoritative for the linked address; adopt it here so a fresh
+    // sign-in hydrates the wallet state the same way a full page load does.
+    if (meBody?.user && meBody.user.walletAddress !== undefined) {
+      store.state.user.walletAddress = meBody.user.walletAddress || null;
+      store.commit();
+    }
+    if (meBody.user?.kycLevel === 1 && role === 'user') {
+      // KYC not completed for regular user — dashboard shows the KYC gate modal
+      window.location.hash = "/";
+      return { ok: true };
+    }
+    // KYC completed or admin/superadmin (they bypass KYC gate), go to role-based destination
+    window.location.hash = adminRedirect;
+  } else {
+    // /me failed but login succeeded — still redirect based on role
+    window.location.hash = adminRedirect;
+  }
+  return { ok: true };
 }
 
 export const authApi = {
@@ -87,11 +152,22 @@ export const authApi = {
       const res = await fetch(`${API_BASE}/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(data),
+        // The backend verifies the password first and only then the second
+        // factor, so a 2FA account sends the same request twice: once with no
+        // otp (answered 200 { requires2fa: true }) and once with the code.
+        body: JSON.stringify({ ...data, otp: data.otp?.trim() || undefined }),
         credentials: "include",
       });
 
       if (res.ok) {
+        const loginBody = await res.json();
+        if (loginBody?.requires2fa) {
+          // The password was accepted; only the second factor is missing.
+          // Reset the client's per-email attempt budget so correcting a
+          // typo in the code is not counted as "3 attempts per minute".
+          resetRateLimit(rateLimitKey);
+          return { ok: false, requires2fa: true };
+        }
         // Reset rate limit on success
         resetRateLimit(rateLimitKey);
         // Cooldown is over as far as the server is concerned — drop any
@@ -99,43 +175,7 @@ export const authApi = {
         // a successful sign-in.
         authService.clearCooldown();
 
-        const loginBody = await res.json();
-        // Signing in over an account that is still live in this browser must
-        // not inherit its wallet, vault or address book. Same-account re-login
-        // keeps them, so a personal device doesn't lose its encrypted phrase.
-        const incomingId = loginBody?.user?.id;
-        if (incomingId && store.state.user.id && store.state.user.id !== incomingId) {
-          store.reset();
-        }
-        if (typeof loginBody?.expiresAt === 'number') {
-          authService.setSession(loginBody.expiresAt);
-        }
-        applyAuthUser(loginBody?.user);
-        
-        // Determine redirect based on role — admin/superadmin go to admin panel,
-        // regular users go to dashboard
-        const role = store.state.user.role;
-        const adminRedirect = (role === 'admin' || role === 'superadmin') ? '/admin' : '/';
-        
-        // Check KYC status after login
-        const meRes = await fetch(`${API_BASE}/auth/me`, { credentials: "include" });
-        if (meRes.ok) {
-          const meBody = await meRes.json();
-          if (typeof meBody?.expiresAt === 'number') {
-            authService.setSession(meBody.expiresAt);
-          }
-          if (meBody.user?.kycLevel === 1 && role === 'user') {
-            // KYC not completed for regular user — dashboard shows the KYC gate modal
-            window.location.hash = "/";
-            return { ok: true };
-          }
-          // KYC completed or admin/superadmin (they bypass KYC gate), go to role-based destination
-          window.location.hash = adminRedirect;
-        } else {
-          // /me failed but login succeeded — still redirect based on role
-          window.location.hash = adminRedirect;
-        }
-        return { ok: true };
+        return completeSignIn(loginBody);
       }
 
       const error = await res.json();
@@ -150,6 +190,19 @@ export const authApi = {
     } catch (err) {
       return { ok: false, message: "Network error. Please try again." };
     }
+  },
+
+  /**
+   * Sign in with a passkey. The ceremony (browser prompt → server verify) is in
+   * services/webauthnApi; once a session cookie is set this runs the exact same
+   * post-login steps as a password sign-in, so the redirected destination,
+   * KYC gate and store reset are identical either way.
+   */
+  async signInWithPasskey(): Promise<Result> {
+    const res = await passkeyCeremony();
+    if (!res.ok) return { ok: false, message: res.message };
+    authService.clearCooldown();
+    return completeSignIn({ user: res.user, expiresAt: res.expiresAt });
   },
 
   async signUp(data: SignUpData): Promise<Result> {
@@ -188,9 +241,21 @@ export const authApi = {
           authService.setSession(body.expiresAt);
         }
         applyAuthUser(body?.user);
+        // The backend now emails the signup code from register itself; this
+        // call retries if that delivery failed, and the server answers
+        // alreadySent inside its window so no duplicate email is produced.
+        // Uses the shared client because the endpoint requires the CSRF
+        // header on cookie-authenticated POSTs.
+        let verificationSent = true;
+        try {
+          const codeRes = await api.post('/api/email-management/send-signup-code', {});
+          verificationSent = codeRes.ok;
+        } catch {
+          verificationSent = false;
+        }
         // After successful signup, go to dashboard (KYC gate modal handles verification)
         window.location.hash = "/";
-        return { ok: true };
+        return { ok: true, verificationSent };
       }
 
       const error = await res.json();
@@ -215,8 +280,63 @@ export const authApi = {
     }
   },
 
-  async forgot(): Promise<Result> {
-    // TODO: Open your password reset flow here.
-    return { ok: true };
+  /**
+   * Start a password reset. The backend answers with the same generic message
+   * whether or not the address has an account (no account-enumeration oracle),
+   * so a successful-looking response means "check your inbox", not "we found
+   * you".
+   */
+  async requestPasswordReset(email: string): Promise<Result> {
+    try {
+      const res = await fetch(`${API_BASE}/auth/forgot-password`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: email.trim() }),
+        credentials: "include",
+      });
+      if (res.ok) {
+        return { ok: true, message: "If an account exists for that address, a reset code is on its way." };
+      }
+      const error = await res.json().catch(() => null);
+      return { ok: false, message: describeAuthError(error, "We could not start the reset. Please try again.") };
+    } catch (err) {
+      return { ok: false, message: "Network error. Please try again." };
+    }
+  },
+
+  /**
+   * Complete a password reset with the emailed code. A wrong/expired code is a
+   * 400 from the backend (never 401), so it surfaces here as a plain failure
+   * and does not trip the global session-expiry handler.
+   */
+  async resetPassword(data: { email: string; code: string; newPassword: string }): Promise<Result> {
+    try {
+      const res = await fetch(`${API_BASE}/auth/reset-password`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: data.email.trim(),
+          code: data.code.trim(),
+          newPassword: data.newPassword,
+        }),
+        credentials: "include",
+      });
+      if (res.ok) {
+        return { ok: true, message: "Your password has been reset. Sign in with your new password." };
+      }
+      const error = await res.json().catch(() => null);
+      const details = error?.details;
+      if (details?.code === "invalid_reset" && typeof details.attemptsRemaining === "number") {
+        return {
+          ok: false,
+          message: `${error?.error || "That code is not correct."} ${details.attemptsRemaining} attempt${
+            details.attemptsRemaining === 1 ? "" : "s"
+          } left.`,
+        };
+      }
+      return { ok: false, message: describeAuthError(error, "We could not reset your password. Please try again.") };
+    } catch (err) {
+      return { ok: false, message: "Network error. Please try again." };
+    }
   },
 };

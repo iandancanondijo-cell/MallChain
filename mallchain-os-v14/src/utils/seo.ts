@@ -172,12 +172,13 @@ export const SEO_PRESETS = {
 
   marketplace: {
     title: 'Marketplace · Mallchain',
-    description: 'Browse and trade digital assets securely on Mallchain\'s decentralized marketplace.',
-    keywords: 'marketplace, buy, sell, trade, assets, crypto',
+    description: 'Browse public product and shop listings. Account access, a linked wallet and identity checks apply to checkout and seller actions.',
+    keywords: 'marketplace, products, shops, sellers, mallchain, mall',
+    robots: 'index, follow',
     structured: {
       '@type': 'CollectionPage',
       name: 'Mallchain Marketplace',
-      description: 'Decentralized marketplace for digital assets',
+      description: 'Public product discovery with account-gated MALL checkout and seller tools',
     },
   },
 
@@ -209,6 +210,70 @@ export const SEO_PRESETS = {
     },
   },
 
+  terms: {
+    title: 'Terms of Service · Mallchain',
+    description:
+      'Rules and risk disclosures for Mallchain accounts, wallets, marketplace escrow, MLCNS, MLPTS and supported payment services.',
+    keywords: 'mallchain, terms of service, marketplace, wallet, escrow, digital assets',
+    robots: 'index, follow',
+    structured: {
+      '@type': 'WebPage',
+      name: 'Mallchain Terms of Service',
+      description: 'Terms for using Mallchain accounts, wallets and marketplace services',
+    },
+  },
+
+  privacy: {
+    title: 'Privacy Policy · Mallchain',
+    description:
+      'How Mallchain handles account, identity, wallet-linking, transaction and support information, including privacy rights and retention.',
+    keywords: 'mallchain, privacy policy, data protection, kenya data protection act, user rights',
+    robots: 'index, follow',
+    structured: {
+      '@type': 'WebPage',
+      name: 'Mallchain Privacy Policy',
+      description: 'Data practices and privacy rights for Mallchain services',
+    },
+  },
+
+  tokenomics: {
+    title: 'Tokenomics & Value Flows · Mallchain',
+    description: 'Clear MLCNS, MLPTS and MALL roles, source-default issuance, conversion windows, burns, liquidity and current payment limitations.',
+    keywords: 'mallchain, tokenomics, mlcns, mlpts, mall, emissions, liquidity, burn, conversion',
+    robots: 'index, follow',
+    structured: {
+      '@type': 'TechArticle',
+      name: 'Mallchain Tokenomics & Value Flows',
+      description: 'Asset roles, issuance and value-flow disclosures with source-versus-runtime distinctions',
+    },
+  },
+
+  docs: {
+    title: 'Documentation · Mallchain',
+    description:
+      'Mallchain network, wallet, marketplace, node, payment and developer documentation with current availability and limitations.',
+    keywords: 'mallchain, documentation, node, wallet, marketplace, developer, rpc',
+    robots: 'index, follow',
+    structured: {
+      '@type': 'TechArticle',
+      name: 'Mallchain Documentation',
+      description: 'Practical documentation for the Mallchain network and application',
+    },
+  },
+
+  security: {
+    title: 'Security & Disclosure · Mallchain',
+    description:
+      'Mallchain security boundaries, independent audit status, vulnerability reporting and privacy-disclosure information.',
+    keywords: 'mallchain, security, vulnerability disclosure, audit status, bug bounty',
+    robots: 'index, follow',
+    structured: {
+      '@type': 'WebPage',
+      name: 'Mallchain Security & Disclosure',
+      description: 'Security posture, reporting guidance and audit limitations',
+    },
+  },
+
   dmca: {
     title: 'DMCA Policy · Mallchain',
     description:
@@ -225,19 +290,14 @@ export const SEO_PRESETS = {
   mallpointsPurchase: {
     title: 'Purchase Mallpoints · Mallchain',
     description:
-      'Buy MLPTS Mallpoints with M-Pesa at KSH 2 per point. Earn points by completing mining tasks or top up instantly to convert into Mallcoin.',
-    keywords: 'mallpoints, mlpts, m-pesa, buy crypto, mallchain, creator economy',
+      'Review the configured MLPTS platform peg, M-Pesa availability and conversion limits. Payment and settlement status must be confirmed in the transaction flow.',
+    keywords: 'mallpoints, mlpts, m-pesa, mallchain, creator economy, conversion',
     robots: 'index, follow',
     twitterCard: 'summary_large_image' as const,
     structured: {
-      '@type': 'Product',
+      '@type': 'WebPage',
       name: 'MLPTS Mallpoints',
-      description: 'Mallchain Network loyalty points, priced at KSH 2 each via M-Pesa',
-      offers: {
-        '@type': 'Offer',
-        price: 2,
-        priceCurrency: 'KES',
-      },
+      description: 'Configured point peg, payment availability and conversion limitations',
     },
   },
 };
@@ -254,6 +314,11 @@ export function getSEOForRoute(path: string): SEOConfig {
   if (cleanPath.startsWith('/wallet')) return SEO_PRESETS.wallet;
   if (cleanPath.startsWith('/staking')) return SEO_PRESETS.staking;
   if (cleanPath.startsWith('/help') || cleanPath.startsWith('/edu')) return SEO_PRESETS.help;
+  if (cleanPath === '/terms') return SEO_PRESETS.terms;
+  if (cleanPath === '/privacy') return SEO_PRESETS.privacy;
+  if (cleanPath === '/tokenomics') return SEO_PRESETS.tokenomics;
+  if (cleanPath === '/docs') return SEO_PRESETS.docs;
+  if (cleanPath === '/security-audit') return SEO_PRESETS.security;
   if (cleanPath === '/dmca') return SEO_PRESETS.dmca;
   if (cleanPath === '/mallpoints-purchase') return SEO_PRESETS.mallpointsPurchase;
   // Private surfaces — never let search engines index them.

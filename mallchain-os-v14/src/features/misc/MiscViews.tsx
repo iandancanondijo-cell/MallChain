@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { store } from '../../store/store';
 import { useStoreVersion, toast } from '../../components/ui';
+import { useContentProtection } from '../../hooks/useContentProtection';
 import {
   NOTIF_KINDS,
   NOTIF_KIND_LABEL,
@@ -8,6 +9,7 @@ import {
 } from '../../services/notificationsApi';
 import {
   groupByDay,
+  notifFieldLabel,
   timeAgo,
   useNotificationFeed,
   type FeedEntry,
@@ -110,6 +112,17 @@ const KIND_ICONS: Record<NotifKind, string> = {
   system: '⚙',
 };
 
+/** Where each kind is acted on — every notification card gets an "Open" link
+ *  so the row leads somewhere usable, not just readable. */
+const KIND_ROUTES: Partial<Record<NotifKind, string>> = {
+  transaction: '/wallet',
+  security: '/settings',
+  governance: '/governance',
+  campaign: '/mines',
+  marketing: '/marketplace',
+  badge: '/profile',
+};
+
 /** Only primitives get rendered out of a notification's `data` payload — the
  *  backend stores it as Mixed, so a nested object or array would otherwise
  *  show up as "[object Object]" or crash on React's child rules. */
@@ -118,30 +131,14 @@ function dataFields(data: unknown): Array<[string, string]> {
   return Object.entries(data as Record<string, unknown>)
     .filter(([, v]) => v === null || ['string', 'number', 'boolean'].includes(typeof v))
     .slice(0, 6)
-    .map(([k, v]) => [fieldLabel(k), v === null ? '—' : String(v)]);
-}
-
-/** Keys arrive as whatever the producer called them (`txHash`, `proof_url`,
- *  `ip`) — a detail list that reads like a database dump is not finished. */
-const FIELD_ABBREVIATIONS: Record<string, string> = {
-  ip: 'IP', id: 'ID', url: 'URL', tx: 'Transaction', kyc: 'KYC', api: 'API',
-  usd: 'USD', kes: 'KES', pin: 'Cipher', otp: 'OTP', ref: 'Reference',
-};
-
-function fieldLabel(key: string): string {
-  const words = key
-    .replace(/[_-]+/g, ' ')
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .trim()
-    .split(' ');
-  return words
-    .map((word) => FIELD_ABBREVIATIONS[word.toLowerCase()] ?? word[0].toUpperCase() + word.slice(1))
-    .join(' ');
+    .map(([k, v]) => [notifFieldLabel(k), v === null ? '—' : String(v)]);
 }
 
 export const NotificationsView = () => {
   useStoreVersion();
   const st = store.state;
+  const pageRef = useRef<HTMLDivElement>(null);
+  useContentProtection(pageRef, true);
   const [kindFilter, setKindFilter] = useState<'all' | NotifKind>('all');
   const [readFilter, setReadFilter] = useState<'all' | 'unread'>('all');
   const [query, setQuery] = useState('');
@@ -199,7 +196,7 @@ export const NotificationsView = () => {
   ].filter(Boolean);
 
   return (
-    <div>
+    <div ref={pageRef}>
       <div className="view-head">
         <h1 className="text-gradient">Notifications</h1>
         <span className="sub">{unread > 0 ? `${unread} unread` : 'All caught up'}</span>
@@ -307,6 +304,9 @@ export const NotificationsView = () => {
                     <div className="nc-meta">
                       <span className="chip">{NOTIF_KIND_LABEL[entry.kind]}</span>
                       <span className="tiny nc-time" title={new Date(entry.createdAt).toLocaleString()}>{timeAgo(entry.createdAt)}</span>
+                      {KIND_ROUTES[entry.kind] && (
+                        <a className="nc-open" href={'#' + KIND_ROUTES[entry.kind]} onClick={(e) => e.stopPropagation()}>Open</a>
+                      )}
                       {entry.source === 'device' && (
                         <span className={'chip ' + (entry.sync === 'unsynced' ? 'red' : 'gold')}>
                           {entry.sync === 'unsynced' ? 'This device only' : 'Saving…'}
@@ -356,6 +356,10 @@ export const NotificationsView = () => {
 
       <div className="tiny nc-note">
         Dismissing archives a notification on your account — it disappears from every device and stops counting towards your unread total. Filters and search apply to the notifications loaded here; older ones arrive as you load them.
+      </div>
+
+      <div className="capture-note">
+        Content protected — copy and screenshots blocked
       </div>
     </div>
   );

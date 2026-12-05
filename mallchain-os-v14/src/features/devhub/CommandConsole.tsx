@@ -6,6 +6,7 @@ import { runCommand, type LogLevel } from '../../services/commandRunner';
 import { requestMnemonic } from '../../services/mnemonicAccess';
 import type { WasmInspection } from '../../services/wasmInspect';
 import { formatBytes } from '../../services/wasmInspect';
+import { isWasmTransactionKind, WASM_TX_UNAVAILABLE_REASON } from '../../services/wasmTx';
 
 type Verbosity = 'all' | 'important' | 'errors';
 type ExampleGroup = 'all' | 'read' | 'funds' | 'write';
@@ -22,7 +23,7 @@ const MARK: Record<LogEntry['level'], string> = { cmd: '›', info: '·', ok: '�
 const GROUP_OF: Record<string, ExampleGroup> = {
   balance: 'read', send: 'funds', stake: 'funds', unstake: 'funds', delegate: 'funds', undelegate: 'funds',
   swap: 'funds', escrow: 'funds', release: 'funds', propose: 'funds',
-  vote: 'write', dispute: 'write', storeCode: 'write', instantiate: 'write', deploy: 'write', execute: 'write',
+  vote: 'write', dispute: 'write',
 };
 const LEVEL_RANK: Record<LogEntry['level'], number> = { cmd: 2, error: 3, warn: 2, ok: 2, info: 1 };
 const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour12: false });
@@ -41,11 +42,9 @@ function paramRows(command: ParsedCommand): Array<[string, string]> {
  * app screen uses. Nothing is invented: an unparseable sentence says so, and a
  * failed broadcast prints the chain's own error.
  */
-export function CommandConsole({ wasm, onOpenDeploy, seed }: {
+export function CommandConsole({ wasm, onOpenWasmLab }: {
   wasm: WasmInspection | null;
-  onOpenDeploy: () => void;
-  /** A command handed over from the Deploy bench. A new object each time. */
-  seed?: { text: string; id: number } | null;
+  onOpenWasmLab: () => void;
 }) {
   useStoreVersion();
   const fromAddress = store.state.wallet.address;
@@ -83,13 +82,6 @@ export function CommandConsole({ wasm, onOpenDeploy, seed }: {
     () => (autoParse && input.trim() ? parseCommand(input, fromAddress) : null),
     [autoParse, input, fromAddress],
   );
-
-  useEffect(() => {
-    if (!seed) return;
-    setInput(seed.text);
-    setHistoryAt(-1);
-    composerRef.current?.focus();
-  }, [seed]);
 
   const append = useCallback((level: LogEntry['level'], text: string, result?: Record<string, string | number>) => {
     seq.current += 1;
@@ -129,12 +121,14 @@ export function CommandConsole({ wasm, onOpenDeploy, seed }: {
     }
 
     const command = result.command;
-    append('info', command.summary);
-
-    if (command.needsWasm && !wasm) {
-      append('error', 'No .wasm attached. Open the Deploy tab, inspect a compiled module, then send it here.');
+    // Defence in depth: even if a future parser regression produces a WASM
+    // intent, the console stops before confirmation, wallet checks or the wall.
+    if (isWasmTransactionKind(command.intent.kind)) {
+      append('error', WASM_TX_UNAVAILABLE_REASON);
       return;
     }
+    append('info', command.summary);
+
     if (command.needsMnemonic && !fromAddress) {
       append('error', 'No wallet is connected on this device, so there is nothing to sign with. Connect one in Wallet first.');
       return;
@@ -162,8 +156,6 @@ export function CommandConsole({ wasm, onOpenDeploy, seed }: {
       const outcome = await runCommand(command, {
         fromAddress,
         mnemonic,
-        wasm: wasm?.data ?? null,
-        wasmName: wasm?.fileName,
         log: (level, message) => { if (!cancelled.current) append(level, message); },
       });
       if (cancelled.current) return;
@@ -181,7 +173,7 @@ export function CommandConsole({ wasm, onOpenDeploy, seed }: {
       mnemonic = null;
       if (!cancelled.current) setRunning(false);
     }
-  }, [append, confirmFunds, fromAddress, running, wasm]);
+  }, [append, confirmFunds, fromAddress, running]);
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -233,7 +225,6 @@ export function CommandConsole({ wasm, onOpenDeploy, seed }: {
   };
 
   const ready = parsed?.ok === true && !running;
-  const missingWasm = parsed?.ok === true && parsed.command.needsWasm && !wasm;
 
   return (
     <div className="dh-console">
@@ -249,12 +240,12 @@ export function CommandConsole({ wasm, onOpenDeploy, seed }: {
             value={input}
             onChange={(e) => { setInput(e.target.value); setHistoryAt(-1); }}
             onKeyDown={onKeyDown}
-            placeholder={'say what you want the chain to do…\ne.g. send 25 MALL to mall1… · vote yes on proposal 12 · deploy label "counter" init {"count":0}'}
+            placeholder={'say what you want the chain to do…\ne.g. send 25 MALL to mall1… · vote yes on proposal 12 · swap 100 stake for umall in pool 1 min 90 umall'}
             spellCheck={false}
             aria-label="Natural-language chain command"
           />
           <div className="dh-composer-foot">
-            <button className="btn btn-primary" onClick={() => run(input)} disabled={!ready || missingWasm}>
+            <button className="btn btn-primary" onClick={() => run(input)} disabled={!ready}>
               {running ? <><span className="spin" /> Running…</> : 'Parse & run'}
             </button>
             <button className="btn btn-ghost btn-sm" onClick={() => { setInput(''); composerRef.current?.focus(); }} disabled={!input}>Clear</button>
@@ -287,15 +278,6 @@ export function CommandConsole({ wasm, onOpenDeploy, seed }: {
                   <div className="dh-param-k">signature</div>
                   <div className="dh-param-v">{parsed.command.needsMnemonic ? 'offline on this device, after the cipher wall' : 'none — read only'}</div>
                 </div>
-              </div>
-            </div>
-          )}
-
-          {missingWasm && (
-            <div className="dh-parse-error" style={{ borderColor: 'rgba(232,121,249,0.45)', background: 'rgba(232,121,249,0.08)' }}>
-              <b style={{ color: 'var(--dh-magenta)' }}>This command uploads a module, and none is attached.</b>
-              <div className="dh-parse-hint">
-                <button className="btn btn-ghost btn-sm" onClick={onOpenDeploy}>Open the Deploy tab</button>
               </div>
             </div>
           )}
@@ -339,17 +321,17 @@ export function CommandConsole({ wasm, onOpenDeploy, seed }: {
             {fromAddress && !canSign && <span className="dh-verdict bad">no keys here</span>}
           </div>
           <div className="dh-rail-row">
-            <span className="dh-rail-label">Module</span>
+            <span className="dh-rail-label">WASM inspection</span>
             {wasm ? (
               <>
                 <span className="dh-wallet">{wasm.fileName} · {formatBytes(wasm.bytes)}</span>
-                <span className={'dh-verdict ' + (wasm.ok ? 'ok' : 'bad')}>{wasm.ok ? 'valid' : 'rejected'}</span>
-                <button className="btn btn-ghost btn-sm" onClick={onOpenDeploy}>Change</button>
+                <span className={'dh-verdict ' + (wasm.ok ? 'ok' : 'bad')}>{wasm.ok ? 'inspection passed' : 'checks failed'}</span>
+                <button className="btn btn-ghost btn-sm" onClick={onOpenWasmLab}>Open lab</button>
               </>
             ) : (
               <>
-                <span className="dh-wallet none">none attached</span>
-                <button className="btn btn-ghost btn-sm" onClick={onOpenDeploy}>Attach .wasm</button>
+                <span className="dh-wallet none">no module inspected</span>
+                <button className="btn btn-ghost btn-sm" onClick={onOpenWasmLab}>Open WASM lab</button>
               </>
             )}
           </div>

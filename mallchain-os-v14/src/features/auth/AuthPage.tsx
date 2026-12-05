@@ -3,6 +3,7 @@ import Particles from "./Particles";
 import Ring from "./Ring";
 import { authApi } from "./authApi";
 import { authService } from "../../services/auth";
+import { passkeysSupported } from "../../services/webauthnApi";
 import "./auth.css";
 
 type Mode = "login" | "register";
@@ -11,6 +12,17 @@ type Status = { text: string; bad: boolean } | null;
 type PwStrength = "weak" | "medium" | "strong";
 
 const emailRe = /^[^\s@]+@[^\s@]+\.[A-Za-z]{2,}$/;
+
+/**
+ * Google sign-in stays hidden unless the deployment is wired end to end:
+ * backend GOOGLE_CLIENT_ID/SECRET *and* the exact callback URI registered in
+ * the Google Cloud console for this origin. Checked on 2026-11-30 — both
+ * http://localhost:4000 and https://api.mallchain.network returned
+ * redirect_uri_mismatch — so the button is off by default rather than sending
+ * every visitor to a dead end. After registering the callbacks, build with
+ * VITE_ENABLE_GOOGLE_SIGNIN=true.
+ */
+const GOOGLE_SIGNIN_ENABLED = (import.meta.env.VITE_ENABLE_GOOGLE_SIGNIN ?? "") === "true";
 
 /**
  * Mirror of the server's register schema (backend inputValidation.js
@@ -214,6 +226,10 @@ export default function AuthPage() {
   const [status, setStatus] = useState<Status>(null);
   const [errors, setErrors] = useState<Errors>({});
   const [busy, setBusy] = useState(false);
+  // Password reset replaces the forms with a small two-step flow (request a
+  // code, then enter code + new password) rather than routing elsewhere: the
+  // reset endpoints are public, and this keeps the visitor on one page.
+  const [resetOpen, setResetOpen] = useState(false);
 
   // Session policy (2026-11): after a 30-minute session ends the account is
   // locked out for a 15-minute cooldown. While the countdown runs, the login
@@ -234,6 +250,14 @@ export default function AuthPage() {
   const [inEmail, setInEmail] = useState("");
   const [inPass, setInPass] = useState("");
   const [remember, setRemember] = useState(true);
+  // Set when the backend accepts the password but asks for a second factor.
+  // The field must take BOTH a 6-digit authenticator code and a single-use
+  // backup code: a PC without a biometric sensor may hold no passkey at all,
+  // and the backup codes are the only way back in from paper.
+  const [requires2fa, setRequires2fa] = useState(false);
+  const [otp, setOtp] = useState("");
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const supportsPasskeys = useMemo(() => passkeysSupported(), []);
 
   // sign up
   const [upEmail, setUpEmail] = useState("");
@@ -246,10 +270,13 @@ export default function AuthPage() {
   useEffect(() => {
     const onHash = () => {
       setModeState(readMode());
+      setResetOpen(false);
       const ref = readRef();
       if (ref) setReferral(ref);
       setErrors({});
       setStatus(null);
+      setRequires2fa(false);
+      setOtp("");
       // Google OAuth lockout redirect (#/auth?mode=login&cooldown=...) can
       // land here while the page is already mounted — adopt it.
       adoptCooldownFromQuery();
@@ -260,6 +287,7 @@ export default function AuthPage() {
   }, []);
 
   const go = (m: Mode) => {
+    setResetOpen(false);
     window.location.hash = `/auth?mode=${m}`;
   };
 
@@ -273,13 +301,25 @@ export default function AuthPage() {
     const next: Errors = {};
     if (!emailRe.test(inEmail.trim())) next.email = "Enter a valid email address.";
     if (!inPass) next.password = "Enter your password.";
+    if (requires2fa && !otp.trim()) next.otp = "Enter an authenticator code or a backup code.";
     setErrors(next);
     if (Object.keys(next).length) return;
 
     setBusy(true);
     try {
-      const r = await authApi.signIn({ email: inEmail.trim(), password: inPass, remember });
-      if (r.cooldownSeconds && r.cooldownSeconds > 0) {
+      const r = await authApi.signIn({
+        email: inEmail.trim(),
+        password: inPass,
+        remember,
+        otp: requires2fa ? otp.trim() : undefined,
+      });
+      if (r.requires2fa) {
+        // Password accepted; the account has 2FA enabled. Reveal the code
+        // field and send the next submit with the second factor attached.
+        setRequires2fa(true);
+        setOtp("");
+        setStatus({ text: "One more step: enter your authenticator code or a backup code.", bad: false });
+      } else if (r.cooldownSeconds && r.cooldownSeconds > 0) {
         // Structured 423 login_cooldown — the countdown card takes over from
         // the generic error line, showing the server's remaining time.
         setCooldownSeconds(Math.ceil(r.cooldownSeconds));
@@ -292,6 +332,23 @@ export default function AuthPage() {
       fail("We could not reach the network. Check your connection and try again.");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function onPasskeySignIn() {
+    setStatus(null);
+    setPasskeyBusy(true);
+    try {
+      const r = await authApi.signInWithPasskey();
+      if (!r.ok) {
+        fail(r.message ?? "That passkey could not be used. Try your password instead.");
+      } else {
+        done("Signed in. Welcome back.");
+      }
+    } catch {
+      fail("We could not complete passkey sign-in. Try again or use your password.");
+    } finally {
+      setPasskeyBusy(false);
     }
   }
 
@@ -311,9 +368,13 @@ export default function AuthPage() {
     setBusy(true);
     try {
       const r = await authApi.signUp({ email: upEmail.trim(), password: upPass, referral: referral.trim() });
-      r.ok
-        ? done("Account created. Check your email to verify it, then continue to identity verification.")
-        : fail(r.message ?? "We could not create the account. Try again.");
+      if (!r.ok) {
+        fail(r.message ?? "We could not create the account. Try again.");
+      } else if (r.verificationSent === false) {
+        fail("Account created, but we could not send the verification email. Open Settings → Email to resend it.");
+      } else {
+        done("Account created. Check your email for the verification code, then continue to identity verification.");
+      }
     } catch {
       fail("We could not reach the network. Check your connection and try again.");
     } finally {
@@ -360,6 +421,10 @@ export default function AuthPage() {
       </div>
 
       <main className="card">
+        {resetOpen ? (
+          <ResetPassword initialEmail={inEmail} onClose={() => setResetOpen(false)} />
+        ) : (
+          <>
         <div className="switch" role="tablist" aria-label="Account">
           <button
             type="button"
@@ -402,7 +467,11 @@ export default function AuthPage() {
               label="Email address"
               type="email"
               value={inEmail}
-              onChange={setInEmail}
+              onChange={(v) => {
+                setInEmail(v);
+                // A different account means a different second factor.
+                if (requires2fa) { setRequires2fa(false); setOtp(""); }
+              }}
               placeholder="you@example.com"
               autoComplete="email"
               error={errors.email}
@@ -413,12 +482,32 @@ export default function AuthPage() {
               label="Password"
               type="password"
               value={inPass}
-              onChange={setInPass}
+              onChange={(v) => {
+                setInPass(v);
+                if (requires2fa) { setRequires2fa(false); setOtp(""); }
+              }}
               placeholder="Your password"
               autoComplete="current-password"
               error={errors.password}
               icon={<LockIcon />}
             />
+
+            {requires2fa && (
+              <>
+                <Field
+                  label="Two-factor code"
+                  value={otp}
+                  onChange={setOtp}
+                  placeholder="123456 or a backup code"
+                  autoComplete="one-time-code"
+                  error={errors.otp}
+                />
+                <p className="hint">
+                  Enter the 6-digit code from your authenticator app, or one of your backup codes
+                  (lower-case letters and numbers) if this device has no authenticator or passkey.
+                </p>
+              </>
+            )}
 
             <div className="row">
               <label className="chk">
@@ -429,7 +518,8 @@ export default function AuthPage() {
                 href="#/auth?mode=login"
                 onClick={(e) => {
                   e.preventDefault();
-                  authApi.forgot();
+                  setStatus(null);
+                  setResetOpen(true);
                 }}
               >
                 Forgot password?
@@ -437,15 +527,20 @@ export default function AuthPage() {
             </div>
 
             <button className="go" type="submit" disabled={busy}>
-              {busy ? "Please wait" : "Sign in"}
+              {busy ? "Please wait" : requires2fa ? "Verify and sign in" : "Sign in"}
             </button>
 
-            <GoogleButton onClick={() => authApi.google()} />
+            {supportsPasskeys && (
+              <button type="button" className="google" onClick={onPasskeySignIn} disabled={passkeyBusy || busy}>
+                {passkeyBusy ? "Waiting for your device…" : "Sign in with a passkey"}
+              </button>
+            )}
+
+            {GOOGLE_SIGNIN_ENABLED && <GoogleButton onClick={() => authApi.google()} />}
 
             <p className="alt">
               New to Mallchain? <a href="#/auth?mode=register">Create an account</a>
-            </p>
-          </form>
+            </p>          </form>
         ) : (
           <form className="up" onSubmit={onSignUp} noValidate>
             <Heading a="Create your" b="account." sub="Start your journey on the decentralized web." />
@@ -530,7 +625,7 @@ export default function AuthPage() {
               {busy ? "Please wait" : "Continue"}
             </button>
 
-            <GoogleButton onClick={() => authApi.google()} />
+            {GOOGLE_SIGNIN_ENABLED && <GoogleButton onClick={() => authApi.google()} />}
 
             <p className="alt">
               Already have an account? <a href="#/auth?mode=login">Sign in</a>
@@ -542,6 +637,8 @@ export default function AuthPage() {
           <p className={`status${status.bad ? " bad" : ""}`} role="status">
             {status.text}
           </p>
+        )}
+          </>
         )}
       </main>
     </div>
@@ -574,5 +671,197 @@ function CooldownCard({ seconds }: { seconds: number }) {
       </p>
       <p className="hint">Signing in resumes automatically when the countdown reaches zero. New account creation is unaffected.</p>
     </div>
+  );
+}
+
+/**
+ * Two-step password reset, in place of the sign-in/up forms.
+ *
+ * Step 1 asks only for the email, and the server answers with a generic
+ * "if an account exists…" message, so this screen cannot be used to find out
+ * which addresses are registered. Step 2 collects the 6-digit code plus the
+ * new password; the code expires after 15 minutes and allows 5 attempts.
+ */
+function ResetPassword({ initialEmail, onClose }: { initialEmail: string; onClose: () => void }) {
+  const [stage, setStage] = useState<"request" | "code">("request");
+  const [email, setEmail] = useState(initialEmail);
+  const [code, setCode] = useState("");
+  const [pw, setPw] = useState("");
+  const [pw2, setPw2] = useState("");
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [status, setStatus] = useState<Status>(null);
+  const [busy, setBusy] = useState(false);
+  const pwStrength = useMemo(() => calcPwStrength(pw), [pw]);
+
+  async function onRequest(e: FormEvent) {
+    e.preventDefault();
+    setStatus(null);
+    const next: Record<string, string> = {};
+    if (!emailRe.test(email.trim())) next.email = "Enter a valid email address.";
+    setErrors(next);
+    if (Object.keys(next).length) return;
+
+    setBusy(true);
+    try {
+      const r = await authApi.requestPasswordReset(email.trim());
+      if (!r.ok) {
+        setStatus({ text: r.message ?? "We could not start the reset. Please try again.", bad: true });
+      } else {
+        setStage("code");
+        setStatus({ text: "Check your email for a 6-digit reset code. It expires in 15 minutes.", bad: false });
+      }
+    } catch {
+      setStatus({ text: "We could not reach the network. Check your connection and try again.", bad: true });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onReset(e: FormEvent) {
+    e.preventDefault();
+    setStatus(null);
+    const next: Record<string, string> = {};
+    if (!/^\d{6}$/.test(code.trim())) next.code = "Enter the 6-digit code from your email.";
+    const pwErr = registerPasswordError(pw);
+    if (pwErr) next.password = pwErr;
+    if (!pw2 || pw !== pw2) next.confirm = "The passwords do not match.";
+    setErrors(next);
+    if (Object.keys(next).length) return;
+
+    setBusy(true);
+    try {
+      const r = await authApi.resetPassword({ email: email.trim(), code: code.trim(), newPassword: pw });
+      if (!r.ok) {
+        setStatus({ text: r.message ?? "That code was not accepted.", bad: true });
+      } else {
+        setStatus({ text: "Your password has been reset. Sign in with your new password.", bad: false });
+        window.setTimeout(() => {
+          onClose();
+          window.location.hash = "/auth?mode=login";
+        }, 1400);
+      }
+    } catch {
+      setStatus({ text: "We could not reach the network. Check your connection and try again.", bad: true });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (stage === "request") {
+    return (
+      <>
+        <Heading a="Reset your" b="password." sub="Enter the email on your account and we will send a 6-digit reset code." />
+        <form onSubmit={onRequest} noValidate>
+          <Field
+            label="Email address"
+            type="email"
+            value={email}
+            onChange={setEmail}
+            placeholder="you@example.com"
+            autoComplete="email"
+            error={errors.email}
+            icon={<EmailIcon />}
+          />
+          <button className="go" type="submit" disabled={busy}>
+            {busy ? "Sending…" : "Send reset code"}
+          </button>
+          <p className="alt">
+            <a
+              href="#/auth?mode=login"
+              onClick={(e) => {
+                e.preventDefault();
+                onClose();
+              }}
+            >
+              Back to sign in
+            </a>
+          </p>
+        </form>
+        {status && (
+          <p className={`status${status.bad ? " bad" : ""}`} role="status">
+            {status.text}
+          </p>
+        )}
+      </>
+    );
+  }
+
+  return (
+    <>
+      <Heading a="Choose a" b="new password." sub="Enter the code we emailed you and pick a new password." />
+      <form onSubmit={onReset} noValidate>
+        <Field
+          label="6-digit code"
+          value={code}
+          onChange={setCode}
+          placeholder="123456"
+          autoComplete="one-time-code"
+          error={errors.code}
+        />
+        <Field
+          label="New password"
+          type="password"
+          value={pw}
+          onChange={setPw}
+          placeholder="Min 8 chars: A-Z, a-z, 0-9"
+          autoComplete="new-password"
+          error={errors.password}
+          icon={<LockIcon />}
+          footer={
+            pwStrength && (
+              <>
+                <div className="pw-strength">
+                  <div className={`pw-bar ${pwStrength}`} />
+                  <div className={`pw-bar ${pwStrength === "medium" || pwStrength === "strong" ? pwStrength : ""}`} />
+                  <div className={`pw-bar ${pwStrength}`} />
+                </div>
+                <div className={`pw-label ${pwStrength}`}>{pwLabels[pwStrength]}</div>
+              </>
+            )
+          }
+        />
+        <Field
+          label="Confirm new password"
+          type="password"
+          value={pw2}
+          onChange={setPw2}
+          placeholder="Repeat your new password"
+          autoComplete="new-password"
+          error={errors.confirm}
+          icon={<LockIcon />}
+        />
+        <button className="go" type="submit" disabled={busy}>
+          {busy ? "Resetting…" : "Reset password"}
+        </button>
+        <button
+          type="button"
+          className="google"
+          onClick={() => {
+            setStage("request");
+            setStatus(null);
+            setCode("");
+          }}
+          disabled={busy}
+        >
+          Send a new code
+        </button>
+        <p className="alt">
+          <a
+            href="#/auth?mode=login"
+            onClick={(e) => {
+              e.preventDefault();
+              onClose();
+            }}
+          >
+            Back to sign in
+          </a>
+        </p>
+      </form>
+      {status && (
+        <p className={`status${status.bad ? " bad" : ""}`} role="status">
+          {status.text}
+        </p>
+      )}
+    </>
   );
 }

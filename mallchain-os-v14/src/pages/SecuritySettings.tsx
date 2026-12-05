@@ -3,7 +3,7 @@
  * Phase 3 Section 11: Security Settings Page - Tasks 11.1-11.10
  *
  * Features:
- * - Change wallet cipher (Crypt Cipher Wall; legacy numeric PINs still unlock)
+ * - Enroll, add, or rotate a PIN and/or Cipher Wall credential
  * - Biometric settings enable/disable
  * - Two-factor authentication placeholder
  * - Session timeout configuration
@@ -13,15 +13,17 @@
 
 import React, { useState, useRef } from 'react';
 import QRCode from 'qrcode';
-import { store, type Activity } from '../store/store';
+import { store, type Activity, type WalletProtectionMethod } from '../store/store';
 import { useStoreVersion, toast } from '../components/ui';
-import { verifyPin, decryptMnemonic } from '../services/security';
-import { saveWalletCredential } from '../features/wallet/credentialSave';
+import { verifyPin, decryptMnemonic, validatePinFormat } from '../services/security';
+import { saveWalletCredential, type WalletCredentialSaveOptions } from '../features/wallet/credentialSave';
 import { authService } from '../services/auth';
 import { settingsApi, type UserSettingsData } from '../services/settingsApi';
 import { requestMnemonic } from '../services/mnemonicAccess';
 import { getStatus, setupKeyRecovery, confirmKeyRecovery, testRecovery, disableKeyRecovery } from '../services/vaultRecovery';
+import { webauthnApi, passkeysSupported, type PasskeySummary } from '../services/webauthnApi';
 import PrivateKeyExport from '../components/PrivateKeyExport';
+import PINInput from '../components/PINInput';
 import { CipherWall, CipherSetup } from '../components/CipherWall';
 import '../styles/security-settings.css';
 
@@ -38,10 +40,34 @@ interface SecuritySettingsState {
   sessionTimeout: number | null;
 }
 
+interface WalletProtectionProof {
+  secret: string;
+  method: WalletProtectionMethod;
+}
+
+type SaveWalletProtection = (
+  method: WalletProtectionMethod,
+  secret: string,
+  mnemonic: string,
+  proof: WalletProtectionProof | null,
+  idempotencyKey?: string,
+) => ReturnType<typeof saveWalletCredential>;
+
+/** Make an already-enrolled method active without changing its secret. */
+type ActivateWalletProtection = (
+  method: WalletProtectionMethod,
+  mnemonic: string,
+  proof: WalletProtectionProof | null,
+  idempotencyKey?: string,
+) => ReturnType<typeof saveWalletCredential>;
+
 export function SecuritySettings() {
   useStoreVersion();
   const st = store.state;
-  const hasPinSet = !!st.wallet.pinHash;
+  const enrolledMethods = store.getEnrolledWalletMethods();
+  const activeMethod = store.getActiveWalletMethod();
+  const hasSecretSet = enrolledMethods.length > 0;
+  const hasLocalKeys = store.hasLocalWalletKeys();
   const [state, setState] = useState<SecuritySettingsState>({
     showChangePinModal: false,
     showActivityLog: false,
@@ -100,6 +126,55 @@ export function SecuritySettings() {
   React.useEffect(() => {
     refreshVaultStatus();
   }, [refreshVaultStatus]);
+
+  // Passkeys (WebAuthn). The server stores a credential id, a public key and a
+  // counter; the biometric template stays in this device's secure element and
+  // is never uploaded. `null` means "not loaded yet", [] means "none enrolled".
+  const supportsPasskeys = React.useMemo(() => passkeysSupported(), []);
+  const [passkeys, setPasskeys] = useState<PasskeySummary[] | null>(null);
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const [passkeyError, setPasskeyError] = useState<string | null>(null);
+
+  const refreshPasskeys = React.useCallback(async () => {
+    const res = await webauthnApi.listPasskeys();
+    if (res.ok && res.data) {
+      setPasskeys(res.data);
+      setPasskeyError(null);
+    } else {
+      setPasskeys([]);
+      setPasskeyError(res.error || 'Could not load your passkeys.');
+    }
+  }, []);
+
+  React.useEffect(() => {
+    refreshPasskeys();
+  }, [refreshPasskeys]);
+
+  const addPasskey = async () => {
+    setPasskeyBusy(true);
+    setPasskeyError(null);
+    const res = await webauthnApi.registerPasskey();
+    setPasskeyBusy(false);
+    if (!res.ok) {
+      setPasskeyError(res.error || 'Could not add a passkey.');
+      return;
+    }
+    await refreshPasskeys();
+    toast('Passkey added on this device');
+  };
+
+  const removePasskey = async (id: string) => {
+    setPasskeyBusy(true);
+    setPasskeyError(null);
+    const res = await webauthnApi.deletePasskey(id);
+    setPasskeyBusy(false);
+    if (!res.ok) {
+      setPasskeyError(res.error || 'Could not remove that passkey.');
+      return;
+    }
+    await refreshPasskeys();
+    toast('Passkey removed');
+  };
 
   const openVaultModal = (modal: 'setup' | 'confirm' | 'test' | 'disable') => {
     setVaultPassword('');
@@ -190,16 +265,38 @@ export function SecuritySettings() {
     }
   };
 
-  // Task 11.2-11.3 (cipher edition): persist a freshly enrolled Cipher Wall
-  // sequence. Delegates to the one save-and-prove path
-  // (features/wallet/credentialSave.ts), so a cipher set here is held to the
-  // same standard as one set during wallet creation: the copy that lands on
-  // disk has to unlock with it before this screen reports success.
-  // Returns an error string or null on success.
-  const saveNewCipher = async (cipher: string, mnemonic: string): Promise<string | null> => {
-    const saved = await saveWalletCredential(mnemonic, cipher);
-    return saved.ok ? null : saved.error;
-  };
+  // Wallet protection is method-specific: PIN and cipher each encrypt the same
+  // phrase independently, either enrolled method can unlock, and the newly
+  // saved method becomes the single active method. The save path proves the
+  // local ciphertext and performs proofed server enrollment/rotation.
+  const saveWalletProtection: SaveWalletProtection = (
+    method,
+    secret,
+    mnemonic,
+    proof,
+    idempotencyKey,
+  ) => saveWalletCredential(mnemonic, secret, {
+    method,
+    currentSecret: proof?.secret,
+    currentMethod: proof?.method,
+    idempotencyKey,
+  } satisfies WalletCredentialSaveOptions);
+
+  // Switch the active method to one that is already enrolled, reusing its stored
+  // credential. The proof secret authorizes the rotation; no new cipher is carved
+  // and no new hash is derived, so PIN<->cipher switching is a single action.
+  const activateWalletProtection: ActivateWalletProtection = (
+    method,
+    mnemonic,
+    proof,
+    idempotencyKey,
+  ) => saveWalletCredential(mnemonic, proof?.secret ?? '', {
+    method,
+    currentSecret: proof?.secret,
+    currentMethod: proof?.method,
+    activateExisting: true,
+    idempotencyKey,
+  } satisfies WalletCredentialSaveOptions);
 
   // Task 11.8: Session timeout — persisted via the real settings API
   // (backend/src/routes/settings.js), same pattern features/settings/Settings.tsx
@@ -251,25 +348,47 @@ export function SecuritySettings() {
         <p>Manage your account security and authentication methods</p>
       </div>
 
-      {/* Section 1: Wallet Cipher (was PIN Management) */}
+      {/* Section 1: Wallet Protection */}
       <section className="settings-section">
         <div className="section-header">
-          <h2>Wallet Cipher</h2>
-          <span className="section-status">{hasPinSet ? '✓ Active' : 'Not set'}</span>
+          <h2>Wallet Protection</h2>
+          <span className={`section-status${hasSecretSet ? ' available' : ''}`}>
+            {hasSecretSet ? (activeMethod === 'pin' ? 'PIN active' : 'Cipher active') : 'Not set'}
+          </span>
         </div>
 
         <div className="settings-card card-glow bg-gradient-card">
           <div className="setting-item">
             <div className="setting-info">
-              <h3>{hasPinSet ? (st.wallet.secretMode === 'cipher' ? 'Current cipher' : 'Current PIN (legacy)') : 'Set a cipher'}</h3>
-              <p>{hasPinSet ? (st.wallet.secretMode === 'cipher' ? 'Your Cipher Wall glyph sequence — the one and only key that unlocks this wallet' : 'This wallet still uses a legacy 4-8 digit PIN; switch to a Cipher Wall sequence for stronger, easier security') : 'Engrave a 4-12 glyph cipher on the wall to secure sends, staking, voting and private key export'}</p>
+              <h3>PIN and Cipher Wall</h3>
+              <p>
+                Enroll one method or keep both. Only the selected method is active,
+                and either enrolled method unlocks the wallet in one challenge — never PIN first and cipher second.
+              </p>
             </div>
             <button
               className="btn btn-secondary"
               onClick={() => setState(prev => ({ ...prev, showChangePinModal: true }))}
+              disabled={!hasLocalKeys}
+              title={hasLocalKeys ? 'Manage wallet unlock methods' : 'Connect or import this wallet before managing protection'}
             >
-              {hasPinSet ? (st.wallet.secretMode === 'cipher' ? 'Change cipher' : 'Switch to a cipher') : 'Set cipher'}
+              {hasSecretSet ? 'Manage methods' : 'Set protection'}
             </button>
+          </div>
+
+          <div className="setting-divider" />
+
+          <div className="protection-methods" aria-label="Enrolled wallet protection methods">
+            {(['pin', 'cipher'] as WalletProtectionMethod[]).map((method) => {
+              const enrolled = enrolledMethods.includes(method);
+              const active = activeMethod === method;
+              return (
+                <div key={method} className={`protection-method${active ? ' active' : ''}`}>
+                  <span>{method === 'pin' ? 'PIN' : 'Cipher Wall'}</span>
+                  <small>{active ? 'Active' : enrolled ? 'Enrolled · inactive' : 'Not enrolled'}</small>
+                </div>
+              );
+            })}
           </div>
         </div>
       </section>
@@ -285,13 +404,13 @@ export function SecuritySettings() {
           <div className="setting-item">
             <div className="setting-info">
               <h3>Export Private Key</h3>
-              <p>{hasPinSet ? 'View and backup your private key (requires cipher unlock)' : 'Set a cipher above first — export is cipher-protected'}</p>
+              <p>{hasLocalKeys && hasSecretSet ? 'View and backup your private key after unlocking with either enrolled method' : hasLocalKeys ? 'Set wallet protection above first — export is unlock-protected' : 'Connect this wallet on the device before exporting its private key'}</p>
             </div>
             <button
               className="btn btn-danger btn-sm"
               onClick={() => setState(prev => ({ ...prev, showPrivateKeyExport: true }))}
-              disabled={!hasPinSet}
-              title={hasPinSet ? 'Exports private key after cipher unlock' : 'Set a cipher first'}
+              disabled={!hasLocalKeys || !hasSecretSet}
+              title={hasLocalKeys && hasSecretSet ? 'Exports private key after wallet unlock' : 'Local wallet keys and an enrolled unlock method are required'}
             >
               Export Key
             </button>
@@ -299,18 +418,75 @@ export function SecuritySettings() {
         </div>
       </section>
 
-      {/* Section 2: Biometric Authentication */}
+      {/* Section 2: Biometric sign-in (passkeys / WebAuthn) */}
       <section className="settings-section">
         <div className="section-header">
-          <h2>Biometric Authentication</h2>
-          <span className="section-status coming-soon">Not available yet</span>
+          <h2>Biometric Sign-In</h2>
+          <span className={`section-status ${passkeys && passkeys.length > 0 ? 'available' : supportsPasskeys ? '' : 'coming-soon'}`}>
+            {!supportsPasskeys
+              ? 'Not supported on this browser'
+              : passkeys === null
+                ? 'Checking…'
+                : passkeys.length > 0
+                  ? `✓ ${passkeys.length} passkey${passkeys.length === 1 ? '' : 's'}`
+                  : 'Not set up'}
+          </span>
         </div>
 
-        <div className="settings-card settings-disabled card-glow bg-gradient-card">
-          <p className="placeholder-text">
-            Biometric authentication isn't available yet — it needs a real WebAuthn
-            enrollment/verification flow, which hasn't been built.
-          </p>
+        <div className="settings-card card-glow bg-gradient-card">
+          <div className="setting-item">
+            <div className="setting-info">
+              <h3>Sign in with Face ID, Touch ID or Windows Hello</h3>
+              <p>
+                A passkey lets you sign in with this device's own biometric check instead of
+                typing a password. Only a public key is stored on our side — your fingerprint
+                or face never leaves the device and no biometric template is ever sent to us.
+              </p>
+            </div>
+            <button
+              className="btn btn-primary btn-sm"
+              onClick={addPasskey}
+              disabled={!supportsPasskeys || passkeyBusy}
+              title={supportsPasskeys ? 'Set up a passkey on this device' : 'This browser has no WebAuthn support'}
+            >
+              {passkeyBusy && <span className="spin" />} {passkeys && passkeys.length > 0 ? 'Add another device' : 'Set up a passkey'}
+            </button>
+          </div>
+
+          {passkeyError && (
+            <p className="placeholder-text" role="alert" style={{ color: 'var(--red, #d9534f)' }}>{passkeyError}</p>
+          )}
+
+          {passkeys && passkeys.length > 0 && (
+            <div className="passkey-list" aria-label="Passkeys on your account">
+              {passkeys.map((pk) => (
+                <div key={pk.id} className="setting-item">
+                  <div className="setting-info">
+                    <h3>{pk.label || 'Passkey'}</h3>
+                    <p>
+                      Added {new Date(pk.createdAt).toLocaleDateString()}
+                      {pk.lastUsedAt ? ` · last used ${new Date(pk.lastUsedAt).toLocaleDateString()}` : ' · not used yet'}
+                      {pk.backedUp ? ' · synced to your account' : ''}
+                    </p>
+                  </div>
+                  <button
+                    className="btn btn-danger btn-sm"
+                    onClick={() => removePasskey(pk.id)}
+                    disabled={passkeyBusy}
+                  >
+                    Remove
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {!supportsPasskeys && (
+            <p className="placeholder-text">
+              This browser does not support passkeys. Sign in with your password and
+              2FA on this device, or open Mallchain in a browser that supports WebAuthn.
+            </p>
+          )}
         </div>
       </section>
 
@@ -453,12 +629,15 @@ export function SecuritySettings() {
         </div>
       </section>
 
-      {/* Change cipher Modal (PIN-era name kept on the state flag) */}
+      {/* Wallet protection enrollment/rotation modal (state flag keeps its historical name) */}
       {state.showChangePinModal && (
         <ChangeCipherModal
-          hasSecretSet={hasPinSet}
+          hasSecretSet={hasSecretSet}
+          enrolledMethods={enrolledMethods}
+          activeMethod={activeMethod}
           onClose={() => setState(prev => ({ ...prev, showChangePinModal: false }))}
-          onSave={saveNewCipher}
+          onSave={saveWalletProtection}
+          onActivate={activateWalletProtection}
         />
       )}
 
@@ -481,7 +660,7 @@ export function SecuritySettings() {
       {/* Private Key Export Modal (Phase 3 Section 12) */}
       {state.showPrivateKeyExport && (
         <PrivateKeyExport
-          encryptedMnemonic={st.wallet.pinEncryptedMnemonic}
+          encryptedMnemonic={store.getWalletCredential(activeMethod || enrolledMethods[0] || 'pin')?.encryptedMnemonic || st.wallet.pinEncryptedMnemonic}
           walletAddress={st.wallet.address || ''}
           onClose={() => setState(prev => ({ ...prev, showPrivateKeyExport: false }))}
         />
@@ -512,82 +691,272 @@ export function SecuritySettings() {
 }
 
 /**
- * Change cipher Modal (Tasks 11.2-11.3, Crypt Cipher Wall edition).
- * Step 1 (only when a secret already exists): unlock the wall with the
- * current cipher — or an old numeric PIN, keyed as digits on the same wall,
- * so pre-cipher accounts are never stranded. Step 2: engrave a new cipher
- * and carve it again to confirm; on save the mnemonic is re-encrypted under
- * it and the bcrypt hash is mirrored to the server (saveNewCipher).
+ * Wallet protection enrollment/rotation modal.
+ *
+ * A current PIN or cipher is entered once. Local hashes for all enrolled methods
+ * are checked together, then only the matching credential's ciphertext is
+ * opened. The proven secret authorizes one server rotation; it is never sent as
+ * a second challenge after the new method has been chosen.
  */
-function ChangeCipherModal({ hasSecretSet, onClose, onSave }: {
+function ChangeCipherModal({ hasSecretSet, enrolledMethods, activeMethod, onClose, onSave, onActivate }: {
   hasSecretSet: boolean;
+  enrolledMethods: WalletProtectionMethod[];
+  activeMethod: WalletProtectionMethod | '';
   onClose: () => void;
-  onSave: (cipher: string, mnemonic: string) => Promise<string | null>;
+  onSave: SaveWalletProtection;
+  onActivate: ActivateWalletProtection;
 }) {
   const st = store.state;
   const [phase, setPhase] = useState<'unlock' | 'choose'>(hasSecretSet ? 'unlock' : 'choose');
+  const [targetMethod, setTargetMethod] = useState<WalletProtectionMethod>(
+    activeMethod || (enrolledMethods.includes('pin') ? 'pin' : 'cipher'),
+  );
+  const [pin, setPin] = useState('');
+  const [confirmPin, setConfirmPin] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // An enrolled-but-inactive method defaults to a one-click "activate"; its
+  // new-secret form only appears when the user explicitly chooses to replace it.
+  const [replaceOpen, setReplaceOpen] = useState(false);
+  const proofRef = useRef<WalletProtectionProof | null>(null);
   const mnemonicRef = useRef<string | null>(null);
+  const pendingRef = useRef<{ method: WalletProtectionMethod; secret: string; key: string; activate?: boolean } | null>(null);
+
+  const clearSensitiveState = () => {
+    proofRef.current = null;
+    mnemonicRef.current = null;
+    pendingRef.current = null;
+    setPin('');
+    setConfirmPin('');
+  };
+
+  const cancel = () => {
+    if (busy) return;
+    clearSensitiveState();
+    onClose();
+  };
 
   const unlock = async (secret: string) => {
     setBusy(true);
     setError(null);
-    const verifyResult = await verifyPin(secret, st.wallet.pinHash);
-    if (!verifyResult.success || !verifyResult.valid) {
+    try {
+      const methods = store.getEnrolledWalletMethods();
+      const matches = await Promise.all(methods.map(async (method) => {
+        const credential = store.getWalletCredential(method);
+        if (!credential) return null;
+        const verification = await verifyPin(secret, credential.hash);
+        return verification.success && verification.valid ? { method, credential } : null;
+      }));
+      const matched = matches.find((entry) => entry !== null);
+      if (!matched) {
+        setError('Current PIN or cipher does not match this wallet');
+        return;
+      }
+
+      const decryptResult = await decryptMnemonic(matched.credential.encryptedMnemonic, secret);
+      if (!decryptResult.success || !decryptResult.decrypted) {
+        setError(decryptResult.error || 'Failed to unlock wallet with the matched method');
+        return;
+      }
+
+      proofRef.current = { secret, method: matched.method };
+      mnemonicRef.current = decryptResult.decrypted;
+      setPhase('choose');
+    } catch {
+      setError('Could not verify the current wallet secret. Nothing was changed.');
+    } finally {
       setBusy(false);
-      setError('Current cipher (or legacy PIN) does not match this wallet');
-      return;
     }
-    const decryptResult = await decryptMnemonic(st.wallet.pinEncryptedMnemonic, secret);
-    if (!decryptResult.success || !decryptResult.decrypted) {
-      setBusy(false);
-      setError(decryptResult.error || 'Failed to unlock wallet with current secret');
-      return;
-    }
-    mnemonicRef.current = decryptResult.decrypted;
-    setBusy(false);
-    setPhase('choose');
   };
 
-  const choose = async (cipher: string) => {
-    setBusy(true);
-    setError(null);
+  // Shared by "save a new secret" and "activate an enrolled method": both go
+  // through saveWalletCredential, so both get the same proof, rollback, retry
+  // and idempotency handling.
+  const runChange = async (
+    kind: 'save' | 'activate',
+    method: WalletProtectionMethod,
+    secret: string,
+    retryKey?: string,
+  ) => {
     const mnemonic = mnemonicRef.current ?? st.wallet.mnemonic;
     if (!mnemonic) {
+      setError('No wallet keys were found on this device. Reconnect the wallet before changing protection.');
+      return;
+    }
+    if (kind === 'activate' && !proofRef.current) {
+      setError('Unlock with your current PIN or cipher before switching the active method.');
+      return;
+    }
+
+    setBusy(true);
+    setError(null);
+    try {
+      const result = kind === 'activate'
+        ? await onActivate(method, mnemonic, proofRef.current, retryKey)
+        : await onSave(method, secret, mnemonic, proofRef.current, retryKey);
+      if (result.ok) {
+        clearSensitiveState();
+        toast(`${method === 'pin' ? 'PIN' : 'Cipher'} is now the active wallet unlock method`, true);
+        onClose();
+        return;
+      }
+
+      if (result.retryable && result.idempotencyKey) {
+        pendingRef.current = { method, secret, key: result.idempotencyKey, activate: kind === 'activate' };
+      } else {
+        pendingRef.current = null;
+      }
+      setError(result.error);
+    } catch {
+      pendingRef.current = null;
+      setError('The wallet protection change could not be completed. Try again.');
+    } finally {
       setBusy(false);
-      setError('No wallet found on this device to secure with a cipher');
-      return;
     }
-    const err = await onSave(cipher, mnemonic);
-    setBusy(false);
-    if (err) {
-      setError(err);
-      return;
-    }
-    toast('Cipher updated — your wallet now unlocks with the new glyph sequence', true);
-    onClose();
   };
+
+  const attemptSave = (method: WalletProtectionMethod, secret: string, retryKey?: string) => runChange('save', method, secret, retryKey);
+  const attemptActivate = (method: WalletProtectionMethod, retryKey?: string) => runChange('activate', method, '', retryKey);
+
+  // One retry button covers both paths; the pending record remembers which kind
+  // of operation produced the uncertain result.
+  const retryPending = () => {
+    const pending = pendingRef.current;
+    if (!pending) return;
+    if (pending.activate) void attemptActivate(pending.method, pending.key);
+    else void attemptSave(pending.method, pending.secret, pending.key);
+  };
+
+  const savePin = () => {
+    if (!validatePinFormat(pin)) {
+      setError('Choose a 4-8 digit PIN that is not a repeated or straight sequential pattern.');
+      return;
+    }
+    if (pin !== confirmPin) {
+      setError('The two PIN entries do not match.');
+      return;
+    }
+    void attemptSave('pin', pin);
+  };
+
+  const activateTarget = () => void attemptActivate(targetMethod);
+
+  const chooseMethod = (method: WalletProtectionMethod) => {
+    if (busy || method === targetMethod) return;
+    pendingRef.current = null;
+    setTargetMethod(method);
+    setPin('');
+    setConfirmPin('');
+    setReplaceOpen(false);
+    setError(null);
+  };
+
+  const targetEnrolled = enrolledMethods.includes(targetMethod);
+  const targetIsActive = activeMethod === targetMethod;
+  // Enrolled but not the current active method → offer the one-tap switch, which
+  // is the whole point of keeping both methods enrolled.
+  const canActivate = targetEnrolled && !targetIsActive;
+  // The new-secret form shows when adding a method, when the chosen method is
+  // already active (replace is the only change left), or when the user opened it
+  // to replace an inactive method's secret.
+  const showSecretForm = !targetEnrolled || targetIsActive || replaceOpen;
+  const targetLabel = targetMethod === 'pin' ? 'PIN' : 'Cipher';
+  const saveLabel = !hasSecretSet ? `Set ${targetLabel}` : targetEnrolled ? `Replace ${targetLabel}` : `Add ${targetLabel}`;
 
   return (
     <div className="modal-overlay">
-      <div className="modal" style={{ maxWidth: 780, width: '95%' }}>
-        <h3>{hasSecretSet ? (phase === 'unlock' ? 'Unlock to change your cipher' : 'Choose your new cipher') : 'Set your cipher'}</h3>
+      <div className="modal" style={{ maxWidth: 780, width: '95%', maxHeight: '92vh', overflowY: 'auto' }}>
+        <h3>
+          {phase === 'unlock'
+            ? 'Unlock to manage wallet protection'
+            : hasSecretSet ? 'Choose the method to enroll or replace' : 'Choose wallet protection'}
+        </h3>
         <p style={{ fontSize: 13, color: 'var(--txt-3)', margin: '6px 0 12px' }}>
           {phase === 'unlock'
-            ? 'Tap the glyphs of your current cipher in order — or your old 4-8 digit PIN as digits on the wall — to prove ownership before enrolling the new one.'
-            : 'Your wallet secret is now an ordered sequence of 4-12 glyphs from the wall (shapes, symbols, numbers, letters — anything). Carve it, then carve the same sequence again to confirm.'}
+            ? 'Enter your current PIN or cipher once. It is checked against either enrolled method, and only the matching copy of your recovery phrase is opened.'
+            : 'Keep a PIN, a Cipher Wall sequence, or both. Either enrolled method can unlock the wallet; switch which one is active in a single step, or replace it with a new secret.'}
         </p>
 
         {phase === 'unlock' ? (
-          <CipherWall actionLabel="Unlock" onSubmit={unlock} busy={busy} error={error} />
+          <CipherWall actionLabel="Unlock" onSubmit={(secret) => { void unlock(secret); }} busy={busy} error={error} />
         ) : (
-          <CipherSetup onSubmit={choose} busy={busy} error={null} />
+          <>
+            <fieldset className="protection-method-picker" disabled={busy}>
+              <legend>Method to use</legend>
+              {(['pin', 'cipher'] as WalletProtectionMethod[]).map((method) => {
+                const enrolled = enrolledMethods.includes(method);
+                const active = activeMethod === method;
+                return (
+                  <button
+                    key={method}
+                    type="button"
+                    className={`protection-choice${targetMethod === method ? ' active' : ''}`}
+                    aria-pressed={targetMethod === method}
+                    onClick={() => chooseMethod(method)}
+                  >
+                    <span>{method === 'pin' ? 'PIN' : 'Cipher Wall'}</span>
+                    <small>{active ? 'Active now' : enrolled ? 'Enrolled' : 'Not enrolled · add'}</small>
+                  </button>
+                );
+              })}
+            </fieldset>
+
+            {canActivate && (
+              <div className="protection-activate">
+                <p className="protection-activate-note">
+                  {targetLabel} is already enrolled — make it the active unlock method without changing it.
+                </p>
+                <div className="protection-activate-actions">
+                  <button className="btn btn-primary" type="button" onClick={activateTarget} disabled={busy}>
+                    {busy ? 'Switching…' : `Use my existing ${targetLabel}`}
+                  </button>
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    type="button"
+                    onClick={() => setReplaceOpen((open) => !open)}
+                    disabled={busy}
+                    aria-expanded={replaceOpen}
+                  >
+                    {replaceOpen ? 'Cancel replace' : `Or replace it with a new ${targetLabel}`}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {showSecretForm && targetMethod === 'pin' && (
+              <div className="protection-pin-form">
+                <div className="form-group">
+                  <label htmlFor="new-wallet-pin">New PIN</label>
+                  <PINInput id="new-wallet-pin" value={pin} onChange={setPin} error={!!error} maxLength={8} />
+                  <small>4-8 digits. Repeated digits and straight sequences are not accepted.</small>
+                </div>
+                <div className="form-group">
+                  <label htmlFor="confirm-wallet-pin">Confirm new PIN</label>
+                  <PINInput id="confirm-wallet-pin" value={confirmPin} onChange={setConfirmPin} error={!!error} maxLength={8} autoFocus={false} />
+                </div>
+                {error && <div className="error-message" role="alert">{error}</div>}
+                <button className="btn btn-primary" type="button" onClick={savePin} disabled={busy || pin.length < 4 || confirmPin.length < 4}>
+                  {busy ? 'Saving…' : saveLabel}
+                </button>
+              </div>
+            )}
+
+            {showSecretForm && targetMethod === 'cipher' && (
+              <CipherSetup onSubmit={(cipher) => { void attemptSave('cipher', cipher); }} busy={busy} error={error} />
+            )}
+
+            {error && !showSecretForm && <div className="error-message" role="alert">{error}</div>}
+
+            {pendingRef.current && (
+              <button className="btn btn-secondary retry-protection" type="button" disabled={busy} onClick={retryPending}>
+                Retry the same {pendingRef.current.method === 'pin' ? 'PIN' : 'cipher'} save
+              </button>
+            )}
+          </>
         )}
-        {phase === 'choose' && error && <div className="error-message" style={{ marginTop: 10 }}>{error}</div>}
 
         <div className="modal-buttons">
-          <button className="btn btn-secondary" onClick={onClose} disabled={busy}>Cancel</button>
+          <button className="btn btn-secondary" onClick={cancel} disabled={busy}>Cancel</button>
         </div>
       </div>
     </div>

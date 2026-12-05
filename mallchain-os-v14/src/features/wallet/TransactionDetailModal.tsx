@@ -9,6 +9,7 @@ import { useState, useEffect } from 'react';
 import { walletApi, type Transaction } from '../../services/walletApi';
 import { fmtNum, StatusChip } from '../../components/ui';
 import { AddressIdentity } from '../../components/WalletIdentity';
+import { txBalanceText } from '../../utils/txPresentation';
 
 interface TransactionDetailModalProps {
   transactionId: string;
@@ -21,6 +22,75 @@ interface TransactionDetailModalProps {
    * show an incoming payment as though this account had paid it.
    */
   address?: string;
+}
+
+/**
+ * What this wallet held on either side of the block the transaction landed in.
+ *
+ * Both figures are read from the chain's own state at `block - 1` and `block`
+ * (backend `mallcoinService.getWalletBalanceAtHeight`), not reconstructed from
+ * the amount above — the on-chain transaction log cannot be replayed into
+ * balances, because a genesis allocation never passes through it. That means the
+ * change is genuinely the wallet's movement, and genuinely can be larger than
+ * the amount: this transaction's network fee, and anything else the same block
+ * did to this wallet, since the node keeps state per block rather than per
+ * message.
+ */
+function BalanceWindow({ tx, named }: { tx: Transaction; named: boolean }) {
+  const balance = txBalanceText(tx);
+  const label = { fontSize: '12px', opacity: 0.7, textTransform: 'uppercase' as const, letterSpacing: '0.5px', marginBottom: '8px' };
+  const wrap = { marginBottom: '16px', paddingBottom: '16px', borderBottom: '1px solid var(--bg-2)' };
+
+  if (balance) {
+    return (
+      <div style={wrap}>
+        <div style={label}>Balance on this wallet</div>
+        {balance.before === null ? (
+          <div style={{ fontSize: '18px', fontWeight: 'bold' }}>
+            <span style={{ fontStyle: 'italic', fontWeight: 400, opacity: 0.7 }}>first recorded as</span>{' '}
+            {balance.after} <span style={{ fontSize: '14px', opacity: 0.8 }}>{tx.asset}</span>
+          </div>
+        ) : (
+          <div style={{ fontSize: '18px', fontWeight: 'bold', fontVariantNumeric: 'tabular-nums' }}>
+            {balance.before} <span style={{ opacity: 0.5, fontWeight: 400 }}>→</span> {balance.after}{' '}
+            <span style={{ fontSize: '14px', opacity: 0.8 }}>{tx.asset}</span>
+          </div>
+        )}
+        {balance.delta !== null && (
+          <div
+            style={{
+              fontSize: '13px',
+              marginTop: '4px',
+              fontVariantNumeric: 'tabular-nums',
+              color: balance.direction === 'down' ? 'var(--red-2)' : balance.direction === 'up' ? 'var(--green-2)' : 'var(--txt-3)',
+            }}
+          >
+            {balance.delta} {tx.asset} across block {balance.blockText}
+          </div>
+        )}
+        <div style={{ fontSize: '11px', opacity: 0.6, marginTop: '6px' }}>
+          {balance.before === null
+            ? <>This wallet had no balance record at block <span style={{ fontFamily: 'monospace' }}>{(balance.block - 1).toLocaleString()}</span>, so there is nothing before {balance.blockText} to compare against — not a zero.</>
+            : <>Read from the chain&apos;s state at blocks <span style={{ fontFamily: 'monospace' }}>{(balance.block - 1).toLocaleString()}</span> and <span style={{ fontFamily: 'monospace' }}>{balance.blockText}</span>. A change larger than the amount above includes this transaction&apos;s network fee.</>}
+        </div>
+      </div>
+    );
+  }
+
+  // No window. Only worth saying when a wallet was named, since without one
+  // there is no "whose balance" for the question to mean anything.
+  if (!named) return null;
+
+  return (
+    <div style={wrap}>
+      <div style={label}>Balance on this wallet</div>
+      <div style={{ fontSize: '13px', opacity: 0.7 }}>
+        {tx.blockNumber
+          ? `The node no longer holds this wallet's state for block ${tx.blockNumber.toLocaleString()}, so the balances either side of it cannot be read.`
+          : 'This record has no block height, so there is no chain state to read a balance at.'}
+      </div>
+    </div>
+  );
 }
 
 export function TransactionDetailModal({ transactionId, isOpen, onClose, address }: TransactionDetailModalProps) {
@@ -110,6 +180,9 @@ export function TransactionDetailModal({ transactionId, isOpen, onClose, address
                   {fmtNum(transaction.amount)} <span style={{ fontSize: '16px', opacity: 0.8 }}>{transaction.asset}</span>
                 </div>
               </div>
+
+              {/* What this wallet held on either side of the transaction. */}
+              <BalanceWindow tx={transaction} named={!!address} />
 
               {/* Transaction ID */}
               <div style={{ marginBottom: '16px', paddingBottom: '16px', borderBottom: '1px solid var(--bg-2)' }}>

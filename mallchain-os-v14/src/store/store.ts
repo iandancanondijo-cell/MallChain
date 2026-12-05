@@ -11,13 +11,25 @@
 import { config } from '../services/config';
 import { detectDefaultCurrency } from '../services/locale';
 import { ADDRESS_BOOK_STORAGE_KEY } from '../services/addressBookStore';
+import { clearSessionDraft } from '../services/sessionDraft';
 // Type-only: the runtime modules stay behind the dynamic import in
 // pushNotification, so this never joins the api → auth → store cycle.
 import type { NotifCategory, NotifKind } from '../services/notificationsApi';
 import type { LocalOrder } from '../services/marketplaceOrders';
+import { getSecureWalletBootstrap, isSecureWalletMode } from '../services/secureWalletBootstrap';
+import { clearSecureWalletEnvelope, saveSecureWalletEnvelope } from '../services/secureWalletRepository';
+import { clearColdSession, isColdSessionAttachedFor } from '../services/coldSession';
 
 export const OS_KEY = 'mallchain_os_v1_v14';
 export const WALLET_VAULT_STORAGE_KEY = 'mallchain_vault';
+/**
+ * Account-scoped tombstone for a deliberate device-local disconnect. It is
+ * written before OS_KEY so another tab cannot repersist an older connected
+ * wallet over the disconnect, and it survives a reload even if that tab has not
+ * processed the whole-state storage event yet. The value is the account id (or
+ * "device" for a signed-out wallet), never key material.
+ */
+export const WALLET_DISCONNECT_STORAGE_KEY = 'mallchain_wallet_disconnected';
 
 /**
  * Security model for wallet secrets:
@@ -50,13 +62,40 @@ export const WALLET_VAULT_STORAGE_KEY = 'mallchain_vault';
  *     moment a cipher has been proven to open the encrypted copy.
  *
  *   The in-memory `memoryWalletSecrets` mirror below is kept for fast
- *   reads and as a fallback in applyExternalState; localStorage remains
- *   the source of truth, written through persistMainStore() on every
- *   commit and rehydrated by Store.load() on the next page load.
+ *   reads only; localStorage remains the source of truth, written through
+ *   persistMainStore() on every commit and rehydrated by Store.load() on
+ *   the next page load. Cross-tab snapshots never borrow secrets from the
+ *   old mirror — doing so could resurrect a wallet after a disconnect.
  */
-interface WalletSecrets {
+export type WalletProtectionMethod = 'pin' | 'cipher';
+
+export interface StoredWalletCredential {
+  hash: string;
+  encryptedMnemonic: string;
+}
+
+/**
+ * Where a device-backed cold wallet lives. The phrase itself is NOT here — the
+ * drive file holds it (encrypted) and the tab holds it in memory only after an
+ * attach. These fields are just enough to recognise the drive again.
+ */
+export interface ColdWalletBinding {
+  fileName: string;
+  deviceLabel: string;
+  address: string;
+  publicKey: string;
+  derivationPath: string;
+  /** When the signed manifest was written to the drive. */
+  signedAt: number;
+}
+
+export interface WalletSecrets {
   pinEncryptedMnemonic: string;
   pinHash: string;
+  secretMode: '' | 'cipher';
+  credentials?: Partial<Record<WalletProtectionMethod, StoredWalletCredential>>;
+  protectionVersion?: number;
+  activeProtectionMethod?: WalletProtectionMethod | '';
 }
 let memoryWalletSecrets: WalletSecrets | null = null;
 
@@ -107,6 +146,13 @@ export interface AppState {
     kycLevel: number;
     role: 'user' | 'admin' | 'superadmin';
     hasBadge: boolean;
+    /**
+     * The wallet address attached to the authenticated account on the server.
+     * This is account state, not proof that this browser holds its signing
+     * keys. Keep it separate from wallet.address so a second device can show
+     * the real balance without claiming it can sign.
+     */
+    walletAddress?: string | null;
     // Set on login when role==='admin'. null for superadmin/users. Used by
     // AdminApp to land category admins directly in their category window
     // and gate the Reports UI on its own category.
@@ -128,6 +174,15 @@ export interface AppState {
   wallet: {
     address: string;
     accountId: string;
+    /**
+     * The account (User._id) this device's key material belongs to. Stamped
+     * when the wallet is saved while signed in, and kept across sign-out so a
+     * session ending does not cost the user their encrypted wallet. A different
+     * account signing in on this browser drops it instead of inheriting it —
+     * see store.adoptAccount(). Empty only for legacy snapshots, which adopt
+     * the first account that signs in.
+     */
+    ownerId: string;
     chainId: string;
     /**
      * Legacy field — new wallets never write a plaintext mnemonic here at
@@ -158,6 +213,29 @@ export interface AppState {
      */
     secretMode: '' | 'cipher';
     /**
+     * Method-specific credential copies. PIN and cipher may both be enrolled;
+     * each encrypts the same recovery phrase independently. The legacy fields
+     * above mirror whichever method is active so older consumers keep working.
+     */
+    credentials?: Partial<Record<WalletProtectionMethod, StoredWalletCredential>>;
+    protectionVersion?: number;
+    activeProtectionMethod?: WalletProtectionMethod | '';
+    /**
+     * When the person confirmed they keep this wallet's recovery phrase in
+     * cold storage — written on paper or a hardware device kept offline.
+     * This is an attestation about the *offline master copy*: the encrypted
+     * copy on this device still exists so everyday signing keeps working.
+     * 0 means never confirmed.
+     */
+    coldStorageConfirmedAt: number;
+    /**
+     * Present only for a wallet whose signing keys live on a removable drive.
+     * When set, this device keeps no ciphertext for the phrase: after a reload
+     * or an explicit detach the wallet is watch-only until the drive is
+     * reconnected and its signed manifest verified.
+     */
+    coldWallet: ColdWalletBinding | null;
+    /**
      * True only when the backend has CONFIRMED that this exact local wallet
      * address is linked to the signed-in account (User.walletAddress) —
      * seeded from GET /api/auth/me at boot and set by a successful
@@ -167,6 +245,13 @@ export interface AppState {
      * badges key off this flag, not just st.wallet.address.
      */
     linkedOnServer: boolean;
+    /**
+     * True after this browser deliberately dropped the wallet. The account
+     * session remains valid, but server-link hydration and cross-tab snapshots
+     * must not reseed an address or old credentials until the person explicitly
+     * starts a new connection.
+     */
+    deviceDisconnected: boolean;
   };
   marketplace: {
     cart: Array<{ id: string; qty: number }>;
@@ -320,6 +405,133 @@ export interface ValidatorsSlice {
 
 /* ---------------- base state ---------------- */
 
+function emptyWallet(deviceDisconnected = false): AppState['wallet'] {
+  return {
+    address: '',
+    accountId: '',
+    ownerId: '',
+    chainId: '',
+    mnemonic: '',
+    createdAt: 0,
+    requests: [],
+    pinHash: '',
+    pinEncryptedMnemonic: '',
+    secretMode: '',
+    credentials: {},
+    protectionVersion: 0,
+    activeProtectionMethod: '',
+    coldStorageConfirmedAt: 0,
+    coldWallet: null,
+    linkedOnServer: false,
+    deviceDisconnected,
+  };
+}
+
+/** Restore the method-specific shape from a pre-dual-credential save. */
+function normalizeWalletCredentials(wallet: AppState['wallet']): void {
+  const credentials: Partial<Record<WalletProtectionMethod, StoredWalletCredential>> = {
+    ...(wallet.credentials || {}),
+  };
+  if (wallet.pinEncryptedMnemonic && wallet.pinHash) {
+    const legacyMethod: WalletProtectionMethod = wallet.secretMode === 'cipher' ? 'cipher' : 'pin';
+    if (!credentials[legacyMethod]) {
+      credentials[legacyMethod] = {
+        hash: wallet.pinHash,
+        encryptedMnemonic: wallet.pinEncryptedMnemonic,
+      };
+    }
+  }
+  wallet.credentials = credentials;
+  const requested = wallet.activeProtectionMethod;
+  const legacyMethod = legacyMethodFromWallet(wallet);
+  const active = requested && credentials[requested]
+    ? requested
+    : legacyMethod && credentials[legacyMethod]
+      ? legacyMethod
+      : credentials.pin
+        ? 'pin'
+        : credentials.cipher
+          ? 'cipher'
+          : '';
+  wallet.activeProtectionMethod = active;
+  const credential = active ? credentials[active] : undefined;
+  if (credential) {
+    wallet.pinHash = credential.hash;
+    wallet.pinEncryptedMnemonic = credential.encryptedMnemonic;
+    wallet.secretMode = active === 'cipher' ? 'cipher' : '';
+  }
+}
+
+function legacyMethodFromWallet(wallet: AppState['wallet']): WalletProtectionMethod | '' {
+  return wallet.secretMode === 'cipher' ? 'cipher' : wallet.pinHash ? 'pin' : '';
+}
+
+function snapshotWalletSecrets(wallet: AppState['wallet']): WalletSecrets | null {
+  const credentials: Partial<Record<WalletProtectionMethod, StoredWalletCredential>> = {
+    ...(wallet.credentials || {}),
+  };
+  if (wallet.pinEncryptedMnemonic && wallet.pinHash) {
+    const method = legacyMethodFromWallet(wallet);
+    if (method && !credentials[method]) {
+      credentials[method] = { hash: wallet.pinHash, encryptedMnemonic: wallet.pinEncryptedMnemonic };
+    }
+  }
+  if (!credentials.pin && !credentials.cipher) return null;
+  return {
+    pinEncryptedMnemonic: wallet.pinEncryptedMnemonic,
+    pinHash: wallet.pinHash,
+    secretMode: wallet.secretMode === 'cipher' ? 'cipher' : '',
+    credentials,
+    protectionVersion: wallet.protectionVersion || 0,
+    activeProtectionMethod: wallet.activeProtectionMethod || '',
+  };
+}
+
+function applyWalletSecrets(wallet: AppState['wallet'], secrets: WalletSecrets): void {
+  wallet.credentials = { ...(secrets.credentials || {}) };
+  wallet.protectionVersion = secrets.protectionVersion || 0;
+  wallet.activeProtectionMethod = secrets.activeProtectionMethod || '';
+  wallet.pinHash = secrets.pinHash || '';
+  wallet.pinEncryptedMnemonic = secrets.pinEncryptedMnemonic || '';
+  wallet.secretMode = secrets.secretMode === 'cipher' ? 'cipher' : '';
+  normalizeWalletCredentials(wallet);
+}
+
+/** Remove every credential-bearing field without touching wallet metadata. */
+function clearWalletSecrets(wallet: AppState['wallet']): void {
+  wallet.pinHash = '';
+  wallet.pinEncryptedMnemonic = '';
+  wallet.secretMode = '';
+  wallet.credentials = {};
+  wallet.protectionVersion = 0;
+  wallet.activeProtectionMethod = '';
+}
+
+/** The localStorage copy must never contain native secure-store credentials. */
+function withoutWalletSecrets(wallet: AppState['wallet']): AppState['wallet'] {
+  const copy = { ...wallet, credentials: { ...(wallet.credentials || {}) } };
+  clearWalletSecrets(copy);
+  return copy;
+}
+
+/** True when the wallet holds something that can sign (or can still be unlocked into a signer). */
+function walletHasKeyMaterial(wallet: AppState['wallet']): boolean {
+  return !!wallet.address && !!(
+    wallet.pinEncryptedMnemonic
+    || wallet.mnemonic
+    || wallet.credentials?.pin
+    || wallet.credentials?.cipher
+    // A drive-bound wallet still counts as "the device's wallet": the binding
+    // keeps it owned by one account and lets the drive re-open it. The phrase
+    // itself is not here.
+    || wallet.coldWallet
+  );
+}
+
+function secureWalletFingerprint(address: string, accountId: string, secrets: WalletSecrets | null): string {
+  return JSON.stringify({ address, accountId, secrets });
+}
+
 function emptyState(): AppState {
   return {
     version: 14,
@@ -337,6 +549,7 @@ function emptyState(): AppState {
       kycLevel: 1,
       role: 'user',
       hasBadge: false,
+      walletAddress: null,
       // 'adminCategory' is set on login when role==='admin'. null for
       // superadmin/users. AdminApp uses this to land them directly in their
       // category window — category admins cannot navigate to other
@@ -348,7 +561,7 @@ function emptyState(): AppState {
     activity: [],
     prefs: { accent: 'gold', currency: detectDefaultCurrency(), lang: 'EN' },
     settings: { theme: 'dark', network: config.network },
-    wallet: { address: '', accountId: '', chainId: '', mnemonic: '', createdAt: 0, requests: [], pinHash: '', pinEncryptedMnemonic: '', secretMode: '', linkedOnServer: false },
+    wallet: emptyWallet(),
     marketplace: { cart: [], wishlist: [], orders: [] },
     staking: { delegated: 0, apy: 0, pendingUnstake: 0, cooldownEnds: null, history: [] },
     governance: { proposals: [] },
@@ -411,8 +624,74 @@ class Store {
    */
   storageError: string | null = null;
 
+  /** Serialized OS-keychain writes. Metadata commits stay synchronous. */
+  private secureWriteChain: Promise<boolean> = Promise.resolve(true);
+  private secureSnapshotFingerprint: string | null = null;
+  private securePersistedSecrets: WalletSecrets | null = null;
+  private securePersistedAddress = '';
+  private securePersistedAccountId = '';
+
   constructor() {
     this.state = this.load();
+  }
+
+  private readDisconnectAccount(): string | null {
+    try {
+      return localStorage.getItem(WALLET_DISCONNECT_STORAGE_KEY);
+    } catch {
+      return null;
+    }
+  }
+
+  private disconnectMarkerApplies(accountId: string): boolean {
+    const marked = this.readDisconnectAccount();
+    return marked === 'device' || (!!marked && marked === accountId);
+  }
+
+  private writeDisconnectMarker(accountId: string): boolean {
+    try {
+      // This write deliberately happens before OS_KEY. If another tab commits
+      // an older connected snapshot in between, its persist path sees the
+      // tombstone and strips the wallet instead of bringing the keys back.
+      localStorage.setItem(WALLET_DISCONNECT_STORAGE_KEY, accountId || 'device');
+      return true;
+    } catch (error) {
+      this.storageError = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      return false;
+    }
+  }
+
+  /** Remove device-local key copies and the mnemonic-bearing setup draft. */
+  private clearWalletArtifacts(): boolean {
+    let removed = true;
+    let failure: string | null = null;
+    try {
+      localStorage.removeItem(WALLET_VAULT_STORAGE_KEY);
+    } catch (error) {
+      removed = false;
+      failure = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+    }
+    if (!clearSessionDraft('walletCreate')) {
+      removed = false;
+      failure ??= 'sessionStorage: the wallet setup draft could not be removed';
+    }
+    if (failure) this.storageError = failure;
+    return removed;
+  }
+
+  /**
+   * Fail closed whenever either the durable tombstone or the in-memory flag
+   * says this device disconnected. Called before every persist so a stale tab
+   * cannot write its old address/ciphertext back over that decision.
+   */
+  private enforceWalletDisconnect(): boolean {
+    if (!this.state.wallet.deviceDisconnected && !this.disconnectMarkerApplies(this.state.user.id)) {
+      return false;
+    }
+    this.state.wallet = emptyWallet(true);
+    memoryWalletSecrets = null;
+    this.clearWalletArtifacts();
+    return true;
   }
 
   private load(): AppState {
@@ -435,24 +714,63 @@ class Store {
     }
     const base = parsed ? this.merge(parsed) : emptyState();
 
-    // Wallet secrets round-trip through localStorage (see WalletSecrets
-    // comment above) — pull whatever the persistence layer has. Memory
-    // is only a fast-read mirror; on a fresh tab it's empty and the
-    // disk copy is the only source of truth, so the second branch
-    // (load from disk) is the one that actually carries the user
-    // across a refresh. The first branch is hit on the rare same-tab
-    // call to load() where something else already populated memory.
-    if (memoryWalletSecrets?.pinEncryptedMnemonic) {
-      base.wallet.pinEncryptedMnemonic = memoryWalletSecrets.pinEncryptedMnemonic;
-      base.wallet.pinHash = memoryWalletSecrets.pinHash;
-    } else if (parsed?.wallet?.pinEncryptedMnemonic) {
-      // Fresh-tab load — rehydrate the in-memory mirror from disk.
-      memoryWalletSecrets = {
-        pinEncryptedMnemonic: parsed.wallet.pinEncryptedMnemonic,
-        pinHash: parsed.wallet.pinHash || '',
-      };
-      base.wallet.pinEncryptedMnemonic = parsed.wallet.pinEncryptedMnemonic;
-      base.wallet.pinHash = parsed.wallet.pinHash || '';
+    // A disconnect is authoritative even when an older tab raced this load and
+    // left a connected OS_KEY snapshot on disk. Never rehydrate key material
+    // before checking both the account-scoped tombstone and the snapshot flag.
+    const disconnected = base.wallet.deviceDisconnected || this.disconnectMarkerApplies(base.user.id);
+    let disconnectError: string | null = null;
+    if (disconnected) {
+      const marked = this.readDisconnectAccount();
+      if (!marked || !this.disconnectMarkerApplies(base.user.id)) {
+        if (!this.writeDisconnectMarker(base.user.id)) disconnectError = this.storageError;
+      }
+      base.wallet = emptyWallet(true);
+      memoryWalletSecrets = null;
+      if (!this.clearWalletArtifacts()) disconnectError ??= this.storageError;
+    }
+
+    // Native shells restore credential material from the OS keychain before
+    // this module is evaluated. localStorage is never a fallback in that mode:
+    // a stale or attacker-written ciphertext there must not become the wallet.
+    const secureBootstrap = getSecureWalletBootstrap();
+    if (!base.wallet.deviceDisconnected && secureBootstrap?.mode === 'secure') {
+      const envelope = secureBootstrap.envelope;
+      const accountId = base.user.id || '';
+      // Native localStorage is never a credential source. The keychain copy is
+      // restored only for the exact account that owns it; until /me establishes
+      // that identity it stays staged without being deleted or trusted.
+      clearWalletSecrets(base.wallet);
+      memoryWalletSecrets = null;
+      if (envelope && accountId && envelope.accountId === accountId) {
+        const addressMatches = !base.wallet.address || envelope.address === base.wallet.address;
+        if (addressMatches) {
+          if (!base.wallet.address) base.wallet.address = envelope.address;
+          if (!base.wallet.accountId) base.wallet.accountId = envelope.accountId;
+          memoryWalletSecrets = envelope.secrets;
+          applyWalletSecrets(base.wallet, envelope.secrets);
+          this.securePersistedSecrets = envelope.secrets;
+          this.securePersistedAddress = envelope.address;
+          this.securePersistedAccountId = envelope.accountId;
+          this.secureSnapshotFingerprint = secureWalletFingerprint(envelope.address, envelope.accountId, envelope.secrets);
+        }
+      }
+    } else if (!base.wallet.deviceDisconnected && memoryWalletSecrets) {
+      // Web/PWA keeps the existing encrypted local credential envelope.
+      applyWalletSecrets(base.wallet, memoryWalletSecrets);
+    } else if (!base.wallet.deviceDisconnected && parsed?.wallet) {
+      const restored = snapshotWalletSecrets(parsed.wallet);
+      if (restored) {
+        memoryWalletSecrets = restored;
+        applyWalletSecrets(base.wallet, restored);
+      }
+    }
+    if (!base.wallet.deviceDisconnected) normalizeWalletCredentials(base.wallet);
+
+    // Legacy snapshots predate ownerId. The persisted account is the device
+    // wallet's owner until someone else signs in; without this stamp, signing
+    // out (which now keeps the encrypted wallet) could hand it to another user.
+    if (base.user.authed && base.user.id && !base.wallet.ownerId && walletHasKeyMaterial(base.wallet)) {
+      base.wallet.ownerId = base.user.id;
     }
 
     // Task 4.8: Sync auth state with the session marker on initial load.
@@ -474,8 +792,26 @@ class Store {
       base.user.authed = false;
     }
 
+    // Older builds copied User.walletAddress into wallet.address during /me
+    // hydration. An address without local key material is not a device wallet:
+    // preserve it only as account-link context, then clear the false local
+    // capability so Send/Withdraw cannot present a keyless wallet as connected.
+    if (
+      !base.wallet.deviceDisconnected
+      && base.wallet.address
+      && !base.wallet.pinEncryptedMnemonic
+      && !base.wallet.mnemonic
+    ) {
+      if (base.user.authed && base.wallet.linkedOnServer && !base.user.walletAddress) {
+        base.user.walletAddress = base.wallet.address;
+      }
+      base.wallet = emptyWallet();
+      memoryWalletSecrets = null;
+    }
+
     this.persistMainStore(base);
-    this.writeWalletSecrets(base.wallet.pinEncryptedMnemonic, base.wallet.pinHash);
+    if (disconnectError) this.storageError = disconnectError;
+    this.writeWalletSecrets(base.wallet, base.user.id);
     return base;
   }
 
@@ -512,9 +848,45 @@ class Store {
 
   /** Persist, and report whether the browser actually kept it. */
   persist(): boolean {
+    this.storageError = null;
+    this.hydrateSecureWalletForAccount();
+    // Bind the device wallet to the signed-in account the first time it is
+    // saved. adoptAccount() handles the case where it already names someone else.
+    if (this.state.user.id && !this.state.wallet.ownerId && walletHasKeyMaterial(this.state.wallet)) {
+      this.state.wallet.ownerId = this.state.user.id;
+    }
+    const enforcingDisconnect = this.enforceWalletDisconnect();
+    const cleanupError = enforcingDisconnect ? this.storageError : null;
     const ok = this.persistMainStore(this.state);
-    this.writeWalletSecrets(this.state.wallet.pinEncryptedMnemonic, this.state.wallet.pinHash);
+    this.writeWalletSecrets(this.state.wallet, this.state.user.id);
+    if (cleanupError) {
+      this.storageError = cleanupError;
+      return false;
+    }
     return ok;
+  }
+
+  /**
+   * /me and login establish the account after the native bootstrap has already
+   * read the keychain. Hydrate only that exact account's staged envelope; a
+   * signed-out or different-account launch must never inherit it.
+   */
+  private hydrateSecureWalletForAccount(): void {
+    if (!isSecureWalletMode()
+        || this.state.wallet.deviceDisconnected
+        || !this.state.user.id
+        || this.state.wallet.pinEncryptedMnemonic) return;
+    const envelope = getSecureWalletBootstrap()?.envelope;
+    if (!envelope || envelope.accountId !== this.state.user.id) return;
+    if (this.state.wallet.address && this.state.wallet.address !== envelope.address) return;
+    this.state.wallet.address ||= envelope.address;
+    this.state.wallet.accountId ||= envelope.accountId;
+    memoryWalletSecrets = envelope.secrets;
+    applyWalletSecrets(this.state.wallet, envelope.secrets);
+    this.securePersistedSecrets = envelope.secrets;
+    this.securePersistedAddress = envelope.address;
+    this.securePersistedAccountId = envelope.accountId;
+    this.secureSnapshotFingerprint = secureWalletFingerprint(envelope.address, envelope.accountId, envelope.secrets);
   }
 
   /**
@@ -523,42 +895,129 @@ class Store {
    * assigned even if the `localStorage.setItem` underneath it failed, which is
    * how a saved-but-never-stored credential came back later as "wrong cipher".
    */
-  readPersistedWalletSecrets(): { pinEncryptedMnemonic: string; pinHash: string; secretMode: '' | 'cipher' } | null {
+  readPersistedWalletSecrets(): WalletSecrets | null {
+    if (this.state.wallet.deviceDisconnected || this.disconnectMarkerApplies(this.state.user.id)) return null;
+    if (isSecureWalletMode()) {
+      const accountId = this.state.user.id || '';
+      if (!accountId
+          || this.securePersistedAddress !== this.state.wallet.address
+          || this.securePersistedAccountId !== accountId
+          || !this.securePersistedSecrets) return null;
+      return this.securePersistedSecrets;
+    }
     try {
       const raw = localStorage.getItem(OS_KEY);
       if (!raw) return null;
       const parsed = JSON.parse(raw) as AppState;
       const wallet = parsed?.wallet;
-      if (!wallet?.pinEncryptedMnemonic) return null;
-      return {
-        pinEncryptedMnemonic: wallet.pinEncryptedMnemonic,
-        pinHash: wallet.pinHash || '',
-        secretMode: wallet.secretMode === 'cipher' ? 'cipher' : '',
-      };
+      if (!wallet || wallet.deviceDisconnected) return null;
+      normalizeWalletCredentials(wallet);
+      const secrets = snapshotWalletSecrets(wallet);
+      if (!secrets || !secrets.pinEncryptedMnemonic) return null;
+      return secrets;
     } catch {
       return null;
     }
   }
 
-  private writeWalletSecrets(pinEncryptedMnemonic: string, pinHash: string) {
-    // Store secrets in memory only (not sessionStorage) to prevent XSS theft
-    memoryWalletSecrets = {
-      pinEncryptedMnemonic: pinEncryptedMnemonic || '',
-      pinHash: pinHash || ''
-    };
+  private writeWalletSecrets(wallet: AppState['wallet'], accountId = ''): void {
+    memoryWalletSecrets = snapshotWalletSecrets(wallet);
+    // Before /me identifies the account, a native launch must neither trust nor
+    // erase the staged keychain envelope. Never write an envelope without an
+    // owner either: resetSession() signs the account out but deliberately keeps
+    // the account-scoped keychain copy, and a later signed-out commit must not
+    // rebind it to ''.
+    if (isSecureWalletMode() && !accountId) return;
+    this.queueSecureWalletWrite(wallet, accountId);
+  }
+
+  private queueSecureWalletWrite(wallet: AppState['wallet'], accountId: string): void {
+    if (!isSecureWalletMode()) return;
+    const address = wallet.deviceDisconnected ? '' : wallet.address;
+    const secrets = wallet.deviceDisconnected ? null : snapshotWalletSecrets(wallet);
+    const fingerprint = secureWalletFingerprint(address, accountId, secrets);
+    if (fingerprint === this.secureSnapshotFingerprint) return;
+    this.secureSnapshotFingerprint = fingerprint;
+
+    this.secureWriteChain = this.secureWriteChain.then(async () => {
+      if (!address || !secrets) {
+        await clearSecureWalletEnvelope();
+        this.securePersistedSecrets = null;
+        this.securePersistedAddress = '';
+        this.securePersistedAccountId = '';
+        return true;
+      }
+      await saveSecureWalletEnvelope(address, accountId, secrets);
+      this.securePersistedSecrets = secrets;
+      this.securePersistedAddress = address;
+      this.securePersistedAccountId = accountId;
+      return true;
+    }).catch((error: unknown) => {
+      this.secureSnapshotFingerprint = null;
+      this.storageError = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      console.error('[store] OS secure wallet storage failed:', this.storageError);
+      window.dispatchEvent(new CustomEvent('mallchain:secure-storage-error', {
+        detail: { message: 'The device could not confirm the wallet credential save. Keep the recovery phrase safe and try again.' },
+      }));
+      return false;
+    });
+  }
+
+  private queueSecureWalletClear(): void {
+    if (!isSecureWalletMode()) return;
+    const fingerprint = secureWalletFingerprint('', '', null);
+    if (fingerprint === this.secureSnapshotFingerprint) return;
+    this.secureSnapshotFingerprint = fingerprint;
+    this.secureWriteChain = this.secureWriteChain.then(async () => {
+      await clearSecureWalletEnvelope();
+      this.securePersistedSecrets = null;
+      this.securePersistedAddress = '';
+      this.securePersistedAccountId = '';
+      return true;
+    }).catch((error: unknown) => {
+      this.secureSnapshotFingerprint = null;
+      this.storageError = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      console.error('[store] OS secure wallet removal failed:', this.storageError);
+      window.dispatchEvent(new CustomEvent('mallchain:secure-storage-error', {
+        detail: { message: 'The wallet was locked in this app, but the device secure store could not confirm removal.' },
+      }));
+      return false;
+    });
+  }
+
+  /** Await the OS keychain when a security-sensitive mutation must be proven durable. */
+  async commitAsync(): Promise<boolean> {
+    this.storageError = null;
+    const persisted = this.persist();
+    this.notifyListeners();
+    const securePersisted = await this.secureWriteChain;
+    return persisted && securePersisted;
+  }
+
+  async flushSecureStorage(): Promise<boolean> {
+    return this.secureWriteChain;
   }
 
   private persistMainStore(state: AppState): boolean {
     try {
       const toPersist = { ...state };
       if (toPersist.wallet) {
-        // Only strip the legacy plaintext mnemonic field — the
-        // PIN-encrypted blob and PIN hash MUST round-trip through
-        // localStorage, otherwise the wallet is dead after a refresh
-        // (CipherChallengeHost would treat every decrypt failure as a wrong
-        // PIN and lock the user out forever).
-        const { mnemonic: _m, ...safeWallet } = toPersist.wallet as typeof toPersist.wallet & { mnemonic?: string };
-        toPersist.wallet = { ...safeWallet, mnemonic: '' } as typeof toPersist.wallet;
+        if (toPersist.wallet.deviceDisconnected) {
+          // A disconnected wallet is a tombstone, not a place to keep a stale
+          // address or ciphertext "just in case".
+          toPersist.wallet = emptyWallet(true);
+        } else if (isSecureWalletMode()) {
+          // Native credential material belongs only in the OS keychain. This
+          // write also overwrites any pre-native mirror left in localStorage.
+          toPersist.wallet = withoutWalletSecrets(toPersist.wallet);
+        } else {
+          // Only strip the legacy plaintext mnemonic field — the
+          // PIN-encrypted blob and PIN hash MUST round-trip through
+          // localStorage for the PWA, otherwise the wallet is dead after a
+          // refresh.
+          const { mnemonic: _m, ...safeWallet } = toPersist.wallet as typeof toPersist.wallet & { mnemonic?: string };
+          toPersist.wallet = { ...safeWallet, mnemonic: '' } as typeof toPersist.wallet;
+        }
       }
       localStorage.setItem(OS_KEY, JSON.stringify(toPersist));
       this.storageError = null;
@@ -578,9 +1037,7 @@ class Store {
     return () => this.listeners.delete(fn);
   }
 
-  /** Internal: notify subscribers + persist. All mutations go through this. */
-  commit() {
-    this.persist();
+  private notifyListeners(): void {
     this.listeners.forEach((fn) => {
       try {
         fn();
@@ -588,6 +1045,13 @@ class Store {
         /* listener error must not break the store */
       }
     });
+  }
+
+  /** Internal: notify subscribers + persist. All mutations go through this. */
+  commit(): boolean {
+    const persisted = this.persist();
+    this.notifyListeners();
+    return persisted;
   }
 
   /** The one mutation path: validate → mutate → tx → notification → activity → commit. */
@@ -704,33 +1168,338 @@ class Store {
     this.commit();
   }
 
+  /** Live policy check, including a tombstone written by another tab. */
+  isWalletDisconnected(): boolean {
+    return this.state.wallet.deviceDisconnected || this.disconnectMarkerApplies(this.state.user.id);
+  }
+
+  /**
+   * True only when this device actually holds wallet key material. A server
+   * account link or a cached address alone must never enable signing actions.
+   */
+  hasLocalWalletKeys(): boolean {
+    if (this.isWalletDisconnected() || !this.state.wallet.address) return false;
+    if (this.state.wallet.pinEncryptedMnemonic || this.state.wallet.mnemonic) return true;
+    // A cold wallet keeps no ciphertext here by design. Its signing key is
+    // usable only while the drive has been attached and verified this session;
+    // after a reload or detach this is false again and the wallet is watch-only.
+    return isColdSessionAttachedFor(this.state.wallet.address);
+  }
+
+  /** Method-specific local credential, never a server-linked address. */
+  getWalletCredential(method: WalletProtectionMethod): StoredWalletCredential | null {
+    if (this.isWalletDisconnected()) return null;
+    normalizeWalletCredentials(this.state.wallet);
+    return this.state.wallet.credentials?.[method] || null;
+  }
+
+  getEnrolledWalletMethods(): WalletProtectionMethod[] {
+    if (this.isWalletDisconnected()) return [];
+    normalizeWalletCredentials(this.state.wallet);
+    const credentials = this.state.wallet.credentials || {};
+    return (['pin', 'cipher'] as WalletProtectionMethod[]).filter((method) => !!credentials[method]);
+  }
+
+  getActiveWalletMethod(): WalletProtectionMethod | '' {
+    if (this.isWalletDisconnected()) return '';
+    normalizeWalletCredentials(this.state.wallet);
+    return this.state.wallet.activeProtectionMethod || '';
+  }
+
+  /** Timestamp of the last cold-storage confirmation, or 0 when never declared. */
+  getColdStorageConfirmedAt(): number {
+    return this.state.wallet.coldStorageConfirmedAt || 0;
+  }
+
+  /**
+   * Record that the recovery phrase is also kept offline — on paper or a
+   * hardware device. The encrypted copy on this device is deliberately left
+   * in place: this marks the offline master copy, it does not turn the wallet
+   * watch-only. Persisted so Wallet Settings can show and later withdraw it.
+   */
+  async markColdStorageConfirmed(confirmedAt = Date.now()): Promise<boolean> {
+    if (this.isWalletDisconnected() || !this.state.wallet.address) return false;
+    this.state.wallet.coldStorageConfirmedAt = confirmedAt;
+    return this.commitAsync();
+  }
+
+  /** Withdraw a cold-storage declaration that is no longer true. */
+  async clearColdStorageConfirmed(): Promise<boolean> {
+    if (!this.state.wallet.coldStorageConfirmedAt) return true;
+    this.state.wallet.coldStorageConfirmedAt = 0;
+    return this.commitAsync();
+  }
+
+  /** Metadata for the removable drive this wallet's keys live on, if any. */
+  getColdWalletBinding(): ColdWalletBinding | null {
+    return this.state.wallet.coldWallet ? { ...this.state.wallet.coldWallet } : null;
+  }
+
+  isColdWallet(): boolean {
+    return !this.isWalletDisconnected()
+      && !!this.state.wallet.address
+      && !!this.state.wallet.coldWallet;
+  }
+
+  /** True only while the drive was attached and verified in this tab session. */
+  isColdWalletAttached(): boolean {
+    const binding = this.state.wallet.coldWallet;
+    return !!binding && !this.isWalletDisconnected() && isColdSessionAttachedFor(binding.address);
+  }
+
+  /**
+   * Point this wallet at a drive whose signed manifest names the same address.
+   * The phrase is already encrypted in the drive file; nothing secret is stored
+   * here.
+   */
+  async bindColdWallet(binding: ColdWalletBinding): Promise<boolean> {
+    if (this.isWalletDisconnected() || !this.state.wallet.address) return false;
+    if (binding.address !== this.state.wallet.address) return false;
+    this.state.wallet.coldWallet = { ...binding };
+    this.state.wallet.coldStorageConfirmedAt = binding.signedAt || Date.now();
+    return this.commitAsync();
+  }
+
+  /** Stop treating this wallet as drive-backed and forget its in-memory key. */
+  async unbindColdWallet(): Promise<boolean> {
+    clearColdSession();
+    if (!this.state.wallet.coldWallet && !this.state.wallet.coldStorageConfirmedAt) return true;
+    this.state.wallet.coldWallet = null;
+    this.state.wallet.coldStorageConfirmedAt = 0;
+    return this.commitAsync();
+  }
+
+  /**
+   * Drop everything on this machine that could sign for the wallet, keeping the
+   * address/account metadata. Runs only after the drive copy has been written
+   * and verified, so the phrase still exists — encrypted, on the drive, and in
+   * the person's written backup.
+   */
+  async removeLocalKeyMaterialForColdStorage(): Promise<boolean> {
+    if (this.isWalletDisconnected() || !this.state.wallet.address) return false;
+    const address = this.state.wallet.address;
+    clearWalletSecrets(this.state.wallet);
+    this.state.wallet.mnemonic = '';
+    memoryWalletSecrets = null;
+    const vaultRemoved = this.removeVaultEntryFor(address);
+    this.queueSecureWalletClear();
+    const persisted = await this.commitAsync();
+    return persisted && vaultRemoved;
+  }
+
+  /** Remove only this address's row from the encrypted vault, not other wallets. */
+  private removeVaultEntryFor(address: string): boolean {
+    try {
+      const raw = localStorage.getItem(WALLET_VAULT_STORAGE_KEY);
+      if (!raw) return true;
+      const rows = JSON.parse(raw);
+      if (!Array.isArray(rows)) return true;
+      const next = rows.filter((row) => !row || row.address !== address);
+      localStorage.setItem(WALLET_VAULT_STORAGE_KEY, JSON.stringify(next));
+      return true;
+    } catch (error) {
+      this.storageError = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      return false;
+    }
+  }
+
+  /**
+   * Record the method whose secret just opened this device, persisting it as
+   * active. `trueMethod` is the secret's real shape (a cipher is never digits),
+   * while a legacy record may hold that cipher in the pin-labelled slot — so the
+   * proven material is moved to the slot its shape names, and the mislabelled
+   * duplicate is dropped. This is what makes "active" reflect real usage instead
+   * of a pin-first fallback.
+   */
+  async recordUnlockedWalletMethod(
+    trueMethod: WalletProtectionMethod,
+    proven: { hash: string; encryptedMnemonic: string },
+  ): Promise<boolean> {
+    if (this.isWalletDisconnected()) return false;
+    if (!proven?.hash || !proven?.encryptedMnemonic) return false;
+    normalizeWalletCredentials(this.state.wallet);
+    const credentials = { ...(this.state.wallet.credentials || {}) };
+    const existing = credentials[trueMethod];
+    // Only take over the true slot when it is empty or already holds this exact
+    // secret; a different credential there is a distinct method and is kept.
+    if (!existing
+        || (existing.hash === proven.hash && existing.encryptedMnemonic === proven.encryptedMnemonic)) {
+      credentials[trueMethod] = { hash: proven.hash, encryptedMnemonic: proven.encryptedMnemonic };
+      for (const method of ['pin', 'cipher'] as WalletProtectionMethod[]) {
+        if (method !== trueMethod
+            && credentials[method]?.hash === proven.hash
+            && credentials[method]?.encryptedMnemonic === proven.encryptedMnemonic) {
+          delete credentials[method];
+        }
+      }
+    }
+    this.state.wallet.credentials = credentials;
+    this.state.wallet.activeProtectionMethod = trueMethod;
+    // Drop the stale legacy mirror first: normalize would otherwise rebuild a
+    // pin credential from it and re-introduce the very duplicate we just moved.
+    this.state.wallet.pinHash = '';
+    this.state.wallet.pinEncryptedMnemonic = '';
+    this.state.wallet.secretMode = '';
+    // Align the legacy mirror fields with the credential now in use.
+    normalizeWalletCredentials(this.state.wallet);
+    return this.commitAsync();
+  }
+
+  /** Authoritative account-linked address, independent of device keys. */
+  getServerLinkedAddress(): string {
+    return this.state.user.authed ? (this.state.user.walletAddress || '') : '';
+  }
+
+  /**
+   * Address safe for read-only balance/history display. Prefer the local wallet
+   * when keys exist; otherwise show the account-linked wallet as read-only.
+   */
+  getDisplayWalletAddress(): string {
+    return this.hasLocalWalletKeys()
+      ? this.state.wallet.address
+      : this.getServerLinkedAddress();
+  }
+
+  /** True when the local key-bearing wallet is the account's linked wallet. */
+  isLocalWalletLinked(): boolean {
+    return this.hasLocalWalletKeys()
+      && !!this.getServerLinkedAddress()
+      && this.state.wallet.address === this.getServerLinkedAddress();
+  }
+
+  /**
+   * A create/import action is the only thing that may lift a disconnect. The
+   * caller must finish its credential save-and-prove step before reporting a
+   * connection; if that proof fails it calls disconnectWallet() again.
+   */
+  beginWalletConnection(): boolean {
+    const marked = this.readDisconnectAccount();
+    if (marked === 'device' || (!!marked && marked === this.state.user.id)) {
+      try {
+        localStorage.removeItem(WALLET_DISCONNECT_STORAGE_KEY);
+      } catch (error) {
+        this.storageError = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+        return false;
+      }
+    }
+    this.state.wallet.deviceDisconnected = false;
+    return true;
+  }
+
+  /**
+   * Another tab wrote the disconnect tombstone. Drop this tab's keys immediately
+   * rather than waiting for the OS_KEY event, which may still carry an older
+   * connected snapshot. A removal event is deliberately ignored: only a fresh,
+   * explicitly connected snapshot may lift the in-memory flag.
+   */
+  syncWalletDisconnectPolicy(markedAccount: string | null = this.readDisconnectAccount()): boolean {
+    if (!markedAccount || (markedAccount !== 'device' && markedAccount !== this.state.user.id)) return false;
+    this.state.wallet = emptyWallet(true);
+    memoryWalletSecrets = null;
+    clearColdSession();
+    this.clearWalletArtifacts();
+    this.queueSecureWalletClear();
+    this.notifyListeners();
+    return true;
+  }
+
+  /** Remove this device's wallet while preserving the signed-in account. */
+  disconnectWallet(): boolean {
+    return this.dropWallet();
+  }
+
+  /** Native callers await keychain removal before claiming a durable disconnect. */
+  async disconnectWalletAsync(): Promise<boolean> {
+    const localPersisted = this.dropWallet();
+    const securePersisted = await this.secureWriteChain;
+    return localPersisted && securePersisted;
+  }
+
+  private dropWallet(): boolean {
+    const accountId = this.state.user.id || 'device';
+    this.storageError = null;
+    // Memory is cleared first. A storage failure must never leave a usable key
+    // in this tab while the UI decides what to tell the person.
+    this.state.wallet = emptyWallet(true);
+    memoryWalletSecrets = null;
+    clearColdSession();
+
+    let failure: string | null = null;
+    if (!this.clearWalletArtifacts()) failure = this.storageError;
+    if (!this.writeDisconnectMarker(accountId)) failure ??= this.storageError;
+    if (!this.persistMainStore(this.state)) failure ??= this.storageError;
+    this.queueSecureWalletClear();
+
+    this.storageError = failure;
+    this.notifyListeners();
+    return failure === null;
+  }
+
   /**
    * Apply a full snapshot already persisted by another tab (via a `storage` event).
-   * Unlike every other mutation path this does NOT re-persist — the snapshot is
-   * already on disk — it only merges into memory and notifies subscribers.
-   * Wallet secrets (pinEncryptedMnemonic, pinHash) now live in localStorage too,
-   * so the freshly-merged values are correct; we only fall back to the
-   * current memory copy if the incoming snapshot somehow doesn't carry them
-   * (defensive — merge() spreads `saved` on top of `base`, so this branch
-   * should never fire in practice).
+   * Unlike every other mutation path this does NOT re-persist OS_KEY — the
+   * snapshot is already on disk. Ordinary state still merges, but a disconnect
+   * tombstone (or an incoming disconnected snapshot) always strips the wallet.
+   * Secrets are never borrowed from this tab's old memory mirror.
    */
   applyExternalState(newState: AppState) {
-    const savedSecrets = {
-      pinEncryptedMnemonic: this.state.wallet.pinEncryptedMnemonic,
-      pinHash: this.state.wallet.pinHash,
-    };
-    this.state = this.merge(newState);
-    if (!this.state.wallet.pinEncryptedMnemonic && savedSecrets.pinEncryptedMnemonic) {
-      this.state.wallet.pinEncryptedMnemonic = savedSecrets.pinEncryptedMnemonic;
-      this.state.wallet.pinHash = savedSecrets.pinHash;
+    const localAccountId = this.state.user.id;
+    const wasDisconnected = this.state.wallet.deviceDisconnected;
+    const previousWallet = this.state.wallet;
+    const previousSecrets = memoryWalletSecrets;
+    const incomingWallet = newState.wallet;
+    const incomingDisconnected = !!incomingWallet?.deviceDisconnected;
+    const carriesDisconnectPolicy = !!incomingWallet
+      && Object.prototype.hasOwnProperty.call(incomingWallet, 'deviceDisconnected');
+    const incomingSignedOut = !newState.user?.authed && !newState.user?.id;
+
+    if (incomingDisconnected) {
+      const accountId = newState.user?.id || (incomingSignedOut ? localAccountId : '') || 'device';
+      this.writeDisconnectMarker(accountId);
     }
-    this.listeners.forEach((fn) => {
-      try {
-        fn();
-      } catch {
-        /* listener error must not break the store */
+
+    this.state = this.merge(newState);
+    // A snapshot from another tab can only safely contribute the wallet of the
+    // account signed in here. Foreign key material is dropped before the
+    // branches below re-publish it to storage.
+    const accountId = this.state.user.authed ? this.state.user.id : '';
+    if (accountId && this.state.wallet.ownerId && this.state.wallet.ownerId !== accountId
+        && walletHasKeyMaterial(this.state.wallet)) {
+      this.state.wallet = emptyWallet(this.state.wallet.deviceDisconnected);
+    }
+    const signedOutTombstoneApplies = incomingSignedOut
+      && !!localAccountId
+      && this.disconnectMarkerApplies(localAccountId);
+    if (
+      incomingDisconnected
+      || this.disconnectMarkerApplies(this.state.user.id)
+      || signedOutTombstoneApplies
+      // A pre-tombstone tab may still publish a snapshot with no policy field.
+      // It is not proof of a deliberate reconnect and must not resurrect keys.
+      || (wasDisconnected && !carriesDisconnectPolicy)
+    ) {
+      this.state.wallet = emptyWallet(true);
+      memoryWalletSecrets = null;
+      this.clearWalletArtifacts();
+      this.queueSecureWalletClear();
+    } else if (isSecureWalletMode()) {
+      // Native localStorage snapshots intentionally contain no credentials.
+      // Ignore any secret fields an external writer injected and retain only
+      // this account's already-proven keychain copy for the same address.
+      clearWalletSecrets(this.state.wallet);
+      const sameAccount = !this.state.user.id || this.state.user.id === localAccountId;
+      if (!incomingSignedOut && sameAccount && previousSecrets) {
+        if (!this.state.wallet.address) this.state.wallet.address = previousWallet.address;
+        if (this.state.wallet.address === previousWallet.address) {
+          applyWalletSecrets(this.state.wallet, previousSecrets);
+          memoryWalletSecrets = previousSecrets;
+        }
       }
-    });
+      this.writeWalletSecrets(this.state.wallet, this.state.user.id);
+    } else {
+      this.writeWalletSecrets(this.state.wallet, this.state.user.id);
+    }
+    this.notifyListeners();
   }
 
   /**
@@ -746,38 +1515,121 @@ class Store {
    * There is no "forgot cipher" route, because a recovery path for a secret
    * the app never stored would be a backdoor into every wallet it protects.
    */
-  disconnectWalletAfterFailedVerifications(): void {
-    const w = this.state.wallet;
-    w.mnemonic = '';
-    w.pinEncryptedMnemonic = '';
-    w.pinHash = '';
-    w.secretMode = '';
-    w.address = '';
-    w.accountId = '';
-    w.linkedOnServer = false;
-    memoryWalletSecrets = null;
-    // The device-local vault copies are key material too — a failed
-    // verification streak must not leave them behind to be pried at later.
-    localStorage.removeItem(WALLET_VAULT_STORAGE_KEY);
-    this.commit();
-    this.pushNotification(
-      'Wallet disconnected after 3 failed verifications',
-      'Too many incorrect ciphers, so this device dropped the wallet keys. Your funds are safe on-chain. To use the wallet again, reconnect with your 24-word recovery phrase — access resets with fresh credentials.',
-      'system',
-      'security',
-    );
+  disconnectWalletAfterFailedVerifications(): boolean {
+    const disconnected = this.dropWallet();
+    this.notifyFailedVerificationDisconnect(disconnected);
+    return disconnected;
   }
 
+  /** Native callers await OS-keychain removal before reporting the outcome. */
+  async disconnectWalletAfterFailedVerificationsAsync(): Promise<boolean> {
+    const disconnected = await this.disconnectWalletAsync();
+    this.notifyFailedVerificationDisconnect(disconnected);
+    return disconnected;
+  }
+
+  private notifyFailedVerificationDisconnect(disconnected: boolean): void {
+    if (disconnected) {
+      this.pushNotification(
+        'Wallet disconnected after 3 failed verifications',
+        'Too many incorrect ciphers, so this device dropped the wallet keys. Your funds are safe on-chain. To use the wallet again, reconnect with your 24-word recovery phrase — access resets with fresh credentials.',
+        'system',
+        'security',
+      );
+    } else {
+      this.pushNotification(
+        'Wallet cleanup incomplete after 3 failed verifications',
+        'This device locked the wallet in memory, but device storage would not confirm that every local key copy was removed. Do not keep trying the cipher; use a private browser window or clear this app’s storage before reconnecting.',
+        'system',
+        'security',
+      );
+    }
+  }
+
+  /**
+   * End the account session but keep this device's encrypted wallet and its
+   * vault copy. Signing out — or the 30-minute session expiring under
+   * handle401Error() — says nothing about whether the person still owns the
+   * keys they set up here; deleting them meant every lapse was followed by a
+   * read-only wallet the user had to re-import from their 24 words.
+   *
+   * The wallet stays bound to `ownerId`. adoptAccount() drops it when a
+   * different account signs in on this browser, so a shared device does not
+   * inherit the previous user's key material.
+   */
+  resetSession(): void {
+    const previous = this.state.wallet;
+    const keepWallet = !previous.deviceDisconnected
+      && !this.disconnectMarkerApplies(this.state.user.id)
+      && walletHasKeyMaterial(previous);
+    const wallet = { ...previous };
+    if (keepWallet && this.state.user.id) wallet.ownerId = this.state.user.id;
+
+    const preferences = this.state.prefs;
+    this.state = emptyState();
+    // Currency, language and accent are device preferences, not account data.
+    this.state.prefs = preferences;
+    // The address book is account-scoped data with no owner tag, so it cannot
+    // be handed to whoever signs in next. The wallet is the one exception: it
+    // carries its ownerId and is dropped by adoptAccount() if the next
+    // account is someone else.
+    try {
+      localStorage.removeItem(ADDRESS_BOOK_STORAGE_KEY);
+    } catch (error) {
+      this.storageError = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+    }
+    if (keepWallet) {
+      this.state.wallet = wallet;
+      memoryWalletSecrets = snapshotWalletSecrets(wallet);
+    } else {
+      memoryWalletSecrets = null;
+    }
+    this.persistMainStore(this.state);
+    this.notifyListeners();
+  }
+
+  /**
+   * Bind the device wallet to the account that just signed in. A wallet whose
+   * ownerId names another account is dropped here — it must not become this
+   * account's wallet just because the browser still had it. Call after the
+   * account id is known (boot /me, login) and before deriving linked state.
+   */
+  adoptAccount(userId: string): void {
+    if (!userId) return;
+    const wallet = this.state.wallet;
+    if (!walletHasKeyMaterial(wallet)) {
+      if (wallet.address) wallet.ownerId = userId;
+      return;
+    }
+    if (wallet.ownerId && wallet.ownerId !== userId) {
+      this.state.wallet = emptyWallet();
+      memoryWalletSecrets = null;
+      clearColdSession();
+      this.clearWalletArtifacts();
+      this.queueSecureWalletClear();
+      this.notifyListeners();
+      return;
+    }
+    wallet.ownerId = userId;
+  }
+
+  /**
+   * Full device wipe: a brand-new signup or a switch to a different account.
+   * This deletes the encrypted wallet and vault on purpose — use
+   * {@link resetSession} for an ordinary sign-out.
+   */
   reset() {
     localStorage.removeItem(OS_KEY);
-    // The vault and address book are account-scoped wallet data kept outside
-    // OS_KEY, so clearing only the store left a signed-out or newly registered
-    // account looking at the previous user's addresses — and the cipher wall
-    // offering to decrypt their mnemonic.
+    // The vault, disconnect tombstone and address book are account-scoped data
+    // kept outside OS_KEY; a full wipe removes every one of them.
     localStorage.removeItem(WALLET_VAULT_STORAGE_KEY);
+    localStorage.removeItem(WALLET_DISCONNECT_STORAGE_KEY);
     localStorage.removeItem(ADDRESS_BOOK_STORAGE_KEY);
-    memoryWalletSecrets = null;  // Clear memory secrets on logout
+    clearSessionDraft('walletCreate');
+    memoryWalletSecrets = null;
+    clearColdSession();
     this.state = emptyState();
+    this.queueSecureWalletClear();
     this.commit();
   }
 }

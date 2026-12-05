@@ -74,3 +74,45 @@ export function txTimeText(ts: number, locale?: string): string {
   if (!Number.isFinite(ts) || ts <= 0) return 'time not reported';
   return new Date(ts).toLocaleString(locale);
 }
+
+/**
+ * A balance as it has to be read off a ledger: grouped, and precise down to the
+ * smallest unit the chain carries. `fmtNum` deliberately shortens headline
+ * figures to "62k", which no one can reconcile against a transaction.
+ */
+export function fmtBalance(n: number, locale?: string): string {
+  return n.toLocaleString(locale, { minimumFractionDigits: 2, maximumFractionDigits: 6 });
+}
+
+/**
+ * The wallet's own balance either side of this row's block, as the chain's
+ * state recorded them — read from the node, not worked out from the amount.
+ *
+ * Null when the row has no window: no wallet was named, the node has pruned
+ * that height, or the record has no block to anchor to. `before` is separately
+ * null for the transaction that first funded a wallet, where there is no prior
+ * balance to have changed from and printing 0 would claim something the chain
+ * never said.
+ *
+ * The delta is the difference between the two recorded states, so for a sender
+ * it is the amount *plus* the network fee — which is the point of showing it:
+ * what left the wallet is what the wallet can actually confirm.
+ */
+export function txBalanceText(
+  tx: Pick<Transaction, 'balance'>,
+  locale?: string
+): { before: string | null; after: string; delta: string | null; direction: 'up' | 'down' | 'flat'; block: number; blockText: string } | null {
+  const b = tx.balance;
+  if (!b) return null;
+  // Base-unit arithmetic is exact; the display value is not, and rounding the
+  // difference rather than differing rounded values keeps `±0.00` honest.
+  const delta = b.before === null ? null : Math.round((b.after - b.before) * 1e6) / 1e6;
+  return {
+    before: b.before === null ? null : fmtBalance(b.before, locale),
+    after: fmtBalance(b.after, locale),
+    delta: delta === null ? null : `${delta > 0 ? '+' : delta < 0 ? '−' : '±'}${fmtBalance(Math.abs(delta), locale)}`,
+    direction: delta === null || delta === 0 ? 'flat' : delta > 0 ? 'up' : 'down',
+    block: b.atBlock,
+    blockText: b.atBlock.toLocaleString(locale),
+  };
+}
