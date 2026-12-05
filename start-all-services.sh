@@ -54,7 +54,10 @@ fi
 # 2. Start Redis
 echo "Starting Redis..."
 if ! redis-cli ping > /dev/null 2>&1; then
-    redis-server --daemonize yes --logfile /tmp/redis.log
+    # Loopback-only, same rule as START_ALL.sh / health-guard.sh: this instance
+    # holds BullMQ jobs, session state and login-lockout stamps, and a bare
+    # `redis-server` would expose all of it on every interface with no auth.
+    redis-server --daemonize yes --bind 127.0.0.1 --logfile /tmp/redis.log
     echo "✓ Redis started"
 else
     echo "✓ Redis already running"

@@ -76,7 +76,7 @@ Mallchain deliberately separates three economic roles that most single-token des
 |---|---|---|---|---|
 | Engagement | **MLPTS** — Mallpoints | Earned through work; spent on campaigns and creator tools | Off-chain (MongoDB) mirrored on-chain (`x/mallpoints`) | Integer points; pegged 1 MLPTS = KSh 2 |
 | Economy | **MLCNS** — Mallcoin | Store of value, payments, staking, trading | On-chain (`x/mlcoin`), 6-decimal micro units | Hard cap 670,000,000 MLCN |
-| Security | **stake (MALL/MAL)** | Gas, bonding, governance weight | Cosmos SDK native | Chain-native |
+| Security | **stake (MALL)** | Gas, bonding, governance weight | Cosmos SDK native | Chain-native |
 
 **Why three layers?** MLPTS absorbs the volatility problem for earners — a reviewer completing a task today is quoted a stable shilling value, not a speculative token price. MLCNS carries the monetary premium and is intentionally scarce. `stake` keeps consensus incentives isolated from the application economy.
 
@@ -119,7 +119,7 @@ Burn amounts are split `floor(total × pct)` burned, remainder to treasury; each
 
 **Fee structure.** A 1% fee is accumulated on-chain into three buckets — transaction fees (transfers/mints), trading fees (buy/sell), conversion fees — and distributed at each day boundary: **50% to stakers, 50% to the treasury module account**. P2P transfers additionally carry a 0.0097% protocol fee (minimum 1 micro-unit).
 
-### 3.3 stake (MALL/MAL)
+### 3.3 stake (MALL)
 
 The native bonded denom secures consensus, pays gas (`--minimum-gas-prices=0.01stake`), and weights governance. It is intentionally *not* the marketing token: staking economics live in the Cosmos SDK staking module, while MLCNS staking (below) is an application-level product on top of `x/mlcoin`.
 
@@ -214,8 +214,8 @@ Twelve Cosmos SDK modules ship in the chain.
 | `x/vault` | On-chain **encrypted key recovery**: client-side Argon2id + AES-GCM blobs (minimum 19 MiB Argon2 memory enforced on-chain); passwords and TOTP secrets never leave the client |
 | `x/edu` | Educational document provenance: SHA-256 registration with versioned parent chain |
 | `x/crosschain` | IBC bridge with escrow, ICS-23 membership-proof verification, bonded-validator attestation, timeout refunds, 10,000-pending cap |
-| `x/wasm` | Custom contract VM on **wazero** (not CosmWasm): StoreCode / Instantiate / Execute, host ABI (`db_read`, `db_write`, `get_balance`, `transfer`), SDK gas metering |
-| `x/wasmbridge` | Token-action dispatcher bridging WASM contracts to MGP-20 (`transfer`, `approve`, `transfer_from`), signer-validated |
+| `x/wasm` | Custom contract VM on **wazero** (not CosmWasm): StoreCode / Instantiate / Execute, a 13-function `env` host ABI (§8.2), per-function-call gas metering, 512-page (32 MiB) memory ceiling |
+| `x/wasmbridge` | Token-action bridge between contracts and MGP-20: a direct `MsgExecuteAction` path for accounts (sender must be the account the message names) and a host-import path for contracts (the contract's own address is forced into the mover/spender slot) |
 | `x/mallcoin` | Vestigial stub (params only); retained for genesis compatibility, carries no economics |
 
 ### 7.1 MLCNS staking (product staking)
@@ -240,13 +240,22 @@ Distinct from validator bonding: users stake MLCNS with a **minimum of 18,250 ba
 
 ### 8.2 The WASM VM
 
-Contracts run on a **purpose-built wazero runtime**, not CosmWasm — a minimal lifecycle (`StoreCode`, `InstantiateContract`, `ExecuteContract`) with:
+Contracts run on a **purpose-built wazero runtime**, not CosmWasm — a minimal lifecycle (`StoreCode`, `InstantiateContract`, `ExecuteContract`, `QueryContract`) with a calling convention defined by the chain itself (see `wasm/README.md`): a contract exports `memory`, an `allocate` bump function, and `_instantiate` / `_execute` / `_query`, takes its message as raw `(ptr, len)`, and returns every value as a length-prefixed UTF-8 JSON region. `allocate` is mandatory and checked at instantiation, because the host needs it to deliver the message before any contract code runs. A **fresh module instance is created per entry-point call**, so a contract's linear-memory heap is scratch space only — durable state lives in keeper storage.
 
-- an `env` host module exposing `db_read`, `db_write`, `get_balance`, `transfer` plus the MGP-20 surface,
-- read-only execution mode for queries (write/transfer host calls blocked),
-- SDK-native gas metering with per-opcode costs and `out of gas` enforcement.
+The `env` host module exposes exactly thirteen imports: `db_read` / `db_write` and `storage_get` / `storage_set` (contract-namespaced key-value state), `get_balance`, `transfer`, and the MGP-20 surface `mgp20_balance` / `mgp20_transfer` / `mgp20_approve` / `mgp20_transfer_from` / `mgp20_allowance`, plus `get_sender` and `get_contract_address` so a contract can authorise against the real signer instead of trusting its caller. Every mutating import is additionally wrapped at the boundary, so a query refuses writes and token moves regardless of what the implementation does. The three-way agreement between the Go registration table, the Rust SDK's declarations, and the frontend's ABI inspector is enforced by a test (`TestEveryABIDeclarationAgrees`), not by documentation.
 
-Contracts reach the token through `x/wasmbridge` (`MsgExecuteAction` with JSON MGP-20 payloads), where every action is validated against the actual signer before delegating to the mlcoin keeper — contract code can never move tokens it wasn't approved to move.
+Resource limits are enforced, not advisory:
+
+| Limit | Value | How |
+|---|---|---|
+| Contract code | 256 KiB | rejected at `StoreCode` |
+| Linear memory | 512 pages (32 MiB) | wazero `WithMemoryLimitPages`; needed because `memory.grow` is an instruction and invisible to call metering |
+| Wall clock | 500 ms | context deadline with `WithCloseOnContextDone` |
+| Gas | 100,000 default limit | flat checkpoints (instantiate 20,000 · execute 10,000 + 50,000 export · query 5,000) **plus a real per-function-call charge of 10** via wazero's `FunctionListener`, which is why the runtime runs in interpreter mode |
+
+Contracts reach MGP-20 through **host imports resolved inside the keeper**, not through a transaction: `x/wasmbridge`'s `HandleTransfer` / `HandleApprove` / `HandleTransferFrom` are called directly, with the contract's own address forced into the mover and spender slots — `mgp20_transfer` can only move what the contract holds, and `mgp20_transfer_from` can only spend an allowance granted *to this contract*. `MsgExecuteAction` (registered as `wasmbridge/ExecuteAction`) is a separate, contract-free path for ordinary accounts, where the same dispatch requires the signer to be exactly the account the payload names (`from` for transfer, `owner` for approve, `spender` for transfer-from). Contract code can never move tokens it was not approved to move, and no contract action needs the backend to hold funds.
+
+The reference contract is `wasm/contracts/mgp20` — a `#![no_std]` tip jar built against `wasm/sdk` — and `x/wasm/keeper/rust_jar_test.go` runs that compiled artifact through the real host: state writes, allowance draws by a stranger, split arithmetic with remainder, owner-only refusal on every money path, and read-only queries. **Boundary:** the browser client currently fails closed (`WASM_CLIENT_INCOMPATIBLE`) because it encodes `cosmwasm.wasm.v1` messages while this chain defines `marketplace.wasm.types.v1`, so the contract layer is exercised in tests and by node operators, not yet from the wallet UI.
 
 ---
 

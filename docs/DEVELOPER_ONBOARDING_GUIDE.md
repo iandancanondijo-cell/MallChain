@@ -14,7 +14,8 @@ Welcome to Mallchain! This guide walks you through setting up your development e
 8. [Git Workflow and Contribution Guidelines](#git-workflow-and-contribution-guidelines)
 9. [Troubleshooting Common Issues](#troubleshooting-common-issues)
 10. [Quick Reference: API Endpoints](#quick-reference-api-endpoints)
-11. [FAQ](#faq)
+11. [Smart Contracts (WASM)](#smart-contracts-wasm)
+12. [FAQ](#faq)
 
 ---
 
@@ -1573,6 +1574,105 @@ npm run test -- api.test.ts
 
 ---
 
+## Smart Contracts (WASM)
+
+Mallchain runs its own contract VM on **wazero**, not CosmWasm. That single fact explains most of
+what follows, so read this section before copying a CosmWasm tutorial: `cosmwasm-std`,
+`instantiate_entry`, `CosmosMsg::Custom` and `#[cw_serde]` do not exist here, and a contract built
+against them will not link.
+
+The authoritative reference is **`wasm/README.md`** — calling convention, region codec, the full
+host ABI, limits, and where each guarantee is proven. This section is the working path.
+
+### Toolchain
+
+```bash
+# Rust + the wasm32 target (cargo installs to ~/.cargo/bin, which is not on PATH by default)
+export PATH="$HOME/.cargo/bin:$PATH"
+rustup target add wasm32-unknown-unknown   # only if missing
+
+# Build the reference contract and stage the artifact for the Go suite
+cd wasm && ./build.sh
+```
+
+`build.sh` compiles `mgp20-jar` and copies the `.wasm` into
+`x/wasm/keeper/testdata/rust_mgp20_jar.wasm`, and refuses anything larger than the chain's 256 KiB
+code cap. Commit the staged artifact — `go test` must not require a Rust toolchain.
+
+### Running the tests
+
+```bash
+# Contract logic, against the crate's own host stub
+cd wasm && PATH="$HOME/.cargo/bin:$PATH" cargo test
+
+# The same compiled artifact, against the real chain host and keeper
+/usr/local/go/bin/go test ./x/wasm/... ./x/wasmbridge/...
+```
+
+Two of the Go tests are load-bearing for anyone touching the VM:
+
+- `TestEveryABIDeclarationAgrees` (`host_abi_test.go`) compares four descriptions of the ABI — the
+  Go registration table, the Rust SDK's `extern "C"` block, its test shim, and the frontend's
+  inspector — and fails if any drifts. Adding or re-typing a host function without updating the
+  others breaks this, which is the point: a mismatched import is otherwise only discovered when
+  someone tries to instantiate a contract.
+- `TestWasmVMLimitsContractMemory` (`wasm_vm_test.go`) proves the 512-page ceiling is enforced by
+  the runtime rather than documented. `memory.grow` is an instruction, not a call, so the gas
+  listener cannot see it and the page cap is the only bound.
+
+### Deploying and calling by hand
+
+Messages take files, not inline JSON, and every entry point is reached through an envelope:
+
+```bash
+BIN=build/marketplaced
+COMMON="--home=blockchain_working --node=tcp://127.0.0.1:26657 --chain-id=mallchain-1 --gas=auto --gas-adjustment=1.4 -y"
+
+printf '%s' '{"name":"Kip tip jar","owner":"mall1..."}'  > /tmp/init.json
+printf '%s' '{"action":"wasm_execute","tip":{"to":"mall1...","amount":250}}' > /tmp/exec.json
+printf '%s' '{"query":"wasm_query","summary":{}}'        > /tmp/q.json
+
+$BIN tx wasm store  x/wasm/keeper/testdata/rust_mgp20_jar.wasm --from validator $COMMON
+$BIN tx wasm instantiate 1 /tmp/init.json --label jar --from validator $COMMON
+$BIN tx wasm execute  mall1contract /tmp/exec.json --from validator $COMMON
+$BIN query wasm contract mall1contract /tmp/q.json --home=blockchain_working
+```
+
+The `action` / `query` keys are the keeper's gate, not the contract's: `ExecuteContract` requires a
+string `action` and only `action: "wasm_execute"` reaches the VM; `QueryContract` requires
+`query: "wasm_query"`. Everything else is answered by the keeper itself (`transfer`, `approve`,
+`balance`, `owner`).
+
+### What a contract can and cannot assume
+
+- **No state between calls.** The VM instantiates a fresh module per entry-point call, so a
+  contract's linear-memory heap is scratch space. Everything durable goes through
+  `db_write` / `storage_set`.
+- **No revert.** Host calls return a status, they do not unwind. A multi-leg operation whose third
+  leg fails has already paid the first two — validate inputs and authorise before moving value, and
+  report per-leg results rather than one success flag. See the ordering in
+  `wasm/contracts/mgp20/src/lib.rs`.
+- **Money is constrained by the host, not by the contract.** `mgp20_transfer` and `mgp20_approve`
+  can only move what the contract itself holds; `mgp20_transfer_from` always runs with the
+  contract's own address as the spender, so an account that never approved a contract cannot be
+  drained by naming it. `get_sender` gives the real signer of the enclosing transaction, which is
+  what authorisation checks should compare against.
+- **Anyone may attempt a contract call.** `wasm_execute` is open to every signer — restricting it
+  to the creator made contracts unusable (a stranger could never tip; a contract whose owner was
+  not its creator could never be administered). Access control over *what a contract does* is the
+  contract's job, using `get_sender`. An unrecognised action stays creator-only, so a newly added
+  action starts out closed.
+
+### Known boundary
+
+The browser client is **fail-closed** (`WASM_CLIENT_INCOMPATIBLE` in
+`mallchain-os-v14/src/services/wasmTx.ts`): it encodes `cosmwasm.wasm.v1` type URLs while this
+chain registers `marketplace.wasm.types.v1.*`. Until that is rewritten, contracts are reachable
+from tests, the CLI and node operators — not from the wallet UI. Do not describe contract features
+as user-facing while that is true.
+
+---
+
 ## FAQ
 
 ### Q: How do I switch between demo mode and real backend?
@@ -1834,5 +1934,5 @@ Detailed offline support is on the roadmap.
 
 **Happy coding! 🚀**
 
-Last updated: 2024
-Version: 1.0
+Last updated: 2026-12-03 (Smart Contracts section added)
+Version: 1.1

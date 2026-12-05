@@ -25,6 +25,24 @@ regexes = [
   # Idempotency-Key test fixtures (e.g. backend/src/__tests__/withdrawIdempotency.test.js)
   # — literal fake strings like 'withdraw-key-1', not real credentials.
   '''withdraw-key-\d+''',
+  # Field-encryption fixtures in backend/src/__tests__ (buyMpesaRoute.test.js):
+  # the textbook alternating-hex pairs, hand-checked against the live
+  # FIELD_ENCRYPTION_KEY/FIELD_BLIND_INDEX_KEY values in backend/.env, which are
+  # random and do not appear anywhere in the source tree.
+  '''0123456789abcdef0123456789abcdef''',
+  '''fedcba9876543210fedcba9876543210''',
+  # Idempotency-Key fixture in campaignLifecycle.test.js.
+  '''approve-exhaust-\d+''',
+  # RFC 6455's own example handshake nonce ("The sample nonce") used by
+  # backend/scripts/stack-monitor.js to probe the socket endpoint.
+  '''dGhlIHNhbXBsZSBub25jZQ==''',
+  # Browser-storage key NAMES, not values: `mallchain_os_v1_v14` is the
+  # localStorage namespace in mallchain-os-v14/src/store/store.ts (and the
+  # string its tests mock it with), `mallchain.wallet-protection.v1` is the
+  # envelope key in src/services/secureWalletRepository.ts. Both appear in
+  # shipped client code, which is only possible because neither is a secret.
+  '''mallchain_os_v1_v14''',
+  '''mallchain\.wallet-protection\.v1''',
 ]
 
 # gitleaks' default ruleset has no BIP-39 coverage, which is why four funded

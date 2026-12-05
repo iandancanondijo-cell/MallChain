@@ -1,11 +1,17 @@
 [package]
-name = "mgp20-sdk"
-version = "0.1.0"
+name = "mallchain-sdk"
+version = "0.2.0"
 edition = "2021"
-description = "SDK for Mallchain MGP-20 contract development"
+rust-version = "1.79"
+description = "Zero-dependency Rust SDK for writing Mallchain x/wasm contracts against the env host ABI"
+license = "Apache-2.0"
+repository = "https://mallchain.network"
+keywords = ["mallchain", "wasm", "smart-contracts", "mgp20"]
 
+# No dependencies. The SDK is the trust boundary between contract code and the
+# chain's linear memory, and it has to stay small enough to read in one sitting
+# (see the crate docs for why serde and cosmwasm-std are deliberately absent).
 [dependencies]
-cosmwasm-std = "2.0"
-cosmwasm-schema = "2.0"
-serde = { version = "1.0", features = ["derive"] }
-serde-json = "1.0"
+
+[lib]
+crate-type = ["rlib"]

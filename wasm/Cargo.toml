@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["sdk", "contracts/mgp20"]
+
+# Contracts are size- and call-count-sensitive: every WASM function call is
+# metered (x/wasm/types/gas.go PerCallGasCost) and the code itself is capped at
+# 256 KiB (x/wasm/keeper/wasm_vm.go MaxWasmCodeSize), so optimise for the
+# smallest, flattest module rather than the fastest one.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -161,7 +161,7 @@ The following issues **MUST** be resolved before production deployment:
 | x/marketplace | Marketplace escrow and transactions |
 | x/mlcoin | Core token ledger (MLCNS), minting, emission control |
 | x/vault | On-chain vault management |
-| x/wasm | CosmWasm smart contract support (wazero VM) |
+| x/wasm | Custom smart-contract VM on wazero — **not CosmWasm**, no `cosmwasm-std` compatibility (see `docs/AUDIT_PHASES_3_5.md` §4.9, `wasm/README.md`) |
 | x/wasmbridge | Bridge between WASM and native modules |
 
 ---
@@ -229,17 +229,20 @@ The following issues **MUST** be resolved before production deployment:
 
 ---
 
-## 7. SMART CONTRACT / WASM AUDIT (Phase 4) — ALL PASS
+## 7. SMART CONTRACT / WASM AUDIT (Phase 4) — PASS, AMENDED 2026-12-03
+
+Amended against the shipping code; see `docs/AUDIT_PHASES_3_5.md` §4.9 for the full correction.
 
 | Item | Detail | Verdict |
 |------|--------|---------|
 | VM engine | wazero (pure Go WebAssembly runtime) | [PASS] |
-| Memory limit | 64MB max per contract | [PASS] |
+| Memory limit | 512 pages (32 MiB) per contract, enforced by `WithMemoryLimitPages`. The "64 MB" row here was wrong at audit time: the constant existed but was never read by the runtime config, so nothing capped `memory.grow`. | [PASS since 2026-12-03] |
 | Code size limit | 256KB max | [PASS] |
 | Execution timeout | 500ms hard limit | [PASS] |
-| Gas metering | Deterministic gas accounting | [PASS] |
-| Contract isolation | Each contract runs in isolated sandbox | [PASS] |
-| REST endpoint | Returns `Not Implemented` (compiled but query endpoint not exposed) | [NOTE] |
+| Gas metering | Deterministic gas accounting — flat checkpoints **plus** a real per-function-call charge via wazero's `FunctionListener` (interpreter mode) | [PASS] |
+| Contract isolation | Each contract runs in an isolated sandbox; state is namespaced per contract address, and a fresh module instance is created per entry-point call | [PASS] |
+| REST endpoint | Live and answering: `GET /marketplace/wasm/v1/contracts` → 200 on the running node (verified 2026-12-03). The query server is registered in `x/wasm/module/module.go`. | [VERIFIED] |
+| On-chain deployment / execution | No contract has been stored or instantiated on this chain (`contracts:[]`), and the deployed binary predates the fixes above. Unit-tested only. | [NOT VERIFIED] |
 
 ---
 

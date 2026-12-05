@@ -5,6 +5,10 @@
 **Scope:** Token Economy (Phase 3), Smart Contract / WASM (Phase 4), Wallet & Key Management (Phase 5)
 **Classification:** READ-ONLY audit — no files were modified
 
+> **Amended 2026-12-03.** Three Phase 4 rows did not survive re-verification against the shipping
+> code; they are marked in place and explained in **§4.9**. Read §4.9 before quoting any Phase 4
+> verdict. Phases 3 and 5 are unamended.
+
 ---
 
 ## Phase 3 — Token Economy Audit
@@ -177,6 +181,15 @@ No vulnerabilities found. The token economy has defense-in-depth: overflow-safe 
 
 ### 4.2 Smart Contract Source (MGP20)
 
+> **[SUPERSEDED 2026-12-03 — see §4.9]** The file at this path is not the file that was audited.
+> `wasm/contracts/mgp20/src/lib.rs` is now a `#![no_std]` contract for this chain's own wazero
+> ABI (`memory` / `allocate` / `_instantiate` / `_execute` / `_query`, host imports under
+> `env`), and it implements a tip jar rather than a token standard: MLCNS itself is native to
+> `x/mlcoin`, so there is no contract token to mint. There is no CosmWasm dependency and no
+> `CosmosMsg::Custom` anywhere in `wasm/` — `CosmosMsg` has no matches at all, and the only
+> remaining mention of `cosmwasm` is a comment recording that the crate is deliberately absent.
+> The rows below record what was inspected at the time of the audit, not the current code.
+
 **Inspected:** `/wasm/contracts/mgp20/src/lib.rs`
 
 **Findings:**
@@ -202,7 +215,7 @@ No vulnerabilities found. The token economy has defense-in-depth: overflow-safe 
 |------|--------|---------|
 | Runtime | wazero — pure Go WebAssembly runtime (no CGo dependency) | [PASS] |
 | Execution mode | Interpreter mode (not AOT compiler) — enables reliable per-function gas metering | [PASS] |
-| Memory limit | `MaxWasmMemoryPages: 64` (64 MB max) — prevents memory exhaustion | [PASS] |
+| Memory limit | `MaxWasmMemoryPages: 64` (64 MB max) — prevents memory exhaustion | **[WRONG — see §4.9]** |
 | Code size limit | `MaxWasmCodeSize: 256KB` — prevents oversized contract deployment | [PASS] |
 | Execution timeout | `WasmExecutionTimeout: 500ms` wall-clock backstop — prevents infinite loops | [PASS] |
 | Gas metering | Per-function-call gas metering via experimental `FunctionListener` | [PASS] |
@@ -211,7 +224,10 @@ No vulnerabilities found. The token economy has defense-in-depth: overflow-safe 
 | Memory safety | Proper region read/write for contract memory. `writeRawBytes` vs `writeRegion` distinction (length-prefixed vs raw). | [PASS] |
 
 **Evidence:**
-- `x/wasm/keeper/wasm_vm.go`: wazero configuration with interpreter mode, 64MB memory limit, 256KB code limit, 500ms timeout, FunctionListener gas metering
+- `x/wasm/keeper/wasm_vm.go`: wazero configuration with interpreter mode, 256KB code limit, 500ms timeout, FunctionListener gas metering
+- The memory-limit row above is not supported by this evidence — see §4.9. At audit time the
+  constant was declared and never read by the wazero runtime config; it is now 512 pages
+  (32 MiB) and enforced, with a test.
 
 ### 4.4 Contract Deployment & Address Generation
 
@@ -223,7 +239,7 @@ No vulnerabilities found. The token economy has defense-in-depth: overflow-safe 
 |------|--------|---------|
 | StoreCode | Stores WASM bytecode with checksum verification | [PASS] |
 | Contract address generation | `SHA-256("mallchain/wasm" + senderAddr + sequence)` — deterministic, collision-resistant | [PASS] |
-| Authorization model | Admin/creator can manage contract; transfer/approve only need valid sender | [PASS] |
+| Authorization model | Admin/creator can manage contract; transfer/approve only need valid sender | **[CHANGED 2026-12-03 — see §4.9]** |
 | State namespacing | Contract state namespaced per contract address — contracts cannot read each other's state | [PASS] |
 
 **Evidence:**
@@ -267,24 +283,70 @@ No vulnerabilities found. The token economy has defense-in-depth: overflow-safe 
 
 | Item | Verdict |
 |------|---------|
-| WASM REST endpoint availability | [NOT VERIFIED] — No running blockchain node to test against |
-| Contract deployment via CLI | [NOT VERIFIED] — No running blockchain node |
-| Contract execution via CLI | [NOT VERIFIED] — No running blockchain node |
+| WASM REST endpoint availability | [VERIFIED 2026-12-03] — see below |
+| Contract deployment via CLI | [NOT VERIFIED] — not broadcast |
+| Contract execution via CLI | [NOT VERIFIED] — not broadcast |
+
+**Verified 2026-12-03 against the running node (read-only):**
+
+```
+$ curl -s http://localhost:1317/marketplace/wasm/v1/contracts
+{"contracts":[],"pagination_key":null}          # HTTP 200
+```
+
+The gRPC query service is registered (`x/wasm/module/module.go` → `RegisterQueryServer`) and the
+gateway routes `/marketplace/wasm/v1/contract[s]` are live, so the later claim that the query
+endpoint returns `Not Implemented` is also superseded. The empty list means no contract has ever
+been stored on this chain — which is exactly why deployment and execution remain NOT VERIFIED: a
+local binary was built from this tree and the Go suite runs a real contract against a real keeper,
+but nothing was stored, instantiated or broadcast on-chain, and the deployed `marketplaced` predates
+§4.9's changes.
 
 ### 4.8 Phase 4 Summary
 
 | Category | Verdict |
 |----------|---------|
-| Smart Contract Source (MGP20) | [PASS] |
-| WASM VM Sandbox | [PASS] |
-| Contract Deployment & Addressing | [PASS] |
+| Smart Contract Source (MGP20) | [PASS] — **superseded, see §4.9** |
+| WASM VM Sandbox | [PASS] — **memory row corrected, see §4.9** |
+| Contract Deployment & Addressing | [PASS] — **authorization row changed, see §4.9** |
 | WASM Bridge Authorization | [PASS] |
 | Backend WASM Routes | [PASS] |
 | Runtime Endpoint Tests | [NOT VERIFIED] |
 
 **Phase 4 Overall: PASS (with NOT VERIFIED for runtime tests)**
 
+As of 2026-12-03 this should be read as **PASS on static analysis and unit tests, runtime
+unproven** — see §4.9 before quoting the original verdict.
+
 The WASM implementation is well-sandboxed: wazero interpreter mode with strict memory/code limits, per-function gas metering, wall-clock timeout, and proper context cancellation. The bridge enforces per-message authorization. No vulnerabilities found in static analysis. Runtime tests require a live node.
+
+### 4.9 Correction (2026-12-03) — Phase 4 re-verified against the code that ships
+
+Phase 4 was a static read of a tree that has since changed, and two of its rows were never true of
+the code they cite. Re-inspected against `/x/wasm/keeper` and `/wasm` in the working tree, with the
+suite in this section's evidence column.
+
+| § | Claim | What the code does | Evidence |
+|---|---|---|---|
+| 4.3 | `MaxWasmMemoryPages: 64` caps contract memory at 64 MB, verdict [PASS] | **False at the time of the audit.** The constant was declared and never read — `NewRuntimeConfigInterpreter()` had no `WithMemoryLimitPages`, so a contract could grow linear memory until the 500 ms wall clock or the validator's RAM ran out, and its own source comment said 16,384 pages (1 GiB), not 64. `memory.grow` is an instruction, not a function call, so the per-call meter cannot see it. Now: `MaxWasmMemoryPages = 512` (32 MiB, CosmWasm's ceiling) wired through `WithMemoryLimitPages`. | `x/wasm/keeper/wasm_vm_test.go` → `TestWasmVMLimitsContractMemory`, with `testdata/greedy.wat` (declares a 600-page minimum — must fail to instantiate) and `testdata/hog.wat` (grows 4,096 pages then writes past the cap — the out-of-bounds trap *is* the proof). Confirmed discriminating: raising the limit to 65,536 pages makes the test fail. |
+| 4.4 | "Admin/creator can manage contract" | **Removed deliberately.** `AuthorizeAction` used to allow only `transfer`/`approve` from a non-creator, which made `action: "wasm_execute"` — the only way to reach a contract at all — unreachable for anyone but the account that instantiated it. A stranger could never tip a jar, and if the jar's owner was set to someone else at init, nobody could administer it. `wasm_execute` is now open to any signer, and an unrecognised action stays creator-only, so a future action starts closed. | `x/wasm/keeper/rust_jar_test.go` → `TestRustJarTipDrawsFromTheSignersAllowance` (stranger's tip pulls from the stranger's own allowance), `TestRustJarKeepsTheJarOwnersMoneyPathsClosed` (six owner-only ops refuse a stranger with zero bridge calls). Funds are protected in `x/wasmbridge`, not here: `mgp20_transfer`/`approve` move only the contract's own balance, and `mgp20_transfer_from` always runs with the contract as spender — so the open set cannot name another account's money. |
+| 4.2 | Contract is a CosmWasm token using `CosmosMsg::Custom` | Replaced. See the note at §4.2. | `wasm/contracts/mgp20/src/lib.rs`, `wasm/sdk/src/lib.rs`, `wasm/README.md` |
+| 4.7 | WASM REST endpoint [NOT VERIFIED] — "no running node" | The endpoint is live and answers, so this item is no longer blocked on a node; deployment and execution still are, because nothing was broadcast. A related claim elsewhere (`docs/MALLCHAIN_COMPLETE_SYSTEM_AUDIT.md` §7, "REST endpoint returns `Not Implemented`") is likewise superseded. | `curl http://localhost:1317/marketplace/wasm/v1/contracts` → `{"contracts":[],"pagination_key":null}`; `x/wasm/module/module.go:84-89` |
+
+Two further findings that Phase 4 could not have reached, because they need a contract to run:
+
+- **The host ABI was documented and not tested.** §4.3 verified region read/write in the abstract;
+  nothing proved that the names a contract actually imports matched the names Go registers. A
+  mismatched import is an instantiate-time failure, so the gap was loud but only at deploy time.
+  `host_abi_test.go` → `TestEveryABIDeclarationAgrees` now compares four sources of truth — the Go
+  host table, the Rust SDK's `extern "C"` block, its no-op test shim, and the frontend's inspector —
+  and fails if any one of them drifts. Verified discriminating: changing one signature in the SDK
+  makes it fail.
+- **Runtime tests stayed [NOT VERIFIED].** The suite above is Go and Rust under `go test` /
+  `cargo test` against the real keeper and a real wazero VM, but the deployed `marketplaced` binary
+  predates every change in this section. No binary swap, no on-chain deployment, no broadcast.
+  Phase 4's overall verdict should be read as "static analysis plus unit tests, runtime unproven,"
+  not as a production gate.
 
 ---
 
@@ -437,7 +499,7 @@ Wallets are fully self-custodied. Mnemonics are generated client-side, encrypted
 | Phase | Scope | Verdict | Notes |
 |-------|-------|---------|-------|
 | Phase 3 | Token Economy | **PASS** | Defense-in-depth: overflow-safe arithmetic, atomic minting guards, fail-closed authorization, double-spend prevention. |
-| Phase 4 | Smart Contract / WASM | **PASS** | wazero sandbox with strict limits, per-function gas metering, proper authorization in bridge. Runtime tests NOT VERIFIED (no live node). |
+| Phase 4 | Smart Contract / WASM | **PASS, AMENDED** | wazero sandbox with per-function gas metering and per-message bridge authorization. The memory limit this row relied on was **not enforced** at audit time, and the contract it described no longer exists — see §4.9. Runtime tests NOT VERIFIED (no live node). |
 | Phase 5 | Wallet & Key Management | **PASS** | Fully self-custodied. Client-side mnemonic generation and encryption. Backend rejects sensitive data. No leaks found. |
 
 ### Items Not Verified (Require Live Node)
@@ -456,7 +518,7 @@ Wallets are fully self-custodied. Mnemonics are generated client-side, encrypted
 2. **Atomic minting guard** — `int32` atomic flag prevents concurrent/re-entrant minting
 3. **Fail-closed authorization** — No points issuer can act until governance sets one
 4. **Points-before-mint ordering** — Prevents double-spend in conversion flow
-5. **WASM sandboxing** — 64MB memory, 256KB code, 500ms timeout, per-function gas metering
+5. **WASM sandboxing** — 256KB code, 500ms timeout, per-function gas metering; the memory ceiling is 512 pages (32 MiB) and has been enforced since 2026-12-03 (§4.9) — at audit time the constant was unread by the runtime config
 6. **Self-custodied wallets** — Mnemonics never leave the client
 7. **Backend rejection of secrets** — Explicitly rejects seedPhrase/privateKey connection methods
 8. **Vault for server-side keys** — HashiCorp Vault with AppRole auth for treasury/operator/faucet

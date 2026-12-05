@@ -435,7 +435,7 @@ The function:
 |-----------|-------------------|-------|
 | Blockchain Core (Go code) | Static code review | 12 custom x/ modules with tests. Cannot run `go test` without chain running. |
 | Token Economy | Static code review | Overflow-safe arithmetic, emission controls verified in code. |
-| Smart Contracts / WASM | Static code review | wazero VM, memory limits, gas metering — all in code. |
+| Smart Contracts / WASM | Static code review | wazero VM, gas metering — in code. **Correction 2026-12-03: the memory limit was *not* in code — the constant was declared and never read by the runtime config, so nothing capped `memory.grow`. Now 512 pages (32 MiB) and covered by `TestWasmVMLimitsContractMemory`. See `docs/AUDIT_PHASES_3_5.md` §4.9.** |
 | Wallet / Key Management | Static code review | Client-side mnemonic, PBKDF2, AES-256-GCM — verified in code. |
 | Backend Security Middleware | Static code review | Helmet, CORS, rate limiting, CSRF, JWT httpOnly cookies — all verified in code. |
 | Docker Dev Config | Static config review | All services bind to 127.0.0.1, healthchecks configured. |

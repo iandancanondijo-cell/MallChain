@@ -95,7 +95,9 @@ check_redis() {
     say "OK redis (:6379)"
     return
   fi
-  pgrep -x redis-server >/dev/null || redis-server --daemonize yes --logfile /tmp/redis.log >/dev/null 2>&1
+  # Loopback-only — see START_ALL.sh STEP 3.5: an unbound redis-server exposes
+  # the BullMQ queues, caches and lockout stamps to every host on the network.
+  pgrep -x redis-server >/dev/null || redis-server --daemonize yes --bind 127.0.0.1 --logfile /tmp/redis.log >/dev/null 2>&1
   for i in $(seq 1 10); do redis-cli ping 2>/dev/null | grep -q PONG && break; sleep 1; done
   if redis-cli ping 2>/dev/null | grep -q PONG; then
     say "REPAIRED redis"

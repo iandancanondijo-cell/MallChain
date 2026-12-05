@@ -40,7 +40,24 @@ func main() {
 	cfg.SetRoot(home)
 	cmtcfg.EnsureRoot(home)
 
-	privval.LoadOrGenFilePV(cfg.PrivValidatorKeyFile(), cfg.PrivValidatorStateFile())
+	if _, err := os.Stat(cfg.PrivValidatorKeyFile()); os.IsNotExist(err) {
+		pv := privval.GenFilePV(cfg.PrivValidatorKeyFile(), cfg.PrivValidatorStateFile())
+		pv.Save()
+	} else if err != nil {
+		fmt.Fprintln(os.Stderr, "validator key lookup failed:", err)
+		os.Exit(1)
+	} else if _, err := os.Stat(cfg.PrivValidatorStateFile()); os.IsNotExist(err) {
+		// LoadOrGenFilePV only generates when the key is absent. If a reset
+		// removed data/ but preserved the validator key, load that key with an
+		// empty height-zero signer state and persist it explicitly.
+		pv := privval.LoadFilePVEmptyState(cfg.PrivValidatorKeyFile(), cfg.PrivValidatorStateFile())
+		pv.Save()
+	} else if err != nil {
+		fmt.Fprintln(os.Stderr, "validator state lookup failed:", err)
+		os.Exit(1)
+	} else {
+		privval.LoadFilePV(cfg.PrivValidatorKeyFile(), cfg.PrivValidatorStateFile())
+	}
 	nodeKey, err := p2p.LoadOrGenNodeKey(cfg.NodeKeyFile())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "node key generation failed:", err)

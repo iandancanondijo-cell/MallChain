@@ -136,7 +136,11 @@ done
 
 if [[ $REDIS_READY -eq 0 ]]; then
     echo "❌ Redis failed to respond. Starting manually..."
-    redis-server --daemonize yes > /dev/null 2>&1
+    # Loopback-only: Redis holds BullMQ jobs, session caches and login-lockout
+    # stamps. A bare `redis-server` binds every interface with no password, so
+    # any other host on the network could read or flush that state. The backend
+    # connects to 127.0.0.1 (REDIS_HOST), so nothing on the LAN needs the port.
+    redis-server --daemonize yes --bind 127.0.0.1 > /dev/null 2>&1
     sleep 2
     if redis-cli ping > /dev/null 2>&1; then
         echo "✅ Redis responding (manual start)"

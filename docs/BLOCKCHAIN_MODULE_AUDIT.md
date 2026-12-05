@@ -236,8 +236,10 @@ The Mallchain blockchain implements 12 custom Cosmos SDK modules with 37 distinc
 - ExecuteContract()
 - SetContractState()
 
-**Runtime**: wazero v1.11.0
-**Status**: ✅ Code exists, ⚠️ Not tested on-chain
+**Runtime**: wazero v1.11.0 (interpreter mode)
+**Host ABI**: 13 `env` imports — `db_read`/`db_write`, `storage_get`/`storage_set`, `get_balance`, `transfer`, `mgp20_balance`/`mgp20_transfer`/`mgp20_approve`/`mgp20_transfer_from`/`mgp20_allowance`, `get_sender`, `get_contract_address`. See `wasm/README.md`; drift between the Go table, the Rust SDK and the frontend inspector is caught by `TestEveryABIDeclarationAgrees`.
+**Limits**: 256 KiB code · 512 pages (32 MiB) memory, enforced by `WithMemoryLimitPages` since 2026-12-03 · 500 ms wall clock · per-function-call gas.
+**Status**: ✅ Code exists, ✅ unit-tested against the real keeper (`x/wasm/keeper/rust_jar_test.go` runs a compiled Rust contract through the host), ⚠️ Not tested on-chain
 
 ---
 
