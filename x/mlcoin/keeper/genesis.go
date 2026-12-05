@@ -56,11 +56,13 @@ func (k Keeper) InitGenesis(ctx context.Context, genState types.GenesisState) er
 		}
 	}
 
-	// Initialize market price from genesis
+	// Initialize market price from genesis through the canonical write boundary.
+	market := types.InitialMarketPrice()
 	if genState.MarketPrice != nil {
-		if err := k.MarketPrice.Set(ctx, *genState.MarketPrice); err != nil {
-			return err
-		}
+		market = types.NormalizeMarketPrice(*genState.MarketPrice)
+	}
+	if err := k.setMarketPrice(ctx, market); err != nil {
+		return err
 	}
 
 	// Initialize trade history from genesis
@@ -146,9 +148,10 @@ func (k Keeper) ExportGenesis(ctx context.Context) (*types.GenesisState, error) 
 	}
 	genesis.TransactionCount = txCount
 
-	// Export market price
-	marketPrice, err := k.MarketPrice.Get(ctx)
-	if err != nil && !errors.Is(err, collections.ErrNotFound) {
+	// Export the canonical in-band quote, including when legacy state has not
+	// yet been normalized by the upgrade handler.
+	marketPrice, err := k.getMarketPrice(ctx)
+	if err != nil {
 		return nil, err
 	}
 	genesis.MarketPrice = &marketPrice

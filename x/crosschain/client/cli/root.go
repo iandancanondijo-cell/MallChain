@@ -17,7 +17,7 @@ func GetTxCmd() *cobra.Command {
 	}
 
 	cmd.AddCommand(CmdInitiateBridgeTransfer())
-	cmd.AddCommand(CmdCompleteBridgeTransfer())
+	cmd.AddCommand(CmdSetChainRoute())
 	cmd.AddCommand(CmdUpdateParams())
 
 	return cmd

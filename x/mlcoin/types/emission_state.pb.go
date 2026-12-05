@@ -24,16 +24,16 @@ const _ = proto.GoGoProtoPackageIsVersion3 // please upgrade the proto package
 
 // EmissionState defines the EmissionState message.
 type EmissionState struct {
-	TotalSupply   uint64 `protobuf:"varint,1,opt,name=total_supply,json=totalSupply,proto3" json:"total_supply,omitempty"`
-	Circulating   uint64 `protobuf:"varint,2,opt,name=circulating,proto3" json:"circulating,omitempty"`
-	MonthlyCap    uint64 `protobuf:"varint,3,opt,name=monthly_cap,json=monthlyCap,proto3" json:"monthly_cap,omitempty"`
-	DailyLimit    uint64 `protobuf:"varint,4,opt,name=daily_limit,json=dailyLimit,proto3" json:"daily_limit,omitempty"`
-	CurrentMonth  uint64 `protobuf:"varint,5,opt,name=current_month,json=currentMonth,proto3" json:"current_month,omitempty"`
-	CurrentDay    uint64 `protobuf:"varint,6,opt,name=current_day,json=currentDay,proto3" json:"current_day,omitempty"`
-	EmittedTotal  uint64 `protobuf:"varint,7,opt,name=emitted_total,json=emittedTotal,proto3" json:"emitted_total,omitempty"`
-	BurnedTotal   uint64 `protobuf:"varint,8,opt,name=burned_total,json=burnedTotal,proto3" json:"burned_total,omitempty"`
-	BurnWallet    string `protobuf:"bytes,9,opt,name=burn_wallet,json=burnWallet,proto3" json:"burn_wallet,omitempty"`
-	BurnRateBps   uint64 `protobuf:"varint,10,opt,name=burn_rate_bps,json=burnRateBps,proto3" json:"burn_rate_bps,omitempty"`
+	TotalSupply  uint64 `protobuf:"varint,1,opt,name=total_supply,json=totalSupply,proto3" json:"total_supply,omitempty"`
+	Circulating  uint64 `protobuf:"varint,2,opt,name=circulating,proto3" json:"circulating,omitempty"`
+	MonthlyCap   uint64 `protobuf:"varint,3,opt,name=monthly_cap,json=monthlyCap,proto3" json:"monthly_cap,omitempty"`
+	DailyLimit   uint64 `protobuf:"varint,4,opt,name=daily_limit,json=dailyLimit,proto3" json:"daily_limit,omitempty"`
+	CurrentMonth uint64 `protobuf:"varint,5,opt,name=current_month,json=currentMonth,proto3" json:"current_month,omitempty"`
+	CurrentDay   uint64 `protobuf:"varint,6,opt,name=current_day,json=currentDay,proto3" json:"current_day,omitempty"`
+	EmittedTotal uint64 `protobuf:"varint,7,opt,name=emitted_total,json=emittedTotal,proto3" json:"emitted_total,omitempty"`
+	BurnedTotal  uint64 `protobuf:"varint,8,opt,name=burned_total,json=burnedTotal,proto3" json:"burned_total,omitempty"`
+	BurnWallet   string `protobuf:"bytes,9,opt,name=burn_wallet,json=burnWallet,proto3" json:"burn_wallet,omitempty"`
+	BurnRateBps  uint64 `protobuf:"varint,10,opt,name=burn_rate_bps,json=burnRateBps,proto3" json:"burn_rate_bps,omitempty"`
 }
 
 func (m *EmissionState) Reset()         { *m = EmissionState{} }

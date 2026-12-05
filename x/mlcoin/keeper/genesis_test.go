@@ -37,6 +37,30 @@ func TestGenesis(t *testing.T) {
 	require.EqualExportedValues(t, genesisState.WalletBalanceMap, got.WalletBalanceMap)
 	require.EqualExportedValues(t, genesisState.EmissionState, got.EmissionState)
 	require.EqualExportedValues(t, genesisState.FeesAccumulated, got.FeesAccumulated)
+	require.Equal(t, types.InitialMarketPrice(), *got.MarketPrice, "nil genesis quote initializes the canonical floor")
+}
+
+func TestInitGenesisNormalizesAndExportGenesisReturnsCanonicalQuote(t *testing.T) {
+	f := initFixture(t)
+	require.NoError(t, f.keeper.InitGenesis(f.ctx, types.GenesisState{
+		Params: types.DefaultParams(),
+		MarketPrice: &types.MarketPrice{
+			BuyPrice:  11,
+			SellPrice: 10,
+		},
+	}))
+
+	stored, err := f.keeper.MarketPrice.Get(f.ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(62), stored.BuyPrice)
+	require.Equal(t, uint64(58), stored.SellPrice)
+
+	// Simulate legacy raw state written outside the canonical boundary. Export
+	// must still emit a valid genesis rather than carrying the floor breach.
+	require.NoError(t, f.keeper.MarketPrice.Set(f.ctx, types.MarketPrice{BuyPrice: 1, SellPrice: 1}))
+	exported, err := f.keeper.ExportGenesis(f.ctx)
+	require.NoError(t, err)
+	require.Equal(t, types.InitialMarketPrice(), *exported.MarketPrice)
 }
 
 // Wallets created by the keeper paths (mint / transfer / staking) are stored

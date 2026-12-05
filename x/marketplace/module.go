@@ -136,4 +136,9 @@ func (am AppModule) ExportGenesis(ctx sdk.Context, _ codec.JSONCodec) json.RawMe
 }
 
 // ConsensusVersion implements AppModule/ConsensusVersion.
-func (AppModule) ConsensusVersion() uint64 { return 1 }
+// ConsensusVersion is 2 because the module gained the listing registry and
+// the fulfillment-gated escrow fields. The change is purely additive to state
+// (new store prefixes, new message fields), so no migration has to move any
+// existing record — bumping the version is what tells the SDK that the app this
+// binary runs is not the app the old one ran.
+func (AppModule) ConsensusVersion() uint64 { return 2 }

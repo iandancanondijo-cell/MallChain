@@ -8,8 +8,8 @@ import (
 	"github.com/cosmos/cosmos-sdk/runtime"
 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 
-	crosschainmodule "marketplace/x/crosschain/module"
 	crosschainmodulekeeper "marketplace/x/crosschain/keeper"
+	crosschainmodule "marketplace/x/crosschain/module"
 	crosschainmoduletypes "marketplace/x/crosschain/types"
 
 	dexmodule "marketplace/x/dex"
@@ -24,16 +24,16 @@ import (
 	marketplacemodulekeeper "marketplace/x/marketplace/keeper"
 	marketplacemoduletypes "marketplace/x/marketplace/types"
 
-	wasmmodule "marketplace/x/wasm/module"
 	wasmmodulekeeper "marketplace/x/wasm/keeper"
+	wasmmodule "marketplace/x/wasm/module"
 	wasmmoduletypes "marketplace/x/wasm/types"
 
-	wasmbridgemodule "marketplace/x/wasmbridge/module"
 	wasmbridgemodulekeeper "marketplace/x/wasmbridge/keeper"
+	wasmbridgemodule "marketplace/x/wasmbridge/module"
 	wasmbridgemoduletypes "marketplace/x/wasmbridge/types"
 
-	vaultmodule "marketplace/x/vault/module"
 	vaultmodulekeeper "marketplace/x/vault/keeper"
+	vaultmodule "marketplace/x/vault/module"
 	vaultmoduletypes "marketplace/x/vault/types"
 )
 
@@ -44,7 +44,6 @@ import (
 // (*runtime.App).RegisterStores() to mount extra KVStores, and
 // (*runtime.App).RegisterModules() to add the module to the ModuleManager and
 // register its Msg/Query services with the app's routers.
-//
 func (app *App) registerCustomModules() error {
 	dexKey := storetypes.NewKVStoreKey(dexmoduletypes.StoreKey)
 	crosschainKey := storetypes.NewKVStoreKey(crosschainmoduletypes.StoreKey)
@@ -75,10 +74,9 @@ func (app *App) registerCustomModules() error {
 		app.appCodec,
 		runtime.NewKVStoreService(crosschainKey),
 		app.Logger(),
-		app.AuthKeeper,
 		app.BankKeeper,
 		app.TransferKeeper,
-		app.StakingKeeper,
+		app.IBCKeeper.ChannelKeeper,
 		app.IBCKeeper.ClientKeeper,
 	)
 	if err != nil {

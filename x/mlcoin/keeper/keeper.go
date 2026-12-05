@@ -33,13 +33,37 @@ type Keeper struct {
 	EmissionState    collections.Item[types.EmissionState]
 	Transactions     collections.Map[string, types.Transaction]
 	TransactionCount collections.Sequence
-	MarketPrice      collections.Item[types.MarketPrice]
-	KesBalance       collections.Map[string, types.KesBalance]
-	TradeHistory     collections.Map[string, types.Trade]
-	CurrencyRates    collections.Map[string, types.CurrencyRate]
-	ActivityMetrics  collections.Item[types.ActivityMetrics]
-	FeesAccumulated  collections.Item[types.FeesAccumulated]
-	Allowances       collections.Map[string, uint64]
+	// ActivityPositions is the per-activity position ledger
+	// (activity_position.go): one record per category holding lifetime /
+	// current-month / current-day counters for volume, minted, burned, KES in
+	// and KES out. JSON value codec, same pattern as Intervals, so the store is
+	// readable without a proto decoder and no genesis migration is required —
+	// it simply starts empty and accumulates from the height it is deployed at.
+	ActivityPositions collections.Map[string, ActivityPosition]
+	// ConversionWindowStates is mlcoin's published verdict on whether the
+	// Mallpoints -> Mallcoin conversion window is open, written by the
+	// conversion tick in end_blocker.go and read by x/mallpoints through the
+	// MlcoinKeeper interface. JSON codec, same reason as ActivityPositions:
+	// no proto message, no migration, readable straight out of the KV store.
+	ConversionWindowStates collections.Item[ConversionWindowState]
+	// SupplyBaselines anchors the supply balance check
+	// (supply_balance.go): circulating supply at the height this ledger began
+	// recording. The check is a delta over this anchor rather than an absolute
+	// identity because circulating supply starts at the genesis allocation,
+	// which no activity could ever have produced.
+	SupplyBaselines collections.Item[SupplyBaseline]
+	MarketPrice     collections.Item[types.MarketPrice]
+	KesBalance      collections.Map[string, types.KesBalance]
+	TradeHistory    collections.Map[string, types.Trade]
+	CurrencyRates   collections.Map[string, types.CurrencyRate]
+	ActivityMetrics collections.Item[types.ActivityMetrics]
+	FeesAccumulated collections.Item[types.FeesAccumulated]
+	// PricingActivityCursor records the activity watermark seen at the previous
+	// pricing tick. It prevents cumulative window activity from raising prices
+	// on later empty ticks. JSON state lives in the existing mlcoin store and
+	// therefore needs no store migration.
+	PricingActivityCursor collections.Item[PricingActivityCursor]
+	Allowances            collections.Map[string, uint64]
 	// internal minting guard (atomic flag to avoid mutexes in on-chain code)
 	internalMinting int32
 
@@ -97,9 +121,26 @@ func NewKeeper(
 		CurrencyRates:    collections.NewMap(sb, types.CurrencyRateKey, "currencyRate", collections.StringKey, codec.CollValue[types.CurrencyRate](cdc)),
 		ActivityMetrics:  collections.NewItem(sb, types.ActivityMetricsKey, "activityMetrics", codec.CollValue[types.ActivityMetrics](cdc)),
 		FeesAccumulated:  collections.NewItem(sb, types.FeesAccumulatedKey, "feesAccumulated", codec.CollValue[types.FeesAccumulated](cdc)),
-		internalMinting:  0,
-		StakingRecords:   collections.NewMap(sb, types.StakingInfoKey, "staking_records", collections.StringKey, codec.CollValue[types.StakingInfo](cdc)),
-		StakingSequence:  collections.NewSequence(sb, types.StakingSequenceKey, "staking_sequence"),
+		PricingActivityCursor: collections.NewItem(
+			sb, collections.NewPrefix("p_mlcoin_pricing_activity_cursor"), "pricingActivityCursor",
+			collections.NewJSONValueCodec[PricingActivityCursor](),
+		),
+		ActivityPositions: collections.NewMap(
+			sb, types.ActivityPositionsKey, "activityPositions",
+			collections.StringKey,
+			collections.NewJSONValueCodec[ActivityPosition](),
+		),
+		ConversionWindowStates: collections.NewItem(
+			sb, types.ConversionWindowStatesKey, "conversionWindowStates",
+			collections.NewJSONValueCodec[ConversionWindowState](),
+		),
+		SupplyBaselines: collections.NewItem(
+			sb, types.SupplyBaselinesKey, "supplyBaselines",
+			collections.NewJSONValueCodec[SupplyBaseline](),
+		),
+		internalMinting: 0,
+		StakingRecords:  collections.NewMap(sb, types.StakingInfoKey, "staking_records", collections.StringKey, codec.CollValue[types.StakingInfo](cdc)),
+		StakingSequence: collections.NewSequence(sb, types.StakingSequenceKey, "staking_sequence"),
 
 		TreasurySnapshots: collections.NewMap(sb, types.TreasurySnapshotsKey, "treasury_snapshots", collections.Int64Key, codec.CollValue[types.TreasurySnapshot](cdc)),
 

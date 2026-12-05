@@ -19,6 +19,7 @@ import (
 	"marketplace/x/mallpoints/keeper"
 	module "marketplace/x/mallpoints/module"
 	"marketplace/x/mallpoints/types"
+	mlkeeper "marketplace/x/mlcoin/keeper"
 )
 
 type fixture struct {
@@ -33,10 +34,22 @@ func (m mockBadgeKeeper) HasUserBadge(ctx context.Context, address string) bool 
 
 type mockMlcoinKeeper struct{}
 
-func (m mockMlcoinKeeper) MintToWallet(ctx context.Context, address string, amount uint64) error {
+// MintToWalletAs matches the real mlcoin keeper's attributed mint entry point:
+// the category is the activity that caused the issuance, which is how a
+// Mallpoints conversion lands in mlcoin's position ledger as "convert" instead
+// of an unattributed mint.
+func (m mockMlcoinKeeper) MintToWalletAs(ctx context.Context, address string, amount uint64, category string) error {
 	return nil
 }
 func (m mockMlcoinKeeper) WithMintingEnabled(ctx context.Context, fn func() error) error { return fn() }
+
+// ConversionWindowOpen reports published=false, the state of a chain whose
+// conversion EndBlocker tick has not run yet. That is what the real handler is
+// expected to fall back to its own schedule for, so these fixtures keep
+// exercising the mallpoints-side window rule rather than mlcoin's copy of it.
+func (m mockMlcoinKeeper) ConversionWindowOpen(ctx context.Context, hasBadge bool) (bool, string, bool) {
+	return false, "no conversion window published yet", false
+}
 
 // GetConversionRatio matches the on-chain default ratio used by
 // x/mlcoin/types DefaultMlptsPerMlcns and MLPTSPerMlcnsScale so the test
@@ -95,7 +108,7 @@ func makeTestAddr(codec address.Codec, name string) string {
 func TestMintToUserSuccess(t *testing.T) {
 	f := initFixture(t)
 	recipient := "test-address"
-	err := f.keeper.MintToUser(f.ctx, recipient, 1000)
+	err := f.keeper.MintToUser(f.ctx, recipient, 1000, keeper.ConversionActivityCategory)
 	require.NoError(t, err)
 }
 
@@ -121,20 +134,23 @@ func TestConvertToMallcoinIntegration(t *testing.T) {
 	require.Equal(t, uint64(4000), userPoints.Points)
 }
 
-// recordingMlcoinKeeper wraps mockMlcoinKeeper to capture what MintToWallet
-// was actually called with, so tests can assert the settled MLCNS amount —
-// not just the Mallpoints deducted. Pointer receivers so the recorded values
-// survive being passed into keeper.NewKeeper as an interface value.
+// recordingMlcoinKeeper wraps mockMlcoinKeeper to capture what MintToWalletAs
+// was actually called with, so tests can assert the settled MLCNS amount and
+// the activity category it was attributed to — not just the Mallpoints
+// deducted. Pointer receivers so the recorded values survive being passed into
+// keeper.NewKeeper as an interface value.
 type recordingMlcoinKeeper struct {
 	mockMlcoinKeeper
-	mintedAddress string
-	mintedAmount  uint64
-	mintCalls     int
+	mintedAddress  string
+	mintedAmount   uint64
+	mintedCategory string
+	mintCalls      int
 }
 
-func (m *recordingMlcoinKeeper) MintToWallet(ctx context.Context, address string, amount uint64) error {
+func (m *recordingMlcoinKeeper) MintToWalletAs(ctx context.Context, address string, amount uint64, category string) error {
 	m.mintedAddress = address
 	m.mintedAmount = amount
+	m.mintedCategory = category
 	m.mintCalls++
 	return nil
 }
@@ -171,6 +187,10 @@ func TestConvertToMallcoinMintsCorrectMlcnsAmount(t *testing.T) {
 	require.Equal(t, 1, mlcoinKeeper.mintCalls)
 	require.Equal(t, user, mlcoinKeeper.mintedAddress)
 	require.Equal(t, uint64(3200), mlcoinKeeper.mintedAmount)
+	// The mint must arrive attributed: an unattributed conversion mint is
+	// invisible to mlcoin's per-activity position ledger, which is the gap the
+	// cross-module category argument exists to close.
+	require.Equal(t, mlkeeper.PositionConvert, mlcoinKeeper.mintedCategory)
 }
 
 func TestConvertToMallcoinWindowClosed(t *testing.T) {

@@ -8,11 +8,9 @@ import (
 
 // GetMarketPrice returns current market buy/sell prices
 func (q queryServer) GetMarketPrice(ctx context.Context, req *types.QueryGetMarketPriceRequest) (*types.QueryGetMarketPriceResponse, error) {
-	market, err := q.k.MarketPrice.Get(ctx)
+	market, err := q.k.getMarketPrice(ctx)
 	if err != nil {
-		// return defaults if not set
-		m := types.MarketPrice{BuyPrice: 62, SellPrice: 58}
-		return &types.QueryGetMarketPriceResponse{MarketPrice: m}, nil
+		return nil, err
 	}
 	return &types.QueryGetMarketPriceResponse{MarketPrice: market}, nil
 }

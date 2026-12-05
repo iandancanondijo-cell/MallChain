@@ -22,9 +22,9 @@ const (
 )
 
 type Keeper struct {
-	cdc             codec.BinaryCodec
-	storeService    corestore.KVStoreService
-	logger          log.Logger
+	cdc          codec.BinaryCodec
+	storeService corestore.KVStoreService
+	logger       log.Logger
 
 	Schema          collections.Schema
 	Params          collections.Item[types.Params]
@@ -34,40 +34,37 @@ type Keeper struct {
 	TransferMeta    collections.Map[uint64, types.TransferMeta]
 	TransferSeq     collections.Sequence
 
-	accountKeeper   types.AccountKeeper
-	bankKeeper      types.BankKeeper
-	ibcKeeper       types.IBCTransferKeeper
-	stakingKeeper   types.StakingKeeper
-	ibcClientKeeper types.IBCClientKeeper
+	bankKeeper       types.BankKeeper
+	ibcKeeper        types.IBCTransferKeeper
+	ibcChannelKeeper types.IBCChannelKeeper
+	ibcClientKeeper  types.IBCClientKeeper
 }
 
 func NewKeeper(
 	cdc codec.BinaryCodec,
 	storeService corestore.KVStoreService,
 	logger log.Logger,
-	accountKeeper types.AccountKeeper,
 	bankKeeper types.BankKeeper,
 	ibcKeeper types.IBCTransferKeeper,
-	stakingKeeper types.StakingKeeper,
+	ibcChannelKeeper types.IBCChannelKeeper,
 	ibcClientKeeper types.IBCClientKeeper,
 ) (Keeper, error) {
 	sb := collections.NewSchemaBuilder(storeService)
 
 	k := Keeper{
-		cdc:             cdc,
-		storeService:    storeService,
-		logger:          logger.With("module", fmt.Sprintf("x/%s", types.ModuleName)),
-		accountKeeper:   accountKeeper,
-		bankKeeper:      bankKeeper,
-		ibcKeeper:       ibcKeeper,
-		stakingKeeper:   stakingKeeper,
-		ibcClientKeeper: ibcClientKeeper,
-		Params:          collections.NewItem(sb, collections.NewPrefix(types.ParamsKey), "params", codec.CollValue[types.Params](cdc)),
-		BridgeState:     collections.NewItem(sb, collections.NewPrefix(types.BridgeStateKey), "bridge_state", codec.CollValue[types.BridgeState](cdc)),
-		BridgeTransfers: collections.NewMap(sb, collections.NewPrefix(types.BridgeTransferKeyPrefix), "bridge_transfers", collections.Uint64Key, codec.CollValue[types.BridgeTransfer](cdc)),
-		ChainRoutes:     collections.NewMap(sb, collections.NewPrefix("ChainRoute/value/"), "chain_routes", collections.StringKey, collections.NewJSONValueCodec[types.ChainRoute]()),
-		TransferMeta:    collections.NewMap(sb, collections.NewPrefix("TransferMeta/value/"), "transfer_meta", collections.Uint64Key, collections.NewJSONValueCodec[types.TransferMeta]()),
-		TransferSeq:     collections.NewSequence(sb, collections.NewPrefix("transfer_seq/"), "transfer_seq"),
+		cdc:              cdc,
+		storeService:     storeService,
+		logger:           logger.With("module", fmt.Sprintf("x/%s", types.ModuleName)),
+		bankKeeper:       bankKeeper,
+		ibcKeeper:        ibcKeeper,
+		ibcChannelKeeper: ibcChannelKeeper,
+		ibcClientKeeper:  ibcClientKeeper,
+		Params:           collections.NewItem(sb, collections.NewPrefix(types.ParamsKey), "params", codec.CollValue[types.Params](cdc)),
+		BridgeState:      collections.NewItem(sb, collections.NewPrefix(types.BridgeStateKey), "bridge_state", codec.CollValue[types.BridgeState](cdc)),
+		BridgeTransfers:  collections.NewMap(sb, collections.NewPrefix(types.BridgeTransferKeyPrefix), "bridge_transfers", collections.Uint64Key, codec.CollValue[types.BridgeTransfer](cdc)),
+		ChainRoutes:      collections.NewMap(sb, collections.NewPrefix("ChainRoute/value/"), "chain_routes", collections.StringKey, collections.NewJSONValueCodec[types.ChainRoute]()),
+		TransferMeta:     collections.NewMap(sb, collections.NewPrefix("TransferMeta/value/"), "transfer_meta", collections.Uint64Key, collections.NewJSONValueCodec[types.TransferMeta]()),
+		TransferSeq:      collections.NewSequence(sb, collections.NewPrefix("transfer_seq/"), "transfer_seq"),
 	}
 
 	schema, err := sb.Build()
@@ -99,6 +96,9 @@ func (k Keeper) GetParams(sdkCtx sdk.Context) (types.Params, error) {
 }
 
 func (k Keeper) SetParams(sdkCtx sdk.Context, params types.Params) error {
+	if err := params.Validate(); err != nil {
+		return err
+	}
 	return k.Params.Set(sdkCtx, params)
 }
 

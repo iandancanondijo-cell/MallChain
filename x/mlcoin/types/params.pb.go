@@ -27,9 +27,9 @@ const _ = proto.GoGoProtoPackageIsVersion3 // please upgrade the proto package
 
 // Params defines the parameters for the module.
 type Params struct {
-	BurnWallet       string `protobuf:"bytes,1,opt,name=burn_wallet,json=burnWallet,proto3" json:"burn_wallet,omitempty"`
-	MinStakeAmount   uint64 `protobuf:"varint,2,opt,name=min_stake_amount,json=minStakeAmount,proto3" json:"min_stake_amount,omitempty"`
-	MlptsPerMlcns    uint64 `protobuf:"varint,3,opt,name=mlpts_per_mlcns,json=mlptsPerMlcns,proto3" json:"mlpts_per_mlcns,omitempty"`
+	BurnWallet        string `protobuf:"bytes,1,opt,name=burn_wallet,json=burnWallet,proto3" json:"burn_wallet,omitempty"`
+	MinStakeAmount    uint64 `protobuf:"varint,2,opt,name=min_stake_amount,json=minStakeAmount,proto3" json:"min_stake_amount,omitempty"`
+	MlptsPerMlcns     uint64 `protobuf:"varint,3,opt,name=mlpts_per_mlcns,json=mlptsPerMlcns,proto3" json:"mlpts_per_mlcns,omitempty"`
 	MinConversionRate uint64 `protobuf:"varint,4,opt,name=min_conversion_rate,json=minConversionRate,proto3" json:"min_conversion_rate,omitempty"`
 	MaxConversionRate uint64 `protobuf:"varint,5,opt,name=max_conversion_rate,json=maxConversionRate,proto3" json:"max_conversion_rate,omitempty"`
 }

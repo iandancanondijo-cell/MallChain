@@ -6,9 +6,9 @@ import (
 
 	"cosmossdk.io/collections"
 	"github.com/cosmos/cosmos-sdk/types/query"
-	"marketplace/x/mlcoin/types"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"marketplace/x/mlcoin/types"
 )
 
 func (q queryServer) ListWalletBalance(ctx context.Context, req *types.QueryAllWalletBalanceRequest) (*types.QueryAllWalletBalanceResponse, error) {

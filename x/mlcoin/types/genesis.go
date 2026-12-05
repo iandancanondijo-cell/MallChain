@@ -25,6 +25,20 @@ func GetMonthlyEmission(month uint64) uint64 {
 	return PhaseOneMonthly >> phase
 }
 
+// MicroUnitsPerMlcn is the fixed-point scale every amount in x/mlcoin uses:
+// wallet balances, emission caps, mint/burn amounts and fee accruals are all
+// recorded in micro MLCNS, 1e6 of which make one MLCNS.
+const MicroUnitsPerMlcn = uint64(1_000_000)
+
+// GetMonthlyEmissionMicro is GetMonthlyEmission expressed in the module's own
+// denomination (base units) rather than whole MLCNS. EmissionState.MonthlyCap
+// and DailyLimit are compared against mint amounts directly, so they must be
+// stored in base units; keeping them in display units capped every governed
+// mint at 0.1 MLCNS/day.
+func GetMonthlyEmissionMicro(month uint64) uint64 {
+	return GetMonthlyEmission(month) * MicroUnitsPerMlcn
+}
+
 // DaysInMonth returns the number of days in a given month/year.
 func DaysInMonth(m time.Month, year int) uint64 {
 	switch m {
@@ -57,16 +71,18 @@ func DefaultGenesis() *GenesisState {
 
 	now := time.Now()
 	days := DaysInMonth(now.Month(), now.Year())
+	marketPrice := InitialMarketPrice()
 
 	return &GenesisState{
-		Params: DefaultParams(),
+		Params:      DefaultParams(),
+		MarketPrice: &marketPrice,
 		WalletBalanceMap: []WalletBalance{
 			{
 				Index:      "mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg",
 				Address:    "mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg",
 				Balance:    160000000000000, // 160M MLCN (in micro units)
 				Locked:     160000000000000, // Locked for vesting
-				UnlockTime: 1926979200,       // 2031-01-24 (5 years after genesis)
+				UnlockTime: 1926979200,      // 2031-01-24 (5 years after genesis)
 			},
 			{
 				Index:   "mall1x9vewxjw4k748lc5sd4vgy273tka3thdyvvxm6",
@@ -88,12 +104,17 @@ func DefaultGenesis() *GenesisState {
 			},
 		},
 		EmissionState: &EmissionState{
-			TotalSupply:  670000000000000, // 670M MLCN total
-			Circulating:  160000000000000, // 160M MLCN initial circulating
-			MonthlyCap:   GetMonthlyEmission(1),
-			DailyLimit:   GetMonthlyEmission(1) / days,
+			TotalSupply: 670000000000000, // 670M MLCN total
+			Circulating: 160000000000000, // 160M MLCN initial circulating
+			// Caps are base units (1e6 per MLCNS), the same denomination
+			// TotalSupply/Circulating and every mint amount use. Written in whole
+			// MLCNS here they read 1e6 times too small, which capped every
+			// governed mint at 0.1 MLCNS/day — see
+			// keeper/end_blocker.go updateEmissionSchedule.
+			MonthlyCap:   GetMonthlyEmissionMicro(1),
+			DailyLimit:   GetMonthlyEmissionMicro(1) / days,
 			CurrentMonth: 1,
-			CurrentDay:   1,
+			CurrentDay:   uint64(now.Day()),
 			EmittedTotal: 0,
 			BurnedTotal:  0,
 			BurnWallet:   "",  // Configured via governance
@@ -125,6 +146,12 @@ func (gs GenesisState) Validate() error {
 			return fmt.Errorf("duplicated tx_id for transaction")
 		}
 		transactionIndexMap[index] = struct{}{}
+	}
+
+	if gs.MarketPrice != nil {
+		if err := gs.MarketPrice.Validate(); err != nil {
+			return err
+		}
 	}
 
 	return gs.Params.Validate()

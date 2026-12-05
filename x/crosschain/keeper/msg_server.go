@@ -42,7 +42,7 @@ func (k msgServer) CompleteBridgeTransfer(ctx context.Context, msg *types.MsgCom
 
 	err := k.Keeper.CompleteBridgeTransfer(sdkCtx, msg)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
 
 	return &types.MsgCompleteBridgeTransferResponse{}, nil
@@ -71,4 +71,38 @@ func (k msgServer) UpdateParams(ctx context.Context, msg *types.MsgUpdateParams)
 	))
 
 	return &types.MsgUpdateParamsResponse{}, nil
+}
+
+// SetChainRoute implements types.MsgServer.
+func (k msgServer) SetChainRoute(ctx context.Context, msg *types.MsgSetChainRoute) (*types.MsgSetChainRouteResponse, error) {
+	sdkCtx := sdk.UnwrapSDKContext(ctx)
+	authority, err := k.Keeper.GetAuthority(sdkCtx)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if authority != msg.Authority {
+		return nil, status.Error(codes.PermissionDenied, "unauthorized")
+	}
+
+	route := types.ChainRoute{
+		ChainID:               msg.ChainId,
+		ChannelID:             msg.ChannelId,
+		PortID:                msg.PortId,
+		ConnectionID:          msg.ConnectionId,
+		ClientID:              msg.ClientId,
+		CounterpartyPortID:    msg.CounterpartyPortId,
+		CounterpartyChannelID: msg.CounterpartyChannelId,
+	}
+	if err := k.Keeper.SetChainRoute(sdkCtx, msg.DestinationChain, route); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+
+	sdkCtx.EventManager().EmitEvent(sdk.NewEvent(
+		types.EventTypeChainRouteUpdated,
+		sdk.NewAttribute(sdk.AttributeKeyModule, types.ModuleName),
+		sdk.NewAttribute(types.AttributeKeyDestChain, msg.DestinationChain),
+		sdk.NewAttribute(types.AttributeKeyChannelID, msg.ChannelId),
+		sdk.NewAttribute(types.AttributeKeyPortID, msg.PortId),
+	))
+	return &types.MsgSetChainRouteResponse{}, nil
 }

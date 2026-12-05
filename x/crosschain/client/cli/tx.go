@@ -3,7 +3,6 @@ package cli
 import (
 	"encoding/json"
 	"os"
-	"strconv"
 
 	"github.com/spf13/cobra"
 
@@ -14,8 +13,6 @@ import (
 
 	"marketplace/x/crosschain/types"
 )
-
-var _ = strconv.Itoa(0)
 
 func CmdInitiateBridgeTransfer() *cobra.Command {
 	cmd := &cobra.Command{
@@ -53,35 +50,25 @@ func CmdInitiateBridgeTransfer() *cobra.Command {
 	return cmd
 }
 
-func CmdCompleteBridgeTransfer() *cobra.Command {
+func CmdSetChainRoute() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "complete-bridge-transfer [transfer-id] [proof]",
-		Short: "Complete a cross-chain bridge transfer",
+		Use:   "set-chain-route [destination-chain] [route-file]",
+		Short: "Configure an authority-approved ICS-20 chain route",
 		Args:  cobra.ExactArgs(2),
-		RunE: func(cmd *cobra.Command, args []string) (err error) {
-			argTransferId, err := strconv.ParseUint(args[0], 10, 64)
-			if err != nil {
-				return err
-			}
-			argProof := args[1]
-
+		RunE: func(cmd *cobra.Command, args []string) error {
 			clientCtx, err := client.GetClientTxContext(cmd)
 			if err != nil {
 				return err
 			}
-
-			msg := types.NewMsgCompleteBridgeTransfer(
-				clientCtx.GetFromAddress().String(),
-				argTransferId,
-				argProof,
-			)
-
+			route, err := parseRouteFromFile(args[1])
+			if err != nil {
+				return err
+			}
+			msg := types.NewMsgSetChainRoute(clientCtx.GetFromAddress().String(), args[0], route)
 			return tx.GenerateOrBroadcastTxCLI(clientCtx, cmd.Flags(), msg)
 		},
 	}
-
 	flags.AddTxFlagsToCmd(cmd)
-
 	return cmd
 }
 
@@ -127,4 +114,14 @@ func parseParamsFromFile(filePath string) (types.Params, error) {
 
 	err = json.Unmarshal(bz, &params)
 	return params, err
+}
+
+func parseRouteFromFile(filePath string) (types.ChainRoute, error) {
+	var route types.ChainRoute
+	bz, err := os.ReadFile(filePath)
+	if err != nil {
+		return route, err
+	}
+	err = json.Unmarshal(bz, &route)
+	return route, err
 }

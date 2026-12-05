@@ -126,6 +126,25 @@ func (k msgServer) TransferMallcoin(ctx context.Context, msg *types.MsgTransferM
 		sdkCtx.Logger().Info("transfer activity recording failed (transfer succeeded)", "from", msg.Creator, "to", msg.To, "error", err)
 	}
 
+	// Update the on-chain activity position ledger (keeper/activity_position.go).
+	//
+	// This is the component that was missing for the flow that carries almost
+	// all real MLCNS movement in the product: a peer send moved two wallets and
+	// an engagement counter, but nothing recorded where the chain's transfer
+	// position had got to. Amount here is what actually changed hands — the fee
+	// is recorded alongside it because the transfer path credits
+	// FeesAccumulated directly rather than going through AccumulateFees, so
+	// this is the only place the figure exists per-activity.
+	if err := k.Keeper.RecordActivityPosition(ctx, ActivityDelta{
+		Category: PositionTransfer,
+		Count:    1,
+		Mlcn:     msg.Amount,
+		Fees:     fee.Uint64(),
+	}); err != nil {
+		sdkCtx.Logger().Error("transfer position recording failed (transfer succeeded)",
+			"from", msg.Creator, "to", msg.To, "amount", msg.Amount, "error", err)
+	}
+
 	sdkCtx.EventManager().EmitEvent(sdk.NewEvent(
 		types.EventTypeTransfer,
 		sdk.NewAttribute(sdk.AttributeKeyModule, types.ModuleName),

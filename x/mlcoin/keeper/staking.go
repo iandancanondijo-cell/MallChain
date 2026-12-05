@@ -101,6 +101,17 @@ func (k Keeper) Stake(ctx context.Context, address string, amount uint64) (strin
 		sdkCtx.Logger().Error("Failed to record stake activity", "error", err)
 	}
 
+	// Position ledger: staking locks existing coins, it does not create them,
+	// so the volume is recorded without any minted/burned figure.
+	if err := k.RecordActivityPosition(ctx, ActivityDelta{
+		Category: PositionStake,
+		Count:    1,
+		Mlcn:     amount,
+	}); err != nil {
+		sdkCtx.Logger().Error("stake position recording failed (stake succeeded)",
+			"address", address, "amount", amount, "error", err)
+	}
+
 	sdkCtx.EventManager().EmitEvent(sdk.NewEvent(
 		types.EventTypeStake,
 		sdk.NewAttribute(types.AttributeKeyAddress, address),
@@ -169,9 +180,16 @@ func (k Keeper) UnstakeAndClaimRewards(ctx context.Context, address string, stak
 	// daily emission limit is already exhausted, forfeit the reward for
 	// this unstake rather than blocking the user from ever recovering
 	// their now-unlocked principal.
+	//
+	// MintToWalletAs rather than MintToWallet: the category is what puts this
+	// mint in the "reward" row of the activity position ledger, so emissions
+	// paid as staking interest are visible as emissions by activity instead of
+	// vanishing into a counter that resets monthly.
 	totalReturn := stakeInfo.StakedAmount
 	if rewards > 0 {
-		if err := k.WithMintingEnabled(ctx, func() error { return k.MintToWallet(ctx, address, rewards) }); err != nil {
+		if err := k.WithMintingEnabled(ctx, func() error {
+			return k.MintToWalletAs(ctx, address, rewards, PositionReward)
+		}); err != nil {
 			sdkCtx.Logger().Info("staking reward mint skipped (principal still returned)", "address", address, "rewards", rewards, "error", err)
 			rewards = 0
 		} else {
@@ -180,6 +198,19 @@ func (k Keeper) UnstakeAndClaimRewards(ctx context.Context, address string, stak
 				return 0, errorsmod.Wrap(types.ErrInvalidSupply, "stake return overflow")
 			}
 		}
+	}
+
+	// Record the unstake settlement itself in the position ledger. Only the
+	// principal goes in Mlcn: the reward leg is already recorded by the mint
+	// above, and counting it again would make the reward row and the unstake
+	// row claim the same coins.
+	if err := k.RecordActivityPosition(ctx, ActivityDelta{
+		Category: PositionUnstake,
+		Count:    1,
+		Mlcn:     stakeInfo.StakedAmount,
+	}); err != nil {
+		sdkCtx.Logger().Error("unstake position recording failed (unstake succeeded)",
+			"address", address, "stake_id", stakeID, "error", err)
 	}
 
 	// Mark stake inactive and persist closure details

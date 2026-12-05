@@ -21,9 +21,13 @@ import (
 
 type mockBankKeeper struct {
 	balances map[string]sdk.Coins
+	// refuseModulePayout stands in for a bank module that fails mid-settlement
+	// (a denom the module cannot pay out, a hub fault) so the keeper's rollback
+	// path is covered rather than assumed.
+	refuseModulePayout bool
 }
 
-func (m mockBankKeeper) SendCoinsFromAccountToModule(ctx context.Context, senderAddr sdk.AccAddress, recipientModule string, amt sdk.Coins) error {
+func (m *mockBankKeeper) SendCoinsFromAccountToModule(ctx context.Context, senderAddr sdk.AccAddress, recipientModule string, amt sdk.Coins) error {
 	key := senderAddr.String()
 	if m.balances[key] == nil {
 		m.balances[key] = sdk.NewCoins()
@@ -40,7 +44,10 @@ func (m mockBankKeeper) SendCoinsFromAccountToModule(ctx context.Context, sender
 	return nil
 }
 
-func (m mockBankKeeper) SendCoinsFromModuleToAccount(ctx context.Context, module string, recipient sdk.AccAddress, amt sdk.Coins) error {
+func (m *mockBankKeeper) SendCoinsFromModuleToAccount(ctx context.Context, module string, recipient sdk.AccAddress, amt sdk.Coins) error {
+	if m.refuseModulePayout {
+		return fmt.Errorf("module payout refused")
+	}
 	modKey := "module_" + module
 	if m.balances[modKey] == nil {
 		m.balances[modKey] = sdk.NewCoins()
@@ -57,13 +64,13 @@ func (m mockBankKeeper) SendCoinsFromModuleToAccount(ctx context.Context, module
 	return nil
 }
 
-func newTestKeeper(t *testing.T) (keeper.Keeper, mockBankKeeper, sdk.Context) {
+func newTestKeeper(t *testing.T) (keeper.Keeper, *mockBankKeeper, sdk.Context) {
 	t.Helper()
 	storeKey := storetypes.NewKVStoreKey(mp.StoreKey)
 	storeService := runtime.NewKVStoreService(storeKey)
 	ctx := testutil.DefaultContextWithDB(t, storeKey, storetypes.NewTransientStoreKey("transient_test")).Ctx
 
-	bank := mockBankKeeper{balances: make(map[string]sdk.Coins)}
+	bank := &mockBankKeeper{balances: make(map[string]sdk.Coins)}
 	cdc := codec.NewProtoCodec(cdctypes.NewInterfaceRegistry())
 	k := keeper.NewKeeper(
 		storeService,
@@ -131,7 +138,7 @@ func TestCreateEscrow(t *testing.T) {
 				bank.balances[tc.buyer] = sdk.NewCoins(sdk.NewCoin(tc.denom, math.NewInt(1000)))
 			}
 
-			escrowID, err := k.CreateEscrow(ctx, tc.buyer, tc.seller, tc.amount, tc.denom, tc.desc, tc.dispute)
+			escrowID, err := k.CreateEscrow(ctx, keeper.CreateEscrowParams{Buyer: tc.buyer, Seller: tc.seller, Amount: tc.amount, Denom: tc.denom, Description: tc.desc, DisputeWindowSeconds: tc.dispute})
 			if tc.expectErr {
 				assert.Error(t, err)
 				assert.Contains(t, err.Error(), tc.errSubstr)
@@ -150,7 +157,7 @@ func TestReleaseFunds(t *testing.T) {
 	seller := sdk.AccAddress([]byte("test_seller_addr_________")).String()
 	bank.balances[buyer] = sdk.NewCoins(sdk.NewCoin("uatom", math.NewInt(1000)))
 
-	escrowID, err := k.CreateEscrow(ctx, buyer, seller, "1000", "uatom", "Test escrow", 3600)
+	escrowID, err := k.CreateEscrow(ctx, keeper.CreateEscrowParams{Buyer: buyer, Seller: seller, Amount: "1000", Denom: "uatom", Description: "Test escrow", DisputeWindowSeconds: 3600})
 	require.NoError(t, err)
 
 	// Releasing funds is the buyer's call (they confirm receipt) — a seller
@@ -172,7 +179,7 @@ func TestRefundBuyer(t *testing.T) {
 	seller := sdk.AccAddress([]byte("test_seller_addr_________")).String()
 	bank.balances[buyer] = sdk.NewCoins(sdk.NewCoin("uatom", math.NewInt(1000)))
 
-	escrowID, err := k.CreateEscrow(ctx, buyer, seller, "1000", "uatom", "Test escrow", 3600)
+	escrowID, err := k.CreateEscrow(ctx, keeper.CreateEscrowParams{Buyer: buyer, Seller: seller, Amount: "1000", Denom: "uatom", Description: "Test escrow", DisputeWindowSeconds: 3600})
 	require.NoError(t, err)
 
 	// A refund must be approved by the seller — the buyer (or anyone else)
@@ -194,7 +201,7 @@ func TestOpenDispute(t *testing.T) {
 	seller := sdk.AccAddress([]byte("test_seller_addr_________")).String()
 	bank.balances[buyer] = sdk.NewCoins(sdk.NewCoin("uatom", math.NewInt(1000)))
 
-	escrowID, err := k.CreateEscrow(ctx, buyer, seller, "1000", "uatom", "Test escrow", 3600)
+	escrowID, err := k.CreateEscrow(ctx, keeper.CreateEscrowParams{Buyer: buyer, Seller: seller, Amount: "1000", Denom: "uatom", Description: "Test escrow", DisputeWindowSeconds: 3600})
 	require.NoError(t, err)
 
 	err = k.OpenDispute(ctx, escrowID, buyer)
@@ -211,7 +218,7 @@ func TestOpenDisputeUnauthorized(t *testing.T) {
 	seller := sdk.AccAddress([]byte("test_seller_addr_________")).String()
 	bank.balances[buyer] = sdk.NewCoins(sdk.NewCoin("uatom", math.NewInt(1000)))
 
-	escrowID, err := k.CreateEscrow(ctx, buyer, seller, "1000", "uatom", "Test escrow", 3600)
+	escrowID, err := k.CreateEscrow(ctx, keeper.CreateEscrowParams{Buyer: buyer, Seller: seller, Amount: "1000", Denom: "uatom", Description: "Test escrow", DisputeWindowSeconds: 3600})
 	require.NoError(t, err)
 
 	err = k.OpenDispute(ctx, escrowID, seller)

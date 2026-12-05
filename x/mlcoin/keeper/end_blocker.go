@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"marketplace/x/mlcoin/types"
@@ -16,15 +17,8 @@ import (
 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 )
 
-// Base market prices in KES cents. The dynamic pricing engine treats these as
-// the floor of its band — the "0.62 floor" rule — and doubles as the
-// initial/reset price. The matching ceiling is 1.5x base (see priceCeiling),
-// so the live price sits in [0.62, 0.93] buy / [0.58, 0.87] sell and can move
-// back down toward the base when activity is quiet.
-const (
-	baseBuyPriceCents  uint64 = 62 // 0.62 KES buy
-	baseSellPriceCents uint64 = 58 // 0.58 KES sell
-)
+// Market prices use the canonical x/mlcoin/types band: initial/floor prices are
+// KES 0.62 buy and 0.58 sell, with the existing 1.5x ceilings (0.93/0.87).
 
 // Engagement scoring constants.
 const (
@@ -49,16 +43,6 @@ const (
 	// cumulative micro volume by 1e6 and then capped it at 500, which
 	// saturated the volume component after a lifetime total of 500 MLCNS.)
 	mlcnMicroUnitScale uint64 = 1_000_000
-
-	// priceCeilingMultiplier/priceCeilingDivisor express the ceiling as 1.5x
-	// the base price. ActivityMetrics.price_impact_multiplier is documented in
-	// activity_metrics.proto as "-50 to +50 = -0.5x to +0.5x adjustment", so
-	// the engagement envelope around the base is 0.5x-1.5x; the base floor
-	// already prevents the lower half, leaving [base, base*1.5]. Without a
-	// ceiling the 10%-per-tick circuit breaker still compounds: a busy window
-	// walks the price upward forever.
-	priceCeilingMultiplier uint64 = 3
-	priceCeilingDivisor    uint64 = 2
 )
 
 // microToMlcn converts an x/mlcoin amount recorded in micro units to whole
@@ -124,6 +108,14 @@ func (k Keeper) EndBlocker(ctx context.Context) error {
 	if intervals.BlocksPerDay > 0 && sdkCtx.BlockHeight()%int64(intervals.BlocksPerDay) == 0 {
 		if err := k.RecordTreasurySnapshot(ctx); err != nil {
 			sdkCtx.Logger().Error("Failed to record treasury snapshot", "error", err)
+		}
+
+		// Daily supply balance check: compares what the activity ledger says
+		// moved against what the supply counters actually did, and reports the
+		// difference. A failure here is logged and emitted, never fatal — an
+		// accounting disagreement must not halt the chain.
+		if err := k.reportSupplyBalance(ctx); err != nil {
+			sdkCtx.Logger().Error("Failed to run supply balance check", "error", err)
 		}
 	}
 
@@ -194,6 +186,11 @@ func (k Keeper) updateDynamicPricing(ctx context.Context) error {
 	sdkCtx := sdk.UnwrapSDKContext(ctx)
 	height := uint64(sdkCtx.BlockHeight())
 
+	// Price, metrics, interval marker and activity watermark are one consensus
+	// update. A late store failure must not advance only part of that state.
+	cacheCtx, write := sdkCtx.CacheContext()
+	ctx = sdk.WrapSDKContext(cacheCtx)
+
 	intervals, err := k.GetModuleIntervals(ctx)
 	if err != nil {
 		return err
@@ -212,6 +209,17 @@ func (k Keeper) updateDynamicPricing(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+
+	// A positive adjustment requires activity newer than the previous pricing
+	// tick. Cumulative counters alone are not enough: otherwise the same busy
+	// window would ratchet the price upward on every following empty tick.
+	cursor, err := k.PricingActivityCursor.Get(ctx)
+	if err != nil && !errors.Is(err, collections.ErrNotFound) {
+		return err
+	}
+	hasNewActivity := cursor.Initialized && (metrics.TotalTransactions > cursor.TotalTransactions ||
+		metrics.TotalVolume > cursor.TotalVolume ||
+		metrics.ActiveUsers > cursor.ActiveUsers)
 
 	// Calculate engagement score (0-1000 scale) from the window's activity.
 	//
@@ -237,21 +245,30 @@ func (k Keeper) updateDynamicPricing(ctx context.Context) error {
 	metrics.EngagementScore = volumeScore + transactionScore + userScore
 
 	// Translate engagement into the documented -50..+50 (= -0.5x..+0.5x)
-	// impact multiplier.
-	if metrics.EngagementScore > highActivityMin {
-		// High activity: increase price by 0-50%
+	// impact multiplier. Zero activity is explicitly quiet, regardless of any
+	// stale derived score left in state.
+	hasActivity := metrics.TotalTransactions > 0 || metrics.TotalVolume > 0 || metrics.ActiveUsers > 0
+	switch {
+	case !hasActivity:
+		metrics.EngagementScore = 0
+		metrics.PriceImpactMultiplier = -50
+	case metrics.EngagementScore > highActivityMin:
 		metrics.PriceImpactMultiplier = int64((metrics.EngagementScore - highActivityMin) / 10)
-	} else if metrics.EngagementScore < lowActivityMax {
-		// Low activity: decrease price by 0-50%
+	case metrics.EngagementScore < lowActivityMax:
 		metrics.PriceImpactMultiplier = -int64((lowActivityMax - metrics.EngagementScore) / 6)
-	} else {
+	default:
 		metrics.PriceImpactMultiplier = 0
 	}
+	if !hasNewActivity && metrics.PriceImpactMultiplier > 0 {
+		// No new real activity since the last tick: never move upward. Quiet
+		// decay remains allowed and walks the quote back toward its floor.
+		metrics.PriceImpactMultiplier = -50
+	}
 
-	// Apply price impact to market
-	market, err := k.MarketPrice.Get(ctx)
+	// Apply price impact to the canonical, clamped quote.
+	market, err := k.getMarketPrice(ctx)
 	if err != nil {
-		market = types.MarketPrice{BuyPrice: baseBuyPriceCents, SellPrice: baseSellPriceCents}
+		return err
 	}
 
 	// The multiplier is a percentage of the current price, not a raw number of
@@ -280,22 +297,31 @@ func (k Keeper) updateDynamicPricing(ctx context.Context) error {
 		market.SellPrice -= sellDelta
 	}
 
-	// Bound the result to [base, base * 1.5]. The lower half of the documented
-	// envelope is the "0.62 floor" rule; the upper half is the ceiling, without
-	// which the per-tick circuit breaker still compounds and a long busy stretch
-	// walks the price upward forever.
-	market.BuyPrice = clampPrice(market.BuyPrice, baseBuyPriceCents, priceCeiling(baseBuyPriceCents))
-	market.SellPrice = clampPrice(market.SellPrice, baseSellPriceCents, priceCeiling(baseSellPriceCents))
+	// Bound the result to the canonical [initial, 1.5x initial] band.
+	market = types.NormalizeMarketPrice(market)
 
 	market.LastUpdateHeight = height
-	_ = k.MarketPrice.Set(ctx, market)
+	if err := k.setMarketPrice(ctx, market); err != nil {
+		return err
+	}
 
 	// Store updated metrics. LastResetHeight is written by rollActivityWindow
 	// only when a window actually starts — the previous code overwrote it on
 	// every tick, which is why the elapsed-window check could never fire and
 	// the counters accumulated for the whole life of the chain.
-	_ = k.ActivityMetrics.Set(ctx, metrics)
+	if err := k.ActivityMetrics.Set(ctx, metrics); err != nil {
+		return err
+	}
+	if err := k.PricingActivityCursor.Set(ctx, PricingActivityCursor{
+		Initialized:       true,
+		TotalTransactions: metrics.TotalTransactions,
+		TotalVolume:       metrics.TotalVolume,
+		ActiveUsers:       metrics.ActiveUsers,
+	}); err != nil {
+		return err
+	}
 
+	write()
 	return nil
 }
 
@@ -311,8 +337,9 @@ func (k Keeper) updateDynamicPricing(ctx context.Context) error {
 //     be scored, so they are discarded once and the version marker is persisted.
 //  2. The window anchored at LastResetHeight has elapsed BlocksPerDay blocks.
 //
-// Metrics that have never been anchored (LastResetHeight == 0) only get the
-// anchor written, since their counters are already zero.
+// Metrics that have never been anchored (LastResetHeight == 0) cannot be
+// trusted as a current window, even if a legacy writer left counters behind.
+// Start a clean window rather than allowing those counters to raise the price.
 func (k Keeper) rollActivityWindow(
 	ctx context.Context,
 	metrics types.ActivityMetrics,
@@ -329,7 +356,7 @@ func (k Keeper) rollActivityWindow(
 	}
 
 	if metrics.LastResetHeight == 0 {
-		metrics.LastResetHeight = height
+		metrics = zeroActivityWindow(metrics, height)
 		return metrics, intervals, nil
 	}
 
@@ -353,59 +380,56 @@ func zeroActivityWindow(metrics types.ActivityMetrics, height uint64) types.Acti
 	return metrics
 }
 
-// priceCeiling returns the highest price (in cents) the engine may hold for a
-// given base price.
-func priceCeiling(base uint64) uint64 {
-	return base * priceCeilingMultiplier / priceCeilingDivisor
-}
-
-// clampPrice keeps a price inside [floor, ceiling]. Callers subtract with a
-// min(price, delta) guard, so an underflow can't be clamped back upward here;
-// the ceiling check also pulls a price that has drifted above it (e.g. state
-// written before the ceiling existed) back down on the next tick.
-func clampPrice(price, floor, ceiling uint64) uint64 {
-	if price < floor {
-		return floor
-	}
-	if price > ceiling {
-		return ceiling
-	}
-	return price
-}
-
-// updateConversionWindows updates conversion window status based on date
+// updateConversionWindows updates conversion window status and publishes the
+// verdict on-chain.
+//
+// The date rules live in one place now (keeper/conversion_window.go's
+// updateConversionWindowState, which reads them from ModuleIntervals instead of
+// hardcoding them). ActivityMetrics.CurrentPeriod is still written because
+// existing readers surface it as a period label — it is now derived from the
+// published state rather than computed a second time, so the two can no longer
+// disagree.
 func (k Keeper) updateConversionWindows(ctx context.Context) error {
-	// For users WITH badges: open on 15th of each month
-	// For users WITHOUT badges: open on December 27th only
+	state, err := k.updateConversionWindowState(ctx)
+	if err != nil {
+		return err
+	}
 
-	sdkCtx := sdk.UnwrapSDKContext(ctx)
-	currentTime := sdkCtx.BlockTime()
-	dayOfMonth := currentTime.Day()
-
-	// Determine if window should be open for badge holders (15th of month)
-	badgeWindowOpen := dayOfMonth == 15
-
-	// Determine if window should be open for non-badge holders (Dec 27th)
-	nonBadgeWindowOpen := (currentTime.Month() == time.December) && (dayOfMonth == 27)
-
-	// Update both windows in storage (this would need a cross-module call or event)
-	// For now, we just track the state in activity metrics as metadata
 	metrics, err := k.ActivityMetrics.Get(ctx)
 	if err != nil {
 		metrics = types.ActivityMetrics{}
 	}
 
-	if badgeWindowOpen {
-		metrics.CurrentPeriod = "badge_conversion_15th"
-	} else if nonBadgeWindowOpen {
-		metrics.CurrentPeriod = "all_users_conversion_27th_dec"
-	} else {
-		metrics.CurrentPeriod = "daily"
+	metrics.CurrentPeriod = windowPeriodLabel(state)
+
+	if err := k.ActivityMetrics.Set(ctx, metrics); err != nil {
+		sdkCtx := sdk.UnwrapSDKContext(ctx)
+		sdkCtx.Logger().Error("failed to store activity metrics period label", "error", err)
 	}
 
-	_ = k.ActivityMetrics.Set(ctx, metrics)
-
 	return nil
+}
+
+// windowPeriodLabel turns the published verdict into the short label that
+// ActivityMetrics.CurrentPeriod has always carried. The strings are derived
+// from the configured calendar rather than hardcoded, so at the shipped
+// defaults (badge day 15, all-users 12/27) they are byte-identical to what
+// readers and the API reference already show — "badge_conversion_15th" and
+// "all_users_conversion_27th_dec" — and if an operator ever moves a window the
+// label follows instead of lying about it.
+func windowPeriodLabel(state ConversionWindowState) string {
+	switch {
+	case state.BadgeWindowOpen:
+		return fmt.Sprintf("badge_conversion_%dth", state.BadgeDayOfMonth)
+	case state.AllUsersWindowOpen:
+		monthName := ""
+		if m := time.Month(state.AllUsersMonth); int(m) >= 1 && int(m) <= 12 {
+			monthName = strings.ToLower(m.String()[:3])
+		}
+		return fmt.Sprintf("all_users_conversion_%dth_%s", state.AllUsersDayOfMonth, monthName)
+	default:
+		return "daily"
+	}
 }
 
 // updateEmissionSchedule updates monthly emission and tracks halving schedule
@@ -443,16 +467,55 @@ func (k Keeper) updateEmissionSchedule(ctx context.Context) error {
 	monthlyEmission := types.GetMonthlyEmission(monthsSinceGenesis)
 	dailyEmission := monthlyEmission / types.DaysInMonth(currentTime.Month(), currentTime.Year())
 
+	// The schedule is published in whole MLCNS (3,000,000 MLCNS/month), but
+	// every amount x/mlcoin actually handles — WalletBalance, EmissionState
+	// TotalSupply/Circulating, MsgMintMallcoin, MintToWallet's `amount` — is in
+	// BASE units (1e6 per MLCNS). MintToWallet compares its amount against
+	// DailyLimit directly, so storing a display-unit cap alongside a base-unit
+	// supply made the limit 1e6 times too small: a daily limit of 100,000 read
+	// as 0.1 MLCNS, so any buy, Mallpoints conversion or staking reward above
+	// that failed with ErrDailyLimitExceeded. That is why the on-chain
+	// marketplace path is unusable today and the backend buys by transferring
+	// coins from a funded wallet instead of minting them.
+	//
+	// Caps are therefore stored in the same denomination as the amounts they
+	// bound. The backend's economics screens divide by 1e6 to show display
+	// units, so this is the same contract WalletBalance already has.
+	emission.MonthlyCap = mlcnToMicro(monthlyEmission)
+	emission.DailyLimit = mlcnToMicro(dailyEmission)
+
 	// Check if we've entered a new month - update emission schedule
 	if emission.CurrentMonth != monthsSinceGenesis {
 		emission.CurrentMonth = monthsSinceGenesis
+		// The reset is what makes EmittedTotal a *monthly* figure; the activity
+		// position ledger (activity_position.go) keeps the lifetime sum, so
+		// "how much has ever been emitted" is now answerable without guessing.
 		emission.EmittedTotal = 0
 	}
 
-	// Update daily limit based on current schedule and activity
-	emission.DailyLimit = dailyEmission
+	// CurrentDay is the day-of-month within the current emission month. It was
+	// set once in genesis and never maintained, so anything reading it saw a
+	// permanent "day 1".
+	if day := uint64(currentTime.Day()); emission.CurrentDay != day {
+		emission.CurrentDay = day
+	}
 
 	return k.EmissionState.Set(ctx, emission)
+}
+
+// mlcnToMicro converts a whole-MLCNS schedule figure to the base units every
+// amount in this module is denominated in. Inverse of microToMlcn.
+func mlcnToMicro(mlcn uint64) uint64 {
+	// Guarded rather than naked: a schedule value large enough to overflow
+	// would silently wrap into a tiny cap, which is the exact failure this
+	// conversion exists to fix.
+	out, err := safeMul(mlcn, mlcnMicroUnitScale)
+	if err != nil {
+		// ^uint64(0) rather than a math constant: end_blocker.go's `math`
+		// import is cosmossdk.io/math, which has no MaxUint64.
+		return ^uint64(0)
+	}
+	return out
 }
 
 // UpdateEmissionMonthly handles month rollover and halving
@@ -637,6 +700,24 @@ func (k Keeper) DistributeFees(ctx context.Context) error {
 	}
 	fees.LastDistributionTime = sdkCtx.BlockTime().Unix()
 
+	// Record the payout in the activity position ledger under its own "fee"
+	// category. FeesAccumulated only ever held an accrual; nothing on chain
+	// said how much of it had actually been paid to whom, which is why fee
+	// distribution looked like a mint that created supply out of nowhere.
+	// FeesPaid (rather than Mlcn) keeps this figure out of the token-volume
+	// sums: these are x/bank "mlcoin" coins, a different denomination from the
+	// internal MLCNS ledger the rest of the position tracks.
+	if paidOut > 0 {
+		if err := k.RecordActivityPosition(ctx, ActivityDelta{
+			Category: PositionFee,
+			Count:    1,
+			FeesPaid: paidOut,
+		}); err != nil {
+			sdkCtx.Logger().Error("fee distribution position recording failed (distribution succeeded)",
+				"paid_out", paidOut, "error", err)
+		}
+	}
+
 	return k.FeesAccumulated.Set(ctx, fees)
 }
 
@@ -656,6 +737,21 @@ func (k Keeper) AccumulateFees(ctx context.Context, txType string, amount uint64
 		fees.TradingFees += feeAmount
 	case "conversion":
 		fees.ConversionFees += feeAmount
+	}
+
+	// Attribute the accrual to the activity that produced it, so the position
+	// ledger can answer "what has trading cost, versus transferring, versus
+	// converting" instead of only showing one mixed pool. Count 0: this is the
+	// fee component of a settlement that its own handler already counted.
+	if feeAmount > 0 {
+		if err := k.RecordActivityPosition(ctx, ActivityDelta{
+			Category: txType,
+			Fees:     feeAmount,
+		}); err != nil {
+			sdkCtx := sdk.UnwrapSDKContext(ctx)
+			sdkCtx.Logger().Error("fee position recording failed (fee accrued)",
+				"tx_type", txType, "fee", feeAmount, "error", err)
+		}
 	}
 
 	return k.FeesAccumulated.Set(ctx, fees)

@@ -29,7 +29,7 @@ message BridgeState {
   map<string, uint64> chain_balances = 4;
 }
 
-// Params defines the parameters for the crosschain module
+// Params defines the parameters for the crosschain module.
 message Params {
   string admin_address = 1;
   repeated string supported_chains = 2;
@@ -45,12 +45,16 @@ service Msg {
   rpc InitiateBridgeTransfer(MsgInitiateBridgeTransfer) returns (MsgInitiateBridgeTransferResponse) {
   }
 
-  // CompleteBridgeTransfer completes a cross-chain transfer.
+  // CompleteBridgeTransfer is retained for wire compatibility and always fails.
   rpc CompleteBridgeTransfer(MsgCompleteBridgeTransfer) returns (MsgCompleteBridgeTransferResponse) {
   }
 
   // UpdateParams updates the module parameters.
   rpc UpdateParams(MsgUpdateParams) returns (MsgUpdateParamsResponse) {
+  }
+
+  // SetChainRoute configures an authority-approved ICS-20 route.
+  rpc SetChainRoute(MsgSetChainRoute) returns (MsgSetChainRouteResponse) {
   }
 }
 
@@ -71,27 +75,21 @@ message MsgInitiateBridgeTransfer {
   string destination_chain = 4;
 }
 
-// MsgInitiateBridgeTransferResponse is the response type for MsgInitiateBridgeTransfer.
+// MsgInitiateBridgeTransferResponse defines the MsgInitiateBridgeTransfer response.
 message MsgInitiateBridgeTransferResponse {
-  // transfer_id is the ID of the initiated transfer.
   uint64 transfer_id = 1;
 }
 
-// MsgCompleteBridgeTransfer completes a cross-chain transfer
+// MsgCompleteBridgeTransfer is retained for wire compatibility. Destination
+// delivery can only be finalized by an authenticated IBC callback.
 message MsgCompleteBridgeTransfer {
   option (cosmos.msg.v1.signer) = "validator";
 
-  // validator is the address of the validator completing the transfer.
   string validator = 1;
-
-  // transfer_id is the ID of the transfer to complete.
   uint64 transfer_id = 2;
-
-  // proof is the proof of the transfer completion.
   string proof = 3;
 }
 
-// MsgCompleteBridgeTransferResponse is the response type for MsgCompleteBridgeTransfer.
 message MsgCompleteBridgeTransferResponse {}
 
 // MsgUpdateParams updates the module parameters
@@ -101,9 +99,43 @@ message MsgUpdateParams {
   // authority is the address authorized to update parameters.
   string authority = 1;
 
-  // params are the new parameters.
+  // params are the new module parameters.
   Params params = 2 [(gogoproto.nullable) = false];
 }
 
-// MsgUpdateParamsResponse is the response type for MsgUpdateParams.
 message MsgUpdateParamsResponse {}
+
+// MsgSetChainRoute configures a destination chain route after the authority has
+// verified the live channel, connection, client, and counterparty binding.
+message MsgSetChainRoute {
+  option (cosmos.msg.v1.signer) = "authority";
+
+  // authority is the address authorized to configure routes.
+  string authority = 1;
+
+  // destination_chain is the logical destination identifier used by bridge users.
+  string destination_chain = 2;
+
+  // chain_id is the counterparty chain identifier recorded by its Tendermint client.
+  string chain_id = 3;
+
+  // channel_id is the local ICS-20 channel identifier.
+  string channel_id = 4;
+
+  // port_id is the local ICS-20 port identifier.
+  string port_id = 5;
+
+  // connection_id is the channel's single connection hop.
+  string connection_id = 6;
+
+  // client_id is the connection's active Tendermint client identifier.
+  string client_id = 7;
+
+  // counterparty_port_id is the remote ICS-20 port identifier.
+  string counterparty_port_id = 8;
+
+  // counterparty_channel_id is the remote ICS-20 channel identifier.
+  string counterparty_channel_id = 9;
+}
+
+message MsgSetChainRouteResponse {}

@@ -37,6 +37,16 @@ var spinWasm []byte
 //go:embed testdata/noalloc.wasm
 var noAllocateWasm []byte
 
+// hogWasm calls memory.grow for 256 MiB and then writes past the end of the
+// memory it is left with. greedyWasm asks for more than the cap in its memory
+// declaration instead. See testdata/hog.wat and testdata/greedy.wat.
+//
+//go:embed testdata/hog.wasm
+var hogWasm []byte
+
+//go:embed testdata/greedy.wasm
+var greedyWasm []byte
+
 func TestWasmVMHostStorageRoundTrip(t *testing.T) {
 	k, ctx := newWasmTestKeeper(t)
 	sender := "cosmos1wdjkuer9wf0kzerywfjhxu6lta047h6lta047h6ltukxm685"
@@ -95,4 +105,33 @@ func TestWasmVMRejectsMissingAllocate(t *testing.T) {
 	_, err = k.InstantiateContract(ctx, sender, codeID, "no-allocate-test", []byte("{}"))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "allocate")
+}
+
+// TestWasmVMLimitsContractMemory is the reason MaxWasmMemoryPages is passed to
+// wazero instead of only documented: memory.grow is an instruction, not a
+// function call, so the per-call gas meter cannot see it, and a contract that
+// grows without bound costs nothing extra to write. The cap has to hold in both
+// directions — at deployment, and against growth during a call.
+func TestWasmVMLimitsContractMemory(t *testing.T) {
+	k, ctx := newWasmTestKeeper(t)
+	sender := "cosmos1wdjkuer9wf0kzerywfjhxu6lta047h6lta047h6ltukxm685"
+
+	// Declaring a minimum above the ceiling stops the contract from ever coming
+	// into existence.
+	codeID, err := k.StoreCode(ctx, greedyWasm)
+	require.NoError(t, err)
+	_, err = k.InstantiateContract(ctx, sender, codeID, "greedy", []byte("{}"))
+	require.Error(t, err, "a module over MaxWasmMemoryPages must not instantiate")
+
+	// Growing into it at run time is refused the same way, and the refusal is
+	// observable rather than silent: memory.grow returns -1, the module stays on
+	// the page it started with, and the write that would have needed 38 MiB traps.
+	// If the growth had been allowed, the same call would succeed.
+	codeID, err = k.StoreCode(ctx, hogWasm)
+	require.NoError(t, err)
+	addr, err := k.InstantiateContract(ctx, sender, codeID, "hog", []byte("{}"))
+	require.NoError(t, err)
+
+	_, err = k.ExecuteContract(ctx, sender, addr, []byte(`{"action":"wasm_execute"}`))
+	require.Error(t, err, "the out-of-bounds store is what proves the growth was refused")
 }

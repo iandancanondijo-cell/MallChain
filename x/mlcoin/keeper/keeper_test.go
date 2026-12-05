@@ -143,7 +143,7 @@ func TestVestingUnlockAfterTime(t *testing.T) {
 
 	// Genesis time is 2026-01-24, unlock time is 2031-01-24 (in the future)
 	futureUnlockTime := int64(1926979200) // 2031-01-24
-	pastUnlockTime := int64(1768880000)  // 2026-01-24 (past)
+	pastUnlockTime := int64(1768880000)   // 2026-01-24 (past)
 
 	// Test wallet with future unlock time (still locked)
 	require.NoError(t, f.keeper.WalletBalance.Set(f.ctx, founder, types.WalletBalance{

@@ -99,6 +99,7 @@ var (
 		{Account: nft.ModuleName},
 		{Account: ibctransfertypes.ModuleName, Permissions: []string{authtypes.Minter, authtypes.Burner}},
 		{Account: icatypes.ModuleName},
+		{Account: crosschainmoduletypes.ModuleName},
 		// governance burns a passed proposal's deposit (see
 		// x/governance/keeper/proposal_execution.go's ExecuteTreasuryTransfer).
 		{Account: governancemoduletypes.ModuleName, Permissions: []string{authtypes.Burner}},
@@ -232,8 +233,8 @@ var (
 			},
 			// Standard module configs...
 			{Name: authtypes.ModuleName, Config: appconfig.WrapAny(&authmodulev1.Module{
-				Bech32Prefix: AccountAddressPrefix,
-				ModuleAccountPermissions: moduleAccPerms,
+				Bech32Prefix:                AccountAddressPrefix,
+				ModuleAccountPermissions:    moduleAccPerms,
 				EnableUnorderedTransactions: true,
 			})},
 			{Name: vestingtypes.ModuleName, Config: appconfig.WrapAny(&vestingmodulev1.Module{})},

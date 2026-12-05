@@ -38,6 +38,20 @@ var (
 	FeesAccumulatedKey  = collections.NewPrefix("feesAccumulated/value/")
 	AllowanceKey        = collections.NewPrefix("allowance/value/")
 
+	// ActivityPositionsKey holds the per-activity position ledger
+	// (keeper/activity_position.go), keyed by category. JSON-encoded values, so
+	// the store is readable over abci_query without a proto decoder.
+	ActivityPositionsKey = collections.NewPrefix("activityPosition/value/")
+
+	// ConversionWindowStatesKey holds mlcoin's published conversion-window
+	// verdict (keeper/conversion_window.go), written by the conversion
+	// EndBlocker tick and read by x/mallpoints before it gates a conversion.
+	ConversionWindowStatesKey = collections.NewPrefix("conversionWindow/value/")
+
+	// SupplyBaselinesKey holds the anchor point the supply balance check is
+	// measured from (keeper/supply_balance.go). One record, JSON-encoded.
+	SupplyBaselinesKey = collections.NewPrefix("supplyBaseline/value/")
+
 	// Staking storage keys
 	StakingInfoKey     = collections.NewPrefix("staking/info/")
 	StakingSequenceKey = collections.NewPrefix("staking/sequence/")

@@ -40,6 +40,24 @@ func (k msgServer) MintMallcoin(ctx context.Context, msg *types.MsgMintMallcoin)
 		return nil, err
 	}
 
+	// Record the mint in the activity position ledger.
+	//
+	// This path used to be invisible to every supply figure the module keeps:
+	// it mints x/bank "mlcoin" coins, while EmissionState and WalletBalance
+	// describe this module's internal MLCNS ledger, so neither moved. It is now
+	// recorded in its own BankMinted field, deliberately outside the mint/burn
+	// identity, because that distinction is the finding: an authority mint is a
+	// second, separately-denominated money supply, and the parity report needs
+	// to say so rather than let it look like emission that went unrecorded.
+	if err := k.Keeper.RecordActivityPosition(ctx, ActivityDelta{
+		Category:   PositionMint,
+		Count:      1,
+		BankMinted: msg.Amount,
+	}); err != nil {
+		sdkCtx.Logger().Error("authority mint position recording failed (mint succeeded)",
+			"recipient", msg.Recipient, "amount", msg.Amount, "error", err)
+	}
+
 	// Record a transaction with unique ID
 	txid, err := k.Keeper.RecordTransaction(ctx, authStr, msg.Recipient, msg.Amount, "mint", "Authority mint")
 	if err != nil {

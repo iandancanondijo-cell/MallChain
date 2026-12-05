@@ -7,10 +7,17 @@ import (
 	"strconv"
 
 	"marketplace/x/mallpoints/types"
+	mlcointypes "marketplace/x/mlcoin/types"
 
 	errorsmod "cosmossdk.io/errors"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
+
+// ConversionActivityCategory is how this flow names itself in mlcoin's
+// per-activity position ledger. It reuses mlcoin's own constant rather than a
+// local literal so the two modules cannot drift into recording the same flow
+// under two different rows.
+const ConversionActivityCategory = mlcointypes.PositionConvert
 
 // safeMulDiv computes (a * b) / c as uint64 with explicit overflow guard on
 // the intermediate multiply. Used for ratio-scaled financial conversions
@@ -83,17 +90,39 @@ func (k msgServer) ConvertToMallcoin(ctx context.Context, msg *types.MsgConvertT
 	}
 
 	conversionAllowed := false
+	closureReason := ""
 
 	if hasBadge {
 		conversionAllowed = uint64(dayOfMonth) == intervals.BadgeConversionDay
-		if !conversionAllowed {
-			return nil, errorsmod.Wrap(types.ErrConversionWindowClosed, "badge holders can only convert on configured conversion day")
-		}
+		closureReason = "badge holders can only convert on configured conversion day"
 	} else {
 		conversionAllowed = (uint64(monthOfYear) == intervals.NonBadgeConversionMon) && (uint64(dayOfMonth) == intervals.NonBadgeConversionDay)
-		if !conversionAllowed {
-			return nil, errorsmod.Wrap(types.ErrConversionWindowClosed, "non-badge holders can only convert on configured annual conversion date")
-		}
+		closureReason = "non-badge holders can only convert on configured annual conversion date"
+	}
+
+	// Cross-module calendar check. x/mlcoin runs the conversion EndBlocker tick
+	// and publishes its verdict on the same window (keeper/conversion_window.go
+	// in that module); this is the call the "would need a cross-module call"
+	// TODO left behind.
+	//
+	// This module's own check stays authoritative for whether the conversion
+	// proceeds — the schedule it enforces is the one its params describe, and
+	// switching to a borrowed verdict mid-handler would silently change who can
+	// convert depending on another module's tick. What the comparison buys is
+	// visibility: when the two disagree, that is a params/tick bug, and it is
+	// reported on-chain instead of surfacing later as users being refused on a
+	// day the status screen said was open.
+	mlcoinOpen, mlcoinReason, mlcoinPublished := k.mlcoinKeeper.ConversionWindowOpen(ctx, hasBadge)
+	if mlcoinPublished && mlcoinOpen != conversionAllowed {
+		sdkCtx.EventManager().EmitEvent(
+			mlcointypes.NewWindowDivergenceEvent(
+				msg.Creator, hasBadge, conversionAllowed, mlcoinOpen, mlcoinPublished, mlcoinReason,
+			),
+		)
+	}
+
+	if !conversionAllowed {
+		return nil, errorsmod.Wrap(types.ErrConversionWindowClosed, closureReason)
 	}
 
 	// Get user's Mallpoints balance
@@ -115,7 +144,12 @@ func (k msgServer) ConvertToMallcoin(ctx context.Context, msg *types.MsgConvertT
 
 	// Mint the ratio-scaled amount of Mallcoins. Previously hardcoded 1:1
 	// (C4 root cause); now derives from x/mlcoin Params.MlptsPerMlcns.
-	err = k.MintToUser(ctx, msg.Creator, mintedAmount)
+	//
+	// The category argument carries this flow across the module boundary: mlcoin
+	// records the mint in its position ledger as "convert", so the emission this
+	// conversion caused is attributable on-chain instead of landing in
+	// EmittedTotal, which resets monthly.
+	err = k.MintToUser(ctx, msg.Creator, mintedAmount, ConversionActivityCategory)
 	if err != nil {
 		return nil, errorsmod.Wrap(err, fmt.Sprintf("failed to mint %d Mallcoins", mintedAmount))
 	}

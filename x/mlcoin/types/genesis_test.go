@@ -29,6 +29,20 @@ func TestGenesisState_Validate(t *testing.T) {
 			}},
 			valid: true,
 		}, {
+			desc: "buy below initial floor",
+			genState: &types.GenesisState{
+				Params:      types.DefaultParams(),
+				MarketPrice: &types.MarketPrice{BuyPrice: 61, SellPrice: 58},
+			},
+			valid: false,
+		}, {
+			desc: "sell above ceiling",
+			genState: &types.GenesisState{
+				Params:      types.DefaultParams(),
+				MarketPrice: &types.MarketPrice{BuyPrice: 93, SellPrice: 88},
+			},
+			valid: false,
+		}, {
 			desc: "duplicated walletBalance",
 			genState: &types.GenesisState{
 				WalletBalanceMap: []types.WalletBalance{

@@ -20,6 +20,12 @@ import (
 
 func keeperWithDeps(t *testing.T) (*keeper.Keeper, sdk.Context) {
 	t.Helper()
+	k, ctx, _ := keeperWithDepsAndStore(t)
+	return k, ctx
+}
+
+func keeperWithDepsAndStore(t *testing.T) (*keeper.Keeper, sdk.Context, *storetypes.KVStoreKey) {
+	t.Helper()
 
 	encCfg := moduletestutil.MakeTestEncodingConfig(mlcoinmodule.AppModule{})
 	addressCodec := addresscodec.NewBech32Codec(sdk.GetConfig().GetBech32AccountAddrPrefix())
@@ -46,7 +52,7 @@ func keeperWithDeps(t *testing.T) (*keeper.Keeper, sdk.Context) {
 		DailyLimit:  8_333_333,
 	})
 
-	return &k, ctx
+	return &k, ctx, storeKey
 }
 
 func TestUpdateCurrencyRatesFromCommunity(t *testing.T) {
@@ -419,7 +425,28 @@ func TestEndBlockerEmissionScheduleAnchorsToFirstTick(t *testing.T) {
 	emission, err := k.EmissionState.Get(ctx1)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), emission.CurrentMonth, "first tick should anchor to month 1, not the raw absolute calendar month")
-	require.Equal(t, uint64(100000), emission.DailyLimit, "phase-1 monthly cap (3,000,000) / 30 days in September")
+
+	// The caps are BASE units (1e6 per MLCNS), because that is the unit every
+	// amount MintToWallet compares them against — WalletBalance,
+	// EmissionState.Circulating and TotalSupply all live there. The schedule
+	// used to publish the phase cap in display units (3,000,000), which MintToWallet
+	// then read as 3 MLCNS of supply and 0.1 MLCNS per day: any real buy,
+	// conversion or reward mint exceeded it and was refused. So phase-1's
+	// 3,000,000 MLCNS monthly cap is 3e12 base units, and September's 30-day
+	// daily limit is 1e11.
+	const (
+		mlcnMicro   = uint64(1_000_000)
+		phase1Month = uint64(3_000_000) * mlcnMicro
+		septDays    = uint64(30)
+	)
+	require.Equal(t, phase1Month, emission.MonthlyCap, "phase-1 monthly emission cap, in base units")
+	require.Equal(t, phase1Month/septDays, emission.DailyLimit, "phase-1 monthly cap / 30 days in September, in base units")
+	require.NotZero(t, emission.DailyLimit, "daily limit must never permanently collapse to zero")
+
+	// The point of the unit fix, stated as behaviour: a mint larger than the
+	// old display-unit limit is now inside the daily emission budget. 10 MLCNS
+	// is 1e7 base units, i.e. 1/10000th of the daily cap.
+	require.Greater(t, emission.DailyLimit, uint64(10*mlcnMicro), "a 10 MLCNS mint must fit inside the daily limit")
 
 	// One calendar month later: CurrentMonth should advance to 2 (not jump
 	// to another huge absolute number), and the daily limit must stay live.
@@ -580,11 +607,16 @@ func TestDynamicPricingCannotExceedCeiling(t *testing.T) {
 		ActiveUsers:       20_000,
 		LastResetHeight:   100,
 	}))
+	// The previous tick has observed an empty window. Each iteration below
+	// records genuinely new activity before the next evaluation, which is what
+	// the no-activity watermark requires for an upward adjustment.
+	require.NoError(t, k.PricingActivityCursor.Set(ctx, keeper.PricingActivityCursor{Initialized: true}))
 
 	var buy, sell uint64
 	// Stop below BlocksPerDay (1000): height 1000 would also fire
 	// RecordTreasurySnapshot, which needs a real BankKeeper.
 	for height := uint64(100); height <= 900; height += 100 {
+		require.NoError(t, k.RecordActivity(ctx, "buy", 1_000_000_000_000, "mall1busyuser"))
 		tickCtx := ctx.WithBlockHeight(int64(height))
 		require.NoError(t, k.EndBlocker(sdk.WrapSDKContext(tickCtx)))
 
@@ -600,6 +632,74 @@ func TestDynamicPricingCannotExceedCeiling(t *testing.T) {
 
 	require.Equal(t, uint64(93), buy, "sustained high activity should sit at the ceiling, not overshoot it")
 	require.Equal(t, uint64(87), sell)
+}
+
+func TestDynamicPricingDoesNotRiseWithoutNewActivity(t *testing.T) {
+	k, ctx := keeperWithDeps(t)
+
+	require.NoError(t, k.SetModuleIntervals(ctx, pricingTestIntervals(types.ActivityWindowVersionWindowed)))
+	require.NoError(t, k.MarketPrice.Set(ctx, types.MarketPrice{BuyPrice: 80, SellPrice: 75}))
+	metrics := types.ActivityMetrics{
+		TotalTransactions: 30_000,
+		TotalVolume:       1_000_000_000_000,
+		ActiveUsers:       20_000,
+		LastResetHeight:   100,
+	}
+	require.NoError(t, k.ActivityMetrics.Set(ctx, metrics))
+	// The previous pricing tick already consumed this activity. A later tick
+	// with no intervening transfer/trade must not compound the same counters.
+	require.NoError(t, k.PricingActivityCursor.Set(ctx, keeper.PricingActivityCursor{
+		Initialized:       true,
+		TotalTransactions: metrics.TotalTransactions,
+		TotalVolume:       metrics.TotalVolume,
+		ActiveUsers:       metrics.ActiveUsers,
+	}))
+
+	tickCtx := ctx.WithBlockHeight(200)
+	require.NoError(t, k.EndBlocker(sdk.WrapSDKContext(tickCtx)))
+
+	market, err := k.MarketPrice.Get(tickCtx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(72), market.BuyPrice, "a stale busy window decays instead of rising")
+	require.Equal(t, uint64(68), market.SellPrice)
+
+	updated, err := k.ActivityMetrics.Get(tickCtx)
+	require.NoError(t, err)
+	require.Equal(t, int64(-50), updated.PriceImpactMultiplier)
+	require.Greater(t, updated.EngagementScore, uint64(500), "the activity remains visible, but is not new")
+}
+
+func TestDynamicPricingDoesNotRiseWithStaleMediumActivity(t *testing.T) {
+	k, ctx := keeperWithDeps(t)
+
+	require.NoError(t, k.SetModuleIntervals(ctx, pricingTestIntervals(types.ActivityWindowVersionWindowed)))
+	require.NoError(t, k.MarketPrice.Set(ctx, types.MarketPrice{BuyPrice: 80, SellPrice: 75}))
+	metrics := types.ActivityMetrics{
+		TotalTransactions: 1_000,
+		TotalVolume:       140_000_000_000, // 140 volume points after micro-unit normalization
+		ActiveUsers:       1_500,           // 150 user points; 10 transaction points => 300 total
+		LastResetHeight:   100,
+	}
+	require.NoError(t, k.ActivityMetrics.Set(ctx, metrics))
+	require.NoError(t, k.PricingActivityCursor.Set(ctx, keeper.PricingActivityCursor{
+		Initialized:       true,
+		TotalTransactions: metrics.TotalTransactions,
+		TotalVolume:       metrics.TotalVolume,
+		ActiveUsers:       metrics.ActiveUsers,
+	}))
+
+	tickCtx := ctx.WithBlockHeight(200)
+	require.NoError(t, k.EndBlocker(sdk.WrapSDKContext(tickCtx)))
+
+	market, err := k.MarketPrice.Get(tickCtx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(80), market.BuyPrice, "stale medium activity must not rise")
+	require.Equal(t, uint64(75), market.SellPrice, "stale medium activity must not rise")
+
+	updated, err := k.ActivityMetrics.Get(tickCtx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(300), updated.EngagementScore)
+	require.Zero(t, updated.PriceImpactMultiplier, "medium activity retains a neutral multiplier")
 }
 
 func TestDynamicPricingDecaysToBaseFloor(t *testing.T) {

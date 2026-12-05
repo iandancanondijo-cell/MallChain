@@ -6,9 +6,9 @@ import (
 
 	"cosmossdk.io/collections"
 
-	"marketplace/x/mlcoin/types"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"marketplace/x/mlcoin/types"
 )
 
 func (q queryServer) GetEmissionState(ctx context.Context, req *types.QueryGetEmissionStateRequest) (*types.QueryGetEmissionStateResponse, error) {

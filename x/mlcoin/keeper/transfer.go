@@ -100,5 +100,18 @@ func (k Keeper) Transfer(ctx context.Context, sender, recipient string, amount u
 			ctx.Logger().Info("failed to record transfer transaction", "error", err)
 		}
 	}
+
+	// Same rule as every other balance-moving path: the position ledger has to
+	// see it. This is the bridge leg of an intercommunication transfer, so a
+	// cross-module move of MLCNS that skipped this record would show up on the
+	// supply check as value leaving circulation with no activity behind it.
+	if err := k.RecordActivityPosition(ctx, ActivityDelta{
+		Category: PositionTransfer,
+		Count:    1,
+		Mlcn:     amount,
+	}); err != nil {
+		sdkCtx.Logger().Error("bridge transfer position recording failed (transfer succeeded)",
+			"sender", sender, "recipient", recipient, "amount", amount, "error", err)
+	}
 	return nil
 }

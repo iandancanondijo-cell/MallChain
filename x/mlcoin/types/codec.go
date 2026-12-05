@@ -11,6 +11,9 @@ func RegisterInterfaces(registrar codectypes.InterfaceRegistry) {
 		&MsgTransferMallcoin{},
 		&MsgApprove{},
 		&MsgTransferFrom{},
+		// Registered next to MsgTransferMallcoin because the cash-out
+		// settlement broadcasts it (see backend burnTxBuilder).
+		&MsgBurnMallcoin{},
 	)
 
 	registrar.RegisterImplementations((*sdk.Msg)(nil),

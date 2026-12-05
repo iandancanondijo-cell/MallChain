@@ -5,7 +5,6 @@ import (
 	storetypes "cosmossdk.io/store/types"
 	"github.com/cosmos/cosmos-sdk/codec"
 	"github.com/cosmos/cosmos-sdk/runtime"
-	servertypes "github.com/cosmos/cosmos-sdk/server/types"
 	"github.com/cosmos/cosmos-sdk/types/module"
 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 	govtypes "github.com/cosmos/cosmos-sdk/x/gov/types"
@@ -20,7 +19,6 @@ import (
 	ibctransfer "github.com/cosmos/ibc-go/v10/modules/apps/transfer"
 	ibctransferkeeper "github.com/cosmos/ibc-go/v10/modules/apps/transfer/keeper"
 	ibctransfertypes "github.com/cosmos/ibc-go/v10/modules/apps/transfer/types"
-	ibctransferv2 "github.com/cosmos/ibc-go/v10/modules/apps/transfer/v2"
 	ibc "github.com/cosmos/ibc-go/v10/modules/core"
 	ibcclienttypes "github.com/cosmos/ibc-go/v10/modules/core/02-client/types" // nolint:staticcheck // Deprecated: params key table is needed for params migration
 	ibcconnectiontypes "github.com/cosmos/ibc-go/v10/modules/core/03-connection/types"
@@ -34,8 +32,10 @@ import (
 	crosschainibc "marketplace/x/crosschain/ibc"
 )
 
-// registerIBCModules register IBC keepers and non dependency inject modules.
-func (app *App) registerIBCModules(appOpts servertypes.AppOptions) error {
+// registerIBCKeepers mounts IBC stores and constructs the IBC, transfer, and
+// interchain-account keepers. It must run before registerCustomModules because
+// the crosschain keeper depends on these keepers.
+func (app *App) registerIBCKeepers() error {
 	// set up non depinject support modules store keys
 	if err := app.RegisterStores(
 		storetypes.NewKVStoreKey(ibcexported.StoreKey),
@@ -101,18 +101,22 @@ func (app *App) registerIBCModules(appOpts servertypes.AppOptions) error {
 		govModuleAddr,
 	)
 
+	return nil
+}
+
+// registerIBCModules builds the IBC middleware/routers and registers the IBC
+// modules. This must run after registerCustomModules: IBCModule stores the
+// crosschain keeper by value, so constructing it earlier captures an empty
+// keeper even if app.CrosschainKeeper is assigned later.
+func (app *App) registerIBCModules() error {
 	// create IBC module from bottom to top of stack
 	//
-	// C-critical: transferStack must be wrapped with x/crosschain/ibc's
-	// middleware, not the bare ibctransfer module. Without it,
-	// HandleOutboundIBCAck (the only thing that marks a BridgeTransfer
-	// "completed" after a real successful send) never fires, so
-	// crosschain's EndBlocker unconditionally refunds every transfer once
-	// its timeout elapses — including ones that already succeeded — paying
-	// the sender twice out of the shared crosschain module escrow account.
+	// The transfer stack must wrap ICS-20 with x/crosschain/ibc so bridge
+	// acknowledgements and timeouts are authenticated and finalized by the
+	// initialized crosschain keeper.
 	var (
 		transferStack      porttypes.IBCModule = crosschainibc.NewIBCModule(app.CrosschainKeeper, ibctransfer.NewIBCModule(app.TransferKeeper))
-		transferStackV2    ibcapi.IBCModule    = ibctransferv2.NewIBCModule(app.TransferKeeper)
+		transferStackV2    ibcapi.IBCModule    = crosschainibc.NewDisabledIBCV2Module()
 		icaControllerStack porttypes.IBCModule = icacontroller.NewIBCMiddleware(app.ICAControllerKeeper)
 		icaHostStack       porttypes.IBCModule = icahost.NewIBCModule(app.ICAHostKeeper)
 	)
@@ -123,7 +127,9 @@ func (app *App) registerIBCModules(appOpts servertypes.AppOptions) error {
 		AddRoute(icacontrollertypes.SubModuleName, icaControllerStack).
 		AddRoute(icahosttypes.SubModuleName, icaHostStack)
 
-	// create IBC v2 router, add transfer route, then set it on the keeper
+	// The IBC v2 transfer route deliberately fails closed. Its packet identity
+	// is not yet represented by TransferMeta, so routing it directly to ICS-20
+	// would create an unauthenticated custody and accounting path.
 	ibcv2Router := ibcapi.NewRouter().
 		AddRoute(ibctransfertypes.PortID, transferStackV2)
 

@@ -30,3 +30,12 @@ func (msg *MsgUpdateParams) GetSigners() []sdk.AccAddress {
 	}
 	return []sdk.AccAddress{authority}
 }
+
+// GetSigners returns the expected signers for MsgSetChainRoute.
+func (msg *MsgSetChainRoute) GetSigners() []sdk.AccAddress {
+	authority, err := sdk.AccAddressFromBech32(msg.Authority)
+	if err != nil {
+		panic(err)
+	}
+	return []sdk.AccAddress{authority}
+}

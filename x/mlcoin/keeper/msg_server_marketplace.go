@@ -111,15 +111,11 @@ func (k msgServer) iterateTotalBuyKes(ctx context.Context) (uint64, error) {
 func (k msgServer) BuyMallcoin(ctx context.Context, msg *types.MsgBuyMallcoin) (*types.MsgBuyMallcoinResponse, error) {
 	sdkCtx := sdk.UnwrapSDKContext(ctx)
 
-	// load market price (initialize defaults if missing)
-	market, err := k.MarketPrice.Get(ctx)
+	// Load through the canonical read boundary so legacy below-floor state can
+	// never be used to settle a new trade.
+	market, err := k.getMarketPrice(ctx)
 	if err != nil {
-		market = types.MarketPrice{
-			BuyPrice:        62, // 0.62 KES
-			SellPrice:       58, // 0.58 KES
-			TotalBuyVolume:  0,
-			TotalSellVolume: 0,
-		}
+		return nil, err
 	}
 
 	mlcn := msg.MlcnAmount
@@ -166,8 +162,24 @@ func (k msgServer) BuyMallcoin(ctx context.Context, msg *types.MsgBuyMallcoin) (
 	}
 
 	// mint MLCN to buyer (use guarded minting)
-	if err := k.Keeper.WithMintingEnabled(ctx, func() error { return k.Keeper.MintToWallet(ctx, msg.Buyer, mlcn) }); err != nil {
+	//
+	// MintToWalletAs rather than MintToWallet so the issuance is attributed to
+	// the buy itself in the activity position ledger instead of landing in the
+	// generic "mint" bucket.
+	if err := k.Keeper.WithMintingEnabled(ctx, func() error {
+		return k.Keeper.MintToWalletAs(ctx, msg.Buyer, mlcn, PositionBuy)
+	}); err != nil {
 		return nil, err
+	}
+
+	// Record the fiat leg of the buy. The mint above already counted the
+	// settlement, so this delta carries the KES figure only (Count 0).
+	if err := k.Keeper.RecordActivityPosition(ctx, ActivityDelta{
+		Category: PositionBuy,
+		KesIn:    kesRequired,
+	}); err != nil {
+		sdkCtx.Logger().Error("buy position recording failed (buy succeeded)",
+			"buyer", msg.Buyer, "mlcn", mlcn, "kes", kesRequired, "error", err)
 	}
 
 	// update market volumes and prices (simple linear adjustment)
@@ -195,12 +207,11 @@ func (k msgServer) BuyMallcoin(ctx context.Context, msg *types.MsgBuyMallcoin) (
 	market.SellPrice = newSellPrice
 
 	// A linear trade adjustment is also a direct way to leave the band the
-	// pricing engine maintains, so clamp it to the same [base, base*1.5] band.
-	market.BuyPrice = clampPrice(market.BuyPrice, baseBuyPriceCents, priceCeiling(baseBuyPriceCents))
-	market.SellPrice = clampPrice(market.SellPrice, baseSellPriceCents, priceCeiling(baseSellPriceCents))
+	// pricing engine maintains, so clamp it to the canonical protocol band.
+	market = types.NormalizeMarketPrice(market)
 
 	market.LastUpdateHeight = uint64(sdkCtx.BlockHeight())
-	if err := k.MarketPrice.Set(ctx, market); err != nil {
+	if err := k.setMarketPrice(ctx, market); err != nil {
 		return nil, err
 	}
 
@@ -246,10 +257,10 @@ func (k msgServer) BuyMallcoin(ctx context.Context, msg *types.MsgBuyMallcoin) (
 func (k msgServer) SellMallcoin(ctx context.Context, msg *types.MsgSellMallcoin) (*types.MsgSellMallcoinResponse, error) {
 	sdkCtx := sdk.UnwrapSDKContext(ctx)
 
-	// load market price
-	market, err := k.MarketPrice.Get(ctx)
+	// Load through the same canonical read boundary as buys and queries.
+	market, err := k.getMarketPrice(ctx)
 	if err != nil {
-		market = types.MarketPrice{BuyPrice: 62, SellPrice: 58}
+		return nil, err
 	}
 
 	mlcn := msg.MlcnAmount
@@ -336,10 +347,11 @@ func (k msgServer) SellMallcoin(ctx context.Context, msg *types.MsgSellMallcoin)
 	if err != nil {
 		return nil, errorsmod.Wrap(types.ErrInvalidRequest, "sell price underflow")
 	}
-	market.BuyPrice = clampPrice(newBuyPrice, baseBuyPriceCents, priceCeiling(baseBuyPriceCents))
-	market.SellPrice = clampPrice(newSellPrice, baseSellPriceCents, priceCeiling(baseSellPriceCents))
+	market.BuyPrice = newBuyPrice
+	market.SellPrice = newSellPrice
+	market = types.NormalizeMarketPrice(market)
 	market.LastUpdateHeight = uint64(sdkCtx.BlockHeight())
-	if err := k.MarketPrice.Set(ctx, market); err != nil {
+	if err := k.setMarketPrice(ctx, market); err != nil {
 		return nil, err
 	}
 
@@ -381,6 +393,29 @@ func (k msgServer) SellMallcoin(ctx context.Context, msg *types.MsgSellMallcoin)
 	// Record transaction on-chain for the sell (seller -> system) — surface error
 	if _, err := k.Keeper.RecordTransaction(ctx, msg.Seller, "system", mlcn, "sell", "Sold to marketplace"); err != nil {
 		sdkCtx.Logger().Info("sell transaction recording failed (sell succeeded)", "seller", msg.Seller, "error", err)
+	}
+
+	// Record the sell in the activity position ledger: MLCNS out of the seller's
+	// wallet, KES out of the pool.
+	//
+	// Note what is NOT recorded: Burned. MsgSellMallcoin reduces
+	// EmissionState.Circulating by the sold amount without adding it to
+	// BurnedTotal and without crediting any wallet — the coins simply stop
+	// existing, with no on-chain recipient. That is a real supply hole and this
+	// ledger is where it becomes visible: GetSupplyDrift's
+	// CirculatingUnexplained term moves by exactly the sold amount per sell, so
+	// the leak can be measured instead of argued about. Closing it properly
+	// (burn it into BurnedTotal, or pay it to a module escrow wallet) is a
+	// tokenomics decision, not a bookkeeping one, so it is reported rather than
+	// changed here.
+	if err := k.Keeper.RecordActivityPosition(ctx, ActivityDelta{
+		Category: PositionSell,
+		Count:    1,
+		Mlcn:     mlcn,
+		KesOut:   kesToCredit,
+	}); err != nil {
+		sdkCtx.Logger().Error("sell position recording failed (sell succeeded)",
+			"seller", msg.Seller, "mlcn", mlcn, "kes", kesToCredit, "error", err)
 	}
 
 	return &types.MsgSellMallcoinResponse{TradeId: tradeID, KesReceived: kesToCredit, Price: market.SellPrice}, nil

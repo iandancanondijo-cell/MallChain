@@ -120,5 +120,18 @@ func (k Keeper) TransferFrom(ctx context.Context, owner, spender, recipient stri
 		sdkCtx.Logger().Error("Failed to record transfer_from transaction", "error", err)
 	}
 
+	// Every balance-moving path has to update the activity position ledger too,
+	// otherwise the ledger's transfer row under-reports what actually moved and
+	// the supply-position check starts blaming the drain on the paths that did
+	// record themselves. An allowance-mediated transfer is still a transfer.
+	if err := k.RecordActivityPosition(ctx, ActivityDelta{
+		Category: PositionTransfer,
+		Count:    1,
+		Mlcn:     amount,
+	}); err != nil {
+		sdkCtx.Logger().Error("transfer_from position recording failed (transfer succeeded)",
+			"owner", owner, "spender", spender, "amount", amount, "error", err)
+	}
+
 	return txID, nil
 }

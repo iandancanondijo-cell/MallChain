@@ -30,8 +30,8 @@ import (
 	"github.com/cosmos/cosmos-sdk/types/module"
 	"github.com/cosmos/cosmos-sdk/x/auth"
 	authante "github.com/cosmos/cosmos-sdk/x/auth/ante"
-	authsigning "github.com/cosmos/cosmos-sdk/x/auth/signing"
 	authkeeper "github.com/cosmos/cosmos-sdk/x/auth/keeper"
+	authsigning "github.com/cosmos/cosmos-sdk/x/auth/signing"
 	authsims "github.com/cosmos/cosmos-sdk/x/auth/simulation"
 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 	authzkeeper "github.com/cosmos/cosmos-sdk/x/authz/keeper"
@@ -522,13 +522,18 @@ func New(
 	// set the wrapped ante handler (audit + scaffold for rate-limiting)
 	app.App.SetAnteHandler(wrappedAnte)
 
-	// register legacy modules
-	if err := app.registerIBCModules(appOpts); err != nil {
+	// Initialize the IBC keepers first: crosschain depends on them.
+	if err := app.registerIBCKeepers(); err != nil {
 		panic(err)
 	}
 
-	// register custom modules that don't use proto-based Module config types
+	// Construct custom keepers before IBC middleware captures crosschain.
 	if err := app.registerCustomModules(); err != nil {
+		panic(err)
+	}
+
+	// Build IBC routers only after app.CrosschainKeeper has been initialized.
+	if err := app.registerIBCModules(); err != nil {
 		panic(err)
 	}
 

@@ -30,3 +30,18 @@ func NewMsgUpdateParams(authority string, params Params) *MsgUpdateParams {
 		Params:    params,
 	}
 }
+
+// NewMsgSetChainRoute constructs an authority-signed route configuration.
+func NewMsgSetChainRoute(authority, destinationChain string, route ChainRoute) *MsgSetChainRoute {
+	return &MsgSetChainRoute{
+		Authority:             authority,
+		DestinationChain:      destinationChain,
+		ChainId:               route.ChainID,
+		ChannelId:             route.ChannelID,
+		PortId:                route.PortID,
+		ConnectionId:          route.ConnectionID,
+		ClientId:              route.ClientID,
+		CounterpartyPortId:    route.CounterpartyPortID,
+		CounterpartyChannelId: route.CounterpartyChannelID,
+	}
+}

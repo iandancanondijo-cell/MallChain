@@ -12,6 +12,7 @@ func RegisterCodec(cdc *codec.LegacyAmino) {
 	cdc.RegisterConcrete(&MsgInitiateBridgeTransfer{}, "crosschain/InitiateBridgeTransfer", nil)
 	cdc.RegisterConcrete(&MsgCompleteBridgeTransfer{}, "crosschain/CompleteBridgeTransfer", nil)
 	cdc.RegisterConcrete(&MsgUpdateParams{}, "crosschain/UpdateParams", nil)
+	cdc.RegisterConcrete(&MsgSetChainRoute{}, "crosschain/SetChainRoute", nil)
 }
 
 // RegisterInterfaces registers interfaces and implementations of the crosschain module.
@@ -20,6 +21,7 @@ func RegisterInterfaces(registry codectypes.InterfaceRegistry) {
 		&MsgInitiateBridgeTransfer{},
 		&MsgCompleteBridgeTransfer{},
 		&MsgUpdateParams{},
+		&MsgSetChainRoute{},
 	)
 }
 

@@ -11,7 +11,6 @@ import (
 	io "io"
 	math "math"
 	math_bits "math/bits"
-	strings "strings"
 )
 
 // Reference imports to suppress errors if they are not otherwise used.
@@ -31,8 +30,9 @@ type BridgeTransferEntry struct {
 	Transfer BridgeTransfer `protobuf:"bytes,2,opt,name=transfer,proto3" json:"transfer"`
 }
 
-func (m *BridgeTransferEntry) Reset()      { *m = BridgeTransferEntry{} }
-func (*BridgeTransferEntry) ProtoMessage() {}
+func (m *BridgeTransferEntry) Reset()         { *m = BridgeTransferEntry{} }
+func (m *BridgeTransferEntry) String() string { return proto.CompactTextString(m) }
+func (*BridgeTransferEntry) ProtoMessage()    {}
 func (*BridgeTransferEntry) Descriptor() ([]byte, []int) {
 	return fileDescriptor_b06dfa04794b9a57, []int{0}
 }
@@ -79,14 +79,19 @@ func (m *BridgeTransferEntry) GetTransfer() BridgeTransfer {
 
 // ChainRouteEntry maps a route key to IBC routing metadata for genesis export.
 type ChainRouteEntry struct {
-	Key       string `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
-	ChainId   string `protobuf:"bytes,2,opt,name=chain_id,json=chainId,proto3" json:"chain_id,omitempty"`
-	ChannelId string `protobuf:"bytes,3,opt,name=channel_id,json=channelId,proto3" json:"channel_id,omitempty"`
-	PortId    string `protobuf:"bytes,4,opt,name=port_id,json=portId,proto3" json:"port_id,omitempty"`
+	Key                   string `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	ChainId               string `protobuf:"bytes,2,opt,name=chain_id,json=chainId,proto3" json:"chain_id,omitempty"`
+	ChannelId             string `protobuf:"bytes,3,opt,name=channel_id,json=channelId,proto3" json:"channel_id,omitempty"`
+	PortId                string `protobuf:"bytes,4,opt,name=port_id,json=portId,proto3" json:"port_id,omitempty"`
+	ConnectionId          string `protobuf:"bytes,5,opt,name=connection_id,json=connectionId,proto3" json:"connection_id,omitempty"`
+	ClientId              string `protobuf:"bytes,6,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
+	CounterpartyPortId    string `protobuf:"bytes,7,opt,name=counterparty_port_id,json=counterpartyPortId,proto3" json:"counterparty_port_id,omitempty"`
+	CounterpartyChannelId string `protobuf:"bytes,8,opt,name=counterparty_channel_id,json=counterpartyChannelId,proto3" json:"counterparty_channel_id,omitempty"`
 }
 
-func (m *ChainRouteEntry) Reset()      { *m = ChainRouteEntry{} }
-func (*ChainRouteEntry) ProtoMessage() {}
+func (m *ChainRouteEntry) Reset()         { *m = ChainRouteEntry{} }
+func (m *ChainRouteEntry) String() string { return proto.CompactTextString(m) }
+func (*ChainRouteEntry) ProtoMessage()    {}
 func (*ChainRouteEntry) Descriptor() ([]byte, []int) {
 	return fileDescriptor_b06dfa04794b9a57, []int{1}
 }
@@ -145,19 +150,60 @@ func (m *ChainRouteEntry) GetPortId() string {
 	return ""
 }
 
-// TransferMetaEntry pairs a transfer ID with its block-level metadata for genesis export.
-type TransferMetaEntry struct {
-	Id               uint64 `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
-	InitHeight       uint64 `protobuf:"varint,2,opt,name=init_height,json=initHeight,proto3" json:"init_height,omitempty"`
-	IbcSequence      uint64 `protobuf:"varint,3,opt,name=ibc_sequence,json=ibcSequence,proto3" json:"ibc_sequence,omitempty"`
-	TimeoutBlocks    uint64 `protobuf:"varint,4,opt,name=timeout_blocks,json=timeoutBlocks,proto3" json:"timeout_blocks,omitempty"`
-	TimeoutTimestamp uint64 `protobuf:"varint,5,opt,name=timeout_timestamp,json=timeoutTimestamp,proto3" json:"timeout_timestamp,omitempty"`
-	PortId           string `protobuf:"bytes,6,opt,name=port_id,json=portId,proto3" json:"port_id,omitempty"`
-	ChannelId        string `protobuf:"bytes,7,opt,name=channel_id,json=channelId,proto3" json:"channel_id,omitempty"`
+func (m *ChainRouteEntry) GetConnectionId() string {
+	if m != nil {
+		return m.ConnectionId
+	}
+	return ""
 }
 
-func (m *TransferMetaEntry) Reset()      { *m = TransferMetaEntry{} }
-func (*TransferMetaEntry) ProtoMessage() {}
+func (m *ChainRouteEntry) GetClientId() string {
+	if m != nil {
+		return m.ClientId
+	}
+	return ""
+}
+
+func (m *ChainRouteEntry) GetCounterpartyPortId() string {
+	if m != nil {
+		return m.CounterpartyPortId
+	}
+	return ""
+}
+
+func (m *ChainRouteEntry) GetCounterpartyChannelId() string {
+	if m != nil {
+		return m.CounterpartyChannelId
+	}
+	return ""
+}
+
+// TransferMetaEntry pairs a transfer ID with its block-level metadata for genesis export.
+type TransferMetaEntry struct {
+	Id                          uint64 `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
+	InitHeight                  uint64 `protobuf:"varint,2,opt,name=init_height,json=initHeight,proto3" json:"init_height,omitempty"`
+	IbcSequence                 uint64 `protobuf:"varint,3,opt,name=ibc_sequence,json=ibcSequence,proto3" json:"ibc_sequence,omitempty"`
+	TimeoutBlocks               uint64 `protobuf:"varint,4,opt,name=timeout_blocks,json=timeoutBlocks,proto3" json:"timeout_blocks,omitempty"`
+	TimeoutTimestamp            uint64 `protobuf:"varint,5,opt,name=timeout_timestamp,json=timeoutTimestamp,proto3" json:"timeout_timestamp,omitempty"`
+	PortId                      string `protobuf:"bytes,6,opt,name=port_id,json=portId,proto3" json:"port_id,omitempty"`
+	ChannelId                   string `protobuf:"bytes,7,opt,name=channel_id,json=channelId,proto3" json:"channel_id,omitempty"`
+	Custody                     string `protobuf:"bytes,8,opt,name=custody,proto3" json:"custody,omitempty"`
+	ConnectionId                string `protobuf:"bytes,9,opt,name=connection_id,json=connectionId,proto3" json:"connection_id,omitempty"`
+	ClientId                    string `protobuf:"bytes,10,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
+	DestinationPortId           string `protobuf:"bytes,11,opt,name=destination_port_id,json=destinationPortId,proto3" json:"destination_port_id,omitempty"`
+	DestinationChannelId        string `protobuf:"bytes,12,opt,name=destination_channel_id,json=destinationChannelId,proto3" json:"destination_channel_id,omitempty"`
+	Sender                      string `protobuf:"bytes,13,opt,name=sender,proto3" json:"sender,omitempty"`
+	Receiver                    string `protobuf:"bytes,14,opt,name=receiver,proto3" json:"receiver,omitempty"`
+	Amount                      string `protobuf:"bytes,15,opt,name=amount,proto3" json:"amount,omitempty"`
+	Denom                       string `protobuf:"bytes,16,opt,name=denom,proto3" json:"denom,omitempty"`
+	Memo                        string `protobuf:"bytes,17,opt,name=memo,proto3" json:"memo,omitempty"`
+	TimeoutHeightRevisionNumber uint64 `protobuf:"varint,18,opt,name=timeout_height_revision_number,json=timeoutHeightRevisionNumber,proto3" json:"timeout_height_revision_number,omitempty"`
+	TimeoutHeightRevisionHeight uint64 `protobuf:"varint,19,opt,name=timeout_height_revision_height,json=timeoutHeightRevisionHeight,proto3" json:"timeout_height_revision_height,omitempty"`
+}
+
+func (m *TransferMetaEntry) Reset()         { *m = TransferMetaEntry{} }
+func (m *TransferMetaEntry) String() string { return proto.CompactTextString(m) }
+func (*TransferMetaEntry) ProtoMessage()    {}
 func (*TransferMetaEntry) Descriptor() ([]byte, []int) {
 	return fileDescriptor_b06dfa04794b9a57, []int{2}
 }
@@ -237,6 +283,90 @@ func (m *TransferMetaEntry) GetChannelId() string {
 	return ""
 }
 
+func (m *TransferMetaEntry) GetCustody() string {
+	if m != nil {
+		return m.Custody
+	}
+	return ""
+}
+
+func (m *TransferMetaEntry) GetConnectionId() string {
+	if m != nil {
+		return m.ConnectionId
+	}
+	return ""
+}
+
+func (m *TransferMetaEntry) GetClientId() string {
+	if m != nil {
+		return m.ClientId
+	}
+	return ""
+}
+
+func (m *TransferMetaEntry) GetDestinationPortId() string {
+	if m != nil {
+		return m.DestinationPortId
+	}
+	return ""
+}
+
+func (m *TransferMetaEntry) GetDestinationChannelId() string {
+	if m != nil {
+		return m.DestinationChannelId
+	}
+	return ""
+}
+
+func (m *TransferMetaEntry) GetSender() string {
+	if m != nil {
+		return m.Sender
+	}
+	return ""
+}
+
+func (m *TransferMetaEntry) GetReceiver() string {
+	if m != nil {
+		return m.Receiver
+	}
+	return ""
+}
+
+func (m *TransferMetaEntry) GetAmount() string {
+	if m != nil {
+		return m.Amount
+	}
+	return ""
+}
+
+func (m *TransferMetaEntry) GetDenom() string {
+	if m != nil {
+		return m.Denom
+	}
+	return ""
+}
+
+func (m *TransferMetaEntry) GetMemo() string {
+	if m != nil {
+		return m.Memo
+	}
+	return ""
+}
+
+func (m *TransferMetaEntry) GetTimeoutHeightRevisionNumber() uint64 {
+	if m != nil {
+		return m.TimeoutHeightRevisionNumber
+	}
+	return 0
+}
+
+func (m *TransferMetaEntry) GetTimeoutHeightRevisionHeight() uint64 {
+	if m != nil {
+		return m.TimeoutHeightRevisionHeight
+	}
+	return 0
+}
+
 // GenesisState defines the crosschain module's genesis state.
 type GenesisState struct {
 	// params defines the parameters of the module.
@@ -251,8 +381,9 @@ type GenesisState struct {
 	TransferMeta []TransferMetaEntry `protobuf:"bytes,5,rep,name=transfer_meta,json=transferMeta,proto3" json:"transfer_meta"`
 }
 
-func (m *GenesisState) Reset()      { *m = GenesisState{} }
-func (*GenesisState) ProtoMessage() {}
+func (m *GenesisState) Reset()         { *m = GenesisState{} }
+func (m *GenesisState) String() string { return proto.CompactTextString(m) }
+func (*GenesisState) ProtoMessage()    {}
 func (*GenesisState) Descriptor() ([]byte, []int) {
 	return fileDescriptor_b06dfa04794b9a57, []int{3}
 }
@@ -330,45 +461,58 @@ func init() {
 }
 
 var fileDescriptor_b06dfa04794b9a57 = []byte{
-	// 602 bytes of a gzipped FileDescriptorProto
-	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x8c, 0x53, 0xcd, 0x6e, 0xd4, 0x3c,
-	0x14, 0x4d, 0x3a, 0xe9, 0xb4, 0x75, 0xa6, 0x7f, 0xfe, 0x3e, 0x89, 0x69, 0x25, 0xdc, 0x76, 0x24,
-	0xa0, 0xfc, 0x25, 0x9a, 0xf2, 0x00, 0x48, 0x83, 0x10, 0x54, 0x08, 0x81, 0xd2, 0x4a, 0x48, 0x6c,
-	0x22, 0xc7, 0x31, 0x19, 0xab, 0x4d, 0x1c, 0x62, 0xcf, 0xa8, 0xdd, 0xf1, 0x08, 0x3c, 0x06, 0x3b,
-	0x5e, 0xa3, 0xcb, 0x2e, 0xbb, 0x42, 0x34, 0xb3, 0x61, 0x59, 0x89, 0x17, 0x40, 0xf6, 0x38, 0x6d,
-	0x3a, 0xd0, 0x81, 0x55, 0x92, 0x73, 0x4e, 0xce, 0xbd, 0xd7, 0xf7, 0x18, 0xdc, 0x4b, 0x71, 0x71,
-	0x40, 0x65, 0x7e, 0x88, 0x09, 0xf5, 0x49, 0xc1, 0x85, 0x20, 0x7d, 0xcc, 0x32, 0x7f, 0xd8, 0xf5,
-	0x13, 0x9a, 0x51, 0xc1, 0x84, 0x97, 0x17, 0x5c, 0x72, 0xb8, 0x56, 0x13, 0x7a, 0x57, 0x42, 0x6f,
-	0xd8, 0x5d, 0xff, 0x3f, 0xe1, 0x09, 0xd7, 0x2a, 0x5f, 0xbd, 0x8d, 0x7f, 0x58, 0x47, 0x84, 0x8b,
-	0x94, 0x0b, 0x3f, 0xc2, 0x82, 0xfa, 0xc3, 0x6e, 0x44, 0x25, 0xee, 0xfa, 0x84, 0xb3, 0xcc, 0xf0,
-	0x9d, 0x9b, 0x2b, 0xcb, 0xa3, 0xb1, 0xa6, 0x53, 0x80, 0xff, 0x7a, 0x05, 0x8b, 0x13, 0xba, 0x5f,
-	0xe0, 0x4c, 0x7c, 0xa0, 0xc5, 0xf3, 0x4c, 0x16, 0xc7, 0x70, 0x09, 0xcc, 0xb0, 0xb8, 0x6d, 0x6f,
-	0xda, 0xdb, 0x4e, 0x30, 0xc3, 0x62, 0xf8, 0x0a, 0xcc, 0x4b, 0x23, 0x68, 0xcf, 0x6c, 0xda, 0xdb,
-	0xee, 0xce, 0x7d, 0xef, 0xc6, 0x76, 0xbd, 0xeb, 0x8e, 0x3d, 0xe7, 0xe4, 0xdb, 0x86, 0x15, 0x5c,
-	0x1a, 0x74, 0x86, 0x60, 0xf9, 0x99, 0x92, 0x06, 0x7c, 0x20, 0xe9, 0xb8, 0xde, 0x0a, 0x68, 0x1c,
-	0xd0, 0x63, 0x5d, 0x70, 0x21, 0x50, 0xaf, 0x70, 0x0d, 0xcc, 0x6b, 0xbf, 0x90, 0xc5, 0xba, 0xe2,
-	0x42, 0x30, 0xa7, 0xbf, 0x77, 0x63, 0x78, 0x1b, 0x00, 0xd2, 0xc7, 0x59, 0x46, 0x0f, 0x15, 0xd9,
-	0xd0, 0xe4, 0x82, 0x41, 0x76, 0x63, 0x78, 0x0b, 0xcc, 0xe5, 0xbc, 0x90, 0x8a, 0x73, 0x34, 0xd7,
-	0x54, 0x9f, 0xbb, 0x71, 0xe7, 0xa7, 0x0d, 0x56, 0xab, 0xa6, 0x5e, 0x53, 0x89, 0xff, 0x3c, 0xea,
-	0x06, 0x70, 0x59, 0xc6, 0x64, 0xd8, 0xa7, 0x2c, 0xe9, 0x4b, 0x5d, 0xdb, 0x09, 0x80, 0x82, 0x5e,
-	0x6a, 0x04, 0x6e, 0x81, 0x16, 0x8b, 0x48, 0x28, 0xe8, 0xc7, 0x01, 0xcd, 0x08, 0xd5, 0x0d, 0x38,
-	0x81, 0xcb, 0x22, 0xb2, 0x67, 0x20, 0x78, 0x07, 0x2c, 0x49, 0x96, 0x52, 0x3e, 0x90, 0x61, 0x74,
-	0xc8, 0xc9, 0x81, 0xd0, 0x9d, 0x38, 0xc1, 0xa2, 0x41, 0x7b, 0x1a, 0x84, 0x0f, 0xc1, 0x6a, 0x25,
-	0x53, 0x4f, 0x21, 0x71, 0x9a, 0xb7, 0x67, 0xb5, 0x72, 0xc5, 0x10, 0xfb, 0x15, 0x5e, 0x1f, 0xab,
-	0x59, 0x1f, 0x6b, 0xe2, 0x38, 0xe6, 0x26, 0x8e, 0xa3, 0xf3, 0xb5, 0x01, 0x5a, 0x2f, 0xc6, 0x41,
-	0xdb, 0x93, 0x58, 0x52, 0xf8, 0x14, 0x34, 0x73, 0x5c, 0xe0, 0x54, 0xe8, 0xa1, 0xdd, 0x9d, 0xad,
-	0x29, 0x9b, 0x7c, 0xab, 0x85, 0x66, 0x83, 0xe6, 0x37, 0xf8, 0x06, 0xb4, 0x22, 0xbd, 0xe1, 0x50,
-	0x28, 0x43, 0x13, 0x88, 0xbb, 0x7f, 0x0d, 0x84, 0x2e, 0x6f, 0xbc, 0xdc, 0xe8, 0x0a, 0x82, 0x21,
-	0x58, 0x31, 0x86, 0x55, 0x46, 0x44, 0xbb, 0xb1, 0xd9, 0xd8, 0x76, 0x77, 0xbc, 0x7f, 0x4e, 0x99,
-	0x5e, 0xa6, 0x31, 0x5f, 0x8e, 0xae, 0x51, 0x02, 0xee, 0x81, 0xd6, 0x38, 0x4c, 0x85, 0x8a, 0x9c,
-	0xda, 0x86, 0x32, 0x7f, 0x30, 0xc5, 0x7c, 0x22, 0xa0, 0x55, 0xd7, 0xe4, 0x12, 0x16, 0xf0, 0x1d,
-	0x58, 0xac, 0xda, 0x0d, 0x53, 0x2a, 0x71, 0x7b, 0x56, 0xbb, 0x3e, 0x9a, 0xe2, 0xfa, 0x5b, 0xfa,
-	0x8c, 0x6f, 0x4b, 0xd6, 0x88, 0x1e, 0x39, 0x3d, 0x47, 0xd6, 0xd9, 0x39, 0xb2, 0x2e, 0xce, 0x91,
-	0xfd, 0xa9, 0x44, 0xf6, 0x97, 0x12, 0xd9, 0x27, 0x25, 0xb2, 0x4f, 0x4b, 0x64, 0x7f, 0x2f, 0x91,
-	0xfd, 0xa3, 0x44, 0xd6, 0x45, 0x89, 0xec, 0xcf, 0x23, 0x64, 0x9d, 0x8e, 0x90, 0x75, 0x36, 0x42,
-	0xd6, 0xfb, 0xc7, 0x09, 0x93, 0xfd, 0x41, 0xe4, 0x11, 0x9e, 0xfa, 0x32, 0xcd, 0xfd, 0xfa, 0xe5,
-	0x3f, 0xaa, 0x5f, 0x7f, 0x79, 0x9c, 0x53, 0x11, 0x35, 0xf5, 0xfd, 0x7f, 0xf2, 0x2b, 0x00, 0x00,
-	0xff, 0xff, 0x67, 0x64, 0x2d, 0x71, 0x9f, 0x04, 0x00, 0x00,
+	// 807 bytes of a gzipped FileDescriptorProto
+	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x8c, 0x55, 0xcd, 0x6e, 0x23, 0x45,
+	0x10, 0x8e, 0x63, 0xc7, 0x3f, 0x65, 0xe7, 0xaf, 0x13, 0x76, 0x67, 0xb3, 0xc2, 0x9b, 0x35, 0x02,
+	0xc2, 0x9f, 0x87, 0x04, 0xc4, 0x15, 0x29, 0x11, 0x5a, 0x2c, 0x04, 0xac, 0x26, 0x2b, 0x21, 0x71,
+	0x19, 0xcd, 0xf4, 0x14, 0x76, 0x2b, 0x99, 0x6e, 0xd3, 0xdd, 0xb6, 0xd6, 0x6f, 0xc1, 0x33, 0xf0,
+	0x02, 0x9c, 0x78, 0x87, 0x3d, 0xee, 0x91, 0x13, 0x42, 0xc9, 0x8b, 0xa0, 0xa9, 0xee, 0x49, 0xc6,
+	0x59, 0xd6, 0xe1, 0xe4, 0xa9, 0xef, 0xfb, 0xea, 0xab, 0x72, 0x57, 0x4f, 0x0d, 0x7c, 0x98, 0x27,
+	0xfa, 0x02, 0xed, 0xf4, 0x32, 0xe1, 0x18, 0x72, 0xad, 0x8c, 0xe1, 0x93, 0x44, 0xc8, 0x70, 0x7e,
+	0x1c, 0x8e, 0x51, 0xa2, 0x11, 0x66, 0x38, 0xd5, 0xca, 0x2a, 0xf6, 0xa8, 0x22, 0x1c, 0xde, 0x0a,
+	0x87, 0xf3, 0xe3, 0x83, 0xfd, 0xb1, 0x1a, 0x2b, 0x52, 0x85, 0xc5, 0x93, 0x4b, 0x38, 0xe8, 0x73,
+	0x65, 0x72, 0x65, 0xc2, 0x34, 0x31, 0x18, 0xce, 0x8f, 0x53, 0xb4, 0xc9, 0x71, 0xc8, 0x95, 0x90,
+	0x9e, 0x1f, 0xbc, 0xbd, 0xb2, 0x7d, 0xe9, 0x34, 0x03, 0x0d, 0x7b, 0xa7, 0x5a, 0x64, 0x63, 0x7c,
+	0xa1, 0x13, 0x69, 0x7e, 0x41, 0xfd, 0x8d, 0xb4, 0x7a, 0xc1, 0xb6, 0x60, 0x5d, 0x64, 0x41, 0xed,
+	0xb0, 0x76, 0xd4, 0x88, 0xd6, 0x45, 0xc6, 0xbe, 0x83, 0xb6, 0xf5, 0x82, 0x60, 0xfd, 0xb0, 0x76,
+	0xd4, 0x3d, 0xf9, 0x68, 0xf8, 0xd6, 0x76, 0x87, 0xcb, 0x8e, 0xa7, 0x8d, 0x57, 0x7f, 0x3f, 0x59,
+	0x8b, 0x6e, 0x0c, 0x06, 0xbf, 0xaf, 0xc3, 0xf6, 0x59, 0xa1, 0x8d, 0xd4, 0xcc, 0xa2, 0x2b, 0xb8,
+	0x03, 0xf5, 0x0b, 0x5c, 0x50, 0xc5, 0x4e, 0x54, 0x3c, 0xb2, 0x47, 0xd0, 0x26, 0xc3, 0x58, 0x64,
+	0x54, 0xb2, 0x13, 0xb5, 0x28, 0x1e, 0x65, 0xec, 0x5d, 0x00, 0x3e, 0x49, 0xa4, 0xc4, 0xcb, 0x82,
+	0xac, 0x13, 0xd9, 0xf1, 0xc8, 0x28, 0x63, 0x0f, 0xa1, 0x35, 0x55, 0xda, 0x16, 0x5c, 0x83, 0xb8,
+	0x66, 0x11, 0x8e, 0x32, 0xf6, 0x1e, 0x6c, 0x72, 0x25, 0x25, 0x72, 0x2b, 0x14, 0xf9, 0x6e, 0x10,
+	0xdd, 0xbb, 0x05, 0x47, 0x19, 0x7b, 0x0c, 0x1d, 0x7e, 0x29, 0x50, 0x52, 0x7e, 0x93, 0x04, 0x6d,
+	0x07, 0x8c, 0x32, 0xf6, 0x39, 0xec, 0x73, 0x35, 0x93, 0x16, 0xf5, 0x34, 0xd1, 0x76, 0x11, 0x97,
+	0x75, 0x5a, 0xa4, 0x63, 0x55, 0xee, 0xb9, 0xab, 0xf9, 0x15, 0x3c, 0x5c, 0xca, 0xa8, 0x34, 0xde,
+	0xa6, 0xa4, 0x77, 0xaa, 0xf4, 0x59, 0xf9, 0x27, 0x06, 0x7f, 0x6e, 0xc0, 0x6e, 0x79, 0x82, 0xdf,
+	0xa3, 0x4d, 0xfe, 0x7b, 0x2e, 0x4f, 0xa0, 0x2b, 0xa4, 0xb0, 0xf1, 0x04, 0xc5, 0x78, 0x62, 0xe9,
+	0x9c, 0x1a, 0x11, 0x14, 0xd0, 0xb7, 0x84, 0xb0, 0xa7, 0xd0, 0x13, 0x29, 0x8f, 0x0d, 0xfe, 0x3a,
+	0x43, 0xc9, 0x91, 0x0e, 0xab, 0x11, 0x75, 0x45, 0xca, 0xcf, 0x3d, 0xc4, 0xde, 0x87, 0x2d, 0x2b,
+	0x72, 0x54, 0x33, 0x1b, 0xa7, 0x97, 0x8a, 0x5f, 0x18, 0x3a, 0xb5, 0x46, 0xb4, 0xe9, 0xd1, 0x53,
+	0x02, 0xd9, 0x27, 0xb0, 0x5b, 0xca, 0x8a, 0x5f, 0x63, 0x93, 0x7c, 0x4a, 0x07, 0xd8, 0x88, 0x76,
+	0x3c, 0xf1, 0xa2, 0xc4, 0xab, 0x23, 0x68, 0x2e, 0x8d, 0x60, 0x79, 0x74, 0xad, 0xbb, 0xa3, 0x0b,
+	0xa0, 0xc5, 0x67, 0xc6, 0xaa, 0x6c, 0xe1, 0x4f, 0xa7, 0x0c, 0xdf, 0x9c, 0x5d, 0xe7, 0xbe, 0xd9,
+	0xc1, 0x9d, 0xd9, 0x0d, 0x61, 0x2f, 0x43, 0x63, 0x85, 0x4c, 0xc8, 0xa2, 0xec, 0xaf, 0x4b, 0xb2,
+	0xdd, 0x0a, 0xe5, 0x27, 0xf7, 0x25, 0x3c, 0xa8, 0xea, 0x2b, 0x6d, 0xf7, 0x28, 0x65, 0xbf, 0xc2,
+	0xde, 0xcc, 0x8d, 0x3d, 0x80, 0xa6, 0x41, 0x99, 0xa1, 0x0e, 0x36, 0xdd, 0x1f, 0x77, 0x11, 0x3b,
+	0x80, 0xb6, 0x46, 0x8e, 0x62, 0x8e, 0x3a, 0xd8, 0x72, 0x9d, 0x95, 0x71, 0x91, 0x93, 0xe4, 0xc5,
+	0x2d, 0x08, 0xb6, 0x5d, 0x8e, 0x8b, 0xd8, 0x3e, 0x6c, 0x64, 0x28, 0x55, 0x1e, 0xec, 0x10, 0xec,
+	0x02, 0xc6, 0xa0, 0x91, 0x63, 0xae, 0x82, 0x5d, 0x02, 0xe9, 0x99, 0x9d, 0x41, 0xbf, 0x1c, 0x8e,
+	0xbb, 0x0a, 0xb1, 0xc6, 0xb9, 0x30, 0x45, 0xdf, 0x72, 0x96, 0xa7, 0xa8, 0x03, 0x46, 0x93, 0x7a,
+	0xec, 0x55, 0xee, 0x76, 0x44, 0x5e, 0xf3, 0x03, 0x49, 0x56, 0x99, 0xf8, 0xfb, 0xb5, 0xb7, 0xc2,
+	0xc4, 0x45, 0x83, 0x3f, 0xea, 0xd0, 0x7b, 0xe6, 0xf6, 0xda, 0xb9, 0x4d, 0x2c, 0xb2, 0xaf, 0xa1,
+	0x39, 0x4d, 0x74, 0x92, 0x1b, 0xba, 0xb6, 0xdd, 0x93, 0xa7, 0x2b, 0x16, 0xc7, 0x73, 0x12, 0xfa,
+	0x85, 0xe1, 0xd3, 0xd8, 0x8f, 0xd0, 0x4b, 0x69, 0xa1, 0xc4, 0xa6, 0x30, 0xf4, 0xfb, 0xe7, 0x83,
+	0x7b, 0xf7, 0x0f, 0x95, 0xf7, 0x5e, 0xdd, 0xf4, 0x16, 0x62, 0x31, 0xec, 0x78, 0xc3, 0x72, 0x25,
+	0x99, 0xa0, 0x7e, 0x58, 0x3f, 0xea, 0x9e, 0x0c, 0xff, 0xf7, 0x52, 0xa3, 0xd7, 0xd1, 0x9b, 0x6f,
+	0xa7, 0x4b, 0x94, 0x61, 0xe7, 0xd0, 0x73, 0xab, 0x4b, 0x17, 0x0b, 0xae, 0x78, 0x9f, 0x0a, 0xf3,
+	0x8f, 0x57, 0x98, 0xdf, 0x59, 0x87, 0x65, 0xd7, 0xfc, 0x06, 0x36, 0xec, 0x27, 0xd8, 0x2c, 0xdb,
+	0x8d, 0x73, 0xb4, 0x49, 0xb0, 0x41, 0xae, 0x9f, 0xae, 0x70, 0x7d, 0x63, 0x7f, 0x78, 0xdf, 0x9e,
+	0xad, 0x10, 0xa7, 0xcf, 0x5e, 0x5d, 0xf5, 0x6b, 0xaf, 0xaf, 0xfa, 0xb5, 0x7f, 0xae, 0xfa, 0xb5,
+	0xdf, 0xae, 0xfb, 0x6b, 0xaf, 0xaf, 0xfb, 0x6b, 0x7f, 0x5d, 0xf7, 0xd7, 0x7e, 0xfe, 0x6c, 0x2c,
+	0xec, 0x64, 0x96, 0x0e, 0xb9, 0xca, 0x43, 0x9b, 0x4f, 0xc3, 0xea, 0xf7, 0xe4, 0x65, 0xf5, 0x8b,
+	0x62, 0x17, 0x53, 0x34, 0x69, 0x93, 0x3e, 0x29, 0x5f, 0xfc, 0x1b, 0x00, 0x00, 0xff, 0xff, 0x69,
+	0xf3, 0x57, 0xd5, 0xf2, 0x06, 0x00, 0x00,
 }
 
 func (m *BridgeTransferEntry) Marshal() (dAtA []byte, err error) {
@@ -429,6 +573,34 @@ func (m *ChainRouteEntry) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	_ = i
 	var l int
 	_ = l
+	if len(m.CounterpartyChannelId) > 0 {
+		i -= len(m.CounterpartyChannelId)
+		copy(dAtA[i:], m.CounterpartyChannelId)
+		i = encodeVarintGenesis(dAtA, i, uint64(len(m.CounterpartyChannelId)))
+		i--
+		dAtA[i] = 0x42
+	}
+	if len(m.CounterpartyPortId) > 0 {
+		i -= len(m.CounterpartyPortId)
+		copy(dAtA[i:], m.CounterpartyPortId)
+		i = encodeVarintGenesis(dAtA, i, uint64(len(m.CounterpartyPortId)))
+		i--
+		dAtA[i] = 0x3a
+	}
+	if len(m.ClientId) > 0 {
+		i -= len(m.ClientId)
+		copy(dAtA[i:], m.ClientId)
+		i = encodeVarintGenesis(dAtA, i, uint64(len(m.ClientId)))
+		i--
+		dAtA[i] = 0x32
+	}
+	if len(m.ConnectionId) > 0 {
+		i -= len(m.ConnectionId)
+		copy(dAtA[i:], m.ConnectionId)
+		i = encodeVarintGenesis(dAtA, i, uint64(len(m.ConnectionId)))
+		i--
+		dAtA[i] = 0x2a
+	}
 	if len(m.PortId) > 0 {
 		i -= len(m.PortId)
 		copy(dAtA[i:], m.PortId)
@@ -480,6 +652,94 @@ func (m *TransferMetaEntry) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	_ = i
 	var l int
 	_ = l
+	if m.TimeoutHeightRevisionHeight != 0 {
+		i = encodeVarintGenesis(dAtA, i, uint64(m.TimeoutHeightRevisionHeight))
+		i--
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0x98
+	}
+	if m.TimeoutHeightRevisionNumber != 0 {
+		i = encodeVarintGenesis(dAtA, i, uint64(m.TimeoutHeightRevisionNumber))
+		i--
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0x90
+	}
+	if len(m.Memo) > 0 {
+		i -= len(m.Memo)
+		copy(dAtA[i:], m.Memo)
+		i = encodeVarintGenesis(dAtA, i, uint64(len(m.Memo)))
+		i--
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0x8a
+	}
+	if len(m.Denom) > 0 {
+		i -= len(m.Denom)
+		copy(dAtA[i:], m.Denom)
+		i = encodeVarintGenesis(dAtA, i, uint64(len(m.Denom)))
+		i--
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0x82
+	}
+	if len(m.Amount) > 0 {
+		i -= len(m.Amount)
+		copy(dAtA[i:], m.Amount)
+		i = encodeVarintGenesis(dAtA, i, uint64(len(m.Amount)))
+		i--
+		dAtA[i] = 0x7a
+	}
+	if len(m.Receiver) > 0 {
+		i -= len(m.Receiver)
+		copy(dAtA[i:], m.Receiver)
+		i = encodeVarintGenesis(dAtA, i, uint64(len(m.Receiver)))
+		i--
+		dAtA[i] = 0x72
+	}
+	if len(m.Sender) > 0 {
+		i -= len(m.Sender)
+		copy(dAtA[i:], m.Sender)
+		i = encodeVarintGenesis(dAtA, i, uint64(len(m.Sender)))
+		i--
+		dAtA[i] = 0x6a
+	}
+	if len(m.DestinationChannelId) > 0 {
+		i -= len(m.DestinationChannelId)
+		copy(dAtA[i:], m.DestinationChannelId)
+		i = encodeVarintGenesis(dAtA, i, uint64(len(m.DestinationChannelId)))
+		i--
+		dAtA[i] = 0x62
+	}
+	if len(m.DestinationPortId) > 0 {
+		i -= len(m.DestinationPortId)
+		copy(dAtA[i:], m.DestinationPortId)
+		i = encodeVarintGenesis(dAtA, i, uint64(len(m.DestinationPortId)))
+		i--
+		dAtA[i] = 0x5a
+	}
+	if len(m.ClientId) > 0 {
+		i -= len(m.ClientId)
+		copy(dAtA[i:], m.ClientId)
+		i = encodeVarintGenesis(dAtA, i, uint64(len(m.ClientId)))
+		i--
+		dAtA[i] = 0x52
+	}
+	if len(m.ConnectionId) > 0 {
+		i -= len(m.ConnectionId)
+		copy(dAtA[i:], m.ConnectionId)
+		i = encodeVarintGenesis(dAtA, i, uint64(len(m.ConnectionId)))
+		i--
+		dAtA[i] = 0x4a
+	}
+	if len(m.Custody) > 0 {
+		i -= len(m.Custody)
+		copy(dAtA[i:], m.Custody)
+		i = encodeVarintGenesis(dAtA, i, uint64(len(m.Custody)))
+		i--
+		dAtA[i] = 0x42
+	}
 	if len(m.ChannelId) > 0 {
 		i -= len(m.ChannelId)
 		copy(dAtA[i:], m.ChannelId)
@@ -654,6 +914,22 @@ func (m *ChainRouteEntry) Size() (n int) {
 	if l > 0 {
 		n += 1 + l + sovGenesis(uint64(l))
 	}
+	l = len(m.ConnectionId)
+	if l > 0 {
+		n += 1 + l + sovGenesis(uint64(l))
+	}
+	l = len(m.ClientId)
+	if l > 0 {
+		n += 1 + l + sovGenesis(uint64(l))
+	}
+	l = len(m.CounterpartyPortId)
+	if l > 0 {
+		n += 1 + l + sovGenesis(uint64(l))
+	}
+	l = len(m.CounterpartyChannelId)
+	if l > 0 {
+		n += 1 + l + sovGenesis(uint64(l))
+	}
 	return n
 }
 
@@ -685,6 +961,52 @@ func (m *TransferMetaEntry) Size() (n int) {
 	l = len(m.ChannelId)
 	if l > 0 {
 		n += 1 + l + sovGenesis(uint64(l))
+	}
+	l = len(m.Custody)
+	if l > 0 {
+		n += 1 + l + sovGenesis(uint64(l))
+	}
+	l = len(m.ConnectionId)
+	if l > 0 {
+		n += 1 + l + sovGenesis(uint64(l))
+	}
+	l = len(m.ClientId)
+	if l > 0 {
+		n += 1 + l + sovGenesis(uint64(l))
+	}
+	l = len(m.DestinationPortId)
+	if l > 0 {
+		n += 1 + l + sovGenesis(uint64(l))
+	}
+	l = len(m.DestinationChannelId)
+	if l > 0 {
+		n += 1 + l + sovGenesis(uint64(l))
+	}
+	l = len(m.Sender)
+	if l > 0 {
+		n += 1 + l + sovGenesis(uint64(l))
+	}
+	l = len(m.Receiver)
+	if l > 0 {
+		n += 1 + l + sovGenesis(uint64(l))
+	}
+	l = len(m.Amount)
+	if l > 0 {
+		n += 1 + l + sovGenesis(uint64(l))
+	}
+	l = len(m.Denom)
+	if l > 0 {
+		n += 2 + l + sovGenesis(uint64(l))
+	}
+	l = len(m.Memo)
+	if l > 0 {
+		n += 2 + l + sovGenesis(uint64(l))
+	}
+	if m.TimeoutHeightRevisionNumber != 0 {
+		n += 2 + sovGenesis(uint64(m.TimeoutHeightRevisionNumber))
+	}
+	if m.TimeoutHeightRevisionHeight != 0 {
+		n += 2 + sovGenesis(uint64(m.TimeoutHeightRevisionHeight))
 	}
 	return n
 }
@@ -725,75 +1047,6 @@ func sovGenesis(x uint64) (n int) {
 }
 func sozGenesis(x uint64) (n int) {
 	return sovGenesis(uint64((x << 1) ^ uint64((int64(x) >> 63))))
-}
-func (this *BridgeTransferEntry) String() string {
-	if this == nil {
-		return "nil"
-	}
-	s := strings.Join([]string{`&BridgeTransferEntry{`,
-		`Id:` + fmt.Sprintf("%v", this.Id) + `,`,
-		`Transfer:` + strings.Replace(strings.Replace(fmt.Sprintf("%v", this.Transfer), "BridgeTransfer", "BridgeTransfer", 1), `&`, ``, 1) + `,`,
-		`}`,
-	}, "")
-	return s
-}
-func (this *ChainRouteEntry) String() string {
-	if this == nil {
-		return "nil"
-	}
-	s := strings.Join([]string{`&ChainRouteEntry{`,
-		`Key:` + fmt.Sprintf("%v", this.Key) + `,`,
-		`ChainId:` + fmt.Sprintf("%v", this.ChainId) + `,`,
-		`ChannelId:` + fmt.Sprintf("%v", this.ChannelId) + `,`,
-		`PortId:` + fmt.Sprintf("%v", this.PortId) + `,`,
-		`}`,
-	}, "")
-	return s
-}
-func (this *TransferMetaEntry) String() string {
-	if this == nil {
-		return "nil"
-	}
-	s := strings.Join([]string{`&TransferMetaEntry{`,
-		`Id:` + fmt.Sprintf("%v", this.Id) + `,`,
-		`InitHeight:` + fmt.Sprintf("%v", this.InitHeight) + `,`,
-		`IbcSequence:` + fmt.Sprintf("%v", this.IbcSequence) + `,`,
-		`TimeoutBlocks:` + fmt.Sprintf("%v", this.TimeoutBlocks) + `,`,
-		`TimeoutTimestamp:` + fmt.Sprintf("%v", this.TimeoutTimestamp) + `,`,
-		`PortId:` + fmt.Sprintf("%v", this.PortId) + `,`,
-		`ChannelId:` + fmt.Sprintf("%v", this.ChannelId) + `,`,
-		`}`,
-	}, "")
-	return s
-}
-func (this *GenesisState) String() string {
-	if this == nil {
-		return "nil"
-	}
-	repeatedStringForBridgeTransfers := "[]BridgeTransferEntry{"
-	for _, f := range this.BridgeTransfers {
-		repeatedStringForBridgeTransfers += strings.Replace(strings.Replace(f.String(), "BridgeTransferEntry", "BridgeTransferEntry", 1), `&`, ``, 1) + ","
-	}
-	repeatedStringForBridgeTransfers += "}"
-	repeatedStringForChainRoutes := "[]ChainRouteEntry{"
-	for _, f := range this.ChainRoutes {
-		repeatedStringForChainRoutes += strings.Replace(strings.Replace(f.String(), "ChainRouteEntry", "ChainRouteEntry", 1), `&`, ``, 1) + ","
-	}
-	repeatedStringForChainRoutes += "}"
-	repeatedStringForTransferMeta := "[]TransferMetaEntry{"
-	for _, f := range this.TransferMeta {
-		repeatedStringForTransferMeta += strings.Replace(strings.Replace(f.String(), "TransferMetaEntry", "TransferMetaEntry", 1), `&`, ``, 1) + ","
-	}
-	repeatedStringForTransferMeta += "}"
-	s := strings.Join([]string{`&GenesisState{`,
-		`Params:` + strings.Replace(strings.Replace(fmt.Sprintf("%v", this.Params), "Params", "Params", 1), `&`, ``, 1) + `,`,
-		`BridgeState:` + strings.Replace(strings.Replace(fmt.Sprintf("%v", this.BridgeState), "BridgeState", "BridgeState", 1), `&`, ``, 1) + `,`,
-		`BridgeTransfers:` + repeatedStringForBridgeTransfers + `,`,
-		`ChainRoutes:` + repeatedStringForChainRoutes + `,`,
-		`TransferMeta:` + repeatedStringForTransferMeta + `,`,
-		`}`,
-	}, "")
-	return s
 }
 func (m *BridgeTransferEntry) Unmarshal(dAtA []byte) error {
 	l := len(dAtA)
@@ -1054,6 +1307,134 @@ func (m *ChainRouteEntry) Unmarshal(dAtA []byte) error {
 			}
 			m.PortId = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
+		case 5:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ConnectionId", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenesis
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.ConnectionId = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 6:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ClientId", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenesis
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.ClientId = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 7:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field CounterpartyPortId", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenesis
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.CounterpartyPortId = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 8:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field CounterpartyChannelId", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenesis
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.CounterpartyChannelId = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := skipGenesis(dAtA[iNdEx:])
@@ -1263,6 +1644,364 @@ func (m *TransferMetaEntry) Unmarshal(dAtA []byte) error {
 			}
 			m.ChannelId = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
+		case 8:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Custody", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenesis
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Custody = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 9:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ConnectionId", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenesis
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.ConnectionId = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 10:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ClientId", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenesis
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.ClientId = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 11:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field DestinationPortId", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenesis
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.DestinationPortId = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 12:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field DestinationChannelId", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenesis
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.DestinationChannelId = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 13:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Sender", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenesis
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Sender = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 14:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Receiver", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenesis
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Receiver = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 15:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Amount", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenesis
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Amount = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 16:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Denom", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenesis
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Denom = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 17:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Memo", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenesis
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenesis
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Memo = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 18:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field TimeoutHeightRevisionNumber", wireType)
+			}
+			m.TimeoutHeightRevisionNumber = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenesis
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.TimeoutHeightRevisionNumber |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 19:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field TimeoutHeightRevisionHeight", wireType)
+			}
+			m.TimeoutHeightRevisionHeight = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenesis
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.TimeoutHeightRevisionHeight |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
 		default:
 			iNdEx = preIndex
 			skippy, err := skipGenesis(dAtA[iNdEx:])

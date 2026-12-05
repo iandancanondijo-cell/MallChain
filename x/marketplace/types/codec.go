@@ -12,6 +12,12 @@ func RegisterCodec(cdc *codec.LegacyAmino) {
 	cdc.RegisterConcrete(&MsgReleaseFunds{}, "marketplace/ReleaseFunds", nil)
 	cdc.RegisterConcrete(&MsgRefundBuyer{}, "marketplace/RefundBuyer", nil)
 	cdc.RegisterConcrete(&MsgOpenDispute{}, "marketplace/OpenDispute", nil)
+	cdc.RegisterConcrete(&MsgRegisterListing{}, "marketplace/RegisterListing", nil)
+	cdc.RegisterConcrete(&MsgUpdateListing{}, "marketplace/UpdateListing", nil)
+	cdc.RegisterConcrete(&MsgRetireListing{}, "marketplace/RetireListing", nil)
+	cdc.RegisterConcrete(&MsgMarkFulfilled{}, "marketplace/MarkFulfilled", nil)
+	cdc.RegisterConcrete(&MsgCollectAfterWindow{}, "marketplace/CollectAfterWindow", nil)
+	cdc.RegisterConcrete(&MsgClaimRefund{}, "marketplace/ClaimRefund", nil)
 }
 
 // RegisterInterfaces registers interfaces and implementations of the marketplace module.
@@ -21,5 +27,11 @@ func RegisterInterfaces(registry codectypes.InterfaceRegistry) {
 		&MsgReleaseFunds{},
 		&MsgRefundBuyer{},
 		&MsgOpenDispute{},
+		&MsgRegisterListing{},
+		&MsgUpdateListing{},
+		&MsgRetireListing{},
+		&MsgMarkFulfilled{},
+		&MsgCollectAfterWindow{},
+		&MsgClaimRefund{},
 	)
 }

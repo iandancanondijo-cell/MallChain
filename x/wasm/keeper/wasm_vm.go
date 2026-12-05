@@ -11,9 +11,16 @@ import (
 )
 
 const (
-	// Production WASM limits
-	MaxWasmMemoryPages = uint32(64 * 1024 / 4) // 64MB max memory (64KB pages)
-	MaxWasmCodeSize    = int(256 * 1024)       // 256KB max contract code size
+	// MaxWasmMemoryPages is the linear-memory ceiling a contract gets, enforced by
+	// wazero's runtime config rather than merely documented. It matters because
+	// memory.grow is an instruction, not a function call: the per-call gas meter
+	// never sees it, so without a cap the only thing between a contract and a
+	// validator's RAM is a 500 ms wall clock. 512 pages is 32 MiB, the same
+	// ceiling CosmWasm gives a contract, and it is far above what the SDK's own
+	// 64 KiB heap plus a normal call needs — the Rust jar in
+	// x/wasm/keeper/testdata starts at 2 pages.
+	MaxWasmMemoryPages = uint32(512)
+	MaxWasmCodeSize    = int(256 * 1024) // 256KB max contract code size
 
 	// WasmExecutionTimeout is a wall-clock backstop, not the primary cost
 	// control (that's the real per-function-call gas meter below). It's
@@ -42,12 +49,12 @@ const (
 //     (msg_ptr: i32, msg_len: i32) -> i32 (result_ptr). A result_ptr of 0
 //     means "no result". Otherwise it points to a region: 4 bytes
 //     little-endian length, followed by that many bytes of UTF-8 JSON.
-//   - Host functions (module "env"): db_read(key_ptr,key_len) -> i32
-//     (region ptr, 0 if not found), db_write(key_ptr,key_len,val_ptr,val_len),
-//     get_balance(addr_ptr,addr_len) -> i64, transfer(to_ptr,to_len,amount:i64)
-//     -> i32 (0 = ok). Storage is namespaced per contract address (see
-//     Keeper.ContractState); transfer moves MGP20 tokens the contract
-//     itself holds, via x/wasmbridge — never the native chain token.
+//   - Host functions live in module "env" and are exactly the entries of the
+//     hostABI() table in host.go — see that table (or doc.go) for the names and
+//     signatures. Storage is namespaced per contract address (see
+//     Keeper.ContractState); the mgp20_* / transfer functions move MGP-20 tokens
+//     the contract itself holds, or an allowance the contract was granted, via
+//     x/wasmbridge — never the native chain token.
 //
 // Gas: real, execution-proportional cost via an experimental
 // FunctionListener that charges GasConfig.PerCallGasCost on every function
@@ -65,7 +72,15 @@ func NewWasmVM(_ context.Context) *WasmVM {
 	// WithCloseOnContextDone can promptly tear down a module once gas runs
 	// out or the timeout backstop fires, instead of running compiled native
 	// code to completion regardless of context cancellation.
-	config := wazero.NewRuntimeConfigInterpreter().WithCloseOnContextDone(true)
+	//
+	// WithMemoryLimitPages is what makes MaxWasmMemoryPages real. It caps both
+	// directions: a module that declares a minimum above it cannot be
+	// instantiated, and a memory.grow past it returns -1 instead of allocating.
+	// Without it the gas meter cannot see memory growth at all, and a contract
+	// could take a validator's memory between the call and the timeout.
+	config := wazero.NewRuntimeConfigInterpreter().
+		WithCloseOnContextDone(true).
+		WithMemoryLimitPages(MaxWasmMemoryPages)
 	return &WasmVM{Runtime: wazero.NewRuntimeWithConfig(context.Background(), config)}
 }
 
@@ -304,11 +319,13 @@ func (vm *WasmVM) ExecuteWASM(ctx context.Context, wasmBytes, msg []byte, contra
 	return vm.call(ctx, wasmBytes, "_execute", msg, contractAddr, sender, gasLimit, baseCost, exportCost, false)
 }
 
-// QueryWASM calls the contract's _query entry point. The host environment
-// is created in read-only mode: db_write and transfer host functions will
-// return errors instead of mutating state, enforcing read-only semantics
-// at the host boundary even though the WASM ABI itself cannot distinguish
-// a query call from an execute call.
+// QueryWASM calls the contract's _query entry point. The host environment is
+// created in read-only mode, so every host function the ABI table marks as
+// mutating is refused at the boundary — it reports status 1 (db_write reports
+// nothing, which is its own long-standing defect and the reason storage_set
+// exists) and never reaches a keeper. This enforces read-only semantics even
+// though the WASM ABI itself cannot distinguish a query call from an execute
+// call. See WasmVM's QueryWASM doc comment on host.go's ReadOnly field.
 func (vm *WasmVM) QueryWASM(ctx context.Context, wasmBytes, query []byte, contractAddr, sender string, gasLimit, queryCost uint64) ([]byte, uint64, error) {
 	return vm.call(ctx, wasmBytes, "_query", query, contractAddr, sender, gasLimit, queryCost, 0, true)
 }

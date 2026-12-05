@@ -29,8 +29,26 @@ type BadgeKeeper interface {
 
 // MlcoinKeeper defines the expected interface for the Mlcoin module.
 type MlcoinKeeper interface {
-	MintToWallet(ctx context.Context, address string, amount uint64) error
+	// MintToWalletAs is the only mint entry point x/mallpoints uses. The
+	// category names the activity that caused the issuance — the Mallpoints
+	// conversion passes "convert" — so mlcoin's per-activity position ledger
+	// (x/mlcoin/keeper/activity_position.go) can show emissions BY activity
+	// instead of a single monthly counter that resets. Plain MintToWallet is
+	// deliberately not in this interface: an unattributed mint is exactly the
+	// gap that made the two sides of the economy drift apart.
+	MintToWalletAs(ctx context.Context, address string, amount uint64, category string) error
 	WithMintingEnabled(ctx context.Context, fn func() error) error
+	// ConversionWindowOpen asks mlcoin whether the conversion window is open
+	// right now, from the verdict its EndBlocker tick publishes.
+	//
+	// This is the cross-module call the conversion-window TODO left behind in
+	// x/mlcoin/keeper/end_blocker.go: mlcoin computed the dates, stored only a
+	// prose label, and x/mallpoints re-derived the same calendar from its own
+	// params copy. mlcoin is the module that runs the tick, so it now publishes
+	// the answer and mallpoints asks. published=false means no verdict exists
+	// yet (the tick has not run), and the caller must fall back to its own
+	// schedule rather than treat silence as a refusal.
+	ConversionWindowOpen(ctx context.Context, hasBadge bool) (open bool, reason string, published bool)
 	// GetConversionRatio returns the single source of truth for the
 	// Mallpoints (MLPTS) -> Mallcoin (MLCNS) conversion ratio used by
 	// MsgConvertMallpoints on both sides of the API/chain boundary.

@@ -9,6 +9,7 @@ const (
 	EventTypeParamsUpdated     = "crosschain_params_updated"
 	EventTypeChainRouteUpdated = "chain_route_updated"
 	EventTypeTransfersPruned   = "transfers_pruned"
+	EventTypeBalanceSaturated  = "bridge_chain_balance_saturated"
 
 	AttributeKeyTransferID  = "transfer_id"
 	AttributeKeySender      = "sender"
