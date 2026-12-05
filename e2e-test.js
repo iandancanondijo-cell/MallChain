@@ -558,10 +558,28 @@ async function testMining() {
     const res = await request('GET', '/api/mines/leaderboard', null);
     logTest('GET /api/mines/leaderboard - public leaderboard', res.status === 200);
     if (res.status === 200 && res.body?.ok) {
-      logTest('GET /api/mines/leaderboard - returns array', Array.isArray(res.body.data));
+      // The board answers { entries, meta }, not a bare array: 50 rows with no
+      // denominator read as "these are all the participants there are", so
+      // meta.totalParticipants is part of the contract the page depends on.
+      logTest('GET /api/mines/leaderboard - returns entries and meta', Array.isArray(res.body.data?.entries) && typeof res.body.data?.meta?.totalParticipants === 'number');
+      logTest('GET /api/mines/leaderboard - every row carries the server rank', (res.body.data?.entries || []).every((r) => typeof r.position === 'number'));
     }
   } catch (e) {
     logTest('GET /api/mines/leaderboard - public leaderboard', false, e.message);
+  }
+
+  // Test 4.8b: Proof Reviewer board (public) — the second tab on the same page.
+  try {
+    const res = await request('GET', '/api/task-assignment/reviewer/leaderboard', null);
+    logTest('GET /api/task-assignment/reviewer/leaderboard - public reviewer board', res.status === 200);
+    if (res.status === 200 && res.body?.ok) {
+      logTest('GET /api/task-assignment/reviewer/leaderboard - returns entries and meta', Array.isArray(res.body.data?.entries) && typeof res.body.data?.meta?.totalReviewers === 'number');
+      // Public endpoint, so contact detail must not be in the payload at all.
+      const body = JSON.stringify(res.body.data?.entries || []);
+      logTest('GET /api/task-assignment/reviewer/leaderboard - publishes no email or address', !body.includes('"email"') && !body.includes('validator_address'));
+    }
+  } catch (e) {
+    logTest('GET /api/task-assignment/reviewer/leaderboard - public reviewer board', false, e.message);
   }
 
   // Test 4.9: Campaign budget validation

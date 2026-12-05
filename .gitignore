@@ -104,6 +104,16 @@ modlist.json
 *.msi
 *.zip
 nodejs/node.zip
+# Checksums of the zips above: meaningless once the zip itself is regeneratable.
+*.zip.sha256
+
+# Toolchain / provider caches rebuilt by their own commands.
+# wasm/target = cargo output; .terraform = downloaded providers (the tracked
+# .terraform.lock.hcl pins them, so the cache itself is never needed).
+# wasm/.cargo/config.toml is NOT ignored — its rustflags set the wasm32 stack
+# size that x/wasm depends on, so it is source.
+wasm/target/
+infra/terraform/.terraform/
 
 # Blockchain data (large, regeneratable — never commit)
 blockchain_working/data/

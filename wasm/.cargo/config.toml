@@ -1,0 +1,10 @@
+# Build settings for the chain target.
+#
+# `x/wasm` instantiates a fresh module for every entry-point call (see
+# `WasmVM.call`), so the module's initial linear memory is allocated per invocation.
+# rustc's default 1 MiB wasm stack would make each call cost 1 MiB of memory for
+# frames a contract this shallow never fills: 32 KiB is enough for the JSON reader at
+# its `MAX_DEPTH` of 32 nested values, and leaves the heap the SDK reserves as the
+# part that actually grows.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=-z", "-C", "link-arg=stack-size=32768"]

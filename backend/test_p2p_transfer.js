@@ -1,6 +1,6 @@
 /**
  * Test P2P Mallcoin transfers using provided wallets
- * Monitors gas fees (MAL) and identifies transaction blocking issues
+ * Monitors gas fees (MALL) and identifies transaction blocking issues
  */
 
 require('dotenv').config();
@@ -107,7 +107,7 @@ async function performTransfer(fromWallet, toAddress, amount, description) {
 
 async function runTests() {
   console.log('=== P2P Mallcoin Transfer Tests ===');
-  console.log('Monitoring gas fees (MAL) and transaction blocking issues\n');
+  console.log('Monitoring gas fees (MALL) and transaction blocking issues\n');
 
   // Test 1: Check initial balances
   console.log('=== INITIAL BALANCES ===');
@@ -127,7 +127,7 @@ async function runTests() {
       initialBalances[name] = balance;
     }
     if (gasBalance) {
-      console.log(`  Gas Balance (MAL): ${gasBalance.display} (Sufficient: ${gasBalance.sufficient})`);
+      console.log(`  Gas Balance (MALL): ${gasBalance.display} (Sufficient: ${gasBalance.sufficient})`);
       initialGasBalances[name] = gasBalance;
     }
     if (accountInfo) {
@@ -156,7 +156,7 @@ async function runTests() {
 
     if (teamBalanceAfter) {
       console.log(`TEAM MLCNS: ${teamBalanceAfter.balanceDisplay} (Available: ${teamBalanceAfter.availableDisplay})`);
-      console.log(`TEAM Gas: ${teamGasAfter?.display} MAL`);
+      console.log(`TEAM Gas: ${teamGasAfter?.display} MALL`);
     }
     if (afaBalanceAfter) {
       console.log(`AFA MLCNS: ${afaBalanceAfter.balanceDisplay} (Available: ${afaBalanceAfter.availableDisplay})`);
@@ -183,7 +183,7 @@ async function runTests() {
 
     if (orthoBalanceAfter) {
       console.log(`ORTHOPHARM MLCNS: ${orthoBalanceAfter.balanceDisplay} (Available: ${orthoBalanceAfter.availableDisplay})`);
-      console.log(`ORTHOPHARM Gas: ${orthoGasAfter?.display} MAL`);
+      console.log(`ORTHOPHARM Gas: ${orthoGasAfter?.display} MALL`);
     }
     if (teamBalanceAfter2) {
       console.log(`TEAM MLCNS: ${teamBalanceAfter2.balanceDisplay} (Available: ${teamBalanceAfter2.availableDisplay})`);
@@ -219,7 +219,7 @@ async function runTests() {
   // Check for insufficient gas
   for (const [name, gasBalance] of Object.entries(initialGasBalances)) {
     if (gasBalance && !gasBalance.sufficient) {
-      console.log(`  ⚠️ ${name} has insufficient gas balance: ${gasBalance.display} MAL`);
+      console.log(`  ⚠️ ${name} has insufficient gas balance: ${gasBalance.display} MALL`);
     }
   }
 

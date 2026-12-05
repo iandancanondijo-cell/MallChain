@@ -53,7 +53,7 @@ export const CHAIN_REST = env('VITE_CHAIN_REST', 'http://localhost:1317');
 export const CHAIN_RPC = env('VITE_CHAIN_RPC', 'http://localhost:26657');
 export const CHAIN_PREFIX = env('VITE_CHAIN_PREFIX', 'mall');
 export const BASE_DENOM = env('VITE_CHAIN_BASE_DENOM', 'stake');
-export const DISPLAY_DENOM = env('VITE_CHAIN_DISPLAY_DENOM', 'MAL');
+export const DISPLAY_DENOM = env('VITE_CHAIN_DISPLAY_DENOM', 'MALL');
 export const CHAIN_DECIMALS = Number(env('VITE_CHAIN_DECIMALS', '6'));
 
 export const APP_NAME = env('VITE_APP_NAME', 'Mallchain');

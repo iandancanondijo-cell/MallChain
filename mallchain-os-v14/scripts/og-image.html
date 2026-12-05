@@ -1,0 +1,86 @@
+<!doctype html>
+<!--
+  Source for public/og-image.png — the link-preview card shown by X, Telegram,
+  WhatsApp and search results. Rendered at 1200x630 by `npm run og`, which
+  screenshots this file with headless Chrome so the self-hosted Bricolage
+  Grotesque and IBM Plex Mono webfonts are available to the layout.
+  Keep the copy in sync with the landing page headline.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      @font-face {
+        font-family: 'Bricolage Grotesque';
+        src: url('../public/fonts/bricolage-grotesque-var-latin.woff2') format('woff2');
+        font-weight: 500 800;
+      }
+      @font-face {
+        font-family: 'IBM Plex Mono';
+        src: url('../public/fonts/ibm-plex-mono-400-latin.woff2') format('woff2');
+        font-weight: 400;
+      }
+      @font-face {
+        font-family: 'IBM Plex Mono';
+        src: url('../public/fonts/ibm-plex-mono-500-latin.woff2') format('woff2');
+        font-weight: 500;
+      }
+
+      * { box-sizing: border-box; }
+      html, body { width: 1200px; height: 630px; margin: 0; }
+      body {
+        background: #f6f3ec;
+        color: #1c1b18;
+        font-family: 'Bricolage Grotesque', system-ui, sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .frame {
+        position: absolute; inset: 20px;
+        border: 1px solid #d6ccb8; border-radius: 22px;
+        padding: 46px 54px;
+        display: flex; flex-direction: column; justify-content: space-between;
+      }
+
+      .brand { display: flex; align-items: center; gap: 14px; }
+      .brand img { width: 42px; height: 42px; display: block; }
+      .brand span { font-weight: 700; font-size: 25px; letter-spacing: -0.02em; }
+
+      h1 {
+        margin: 0; max-width: 19ch;
+        font-weight: 800; font-size: 74px; line-height: 1.0;
+        letter-spacing: -0.045em;
+      }
+      h1 em { font-style: normal; color: #8a5a06; }
+
+      .foot { display: flex; align-items: flex-end; justify-content: space-between; gap: 40px; }
+      .units {
+        font-family: 'IBM Plex Mono', ui-monospace, monospace;
+        font-size: 15px; line-height: 1.9; letter-spacing: 0.16em;
+        text-transform: uppercase; color: #8a857a;
+      }
+      .units b { font-weight: 500; color: #565248; }
+      .host {
+        font-family: 'IBM Plex Mono', ui-monospace, monospace;
+        font-size: 21px; font-weight: 500; color: #1c1b18;
+        border-bottom: 3px solid #8a5a06; padding-bottom: 6px; white-space: nowrap;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="frame">
+      <div class="brand">
+        <img src="../public/mallchain.svg" alt="" />
+        <span>Mallchain</span>
+      </div>
+      <h1>One network for commerce, wallet and <em>marketplace.</em></h1>
+      <div class="foot">
+        <div class="units">
+          <b>Mallcoin (MLCNS)</b> · Mallpoints (MLPTS)<br />
+          The Marketplace · Run a node
+        </div>
+        <div class="host">mallchain.network</div>
+      </div>
+    </div>
+  </body>
+</html>

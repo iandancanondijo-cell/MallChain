@@ -22,3 +22,11 @@ inspect_*.py
 vite.config.js
 vite.config.d.ts
 *.tsbuildinfo
+
+# Native shells are regenerated from capacitor.config.json + assets/ by
+# `npx cap add android|ios`, and the checked-in android/ tree carries
+# keystore.properties (the APK signing password). src-tauri IS tracked — its
+# Rust source is hand-written and has no generator.
+android/
+ios/
+src-tauri/target/
