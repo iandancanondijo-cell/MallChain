@@ -9,7 +9,7 @@
 import { describe, test, expect, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { act } from 'react';
-import { StatusChip, ToastHost, toastKind } from './ui';
+import { StatusChip, ToastHost, toastKind, BarChart } from './ui';
 
 describe('StatusChip', () => {
   test('renders a known status', () => {
@@ -90,5 +90,25 @@ describe('ToastHost', () => {
 
     render(<ToastHost />);
     expect(currentToast()).toBeNull();
+  });
+});
+
+/**
+ * BarChart builds its y-scale with Math.max over the data, so one value the
+ * server never sent arrived as NaN and propagated to every tick label — the
+ * axis printed "NaN NaN NaN" instead of a scale. An unrecorded day is a zero
+ * bar, never a poison pill for the rest of the chart.
+ */
+describe('BarChart axis scale', () => {
+  test('treats a value the server omitted as zero rather than NaN', () => {
+    render(<BarChart data={[10, undefined as unknown as number, 40]} labels={['a', 'b', 'c']} />);
+    const plot = document.querySelector('.chart-plot') as HTMLElement;
+    expect(plot.textContent).not.toMatch(/NaN/);
+    expect(plot.querySelectorAll('.chart-bar')[1].getAttribute('style')).toContain('height: 0%');
+  });
+
+  test('names every bar in the accessible description with real digits', () => {
+    render(<BarChart data={[10, NaN as number, 40]} labels={['a', 'b', 'c']} />);
+    expect(screen.getByRole('img').getAttribute('aria-label')).toBe('Bar chart: a 10, b 0, c 40');
   });
 });

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { store } from '../../store/store';
 import { useStoreVersion, StatusChip, Stepper, Modal, toast, toastKind } from '../../components/ui';
+import { ThemeToggle } from '../../components/ThemeToggle';
 import {
   createEscrow, releaseFunds, openDispute,
   registerListing, updateListing, markFulfilled, collectAfterWindow, claimRefund,
@@ -1447,10 +1448,13 @@ export default function Marketplace({ navigate, products: productsOverride }: { 
           </a>
           <header className="public-folio-header">
             <div className="public-folio-header-inner">
-              <a className="public-folio-brand" href="#/landing" aria-label="Mallchain home">
-                <img src="/mallchain.svg" alt="" width="30" height="30" />
-                <span>Mallchain</span>
-              </a>
+              <div className="folio-brand-row">
+                <a className="public-folio-brand" href="#/landing" aria-label="Mallchain home">
+                  <img src="/mallchain.svg" alt="" width="30" height="30" />
+                  <span>Mallchain</span>
+                </a>
+                <ThemeToggle />
+              </div>
               <nav className="public-folio-top-nav" aria-label="Public marketplace">
                 <a href="#/marketplace" aria-current="page">Marketplace</a>
                 <a href="#/explorer">Explorer</a>

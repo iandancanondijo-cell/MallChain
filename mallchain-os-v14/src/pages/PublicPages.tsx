@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { useStoreVersion } from '../components/ui';
 import { store } from '../store/store';
+import { ThemeToggle } from '../components/ThemeToggle';
 import { PublicDocumentBody } from '../components/PublicDocument';
 import { getPublicDocument, PUBLIC_DOCUMENTS, type PublicDocument } from '../content/publicContent';
 
@@ -44,10 +45,13 @@ export default function PublicDocumentPage({ id }: { id: PublicDocument['id'] })
       </a>
       <header className="public-folio-header">
         <div className="public-folio-header-inner">
-          <a className="public-folio-brand" href="#/landing" aria-label="Mallchain home">
-            <img src="/mallchain.svg" alt="" width="30" height="30" />
-            <span>Mallchain</span>
-          </a>
+          <div className="folio-brand-row">
+            <a className="public-folio-brand" href="#/landing" aria-label="Mallchain home">
+              <img src="/mallchain.svg" alt="" width="30" height="30" />
+              <span>Mallchain</span>
+            </a>
+            <ThemeToggle />
+          </div>
           <nav className="public-folio-top-nav" aria-label="Public product pages">
             <a href="#/marketplace">Marketplace</a>
             <a href="#/explorer">Explorer</a>

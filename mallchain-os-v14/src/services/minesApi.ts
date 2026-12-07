@@ -51,6 +51,43 @@ export interface ReviewerProfile {
   validator_allowed?: boolean | null;
   /** allowed AND staked — the only state that gets work assigned to you. */
   review_eligible?: boolean | null;
+  /**
+   * The seat is held for a term, not forever (backend/src/jobs/reviewerTerm.js):
+   * at the end of it the stake is returned in full and the seat goes to someone
+   * else, after which `restake_cooldown_hours` must pass before bonding again.
+   * Both are null on a seat that predates the rotation and has not been swept yet.
+   */
+  term_days?: number | null;
+  restake_cooldown_hours?: number | null;
+  term_started_at?: string | null;
+  term_ends_at?: string | null;
+  /** Whole days until the seat is given up; null when there is no active term. */
+  days_left_in_term?: number | null;
+  /** Earliest moment a new bond is accepted, as reported by the server. */
+  eligible_again_at?: string | null;
+  /** A previous seat is still within its wait, so `/reviewer/stake` would refuse. */
+  restake_cooldown?: boolean | null;
+  /**
+   * How the seat is paid, from the same figures the settle path divides by
+   * (backend/src/services/minesReviewService.js). A task's reviewer pool is
+   * `per_reviewer_mlpts` for every reviewer who ends up on the winning side, and
+   * that pool is then split by bond — so the bond chosen on this page is what
+   * sets the share, and the rate is not a number the UI may hardcode (it moves
+   * with MINES_REVIEWER_VOTE_REWARD_KES and the MLPTS/KSh oracle).
+   */
+  payout?: ReviewerPayout | null;
+}
+
+export interface ReviewerPayout {
+  /** MLPTS each winning-side reviewer contributes to that task's pool. */
+  per_reviewer_mlpts: number;
+  /** The same figure in KSh at today's oracle rate. */
+  per_reviewer_kes: number;
+  /** How many reviewers a submission is assigned to. */
+  reviewers_per_task: number;
+  /** This seat's weight in the split. 0 when there is no active bond. */
+  bond_mlpts: number;
+  min_bond_mlpts: number;
 }
 
 /**
@@ -262,6 +299,32 @@ export interface MinesSubmission {
   created_at: string;
   completed_at?: string;
   rejection_note?: string;
+  /**
+   * Added by GET /submissions/me (hydrateParticipation). Optional because the
+   * submission shape is also returned by routes that do not hydrate it.
+   *
+   * `phase` is the server's single sweep over status + assignment_status + the
+   * running tally, so a panel that prints it cannot disagree with the panel
+   * that prints the counts; `votes.cast` is what has been counted so far
+   * against `votes.quorum`, the number that must vote for a verdict to be
+   * possible at all.
+   */
+  campaign_title?: string | null;
+  publisher?: string | null;
+  campaign_status?: string | null;
+  rate_per_task?: number | null;
+  voting_deadline?: string | null;
+  phase?: 'awarded' | 'refused' | 'with_admin' | 'voting' | 'waiting_first_vote' | 'queued';
+  votes?: {
+    yes: number;
+    no: number;
+    cast: number;
+    required: number;
+    assigned: number;
+    quorum: number;
+    yes_weight: number;
+    no_weight: number;
+  };
 }
 
 export interface MinesProfile {
@@ -447,6 +510,206 @@ export interface ProofUploadResult {
   mimetype?: string;
 }
 
+/**
+ * GET /api/mines/earnings/sources — one day per column, split by what paid it.
+ *
+ * The figures come from the Mallpoints ledger rather than from submissions, so
+ * a day's bar includes reviewer votes, referrals, learning rewards, purchased
+ * points and swapped Mallcoin — everything /earnings/summary deliberately
+ * leaves out because that screen counts campaign rewards only.
+ */
+export interface EarningSourceTotals {
+  key: string;
+  label: string;
+  total: number;
+  events: number;
+  kes: number;
+}
+
+export interface EarningSourcesFeed {
+  currency: string;
+  window_days: number;
+  since: string;
+  until: string;
+  sources: EarningSourceTotals[];
+  days: Array<{ date: string; total: number; amounts: Record<string, number>; kes: number }>;
+  totals: { mlpts: number; kes: number };
+  /** Purchases and swaps are journalled against a wallet, not an account. */
+  wallet_linked: boolean;
+  /** First day this account has a ledger row at all — earlier days were never measured. */
+  ledger_since: string | null;
+  /** Credits this route could not name, so a new source shows as a label instead of vanishing. */
+  unnamed_stages: string[];
+  price_kes: number;
+  price_source: string;
+  source: string;
+}
+
+/**
+ * GET /api/mines/participation/available — what is left to do, and what
+ * finishing it pays. `mlpts_available` counts each campaign's rate ONCE,
+ * because a task is one task per account; `mlpts_if_repeatable` is the higher
+ * ceiling some campaigns would allow and is kept beside it, not merged in.
+ */
+export interface AvailableTasksProjection {
+  currency: string;
+  available_tasks: number;
+  mlpts_available: number;
+  kes_available: number;
+  mlpts_if_repeatable: number;
+  kes_if_repeatable: number;
+  single_attempt_only: boolean;
+  fundable_campaigns: number;
+  excluded: { own_campaigns: number; already_touched: number };
+  preview: Array<{ id: string; title: string; platform: string | null; rate_per_task: number; kes_per_task: number }>;
+  /** True when the pool is larger than the scan bound, so the counts are a floor. */
+  truncated: boolean;
+  scanned: number;
+  price_kes: number;
+  price_source: string;
+}
+
+/** GET /api/mines/lifetime — platform totals since the first campaign. */
+export interface MinesLifetimeStats {
+  currency: string;
+  tasks_ever_posted: number;
+  tasks_active_now: number;
+  proofs_ever_filed: number;
+  proofs_awarded: number;
+  mlpts_earned: number;
+  kes_equivalent: number;
+  mlpts_by_source: Record<string, number>;
+  mlpts_held_now: number;
+  accounts: number;
+  conversions: {
+    count: number;
+    kes: number;
+    mlcns: number;
+    mlpts_redeemed_recorded: number;
+    mlpts_redeemed_estimated: number;
+    estimated: boolean;
+  };
+  since: string | null;
+  price_kes: number;
+  price_source: string;
+  source: string;
+}
+
+/** GET /api/mines/monthly — per calendar month against the issuance cap. */
+export interface MinesMonthlyRow {
+  month: string;
+  created: Record<string, number>;
+  created_total: number;
+  created_events: number;
+  created_kes: number;
+  converted: { count: number; kes: number; mlcns: number; mlpts: number; estimated: boolean };
+  swapped_back: { count: number; mlcns: number };
+  cap_mlpts: number;
+  remaining_mlpts: number;
+  used_pct: number;
+}
+
+export interface MinesMonthlyFeed {
+  currency: string;
+  months: MinesMonthlyRow[];
+  cap: {
+    mlpts: number;
+    source: string;
+    observed_from_chain: boolean;
+    issued_on_chain: { available: boolean; reason: string };
+  };
+  price_kes: number;
+  price_source: string;
+  window_months: number;
+  source: string;
+}
+
+/**
+ * GET /api/mines/analytics/leaders — the recorded history behind the board.
+ *
+ * Every point is one hour's snapshot row, written by a cron at that hour. A
+ * null in a series means the snapshot exists and the read behind that half
+ * failed (see `board_reason`); a missing hour means nothing was written at all
+ * and is named in `coverage.missing_hours` rather than drawn as a plateau.
+ */
+export interface LeaderSnapshotPoint {
+  hour: string;
+  captured_at: string | null;
+  participants: number | null;
+  listed: number | null;
+  hidden: number | null;
+  board_available: boolean;
+  board_reason: string | null;
+  all_time_leader: { name: string; earned: number; tasks: number } | null;
+  hourly_leader: { name: string; earned: number } | null;
+  hour_total_mlpts: number | null;
+  hour_earners: number | null;
+  hour_hidden: number | null;
+  hour_unaccounted_mlpts: number | null;
+  hour_scope: string | null;
+  my_position: number | null;
+}
+
+export interface LeaderAnalyticsFeed {
+  series: LeaderSnapshotPoint[];
+  my_account: string;
+  coverage: {
+    recorded_hours: number;
+    span_hours: number;
+    missing_hours: string[];
+    earliest: string | null;
+    latest: string | null;
+    first_capture: string | null;
+  };
+  source: string;
+}
+
+/**
+ * The colours behind GET /earnings/sources' source keys. One map for the whole
+ * app so a day's "Reviewer work" segment is the same teal in the earnings bar,
+ * the lifetime breakdown and the monthly stack — a legend that changes colour
+ * between panels is worse than no legend.
+ *
+ * All seven are dark enough to hold white type and far enough apart in hue to
+ * tell apart without colour vision being relied on alone; every chart also
+ * names its segment in the hover card and in the aria-label.
+ */
+export const EARNING_SOURCE_COLORS: Record<string, string> = {
+  tasks: 'var(--gold)',
+  reviewer: 'var(--cyan)',
+  referrals: 'var(--purple)',
+  learning: 'var(--green)',
+  purchases: 'var(--blue)',
+  swaps: '#9a3412',
+  other: '#57534e',
+  unattributed: '#a8a29e',
+};
+
+export const EARNING_SOURCE_FALLBACK_COLOR = '#a8a29e';
+
+/**
+ * The same names the server prints in /earnings/sources' `sources[].label`
+ * (backend/src/routes/mines.js: EARNING_SOURCES). Kept here because /lifetime
+ * and /monthly return the groups as bare keys, and a breakdown whose wording
+ * drifts from the legend above it reads as two different measurements.
+ */
+export const EARNING_SOURCE_LABELS: Record<string, string> = {
+  tasks: 'Campaign tasks',
+  reviewer: 'Reviewer work',
+  referrals: 'Referrals',
+  learning: 'Learning rewards',
+  purchases: 'Mallpoints bought',
+  swaps: 'Mallcoin swapped',
+  other: 'Other credits',
+  unattributed: 'Not grouped by the server',
+};
+
+export const sourceLabel = (key: string): string => EARNING_SOURCE_LABELS[key] ?? key;
+
+export function sourceColor(key: string): string {
+  return EARNING_SOURCE_COLORS[key] ?? EARNING_SOURCE_FALLBACK_COLOR;
+}
+
 // backend routes in taskAssignment.js respond via an `ok(data) => {ok, data}` helper
 interface Envelope<T> {
   ok: boolean;
@@ -594,6 +857,42 @@ class MinesApi {
 
   async getEarningsSummary(): Promise<ApiResult<EarningsSummary>> {
     return unwrap(api.get('/api/mines/earnings/summary'));
+  }
+
+  /**
+   * Per-day MLPTS split by earning source. `days` (1–30) is the window; the
+   * server zero-fills inside it and returns `ledger_since` so days before the
+   * ledger existed are not drawn as idle ones.
+   */
+  async getEarningSources(days = 7): Promise<ApiResult<EarningSourcesFeed>> {
+    return unwrap(api.get('/api/mines/earnings/sources', { days }));
+  }
+
+  /**
+   * What this account has not touched yet, and what completing all of it would
+   * pay — counted over the whole fundable pool, one attempt per campaign.
+   */
+  async availableTasksProjection(): Promise<ApiResult<AvailableTasksProjection>> {
+    return unwrap(api.get('/api/mines/participation/available'));
+  }
+
+  /** Platform totals since the first campaign: tasks posted, points paid, money. */
+  async lifetimeStats(): Promise<ApiResult<MinesLifetimeStats>> {
+    return unwrap(api.get('/api/mines/lifetime'));
+  }
+
+  /** Per-month points created, converted, and left of the monthly issuance cap. */
+  async monthlyPoints(months = 12): Promise<ApiResult<MinesMonthlyFeed>> {
+    return unwrap(api.get('/api/mines/monthly', { months }));
+  }
+
+  /**
+   * The hourly record behind the leaderboard. Empty `series` is a real answer
+   * — the snapshot job is new — and `coverage.first_capture` is what lets the
+   * screen say "recording began then" instead of "nothing has happened".
+   */
+  async leaderAnalytics(hours = 72): Promise<ApiResult<LeaderAnalyticsFeed>> {
+    return unwrap(api.get('/api/mines/analytics/leaders', { hours }));
   }
 
   /**

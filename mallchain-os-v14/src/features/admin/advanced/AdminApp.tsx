@@ -21,6 +21,8 @@ import {
 } from 'lucide-react';
 import { store } from '../../../store/store';
 import { useStoreVersion } from '../../../components/ui';
+import { handleTopOverlayEscape, registerOverlay } from '../../../services/overlayStack';
+import { ThemeToggle } from '../../../components/ThemeToggle';
 import CategoryPage from '../categories/CategoryPage';
 import ReportsAdmin from '../categories/ReportsAdmin';
 import PlatformAdmin from '../categories/PlatformAdmin';
@@ -227,13 +229,12 @@ export default function AdminApp() {
     ).filter((element) => !element.hidden && element.getAttribute('aria-hidden') !== 'true');
 
     focusable()[0]?.focus();
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
+    const overlay = registerOverlay('drawer', () => setMobileNavOpen(false));
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        setMobileNavOpen(false);
+        handleTopOverlayEscape(overlay.id);
         return;
       }
       if (event.key !== 'Tab') return;
@@ -253,7 +254,7 @@ export default function AdminApp() {
     window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
-      document.body.style.overflow = previousOverflow;
+      overlay.remove();
       menuButtonRef.current?.focus();
     };
   }, [mobileNavOpen]);
@@ -280,6 +281,7 @@ export default function AdminApp() {
           <strong>Mallchain</strong>
           <span>Administration</span>
         </div>
+        <ThemeToggle />
       </div>
 
       {me.role === 'superadmin' && (

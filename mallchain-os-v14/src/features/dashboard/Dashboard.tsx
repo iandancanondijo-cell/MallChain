@@ -505,9 +505,9 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
                   className="chip chip-action"
                   style={{ fontSize: 10 }}
                   href="#/kyc"
-                  title="The account needs a verified identity before a wallet can be attached to it"
+                  title="Review your identity verification and cash-out eligibility"
                 >
-                  Verification needed
+                  Verify identity
                 </a>
               ) : isWalletConnected ? (
                 <button
@@ -534,19 +534,15 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
                 <div style={{ fontWeight: 700, fontSize: 13 }}>Wallet not connected</div>
                 <div style={{ fontSize: 11.5, color: 'var(--txt-3)', marginTop: 2 }}>Connect to view balances and transact</div>
               </div>
-              {/* The Connect button starts a wallet on this device, and the
-                  server will refuse to attach that wallet to an unverified
-                  account — so an unverified account is offered the verification
-                  step instead, never a wallet it cannot keep. */}
+              {/* Verification is optional for ordinary wallet use and required
+                  only for cash-outs and cross-account wallet links. */}
               {gate.allowed ? (
                 <button
                   className="btn btn-primary btn-sm"
                   onClick={() => navigate('/wallet/connect')}
-                  title={gate.restoreOnly
-                    ? 'This account is not verified yet, so it can only re-connect the wallet already attached to it'
-                    : 'Start a wallet on this device'}
+                  title="Create or connect a wallet on this device"
                 >
-                  {gate.restoreOnly ? 'Re-connect' : 'Connect'}
+                  Connect
                 </button>
               ) : gate.state === 'checking' ? (
                 <span className="chip" style={{ fontSize: 11, color: 'var(--txt-3)' }}>Checking…</span>
@@ -554,9 +550,9 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
                 <a
                   className="btn btn-primary btn-sm"
                   href="#/kyc"
-                  title="A wallet is attached to an account only after its identity is verified"
+                  title="Verification is optional until you withdraw to M-Pesa or connect another account's wallet"
                 >
-                  Verify first
+                  Verify identity
                 </a>
               )}
             </div>

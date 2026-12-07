@@ -4,6 +4,7 @@
   "webDir": "dist",
   "server": {
     "url": "https://mallchain.network",
+    "errorPath": "offline.html",
     "hostname": "mallchain.network",
     "androidScheme": "https",
     "iosScheme": "https",
@@ -27,11 +28,6 @@
     "scrollEnabled": true
   },
   "plugins": {
-    "StatusBar": {
-      "style": "DARK",
-      "backgroundColor": "#f6f3ec",
-      "overlaysWebView": false
-    },
     "Keyboard": {
       "resize": "body",
       "resizeOnFullScreen": true

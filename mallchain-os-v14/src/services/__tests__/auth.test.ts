@@ -16,9 +16,11 @@ describe('AuthService', () => {
     localStorage.clear();
     vi.clearAllMocks();
     vi.unstubAllGlobals();
-    // authService is a module-level singleton — its in-memory CSRF cache
-    // otherwise leaks between tests within this file.
-    authService.invalidateCsrfToken();
+    // authService is a module-level singleton — its in-memory CSRF cache and
+    // its in-memory session fallback (used when localStorage refuses a write,
+    // so a private tab can still hold a session for the life of the tab)
+    // otherwise leak between tests within this file. clearSession() drops both.
+    authService.clearSession();
   });
 
   afterEach(() => {

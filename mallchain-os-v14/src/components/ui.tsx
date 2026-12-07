@@ -5,6 +5,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { BadgeCheck } from 'lucide-react';
 import { store } from '../store/store';
+import { handleTopOverlayEscape, registerOverlay } from '../services/overlayStack';
 
 const FOCUSABLE_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
@@ -12,6 +13,8 @@ const FOCUSABLE_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled
 export function Modal({ title, onClose, wide, children }: { title: string; onClose: () => void; wide?: boolean; children: ReactNode }) {
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
 
   useEffect(() => {
     // Focus was somewhere in the page (whatever triggered this modal) —
@@ -19,20 +22,16 @@ export function Modal({ title, onClose, wide, children }: { title: string; onClo
     // the modal's own last-focused element happened to be, which is what a
     // keyboard/screen-reader user would otherwise be silently dropped into.
     const trigger = document.activeElement as HTMLElement | null;
+    const overlay = registerOverlay('modal', () => closeRef.current());
 
     // Don't auto-focus the close button - let the first input (PIN) get focus
     // Look for form inputs first (PIN input, text fields, etc)
     const firstInput = dialogRef.current?.querySelector<HTMLElement>('input:not([type="hidden"]), textarea, [role="textbox"]');
     const firstFocusable = firstInput || dialogRef.current?.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
-    
-    if (firstFocusable) {
-      setTimeout(() => {
-        firstFocusable.focus();
-      }, 0);
-    }
+    const focusTimer = firstFocusable ? window.setTimeout(() => firstFocusable.focus(), 0) : null;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { onClose(); return; }
+      if (e.key === 'Escape') { e.preventDefault(); handleTopOverlayEscape(overlay.id); return; }
       if (e.key !== 'Tab' || !dialogRef.current) return;
 
       const focusable = Array.from(dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
@@ -54,11 +53,12 @@ export function Modal({ title, onClose, wide, children }: { title: string; onClo
     window.addEventListener('keydown', onKeyDown);
 
     return () => {
+      if (focusTimer !== null) window.clearTimeout(focusTimer);
       window.removeEventListener('keydown', onKeyDown);
-      trigger?.focus();
+      overlay.remove();
+      if (trigger?.isConnected) trigger.focus();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [onClose]);
+  }, []);
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -212,33 +212,108 @@ export function BadgeCheckmark({ size = 14 }: { size?: number }) {
 }
 
 /* ---------------- ScoreRing ---------------- */
-export function ScoreRing({ pct, size = 72, label }: { pct: number; size?: number; label?: string }) {
+/**
+ * A progress doughnut that fills clockwise from twelve o'clock.
+ *
+ * The arc is rotated in SVG, not in CSS. Rotating the <svg> element as well
+ * doubled the turn and ran the fill backwards from six o'clock, and the pivot
+ * was a literal `50 50`, which only sat in the middle of a ring that happened
+ * to be exactly 100px wide.
+ */
+export function ScoreRing({ pct, size = 72, label, display }: { pct: number; size?: number; label?: string; display?: string }) {
+  const safe = Number.isFinite(pct) ? Math.min(100, Math.max(0, pct)) : 0;
   const r = size / 2 - 4;
   const c = 2 * Math.PI * r;
-  const off = c * (1 - Math.min(100, Math.max(0, pct)) / 100);
+  const off = c * (1 - safe / 100);
+  const text = display ?? `${Math.round(safe)}%`;
   return (
     <div className="score-ring" style={{ width: size, height: size }} title={label}>
-      <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
-        <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="var(--bg-3)" strokeWidth={5} />
-        <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="var(--gold)" strokeWidth={5} strokeDasharray={c} strokeDashoffset={off} strokeLinecap="round" transform="rotate(-90 50 50)" />
+      <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} role="img" aria-label={label ? `${label}: ${text}` : text}>
+        <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="var(--line-2)" strokeWidth={5} />
+        <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="var(--gold)" strokeWidth={5} strokeDasharray={c} strokeDashoffset={off} strokeLinecap="round" transform={`rotate(-90 ${size / 2} ${size / 2})`} />
       </svg>
-      <div className="ring-txt">{pct}%</div>
+      <div className="ring-txt">{text}</div>
+    </div>
+  );
+}
+
+/* ---------------- Chart axes ---------------- */
+const trimNum = (n: number) => String(Math.round(n * 100) / 100);
+
+/** Tick labels stay short enough for the gutter: 1200 renders as "1.2k". */
+function fmtTick(v: number) {
+  const a = Math.abs(v);
+  if (a >= 1e9) return `${trimNum(v / 1e9)}B`;
+  if (a >= 1e6) return `${trimNum(v / 1e6)}M`;
+  if (a >= 1e3) return `${trimNum(v / 1e3)}k`;
+  return trimNum(v);
+}
+
+/**
+ * A y-scale that stops on round numbers just above the data, descending from
+ * the top of the plot to 0.
+ *
+ * Scaling bars to the largest value in the series made every chart its own
+ * ruler — a day of 7 filled the plot here and stood a third high there. With
+ * one step size per chart, a gridline carries the same amount top to bottom.
+ */
+function axisTicks(max: number, steps = 4): number[] {
+  const m = Math.max(max, 0);
+  return Array.from({ length: steps + 1 }, (_, i) => Math.round((m * (steps - i)) / steps * 100) / 100);
+}
+
+/**
+ * Gridlines, their labels and the x-axis labels are positioned against one
+ * box, so a bar drawn at 40% of the plot height sits exactly on the 40%
+ * gridline. The x row is a grid child of the plot rather than of the plot
+ * column, which keeps the labels under the bars instead of under the ruler.
+ */
+function AxisFrame({ ticks, labels, wide, children }: { ticks: number[]; labels?: string[]; wide?: boolean; children: ReactNode }) {
+  const last = ticks.length - 1;
+  const at = (i: number) => `${(1 - i / last) * 100}%`;
+  return (
+    <div className="chart-plot">
+      <div className="chart-y" aria-hidden="true">
+        <div className="chart-y-in">
+          {ticks.map((t, i) => <span key={i} style={{ bottom: at(i) }}>{fmtTick(t)}</span>)}
+        </div>
+      </div>
+      <div className="chart-body">
+        <div className="chart-grid" aria-hidden="true">
+          {ticks.map((_, i) => <i key={i} className={i === last ? 'base' : undefined} style={{ bottom: at(i) }} />)}
+        </div>
+        {children}
+      </div>
+      {labels && labels.length > 0 && (
+        <div className={wide ? 'chart-x chart-x--wide' : 'chart-x'}>
+          {labels.map((l, i) => <span key={i}>{l}</span>)}
+        </div>
+      )}
     </div>
   );
 }
 
 /* ---------------- BarChart ---------------- */
-export function BarChart({ data, labels, height = 150, color }: { data: number[]; labels?: string[]; height?: number; color?: string }) {
-  const max = Math.max(...data, 1);
-  const bars = data.map((v, i) => (
-    <div key={i} className="chart-bar" style={{ height: `${(v / max) * 100}%`, background: color ? `linear-gradient(180deg, ${color}, transparent)` : undefined }}>
-      <span className="tip">{labels?.[i] ?? ''} — {v}</span>
+export function BarChart({ data, labels, height = 150, color, unit }: { data: number[]; labels?: string[]; height?: number; color?: string; unit?: string }) {
+  // A day the server left out arrives as undefined, and NaN in an array here
+  // would poison Math.max and print "NaN" on every axis tick. An unrecorded day
+  // paid nothing, which is what the bar should show.
+  const values = data.map((v) => (Number.isFinite(v) ? v : 0));
+  const ticks = axisTicks(Math.max(...values, 0));
+  const top = ticks[0];
+  const bars = values.map((v, i) => (
+    <div key={i} className="chart-bar" style={{ height: `${(v / top) * 100}%`, background: color ? `linear-gradient(180deg, ${color}, transparent)` : undefined }}>
+      <span className="tip">{labels?.[i] ?? ''} — {v}{unit ?? ''}</span>
     </div>
   ));
   return (
     <div className="chart-wrap">
-      <div className="chart-bars" style={{ height }}>{bars}</div>
-      {labels && <div className="chart-x">{labels.map((l, i) => <span key={i}>{l}</span>)}</div>}
+      <AxisFrame ticks={ticks} labels={labels}>
+        <div className="chart-bars" style={{ height }} role="img"
+          aria-label={`Bar chart: ${labels?.length ? values.map((v, i) => `${labels[i]} ${v}`).join(', ') : values.join(', ')}`}>
+          {bars}
+        </div>
+      </AxisFrame>
     </div>
   );
 }
@@ -247,31 +322,32 @@ export function BarChart({ data, labels, height = 150, color }: { data: number[]
 export function LineChart({ data, height = 150, color = 'var(--gold)', labels, formatValue }: { data: number[]; height?: number; color?: string; labels?: string[]; formatValue?: (v: number) => string }) {
   const w = 300;
   const h = height;
-  const max = Math.max(...data, 1);
-  const min = Math.min(...data, 0);
-  const yFor = (v: number) => h - ((v - min) / Math.max(max - min, 1)) * (h - 20) - 10;
+  const ticks = axisTicks(Math.max(...data, 0));
+  const top = ticks[0];
+  const yFor = (v: number) => h - (v / top) * h;
   const pts = data.map((v, i) => `${(i / Math.max(data.length - 1, 1)) * w},${yFor(v)}`).join(' ');
   const showTip = (v: number, i: number) => `${labels?.[i] ?? ''} — ${(formatValue ?? String)(v)}`;
   return (
     <div className="chart-wrap">
-      <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height }} preserveAspectRatio="none" role="img" aria-label={labels?.length ? `Line chart, ${data.length} points: ${data.map(showTip).join(', ')}` : 'Line chart'}>
-        <polyline points={pts} fill="none" stroke={color} strokeWidth={2.5} strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
-        <polygon points={`0,${h} ${pts} ${w},${h}`} fill={color} opacity={0.08} />
-      </svg>
-      {/* Vertices and tooltips are HTML, not SVG: the viewBox is stretched to
-          the container width, so in-SVG circles render as ellipses and an
-          in-SVG hit area lands anywhere between a few and a few dozen real
-          pixels depending on the panel. */}
-      {labels && labels.length > 0 && (
-        <div className="chart-hit-layer" style={{ ['--_lc' as string]: color, height }}>
-          {data.map((v, i) => (
-            <span key={i} className="chart-hit" style={{ left: `${(i / Math.max(data.length - 1, 1)) * 100}%`, top: `${(yFor(v) / h) * 100}%` }}>
-              <span className="tip">{showTip(v, i)}</span>
-            </span>
-          ))}
-        </div>
-      )}
-      {labels && labels.length > 0 && <div className="chart-x">{labels.map((l, i) => <span key={i}>{l}</span>)}</div>}
+      <AxisFrame ticks={ticks} labels={labels}>
+        <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height, overflow: 'visible' }} preserveAspectRatio="none" role="img" aria-label={labels?.length ? `Line chart, ${data.length} points: ${data.map(showTip).join(', ')}` : 'Line chart'}>
+          <polyline points={pts} fill="none" stroke={color} strokeWidth={2.5} strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
+          <polygon points={`0,${h} ${pts} ${w},${h}`} fill={color} opacity={0.08} />
+        </svg>
+        {/* Vertices and tooltips are HTML, not SVG: the viewBox is stretched to
+            the container width, so in-SVG circles render as ellipses and an
+            in-SVG hit area lands anywhere between a few and a few dozen real
+            pixels depending on the panel. */}
+        {labels && labels.length > 0 && (
+          <div className="chart-hit-layer" style={{ ['--_lc' as string]: color }}>
+            {data.map((v, i) => (
+              <span key={i} className="chart-hit" style={{ left: `${(i / Math.max(data.length - 1, 1)) * 100}%`, top: `${(yFor(v) / h) * 100}%` }}>
+                <span className="tip">{showTip(v, i)}</span>
+              </span>
+            ))}
+          </div>
+        )}
+      </AxisFrame>
     </div>
   );
 }
@@ -298,25 +374,62 @@ export function ChartLegend({ series }: { series: ChartSeries[] }) {
  * week look as busy as a productive one. Zero days are drawn as a sliver
  * rather than nothing, so an empty day is still a day you can hover and read.
  */
-export function GroupedBarChart({ series, labels, height = 170 }: { series: ChartSeries[]; labels: string[]; height?: number }) {
-  const max = Math.max(...series.flatMap((s) => s.data), 1);
+export function GroupedBarChart({ series, labels, height = 170, unit }: { series: ChartSeries[]; labels: string[]; height?: number; unit?: string }) {
+  const ticks = axisTicks(Math.max(...series.flatMap((s) => s.data), 0));
+  const top = ticks[0];
   return (
     <div className="chart-wrap">
       <ChartLegend series={series} />
-      <div className="chart-groups" style={{ height }} role="img"
-        aria-label={series.map((s) => `${s.name}: ${labels.map((l, i) => `${l} ${s.data[i] ?? 0}`).join(', ')}`).join(' | ')}>
-        {labels.map((label, i) => (
-          <div key={`${label}-${i}`} className="chart-group">
-            {series.map((s) => (
-              <div key={s.name} className="chart-bar"
-                style={{ height: `${((s.data[i] ?? 0) / max) * 100}%`, backgroundColor: s.color }}>
-                <span className="tip">{label} — {s.name}: {s.data[i] ?? 0}</span>
-              </div>
-            ))}
-          </div>
-        ))}
-      </div>
-      <div className="chart-x">{labels.map((l, i) => <span key={`${l}-${i}`}>{l}</span>)}</div>
+      <AxisFrame ticks={ticks} labels={labels} wide>
+        <div className="chart-groups" style={{ height }} role="img"
+          aria-label={series.map((s) => `${s.name}: ${labels.map((l, i) => `${l} ${s.data[i] ?? 0}`).join(', ')}`).join(' | ')}>
+          {labels.map((label, i) => (
+            <div key={`${label}-${i}`} className="chart-group">
+              {series.map((s) => (
+                <div key={s.name} className="chart-bar"
+                  style={{ height: `${((s.data[i] ?? 0) / top) * 100}%`, backgroundColor: s.color }}>
+                  <span className="tip">{label} — {s.name}: {s.data[i] ?? 0}{unit ?? ''}</span>
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+      </AxisFrame>
+    </div>
+  );
+}
+
+/**
+ * One column per day, split into coloured segments — the shape for "what made
+ * up this day". Each column is scaled by its own total, so the column's height
+ * is the day's total and its segments are the sources' shares of it; hovering
+ * a day names every source rather than one sliver.
+ */
+export function StackedBarChart({ series, labels, height = 180, formatValue }: { series: ChartSeries[]; labels: string[]; height?: number; formatValue?: (v: number) => string }) {
+  const show = formatValue ?? ((v: number) => String(v));
+  const totals = labels.map((_, i) => series.reduce((sum, s) => sum + (s.data[i] ?? 0), 0));
+  const ticks = axisTicks(Math.max(...totals, 0));
+  const top = ticks[0];
+  return (
+    <div className="chart-wrap">
+      <ChartLegend series={series} />
+      <AxisFrame ticks={ticks} labels={labels}>
+        <div className="chart-bars chart-bars--stack" style={{ height }} role="img"
+          aria-label={labels.map((l, i) => `${l}: ${show(totals[i])} (${series.map((s) => `${s.name} ${show(s.data[i] ?? 0)}`).join(', ')})`).join(' | ')}>
+          {labels.map((label, i) => (
+            <div key={`${label}-${i}`} className="chart-stack" style={{ height: `${(totals[i] / top) * 100}%` }}>
+              {series.map((s) => {
+                const v = s.data[i] ?? 0;
+                return v > 0 ? <span key={s.name} className="chart-seg" style={{ flexGrow: v, background: s.color }} /> : null;
+              })}
+              <span className="tip tip--multi">
+                <b>{label} — {show(totals[i])}</b>
+                {series.map((s) => <span key={s.name}><i style={{ background: s.color }} />{s.name}: {show(s.data[i] ?? 0)}</span>)}
+              </span>
+            </div>
+          ))}
+        </div>
+      </AxisFrame>
     </div>
   );
 }
@@ -330,16 +443,15 @@ export function GroupedBarChart({ series, labels, height = 170 }: { series: Char
 export function MultiLineChart({ series, labels, height = 170, formatValue }: { series: ChartSeries[]; labels: string[]; height?: number; formatValue?: (v: number) => string }) {
   const w = 300;
   const h = height;
-  const all = series.flatMap((s) => s.data);
-  const max = Math.max(...all, 1);
-  const min = Math.min(...all, 0);
-  const yFor = (v: number) => h - ((v - min) / Math.max(max - min, 1)) * (h - 20) - 10;
+  const ticks = axisTicks(Math.max(...series.flatMap((s) => s.data), 0));
+  const top = ticks[0];
+  const yFor = (v: number) => h - (v / top) * h;
   const show = formatValue ?? ((v: number) => String(v));
   return (
     <div className="chart-wrap">
       <ChartLegend series={series} />
-      <div className="chart-body">
-        <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height }} preserveAspectRatio="none" role="img"
+      <AxisFrame ticks={ticks} labels={labels}>
+        <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height, overflow: 'visible' }} preserveAspectRatio="none" role="img"
           aria-label={`Line chart, ${labels.length} days: ${series.map((s) => `${s.name} ${s.data.map(show).join(', ')}`).join('; ')}`}>
           {series.map((s) => (
             <polyline key={s.name}
@@ -348,7 +460,7 @@ export function MultiLineChart({ series, labels, height = 170, formatValue }: { 
           ))}
         </svg>
         {series.map((s) => (
-          <div key={s.name} className="chart-hit-layer" style={{ ['--_lc' as string]: s.color, height }}>
+          <div key={s.name} className="chart-hit-layer" style={{ ['--_lc' as string]: s.color }}>
             {labels.map((label, i) => (
               <span key={`${label}-${i}`} className="chart-hit"
                 style={{ left: `${(i / Math.max(labels.length - 1, 1)) * 100}%`, top: `${(yFor(s.data[i] ?? 0) / h) * 100}%` }}>
@@ -357,8 +469,7 @@ export function MultiLineChart({ series, labels, height = 170, formatValue }: { 
             ))}
           </div>
         ))}
-      </div>
-      <div className="chart-x">{labels.map((l, i) => <span key={`${l}-${i}`}>{l}</span>)}</div>
+      </AxisFrame>
     </div>
   );
 }
@@ -401,6 +512,17 @@ export function fmtNum(n: number): string {
   if (n >= 1e6) return (n / 1e6).toFixed(2).replace(/\.00$/, '') + 'M';
   if (n >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, '') + 'k';
   return String(Math.round(n * 100) / 100);
+}
+
+/**
+ * Grouped digits with no abbreviation, for figures a reader compares against
+ * each other. `fmtNum` renders a 10,000,000,000 ceiling and a
+ * 9,999,997,900 remainder as the same "10000M", which erases exactly the
+ * difference the pair exists to show.
+ */
+export function fmtExact(n: number): string {
+  const rounded = Math.round((Number(n) || 0) * 1000) / 1000;
+  return rounded.toLocaleString('en-US', { maximumFractionDigits: 3 });
 }
 
 /**

@@ -11,7 +11,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { store, type WalletProtectionMethod } from '../../store/store';
 import { api } from '../../services/api';
 import { decryptMnemonic, encryptMnemonic, hashPin } from '../../services/security';
-import { backfillWalletProtection, saveWalletCredential } from './credentialSave';
+import { backfillWalletProtection, captureWalletCredentialRollback, saveWalletCredential } from './credentialSave';
 
 vi.mock('../../services/api', () => ({
   api: {
@@ -105,6 +105,37 @@ describe('saveWalletCredential', () => {
 
     const unlocked = await decryptMnemonic(onDisk!.pinEncryptedMnemonic, 'riverstone19');
     expect(unlocked.decrypted).toBe(PHRASE);
+  });
+
+  it('restores the previous credential and persisted state after a final wallet link fails', async () => {
+    expect(await saveWalletCredential(PHRASE, 'riverstone19')).toEqual({ ok: true });
+    const before = walletFields();
+    const rollback = captureWalletCredentialRollback();
+
+    expect(await saveWalletCredential(PHRASE, '13579246', {
+      method: 'pin',
+      currentSecret: 'riverstone19',
+      currentMethod: 'cipher',
+    })).toEqual({ ok: true });
+    expect(store.getEnrolledWalletMethods()).toEqual(['pin', 'cipher']);
+
+    expect(await rollback()).toBe(true);
+    expect(walletFields()).toEqual(before);
+    expect(store.getEnrolledWalletMethods()).toEqual(['cipher']);
+    expect(store.readPersistedWalletSecrets()?.credentials?.cipher?.hash).toBe(before.credentials.cipher?.hash);
+    expect(store.readPersistedWalletSecrets()?.credentials?.pin).toBeUndefined();
+  });
+
+  it('does not resurrect a disconnected wallet during rollback', async () => {
+    expect(await saveWalletCredential(PHRASE, 'riverstone19')).toEqual({ ok: true });
+    const rollback = captureWalletCredentialRollback();
+    store.disconnectWallet();
+    store.state.wallet.pinEncryptedMnemonic = '';
+
+    expect(await rollback()).toBe(true);
+    expect(store.isWalletDisconnected()).toBe(true);
+    expect(store.state.wallet.pinEncryptedMnemonic).toBe('');
+    expect(store.state.wallet.credentials).toEqual({});
   });
 
   it('rolls back and says so when the browser refuses the write', async () => {

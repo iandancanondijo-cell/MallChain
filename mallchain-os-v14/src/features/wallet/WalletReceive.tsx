@@ -10,17 +10,22 @@ import { useWalletData } from '../../hooks/useWalletData';
 import { useLivePrice } from '../../hooks/useLivePrice';
 import { useCurrencyConverter } from '../../services/currency';
 import { receiveApi, type ReceiveIntentView, type ReceiveCodeView } from '../../services/receiveApi';
+import { appLink } from '../../services/appLinks';
 import { AccountPicture } from '../../components/WalletIdentity';
 
 /**
  * Receive — QR showcase + copy/share + live "awaiting payment".
  *
  * The QR no longer encodes a bare address: it encodes the LIVE-NETWORK
- * session link (`<origin>/#/wallet/send?to=<address>[&amount=<stated>]`)
- * so scanning it opens the Mallchain network send page pre-filled for
- * this wallet. When the receiver STATES an amount for the session, any
- * wallet→wallet transfer to this address must send exactly that figure —
- * the backend rejects deviations and the session fails for both sides.
+ * session link (`https://mallchain.network/#/wallet/send?to=<address>
+ * [&amount=<stated>][&scan=<one-time code>]`) so scanning it with any
+ * phone camera opens a browser on the Mallchain send page, pre-filled for
+ * this wallet. The link is built from the public app base rather than this
+ * client's own origin, so a code printed by the desktop app, a PWA or a
+ * localhost build scans identically. When the receiver STATES an amount for
+ * the session, any wallet→wallet transfer to this address must send exactly
+ * that figure — the backend rejects deviations and the session fails for both
+ * sides.
  */
 export default function WalletReceive() {
   useStoreVersion();
@@ -55,16 +60,16 @@ export default function WalletReceive() {
 
   useWalletData(addr || null);
 
-  // The live-network link the QR points at (works on mallchain.network in
-  // production and on the dev origin locally — same app, same route).
+  // The live-network link the QR points at. It always names the public app
+  // host, never this client's origin, so the code a payer scans opens a browser
+  // page they can actually reach from their own phone.
   // When a one-time scan code is live it rides along as &scan=…, so the QR
   // and the copied link are exactly as single-use as each other.
   const scanToken = code?.token ?? null;
   const sessionLink = useMemo(() => {
     if (!addr) return '';
-    const base = `${window.location.origin}${window.location.pathname}`;
     const amt = intent && intent.status === 'active' ? intent.amountMlcns : null;
-    return `${base}#/wallet/send?to=${addr}${amt ? `&amount=${amt}` : ''}${scanToken ? `&scan=${scanToken}` : ''}`;
+    return appLink('wallet/send', { to: addr, amount: amt, scan: scanToken });
   }, [addr, intent, scanToken]);
 
   useEffect(() => {
@@ -326,7 +331,7 @@ export default function WalletReceive() {
         </div>
         <div className="wo-hero-body">
           <div className="wo-hero-title text-gradient">Receive MALL</div>
-          <div className="wo-hero-sub">Scan-to-pay QR opens the live network — state an amount to lock the price</div>
+          <div className="wo-hero-sub">Scan-to-pay QR opens Mallchain in any browser — state an amount to lock the price</div>
         </div>
       </div>
 
@@ -334,7 +339,7 @@ export default function WalletReceive() {
       <div className="wo-qr-section card-glow bg-gradient-card" style={{ maxWidth: 560 }}>
         <div className="wo-qr-frame">
           {code && qrDataUrl ? (
-            <img src={qrDataUrl} alt="One-time payment QR code — opens the Mallchain network with this wallet loaded" width={220} height={220} style={{ borderRadius: 8 }} />
+            <img src={qrDataUrl} alt="One-time payment QR code — opens Mallchain in a browser with this wallet loaded" width={220} height={220} style={{ borderRadius: 8 }} />
           ) : (
             <div
               style={{

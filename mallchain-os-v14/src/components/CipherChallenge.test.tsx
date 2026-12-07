@@ -165,6 +165,44 @@ describe('CipherChallengeHost', () => {
     expect(store.getEnrolledWalletMethods()).toEqual(['pin', 'cipher']);
   }, 30000);
 
+  it('accepts a valid PIN stored under the legacy cipher slot when the server has no hash', async () => {
+    const pinHash = await hashPin('13579246');
+    const encrypted = await encryptMnemonic(PHRASE, '13579246');
+    const w = store.state.wallet;
+    w.mnemonic = '';
+    w.credentials = { cipher: { hash: pinHash.hash!, encryptedMnemonic: encrypted.encrypted! } };
+    w.activeProtectionMethod = 'cipher';
+    w.protectionVersion = 0;
+    store.commit();
+
+    let setPinCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/verify-pin')) {
+        return jsonResponse(400, { ok: false, code: 'no_pin_set', error: 'No wallet secret is set for this account.' });
+      }
+      if (url.includes('/pin-status')) {
+        return jsonResponse(200, { ok: true, hasSecretSet: false, protectionVersion: 0, methods: [], activeMethod: '' });
+      }
+      if (url.includes('/set-pin')) {
+        setPinCalls += 1;
+        return jsonResponse(200, { ok: true, methods: ['pin'], activeMethod: 'pin', protectionVersion: 1, hasSecretSet: true });
+      }
+      return jsonResponse(200, { ok: true, csrfToken: 'test-csrf' });
+    }));
+
+    render(<CipherChallengeHost />);
+    const granted = requestMnemonic();
+    await screen.findByText(/Tap the glyphs of the cipher/i);
+    carve('13579246');
+    fireEvent.click(screen.getByRole('button', { name: /^Unlock$/i }));
+
+    await expect(granted).resolves.toBe(PHRASE);
+    expect(store.state.wallet.address).not.toBe('');
+    expect(store.getActiveWalletMethod()).toBe('pin');
+    await waitFor(() => expect(setPinCalls).toBe(1));
+  }, 30000);
+
   it('unlocks with a correct cipher the server rejects, without spending a strike', async () => {
     // The stale-mirror case: the device holds a ciphertext this secret opens,
     // but the server's bcrypt mirror is from a legacy record and no longer
@@ -212,6 +250,46 @@ describe('CipherChallengeHost', () => {
     expect(store.state.wallet.address).toBe('mallchain1qlegacylegacylegacylegacylegxk3');
     expect(screen.queryByText(/Wrong cipher/i)).toBeNull();
     await waitFor(() => expect(setPinCalls).toBe(1));
+  }, 30000);
+
+  it('repairs a stale server mirror with the PIN method, not its legacy cipher slot', async () => {
+    const pinHash = await hashPin('13579246');
+    const encrypted = await encryptMnemonic(PHRASE, '13579246');
+    const w = store.state.wallet;
+    w.mnemonic = '';
+    w.credentials = { cipher: { hash: pinHash.hash!, encryptedMnemonic: encrypted.encrypted! } };
+    w.activeProtectionMethod = 'cipher';
+    w.protectionVersion = 0;
+    w.linkedOnServer = true;
+    store.commit();
+
+    const enrollments: Array<{ method?: string }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/verify-pin')) {
+        return jsonResponse(401, { ok: false, code: 'invalid_secret', valid: false, locked: false, attemptsRemaining: 2, error: 'Incorrect wallet secret' });
+      }
+      if (url.includes('/pin-status')) {
+        return jsonResponse(200, { ok: true, hasSecretSet: true, protectionVersion: 0, methods: [], activeMethod: '' });
+      }
+      if (url.includes('/set-pin')) {
+        enrollments.push(JSON.parse(String(init?.body)));
+        return jsonResponse(200, { ok: true, methods: ['pin'], activeMethod: 'pin', protectionVersion: 1, hasSecretSet: true });
+      }
+      return jsonResponse(200, { ok: true, csrfToken: 'test-csrf' });
+    }));
+
+    render(<CipherChallengeHost />);
+    const granted = requestMnemonic();
+    await screen.findByText(/Tap the glyphs of the cipher/i);
+    carve('13579246');
+    fireEvent.click(screen.getByRole('button', { name: /^Unlock$/i }));
+
+    await expect(granted).resolves.toBe(PHRASE);
+    await waitFor(() => expect(enrollments).toHaveLength(1));
+    expect(enrollments[0].method).toBe('pin');
+    expect(store.getActiveWalletMethod()).toBe('pin');
+    expect(screen.queryByText(/Wrong cipher/i)).toBeNull();
   }, 30000);
 
   it('opens the cipher blob even when the server labels the match as pin', async () => {

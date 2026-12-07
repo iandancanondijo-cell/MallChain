@@ -1,0 +1,330 @@
+/**
+ * Mission Control dark palette.
+ *
+ * global.css keeps `:root` on the light "editorial ledger" values so the first
+ * paint a crawler or a no-JS visitor sees is the one that has always shipped.
+ * This file is the other half: gated on html[data-theme='dark'] (specificity
+ * 0,1,1, so it wins over `:root` regardless of chunk order) it re-points the
+ * same tokens at a cool near-black canvas and warms them back up with the
+ * brand's amber.
+ *
+ * Component CSS was authored dark first, so most surfaces need nothing here —
+ * the roles below are the ones the light redesign re-pointed at paper, plus
+ * the ambience (blur, glow, section washes) that solid paper deliberately
+ * switched off.
+ */
+
+html[data-theme='dark'] {
+  /* ── backgrounds / surfaces ──
+     Blue-black ground, raised panels stepping up in luminance. Solid surfaces
+     stay solid; translucency is reserved for the glass roles. */
+  --bg-0: #0b0d12;
+  --bg-1: #101420;
+  --bg-2: #161b28;
+  --bg-3: #1d2331;
+  --surface-0: #12161f;
+  --surface-1: #171c27;
+  --surface-2: #1e2532;
+  --surface-3: #272f3e;
+  --surface-hover: rgba(255, 255, 255, 0.05);
+  --paper: #0b0d12;
+
+  /* ── text ── */
+  --txt-1: #ecebe6;
+  --txt-2: #a4aab8;
+  --txt-3: #6d7484;
+
+  /* ── accent / brand ──
+     On paper --accent is a deep bronze you read *against* the page. On a dark
+     ground it inverts: amber that reads *out of* the page, with near-black ink
+     when it becomes a fill. */
+  --gold: #ffc83d;
+  --gold-2: #e0a12f;
+  --gold-dark: #b2791a;
+  --gold-dim: rgba(255, 200, 61, 0.13);
+  --gold-ink: #16181d;
+  --brand: #ffc83d;
+  --brand-2: #e0a12f;
+  --green: #34d399;
+  --green-2: #10b981;
+  --red: #f87171;
+  --red-2: #ef4444;
+  --cyan: #22d3ee;
+  --purple: #c084fc;
+  --emerald: #34d399;
+  --blue: #7aa2f7;
+
+  /* ── semantic status ── */
+  --success: #34d399;
+  --success-dim: rgba(52, 211, 153, 0.12);
+  --success-border: rgba(52, 211, 153, 0.32);
+  --warning: #fbbf24;
+  --warning-dim: rgba(251, 191, 36, 0.12);
+  --warning-border: rgba(251, 191, 36, 0.32);
+  --error: #f87171;
+  --error-dim: rgba(248, 113, 113, 0.12);
+  --error-border: rgba(248, 113, 113, 0.32);
+  --info: #7aa2f7;
+  --info-dim: rgba(122, 162, 247, 0.12);
+
+  /* ── borders / lines ── */
+  --border: #232a38;
+  --border-soft: #1a202b;
+  --line-1: #202735;
+  --line-2: #303a4c;
+  --glass-bg: rgba(18, 22, 31, 0.72);
+  --glass-bg-heavy: rgba(11, 13, 18, 0.92);
+  --glass-border: rgba(255, 255, 255, 0.08);
+  --glass-border-hover: rgba(255, 255, 255, 0.18);
+  --glass-blur: 14px;
+  --glass-blur-heavy: 20px;
+
+  /* ── shadows ──
+     Elevation on a dark ground reads as depth only if the shadow is black and
+     the top edge catches light, so the lifts are deeper and glow returns. */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.5);
+  --shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.5);
+  --shadow-lg: 0 18px 44px rgba(0, 0, 0, 0.6);
+  --shadow-xl: 0 28px 70px rgba(0, 0, 0, 0.7);
+  --shadow-glow: 0 0 30px rgba(var(--accent-rgb), 0.10);
+  --shadow-gold: 0 6px 20px rgba(var(--accent-rgb), 0.22);
+  --shadow-gold-lg: 0 16px 44px rgba(var(--accent-rgb), 0.28);
+
+  color-scheme: dark;
+  background: var(--bg-0);
+  color: var(--txt-1);
+}
+
+/* Section ambience: the light theme ran each section cool so brand gold stayed
+   legible on paper. On black the same hues are the glow, so they go back up. */
+:where(html[data-theme='dark']) [data-section='wallet']       { --section-accent: #34d399; --section-accent-rgb: 52, 211, 153;  --section-glow: 0.09; }
+:where(html[data-theme='dark']) [data-section='marketplace']  { --section-accent: #ffc83d; --section-accent-rgb: 255, 200, 61;  --section-glow: 0.09; }
+:where(html[data-theme='dark']) [data-section='staking']      { --section-accent: #4ade80; --section-accent-rgb: 74, 222, 128;  --section-glow: 0.09; }
+:where(html[data-theme='dark']) [data-section='governance']   { --section-accent: #c084fc; --section-accent-rgb: 192, 132, 252; --section-glow: 0.09; }
+:where(html[data-theme='dark']) [data-section='mines']        { --section-accent: #22d3ee; --section-accent-rgb: 34, 211, 238;  --section-glow: 0.09; }
+:where(html[data-theme='dark']) [data-section='creator-space']{ --section-accent: #c084fc; --section-accent-rgb: 192, 132, 252; --section-glow: 0.09; }
+:where(html[data-theme='dark']) [data-section='validators']   { --section-accent: #7aa2f7; --section-accent-rgb: 122, 162, 247; --section-glow: 0.09; }
+:where(html[data-theme='dark']) [data-section='explorer']     { --section-accent: #22d3ee; --section-accent-rgb: 34, 211, 238;  --section-glow: 0.07; }
+:where(html[data-theme='dark']) [data-section='economy']      { --section-accent: #2dd4bf; --section-accent-rgb: 45, 212, 191;  --section-glow: 0.07; }
+:where(html[data-theme='dark']) [data-section='messaging']    { --section-accent: #fb7185; --section-accent-rgb: 251, 113, 133; --section-glow: 0.09; }
+:where(html[data-theme='dark']) [data-section='settings']     { --section-accent: #94a3b8; --section-accent-rgb: 148, 163, 184; --section-glow: 0.06; }
+:where(html[data-theme='dark']) [data-section='referrals']    { --section-accent: #22d3ee; --section-accent-rgb: 34, 211, 238;  --section-glow: 0.07; }
+:where(html[data-theme='dark']) [data-section='help']         { --section-accent: #94a3b8; --section-accent-rgb: 148, 163, 184; --section-glow: 0.06; }
+:where(html[data-theme='dark']) [data-section='admin']        { --section-accent: #94a3b8; --section-accent-rgb: 148, 163, 184; --section-glow: 0.06; }
+/* Gold is reserved for the dashboard, and it is set by applyAccent() as an
+   inline style, which no selector here can beat. theme.ts keeps that write in
+   step with the mode instead. */
+
+/* The rail's colour families are the same map in dark, lifted a step: hues
+   around #0f7a54 read as near-black on #0b0d12, so the "colourful sidebar"
+   that makes the rail legible on paper goes missing. Matches global.css's
+   specificity, and this file is imported after it. */
+:where(html[data-theme='dark']) :is(.side-group, .side-item)[data-tone='wallet']      { --tone: #34d399; --tone-rgb: 52, 211, 153; }
+:where(html[data-theme='dark']) :is(.side-group, .side-item)[data-tone='marketplace'] { --tone: #fb923c; --tone-rgb: 251, 146, 60; }
+:where(html[data-theme='dark']) :is(.side-group, .side-item)[data-tone='staking']     { --tone: #4ade80; --tone-rgb: 74, 222, 128; }
+:where(html[data-theme='dark']) :is(.side-group, .side-item)[data-tone='governance']  { --tone: #c084fc; --tone-rgb: 192, 132, 252; }
+:where(html[data-theme='dark']) :is(.side-group, .side-item)[data-tone='mines']       { --tone: #22d3ee; --tone-rgb: 34, 211, 238; }
+:where(html[data-theme='dark']) :is(.side-group, .side-item)[data-tone='creator']     { --tone: #fb7185; --tone-rgb: 251, 113, 133; }
+:where(html[data-theme='dark']) :is(.side-group, .side-item)[data-tone='validators']  { --tone: #7aa2f7; --tone-rgb: 122, 162, 247; }
+:where(html[data-theme='dark']) :is(.side-group, .side-item)[data-tone='explorer']    { --tone: #2dd4bf; --tone-rgb: 45, 212, 191; }
+:where(html[data-theme='dark']) :is(.side-group, .side-item)[data-tone='ecosystem']   { --tone: #a78bfa; --tone-rgb: 167, 139, 250; }
+
+/* ── surfaces the light redesign re-pointed at paper ── */
+:where(html[data-theme='dark']) .tb-search,
+:where(html[data-theme='dark']) .tb-icon,
+:where(html[data-theme='dark']) .tb-wallet,
+:where(html[data-theme='dark']) .dash-connect-card,
+:where(html[data-theme='dark']) .dash-mini-chart,
+:where(html[data-theme='dark']) .dash-tx-icon,
+:where(html[data-theme='dark']) .dash-action-card,
+:where(html[data-theme='dark']) .wallet-addr-chip,
+:where(html[data-theme='dark']) .wallet-settings-btn,
+:where(html[data-theme='dark']) .wallet-connect-card,
+:where(html[data-theme='dark']) .wallet-action-tile,
+:where(html[data-theme='dark']) .btn-ghost,
+:where(html[data-theme='dark']) .input,
+:where(html[data-theme='dark']) .chip,
+:where(html[data-theme='dark']) .glass-frost {
+  background: rgba(255, 255, 255, 0.04);
+}
+:where(html[data-theme='dark']) .tb-search:focus-within,
+:where(html[data-theme='dark']) .input:focus { background: rgba(255, 255, 255, 0.07); }
+:where(html[data-theme='dark']) .tb-wallet:hover,
+:where(html[data-theme='dark']) .tb-user:hover,
+:where(html[data-theme='dark']) .wallet-addr-chip:hover,
+:where(html[data-theme='dark']) .wallet-settings-btn:hover,
+:where(html[data-theme='dark']) .seg:hover,
+:where(html[data-theme='dark']) .nc-chips button:hover { background: rgba(255, 255, 255, 0.08); }
+:where(html[data-theme='dark']) .tbl th { background: rgba(255, 255, 255, 0.045); }
+:where(html[data-theme='dark']) .banner-detail,
+:where(html[data-theme='dark']) .tb-nf-details { background: var(--surface-2); }
+
+/* Solid accent fills take near-black ink, not white. */
+:where(html[data-theme='dark']) .side-item .badge,
+:where(html[data-theme='dark']) .avatar,
+:where(html[data-theme='dark']) .seg.active,
+:where(html[data-theme='dark']) .step.active .dot,
+:where(html[data-theme='dark']) .step.done .dot,
+:where(html[data-theme='dark']) .btn-primary,
+:where(html[data-theme='dark']) .tb-nf-count.unread,
+:where(html[data-theme='dark']) .nc-chips button.on { color: #16181d; }
+:where(html[data-theme='dark']) .avatar { background: linear-gradient(135deg, var(--accent), var(--accent-2)); }
+:where(html[data-theme='dark']) .btn-primary {
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  box-shadow: 0 6px 20px rgba(var(--section-accent-rgb), 0.28);
+}
+:where(html[data-theme='dark']) .btn-ghost .spin,
+:where(html[data-theme='dark']) .btn-danger .spin { border-color: rgba(255, 255, 255, 0.25); border-top-color: currentColor; }
+
+:where(html[data-theme='dark']) .shimmer {
+  background-image: linear-gradient(90deg, rgba(255, 255, 255, 0.04) 0%, rgba(255, 255, 255, 0.09) 50%, rgba(255, 255, 255, 0.04) 100%);
+}
+:where(html[data-theme='dark']) .tb-nf-skel-row .sk-ico::after,
+:where(html[data-theme='dark']) .tb-nf-skel-row .sk-line::after,
+:where(html[data-theme='dark']) .nc-skel-row .sk-ico::after,
+:where(html[data-theme='dark']) .nc-skel-row .sk-line::after {
+  background: linear-gradient(105deg, transparent 40%, rgba(255, 255, 255, 0.07) 50%, transparent 60%);
+}
+
+:where(html[data-theme='dark']) .card { box-shadow: var(--shadow); border-color: var(--glass-border); }
+:where(html[data-theme='dark']) .card-hover:hover { box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55); border-color: var(--glass-border-hover); }
+:where(html[data-theme='dark']) .dash-hero { background: linear-gradient(135deg, rgba(var(--section-accent-rgb), 0.14), var(--surface-0) 62%); }
+:where(html[data-theme='dark']) .mc-hero,
+:where(html[data-theme='dark']) .wallet-hero { background: linear-gradient(135deg, rgba(var(--section-accent-rgb), 0.13), var(--surface-0) 66%); }
+:where(html[data-theme='dark']) .wallet-asset-card { background: linear-gradient(135deg, rgba(var(--section-accent-rgb), 0.10), var(--surface-0)); }
+
+:where(html[data-theme='dark']) .text-gradient-gold { background-image: linear-gradient(135deg, #ffd873, #ffc83d, #e0a12f); }
+:where(html[data-theme='dark']) .text-gradient { background-image: linear-gradient(135deg, var(--section-accent), var(--txt-1) 85%); }
+
+/* ── scoped dark panels ──
+   The inverse of theme-light.css: those palettes were flipped to paper, so the
+   dark mode restores the void behind the front door, the console and the
+   public documents. */
+:where(html[data-theme='dark']) .auth-root.auth-root {
+  --_bg: #070912;
+  --_paper: #ecebe6;
+  --_dim: #8b93a5;
+  --_line: rgba(255, 255, 255, 0.10);
+  --_line-strong: rgba(255, 255, 255, 0.20);
+  --_glass: rgba(14, 18, 28, 0.72);
+  --_glass-border: rgba(255, 255, 255, 0.10);
+  --_input-bg: rgba(255, 255, 255, 0.05);
+  color-scheme: dark;
+  background:
+    radial-gradient(1100px 720px at 50% -8%, rgba(255, 200, 61, 0.07), transparent 60%),
+    var(--_bg);
+}
+
+:where(html[data-theme='dark']) .auth-root .pills span {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: var(--_line);
+  color: var(--txt-2);
+}
+
+:where(html[data-theme='dark']) .auth-root .card {
+  background: var(--_glass);
+  border: 1px solid var(--_glass-border);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.55);
+}
+
+:where(html[data-theme='dark']) .auth-root .switch {
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--_line);
+}
+
+:where(html[data-theme='dark']) .auth-root .switch-icon.active {
+  color: #16181d;
+  background: var(--accent);
+}
+
+:where(html[data-theme='dark']) .auth-root .field .box input {
+  background: var(--_input-bg);
+  border-color: var(--_line);
+  color: var(--txt-1);
+}
+:where(html[data-theme='dark']) .auth-root .field .box input:focus {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.18);
+}
+:where(html[data-theme='dark']) .auth-root .field .box input::placeholder { color: #5d6577; }
+:where(html[data-theme='dark']) .auth-root .vignette { opacity: 1; }
+:where(html[data-theme='dark']) .auth-root .blob.a,
+:where(html[data-theme='dark']) .auth-root .blob.b { opacity: 0.5; }
+
+:where(html[data-theme='dark']) .admin-shell.admin-shell {
+  --admin-line: rgba(255, 255, 255, 0.09);
+  --admin-line-soft: rgba(255, 255, 255, 0.06);
+  --admin-panel: #12161f;
+  --admin-panel-raised: #171c27;
+  background: var(--bg-0);
+  color: var(--txt-1);
+}
+:where(html[data-theme='dark']) .admin-shell .admin-workspace .input,
+:where(html[data-theme='dark']) .admin-shell .admin-workspace input,
+:where(html[data-theme='dark']) .admin-shell .admin-workspace textarea,
+:where(html[data-theme='dark']) .admin-shell .admin-workspace select,
+:where(html[data-theme='dark']) .admin-shell .tbl th,
+:where(html[data-theme='dark']) .admin-shell .admin-state {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: var(--admin-line);
+  color: var(--txt-1);
+}
+:where(html[data-theme='dark']) .admin-shell input::placeholder,
+:where(html[data-theme='dark']) .admin-shell textarea::placeholder { color: #5d6577; }
+:where(html[data-theme='dark']) .admin-shell .tbl th { color: var(--txt-2); }
+
+:where(html[data-theme='dark']) .public-folio.public-folio {
+  --folio-bg: #0b0d12;
+  --folio-panel: #12161f;
+  --folio-ink: #ecebe6;
+  --folio-muted: #8b93a5;
+  --folio-line: rgba(255, 255, 255, 0.10);
+  --folio-gold: #ffc83d;
+  --folio-mint: #34d399;
+  background: var(--folio-bg);
+  color: var(--folio-ink);
+  color-scheme: dark;
+}
+:where(html[data-theme='dark']) .public-folio .public-folio-header {
+  background: rgba(11, 13, 18, 0.86);
+  border-bottom: 1px solid var(--folio-line);
+}
+:where(html[data-theme='dark']) .public-folio .public-folio-skip {
+  color: #16181d;
+  background: var(--gold);
+}
+
+/* Routed content keeps the ambient washes its own CSS defines: theme-light.css
+   deletes them with `content: none`, and that rule cannot match here. */
+
+:where(html[data-theme='dark']) .loading-state.loading-state {
+  background: #070912;
+  border-color: rgba(255, 255, 255, 0.08);
+}
+:where(html[data-theme='dark']) .loading-state .loading-state-text { color: var(--txt-2); }
+
+:where(html[data-theme='dark']) .input.input,
+:where(html[data-theme='dark']) .textarea.textarea,
+:where(html[data-theme='dark']) .select.select {
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid var(--border);
+  color: var(--txt-1);
+}
+:where(html[data-theme='dark']) .input.input::placeholder,
+:where(html[data-theme='dark']) .textarea.textarea::placeholder { color: #5d6577; }
+:where(html[data-theme='dark']) .input.input:focus,
+:where(html[data-theme='dark']) .textarea.textarea:focus,
+:where(html[data-theme='dark']) .select.select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.18);
+}
+
+:where(html[data-theme='dark']) .badge.badge {
+  color: var(--accent);
+  background: var(--gold-dim);
+  border: 1px solid rgba(var(--accent-rgb), 0.26);
+}

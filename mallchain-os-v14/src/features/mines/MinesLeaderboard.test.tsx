@@ -21,9 +21,13 @@ import { describe, test, expect, vi, beforeEach } from 'vitest';
 import { render, screen, waitFor, cleanup, fireEvent } from '@testing-library/react';
 import MinesLeaderboard from './MinesLeaderboard';
 import { store } from '../../store/store';
-import { minesApi } from '../../services/minesApi';
+import { minesApi, type LeaderAnalyticsFeed, type LeaderSnapshotPoint, type MinesLifetimeStats } from '../../services/minesApi';
 
-vi.mock('../../services/minesApi', () => ({
+// The colour and label maps stay real: the lifetime breakdown under the board
+// has to name its groups exactly as the earnings screen does, and a mocked
+// sourceLabel would let a rename pass unnoticed.
+vi.mock('../../services/minesApi', async (importActual) => ({
+  ...(await importActual<typeof import('../../services/minesApi')>()),
   minesApi: {
     campaignLeaderboard: vi.fn(),
     getProfile: vi.fn(),
@@ -33,6 +37,10 @@ vi.mock('../../services/minesApi', () => ({
     // it eagerly, so its call has to exist in this mock even in tests that
     // never leave the participants tab.
     getReviewerLeaderboard: vi.fn(),
+    // Two platform-level reads the participation measures and the lifetime card
+    // run on, kept out of the board's own error state.
+    leaderAnalytics: vi.fn(),
+    lifetimeStats: vi.fn(),
   },
 }));
 
@@ -62,7 +70,81 @@ const summary = { approvedMlpts: 1200, approvedCount: 40 };
 /** This account is #1 of the three on the board — the boring, common answer. */
 const RANK_1 = { ranked: true, rank: 1, earned: 1200, tasks: 40, totalParticipants: 3, boardLimit: 50 };
 
-async function mount(rows: unknown[], earnings: unknown = { ...summary }, rank: unknown = RANK_1, meta: Record<string, unknown> = {}) {
+/** Snapshot hour keys as the recorder writes them: "YYYY-MM-DDTHH", UTC. */
+const utcHour = (back: number) => new Date(Math.floor(Date.now() / 3_600_000) * 3_600_000 - back * 3_600_000).toISOString().slice(0, 13);
+
+function snapshot(hour: string, over: Partial<LeaderSnapshotPoint> = {}): LeaderSnapshotPoint {
+  return {
+    hour,
+    captured_at: `${hour}:00:00Z`,
+    participants: 3,
+    listed: 3,
+    hidden: 0,
+    board_available: true,
+    board_reason: null,
+    all_time_leader: { name: 'miner-one', earned: 1200, tasks: 40 },
+    hourly_leader: { name: 'miner-two', earned: 30 },
+    hour_total_mlpts: 90,
+    hour_earners: 3,
+    hour_hidden: 0,
+    hour_unaccounted_mlpts: 0,
+    hour_scope: 'the hour before the snapshot',
+    my_position: 1,
+    ...over,
+  };
+}
+
+function leadersFeed(series: LeaderSnapshotPoint[]): LeaderAnalyticsFeed {
+  return {
+    series,
+    my_account: 'a2f73349b9c4464552faec93',
+    coverage: {
+      recorded_hours: series.length,
+      span_hours: series.length,
+      missing_hours: [],
+      earliest: series[0]?.hour ?? null,
+      latest: series[series.length - 1]?.hour ?? null,
+      first_capture: series[0]?.hour ?? null,
+    },
+    source: 'participation_snapshots',
+  };
+}
+
+function lifetime(over: Record<string, unknown> = {}): MinesLifetimeStats {
+  return {
+    currency: 'MLPTS',
+    tasks_ever_posted: 46,
+    tasks_active_now: 7,
+    proofs_ever_filed: 310,
+    proofs_awarded: 288,
+    mlpts_earned: 250_000,
+    kes_equivalent: 500_000,
+    mlpts_by_source: { tasks: 150_000, reviewer: 60_000, referrals: 30_000, purchases: 10_000 },
+    mlpts_held_now: 180_000,
+    accounts: 12,
+    conversions: {
+      count: 9,
+      kes: 140_000,
+      mlcns: 233_333,
+      mlpts_redeemed_recorded: 70_000,
+      mlpts_redeemed_estimated: 0,
+      estimated: false,
+    },
+    since: '2026-02-01T00:00:00.000Z',
+    price_kes: 2,
+    price_source: 'environment',
+    source: 'campaigns',
+    ...over,
+  };
+}
+
+async function mount(
+  rows: unknown[],
+  earnings: unknown = { ...summary },
+  rank: unknown = RANK_1,
+  meta: Record<string, unknown> = {},
+  feeds: { leaders?: LeaderAnalyticsFeed; lifetime?: MinesLifetimeStats } = {},
+) {
   vi.mocked(minesApi.campaignLeaderboard).mockResolvedValue({
     ok: true,
     data: { entries: rows, meta: { totalParticipants: rows.length, boardLimit: 50, ...meta } },
@@ -76,6 +158,12 @@ async function mount(rows: unknown[], earnings: unknown = { ...summary }, rank: 
     ok: true,
     data: { entries: [], meta: { totalReviewers: 0, boardLimit: 50, approval_list_available: true, ranking: 'mining_reputation, then total_earnings', requires: 'an active reviewer bond' } },
   } as never);
+  vi.mocked(minesApi.leaderAnalytics).mockResolvedValue(
+    (feeds.leaders ? { ok: true, data: feeds.leaders } : { ok: true, data: leadersFeed([]) }) as never,
+  );
+  vi.mocked(minesApi.lifetimeStats).mockResolvedValue(
+    (feeds.lifetime ? { ok: true, data: feeds.lifetime } : { ok: false, error: 'lifetime read stub' }) as never,
+  );
   const view = render(<MinesLeaderboard />);
   await waitFor(() => expect(screen.getByText('miner-one')).toBeTruthy());
   return view;
@@ -91,6 +179,10 @@ beforeEach(() => {
   // The rows assert "KES" digits; the default detection would follow the
   // test runner's locale and format them as dollars instead.
   store.state.prefs.currency = 'KES';
+  // Defaults for the two platform reads, so a test that renders the board
+  // without mount() — the failure cases — does not call an undefined method.
+  vi.mocked(minesApi.leaderAnalytics).mockResolvedValue({ ok: true, data: leadersFeed([]) } as never);
+  vi.mocked(minesApi.lifetimeStats).mockResolvedValue({ ok: false, error: 'not read' } as never);
 });
 
 describe('the Mallpoints figure', () => {
@@ -340,5 +432,192 @@ describe('what a participant chose to hide', () => {
     await mount([ENTRY()]);
     expect(screen.queryByText(/hid their activity/)).toBeNull();
     expect(screen.getByText(/Showing 1 of 1 ranked participant/)).toBeTruthy();
+  });
+});
+
+/** Scopes an assertion to one card so a figure cannot be matched elsewhere. */
+const cardOf = (heading: string) => screen.getByText(heading).closest('.card') as HTMLElement;
+
+describe('how far a participant has come', () => {
+  test('the doughnut is your Mallpoints against the top earner, not against yourself', async () => {
+    await mount(
+      [ENTRY({ earned: 1200 }), ENTRY({ id: 'p2', name: 'miner-two', position: 2, earned: 600 })],
+      { approvedMlpts: 300, approvedCount: 12 },
+      { ranked: true, rank: 3, earned: 300, tasks: 12, totalParticipants: 3, boardLimit: 50 },
+    );
+    const ring = document.querySelector('.score-ring') as HTMLElement;
+    // 300 of the leader's 1200. An account could never see a full circle while
+    // ranked third, which is what comparing your total to itself allowed.
+    expect(ring.querySelector('.ring-txt')?.textContent).toBe('25%');
+    expect(ring.querySelector('svg')?.getAttribute('aria-label')).toContain('share of the top earner');
+  });
+
+  test('prints no percentage when the board has no earning leader to divide by', async () => {
+    // leaderEarned 0 makes the ratio undefined. Rendering it as 0% would be a
+    // claim about the participant; rendering NaN would be a bug.
+    await mount([ENTRY({ earned: 0 })]);
+    const ring = document.querySelector('.score-ring') as HTMLElement;
+    expect(ring.querySelector('.ring-txt')?.textContent).toBe('—');
+    expect(document.body.textContent).not.toMatch(/NaN%|Infinity/);
+  });
+
+  test('states the pool you are ahead of as a count and a share', async () => {
+    await mount(
+      [ENTRY()],
+      { approvedMlpts: 300, approvedCount: 12 },
+      { ranked: true, rank: 57, earned: 300, tasks: 12, totalParticipants: 120, boardLimit: 50 },
+      { totalParticipants: 120 },
+    );
+    const behind = screen.getByText('Participants behind you').parentElement as HTMLElement;
+    expect(behind.querySelector('.num')?.textContent).toContain('63');
+    expect(behind.textContent).toContain('Ahead of 63 of the 120 ranked participants, which is 53% of the pool.');
+    expect(behind.querySelector('.src')?.textContent).toContain('leaderboard/me · #57');
+  });
+
+  test('the leader is told they lead, and by how much', async () => {
+    await mount(
+      [ENTRY({ earned: 1200 }), ENTRY({ id: 'p2', name: 'miner-two', position: 2, earned: 1000 })],
+      summary,
+      // Ranked 1 in a pool of 1: "behind you" is a count over the ranked pool,
+      // not over the rows this page happens to display.
+      { ranked: true, rank: 1, earned: 1200, tasks: 40, totalParticipants: 1, boardLimit: 50 },
+    );
+    expect(screen.getByText('Participants behind you').parentElement?.textContent).toContain('Nobody ranked is behind you');
+    const gap = screen.getByText('Gap to the place above').parentElement as HTMLElement;
+    expect(gap.querySelector('.num')?.textContent).toContain('None — you are #1');
+    expect(gap.textContent).toContain('Leading the second place by 200 MLPTS.');
+  });
+
+  test('the gap to the place above is measured to that rank, not the nearest visible row', async () => {
+    // 57th of 120 with only the top 50 listed: #56 is on the board, so the gap
+    // is a number; on a sparser slice it would have to be refused.
+    const rows = Array.from({ length: 57 }, (_, i) => ENTRY({
+      id: `p${i}`,
+      name: i === 0 ? 'miner-one' : `miner-${i}`,
+      position: i + 1,
+      earned: 1200 - i * 10,
+    }));
+    await mount(
+      rows,
+      { approvedMlpts: 640, approvedCount: 12 },
+      { ranked: true, rank: 57, earned: 640, tasks: 12, totalParticipants: 120, boardLimit: 57 },
+      { totalParticipants: 120 },
+    );
+    const gap = screen.getByText('Gap to the place above').parentElement as HTMLElement;
+    // #56 holds 1200 - 55*10 = 650, and the row directly above is found by its
+    // rank rather than by the nearest listed name.
+    expect(gap.querySelector('.num')?.textContent).toContain('10 MLPTS');
+    expect(gap.textContent).toContain('#56 holds 650 MLPTS against your 640.');
+  });
+
+  test('refuses to measure the gap when the ranked account above hides its activity', async () => {
+    await mount(
+      [ENTRY({ id: 'p1', name: 'miner-one', position: 1 }), ENTRY({ id: 'p3', name: 'miner-three', position: 3 })],
+      { approvedMlpts: 300, approvedCount: 12 },
+      { ranked: true, rank: 3, earned: 300, tasks: 12, totalParticipants: 3, boardLimit: 50 },
+    );
+    const gap = screen.getByText('Gap to the place above').parentElement as HTMLElement;
+    expect(gap.querySelector('.num')?.textContent).toContain('Not measurable');
+    expect(gap.textContent).toContain('Place #2 is not listed here, so the gap to it cannot be measured.');
+  });
+
+  test('reads movement from the recorded hours, not from two page loads', async () => {
+    await mount([ENTRY()], summary, RANK_1, {}, {
+      leaders: leadersFeed([
+        snapshot(utcHour(2), { my_position: 5 }),
+        snapshot(utcHour(1), { my_position: 2 }),
+        snapshot(utcHour(0), { my_position: 1 }),
+      ]),
+    });
+    const over = screen.getByText('Your place over time').parentElement as HTMLElement;
+    // 5 -> 1 is four places gained.
+    expect(over.querySelector('.num')?.textContent).toContain('▲ 4 places');
+    expect(over.textContent).toContain('over 3 recorded hours');
+    expect(over.textContent).toContain('Your best place in that window was #1, your lowest #5');
+    expect(over.querySelector('.src')?.textContent).toContain('participation_snapshots');
+  });
+
+  test('says the record is too short rather than inventing a trend', async () => {
+    await mount([ENTRY()], summary, RANK_1, {}, { leaders: leadersFeed([snapshot(utcHour(0))]) });
+    const over = screen.getByText('Your place over time').parentElement as HTMLElement;
+    expect(over.querySelector('.num')?.textContent).toContain('No history yet');
+    expect(over.textContent).toMatch(/Movement needs a second hour/);
+  });
+});
+
+describe('Mallchain since the first campaign', () => {
+  test('counts tasks and proofs platform-wide, not from the displayed slice', async () => {
+    await mount([ENTRY()], summary, RANK_1, {}, { lifetime: lifetime() });
+    const card = cardOf('Mallchain since the first campaign');
+    expect(screen.getByText('Tasks ever posted').parentElement?.querySelector('.num')?.textContent).toContain('46');
+    expect(screen.getByText('Tasks ever posted').parentElement?.textContent).toContain('7 are open for proofs right now');
+    // 310 filed, 288 awarded: the remainder is stated, never dropped.
+    expect(screen.getByText('Proofs filed, and paid').parentElement?.textContent).toContain('22 were refused');
+    expect(card.textContent).toContain('counted from');
+  });
+
+  test('puts the fiat equivalent under the points total it describes', async () => {
+    await mount([ENTRY()], summary, RANK_1, {}, { lifetime: lifetime() });
+    const earned = screen.getByText('Mallpoints ever earned').parentElement as HTMLElement;
+    expect(earned.querySelector('.num')?.textContent).toContain('250k');
+    expect(earned.textContent).toContain('500,000');
+    expect(earned.textContent).toContain('at 2 per point');
+    expect(earned.querySelector('.src')?.textContent).toContain('live rate');
+  });
+
+  test('drops the money line when the server priced the totals with no rate', async () => {
+    // The lifetime card quotes the route's own peg rather than the board's rate
+    // hook, so its gate is the route's rate: at 0 there is nothing to convert.
+    await mount([ENTRY()], summary, RANK_1, {}, { lifetime: lifetime({ price_kes: 0, kes_equivalent: 0 }) });
+    expect(screen.getByText('Mallpoints ever earned').parentElement?.textContent).toContain('No rate, so no money figure is printed.');
+    expect(screen.getByText('Still held today').parentElement?.textContent).not.toMatch(/Worth/);
+    expect(document.body.textContent).not.toMatch(/≈ KES 0/);
+  });
+
+  test('says whether the lifetime price was configured or defaulted', async () => {
+    await mount([ENTRY()], summary, RANK_1, {}, { lifetime: lifetime({ price_source: 'default' }) });
+    expect(screen.getByText('Mallpoints ever earned').parentElement?.querySelector('.src')?.textContent)
+      .toContain('deployment default rate');
+  });
+
+  test('breaks the alltime total into groups named as the earnings screen names them', async () => {
+    await mount([ENTRY()], summary, RANK_1, {}, { lifetime: lifetime() });
+    const card = cardOf('Where those points came from');
+    for (const label of ['Campaign tasks', 'Reviewer work', 'Referrals', 'Mallpoints bought']) {
+      expect(card.textContent).toContain(label);
+    }
+    // A group that never paid gets no row.
+    expect(card.textContent).not.toContain('Learning rewards');
+    expect(card.querySelectorAll('.src-row').length).toBe(4);
+    expect(card.textContent).toContain('250k MLPTS');
+  });
+
+  test('labels a conversion total derived from today\'s rate as an estimate', async () => {
+    await mount([ENTRY()], summary, RANK_1, {}, {
+      lifetime: lifetime({
+        conversions: {
+          count: 4, kes: 40_000, mlcns: 66_000,
+          mlpts_redeemed_recorded: 0, mlpts_redeemed_estimated: 20_000, estimated: true,
+        },
+      }),
+    });
+    const out = screen.getByText('Converted to Mallcoin').parentElement as HTMLElement;
+    expect(out.textContent).toContain('The points side is derived from today\'s rate');
+    expect(out.textContent).toContain('20k MLPTS');
+  });
+
+  test('says nobody has converted rather than showing a zero exchange count', async () => {
+    await mount([ENTRY()], summary, RANK_1, {}, {
+      lifetime: lifetime({ conversions: { count: 0, kes: 0, mlcns: 0, mlpts_redeemed_recorded: 0, mlpts_redeemed_estimated: 0, estimated: false } }),
+    });
+    expect(screen.getByText('Converted to Mallcoin').parentElement?.textContent)
+      .toContain('Nobody has exchanged Mallpoints for Mallcoin yet.');
+  });
+
+  test('a failed lifetime read leaves the board standing', async () => {
+    await mount([ENTRY()], summary, RANK_1, {}, { lifetime: undefined });
+    expect(screen.getByText('miner-one')).toBeTruthy();
+    expect(screen.queryByText('Mallchain since the first campaign')).toBeNull();
+    expect(screen.queryByText(/lifetime read stub/)).toBeNull();
   });
 });

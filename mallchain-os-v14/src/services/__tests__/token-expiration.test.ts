@@ -203,7 +203,7 @@ describe('Task 4.7: Session Expiration Handling', () => {
 
       // VERIFICATION 3: User was redirected to login page (wait for async redirect)
       await new Promise(resolve => setTimeout(resolve, 1500));
-      expect(window.location.hash).toBe('#/landing');
+      expect(window.location.hash).toBe('#/auth?mode=login');
     });
 
     it('should properly clear the session marker even if localStorage is in a problematic state', async () => {
@@ -220,7 +220,7 @@ describe('Task 4.7: Session Expiration Handling', () => {
       expect(authService.isAuthenticated()).toBe(false);
 
       await new Promise(resolve => setTimeout(resolve, 1500));
-      expect(window.location.hash).toBe('#/landing');
+      expect(window.location.hash).toBe('#/auth?mode=login');
     });
 
     it('should handle 401 response with various error messages', async () => {
@@ -248,7 +248,7 @@ describe('Task 4.7: Session Expiration Handling', () => {
         expect(authService.isAuthenticated()).toBe(false);
         // Redirect happens asynchronously, wait for it
         await new Promise(resolve => setTimeout(resolve, 1500));
-        expect(window.location.hash).toBe('#/landing');
+        expect(window.location.hash).toBe('#/auth?mode=login');
       }
     }, 10000);
   });
@@ -296,7 +296,7 @@ describe('Task 4.7: Session Expiration Handling', () => {
 
       // VERIFICATION 4: Redirect happened
       await new Promise(resolve => setTimeout(resolve, 1500));
-      expect(window.location.hash).toBe('#/landing');
+      expect(window.location.hash).toBe('#/auth?mode=login');
     });
 
     it('should handle consistency: all concurrent 401s result in a single cleared state', async () => {
@@ -336,7 +336,7 @@ describe('Task 4.7: Session Expiration Handling', () => {
       expect(authService.isAuthenticated()).toBe(false);
 
       await new Promise(resolve => setTimeout(resolve, 1500));
-      expect(window.location.hash).toBe('#/landing');
+      expect(window.location.hash).toBe('#/auth?mode=login');
     });
 
     it('should handle mixed scenario: some requests get 401, others get different errors', async () => {
@@ -373,7 +373,7 @@ describe('Task 4.7: Session Expiration Handling', () => {
       expect(authService.isAuthenticated()).toBe(false);
 
       await new Promise(resolve => setTimeout(resolve, 1500));
-      expect(window.location.hash).toBe('#/landing');
+      expect(window.location.hash).toBe('#/auth?mode=login');
     });
   });
 

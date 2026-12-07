@@ -8,7 +8,7 @@
  * appears a second later reads as a bug, and a button that never appears reads as
  * the account being broken. Saying which it is costs one line.
  */
-import type { UseWalletGate } from './walletGate';
+import type { WalletGate } from './walletGate';
 import './WalletGateNotice.css';
 
 const HEADINGS: Record<string, string> = {
@@ -27,7 +27,7 @@ const ICONS: Record<string, string> = {
   signed_out: '🔐',
 };
 
-export default function WalletGateNotice({ gate, onRetry }: { gate: UseWalletGate['gate']; onRetry: () => void }) {
+export default function WalletGateNotice({ gate, onRetry }: { gate: WalletGate; onRetry: () => void }) {
   if (gate.allowed) return null;
 
   if (gate.state === 'checking') {

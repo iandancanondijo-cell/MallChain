@@ -88,9 +88,9 @@ const STEPS: Record<RegistrationStep, { index: number; title: string; icon: Comp
   account: { index: 2, title: 'Account', icon: Mail, description: 'Create your account' },
   'email-verify': { index: 3, title: 'Verify Email', icon: CheckCircle, description: 'Confirm your email' },
   security: { index: 4, title: 'Security', icon: Shield, description: 'Secure your account' },
-  // Verification comes before the wallet, in the numbered path as well as in
-  // the rules: an unverified account cannot have a wallet attached to it.
-  kyc: { index: 5, title: 'Verification', icon: Globe, description: 'Verify your identity' },
+  // Verification stays available in the wizard, but it is optional for wallet
+  // access and required for cash-outs and cross-account wallet links.
+  kyc: { index: 5, title: 'Verification', icon: Globe, description: 'Optional identity verification' },
   wallet: { index: 6, title: 'Wallet', icon: Wallet, description: 'Set up your wallet' },
   completion: { index: 7, title: 'Complete', icon: Check, description: 'All done!' },
 };
@@ -99,8 +99,7 @@ const REG_STEPS: RegistrationStep[] = ['welcome', 'account', 'email-verify', 'se
 
 export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path: string) => void }) {
   useStoreVersion();
-  // Verification is now a step of this wizard, not an afterthought: it is what
-  // lets the wallet step below do anything at all.
+  // Keep the verification step optional and independent from wallet access.
   const { gate, refresh: refreshGate } = useWalletGate();
   const [state, setState] = useState<RegistrationState>(() => {
     // Try to resume from sessionStorage
@@ -952,12 +951,12 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
             <div style={{ textAlign: 'center', marginBottom: 24 }}>
               <Wallet size={48} style={{ color: 'var(--gold)', marginBottom: 16 }} />
               <h2 style={{ fontSize: 24, fontWeight: 700, marginBottom: 8 }}>
-                {gate.allowed ? 'Create Your Wallet' : 'Your wallet unlocks after verification'}
+                {gate.allowed ? 'Create Your Wallet' : 'Wallet access unavailable'}
               </h2>
               <p style={{ color: 'var(--txt-3)', fontSize: 14 }}>
                 {gate.allowed
                   ? 'Your blockchain wallet for Mallchain transactions'
-                  : 'A wallet attaches to a verified identity, so this step opens the moment a reviewer approves your documents.'}
+                  : 'Sign in again to create or connect a wallet.'}
               </p>
             </div>
 
@@ -1002,7 +1001,7 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
               <Globe size={48} style={{ color: 'var(--gold)', marginBottom: 16 }} />
               <h2 style={{ fontSize: 24, fontWeight: 700, marginBottom: 8 }}>Complete Verification</h2>
               <p style={{ color: 'var(--txt-3)', fontSize: 14 }}>
-                Identity &amp; compliance verification (KYC/AML) — this is what unlocks the wallet
+                Identity &amp; compliance verification (KYC/AML) — optional now, required for M-Pesa withdrawals and cross-account wallet links
               </p>
             </div>
 

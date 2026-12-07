@@ -417,34 +417,34 @@
   color: #1a1a1a;
 }
 
-@media (prefers-color-scheme: dark) {
-  .compliance-modal__document-version {
-    color: #a0a0a0;
-  }
+/* The legal document viewer is a dark reading surface in the dark palette.
+   Keyed on the in-app mode, not the operating system's. */
+:where(html[data-theme='dark']) .compliance-modal__document-version {
+  color: #a0a0a0;
+}
 
-  .compliance-modal__full-document,
-  .compliance-modal .public-document-links a {
-    color: #ffc83d;
-  }
+:where(html[data-theme='dark']) .compliance-modal__full-document,
+:where(html[data-theme='dark']) .compliance-modal .public-document-links a {
+  color: #ffc83d;
+}
 
-  .compliance-modal .public-document-links span,
-  .compliance-modal .public-document-table-wrap td {
-    color: #a0a0a0;
-  }
+:where(html[data-theme='dark']) .compliance-modal .public-document-links span,
+:where(html[data-theme='dark']) .compliance-modal .public-document-table-wrap td {
+  color: #a0a0a0;
+}
 
-  .compliance-modal .public-document-table-wrap th,
-  .compliance-modal .public-document-table-wrap td {
-    border-color: #333;
-  }
+:where(html[data-theme='dark']) .compliance-modal .public-document-table-wrap th,
+:where(html[data-theme='dark']) .compliance-modal .public-document-table-wrap td {
+  border-color: #333;
+}
 
-  .compliance-modal .public-document-table-wrap thead th {
-    color: #fff;
-    background: #222;
-  }
+:where(html[data-theme='dark']) .compliance-modal .public-document-table-wrap thead th {
+  color: #fff;
+  background: #222;
+}
 
-  .compliance-modal .public-document-table-wrap tbody th {
-    color: #fff;
-  }
+:where(html[data-theme='dark']) .compliance-modal .public-document-table-wrap tbody th {
+  color: #fff;
 }
 
 /* Animation for reduced motion */

@@ -1,15 +1,23 @@
 import { useCallback, useEffect, useState } from 'react';
-import { useStoreVersion, fmtNum, GroupedBarChart, MultiLineChart, LineChart } from '../../components/ui';
-import { minesApi, type EarningsSummary } from '../../services/minesApi';
+import { useStoreVersion, fmtNum, fmtMoney, GroupedBarChart, MultiLineChart, LineChart, StackedBarChart } from '../../components/ui';
+import { minesApi, sourceColor, type EarningsSummary, type EarningSourcesFeed } from '../../services/minesApi';
 
 /**
- * Earnings — GET /api/mines/earnings/summary.
+ * Earnings — GET /api/mines/earnings/summary and GET /api/mines/earnings/sources.
  *
  * This panel used to sum every credit in the wallet ledger and label it
  * "Your Mallpoints from validated campaigns", which counted referral bonuses,
  * admin adjustments and sign-up credits as if they were Mines rewards. The
  * summary route aggregates settled TaskSubmissions instead, so each number
  * here is a campaign reward and nothing else.
+ *
+ * The split-by-source chart reads the other table on purpose. A participant
+ * whose bar is flat has two very different reasons — no campaign approved them,
+ * or they earned from reviewing and referrals all week — and only the ledger
+ * can tell them apart, because every Mallpoint accrual is journalled there
+ * with the flow and stage that created it. Its figures therefore do not match
+ * the cards above: they include what the campaign-only definition excludes, and
+ * both statements say which pool they count.
  *
  * Every figure is built by EarningCard, and every card carries its own
  * definition and its own provenance: a card that only says "12" can be read
@@ -25,6 +33,8 @@ import { minesApi, type EarningsSummary } from '../../services/minesApi';
 const SHOWN_COLOR = 'var(--cyan)';
 const DONE_COLOR = 'var(--gold)';
 const PAID_COLOR = 'var(--green)';
+
+const SOURCE_WINDOWS = [7, 14, 30];
 
 const dayLabel = (date: string) =>
   new Date(`${date}T12:00:00`).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
@@ -62,6 +72,14 @@ export default function MinesEarnings() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // A separate request and a separate window control: changing how many days of
+  // ledger to plot must not re-read the campaign figures above, and a failure
+  // here must not blank them.
+  const [sources, setSources] = useState<EarningSourcesFeed | null>(null);
+  const [sourceDays, setSourceDays] = useState(7);
+  const [sourcesLoading, setSourcesLoading] = useState(false);
+  const [sourcesError, setSourcesError] = useState<string | null>(null);
+
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -74,9 +92,25 @@ export default function MinesEarnings() {
     setLoading(false);
   }, []);
 
+  const loadSources = useCallback(async () => {
+    setSourcesLoading(true);
+    setSourcesError(null);
+    const result = await minesApi.getEarningSources(sourceDays);
+    if (result.ok && result.data) {
+      setSources(result.data);
+    } else {
+      setSourcesError(result.error || 'Failed to load where your Mallpoints came from');
+    }
+    setSourcesLoading(false);
+  }, [sourceDays]);
+
   useEffect(() => {
     load();
   }, [load]);
+
+  useEffect(() => {
+    loadSources();
+  }, [loadSources]);
 
   const activity = summary?.activity ?? [];
   const measured = activity.length > 0;
@@ -103,6 +137,16 @@ export default function MinesEarnings() {
   const shownSeries = { name: 'Appeared on your window', color: SHOWN_COLOR, data: activity.map((d) => d.shown) };
   const doneSeries = { name: 'You did', color: DONE_COLOR, data: activity.map((d) => d.done) };
   const paidDaily = activity.map((d) => Math.round(d.paid_mlpts * 1000) / 1000);
+
+  const srcDays = sources?.days ?? [];
+  const srcLabels = srcDays.map((d) => dayLabel(d.date));
+  const srcSeries = (sources?.sources ?? []).map((s) => ({
+    name: s.label,
+    color: sourceColor(s.key),
+    data: srcDays.map((d) => d.amounts[s.key] ?? 0),
+  }));
+  const srcGrand = sources?.totals.mlpts ?? 0;
+  const shareOf = (v: number) => (srcGrand > 0 ? Math.round((v / srcGrand) * 100) : 0);
 
   const notMeasured = (
     <div className="empty" style={{ color: 'var(--txt-3)', padding: 30, textAlign: 'center' }}>
@@ -291,6 +335,88 @@ export default function MinesEarnings() {
           )}
         </>
       )}
+
+      <div className="card card-glow bg-gradient-card mt">
+        <div className="sec-title">
+          <h2>Every Mallpoint you received, by where it came from</h2>
+          <span className="sub">one bar per day · coloured by activity</span>
+        </div>
+
+        <div className="seg-group" role="group" aria-label="Number of days to plot" style={{ margin: '2px 0 14px' }}>
+          {SOURCE_WINDOWS.map((d) => (
+            <button
+              key={d}
+              type="button"
+              className={'seg' + (sourceDays === d ? ' active' : '')}
+              aria-pressed={sourceDays === d}
+              onClick={() => setSourceDays(d)}
+            >
+              {d} days
+            </button>
+          ))}
+        </div>
+
+        {sourcesError && (
+          <div className="tiny" style={{ color: 'var(--red)', padding: '12px 0 0' }}>
+            ⚠ {sourcesError}{' '}
+            <button onClick={loadSources} style={{ cursor: 'pointer', color: 'var(--cyan)', textDecoration: 'underline', background: 'none', border: 'none', padding: 0 }}>[Retry]</button>
+          </div>
+        )}
+
+        {sourcesLoading && !sources && <div className="tiny" style={{ padding: '12px 0' }}>Reading your rewards ledger…</div>}
+
+        {sources && srcGrand === 0 && (
+          <div className="tiny" style={{ padding: '12px 0 0', color: 'var(--txt-3)' }}>
+            {sources.ledger_since
+              ? `Nothing has been credited to this account since ${dayLabel(sources.ledger_since)} — the ledger has rows, none of them positive inside ${sources.window_days} days.`
+              : 'This account has no Mallpoints credit recorded at all yet, so there is nothing to split by source. Completing a task, casting a review vote or claiming a referral is what writes the first row.'}
+          </div>
+        )}
+
+        {sources && srcGrand > 0 && (
+          <>
+            <StackedBarChart
+              series={srcSeries}
+              labels={srcLabels}
+              height={200}
+              formatValue={(v) => `${fmtNum(v)} MLPTS`}
+            />
+            <div className="src-rows">
+              {sources.sources.map((s) => (
+                <div key={s.key} className="src-row">
+                  <i className="sw" style={{ background: sourceColor(s.key) }} aria-hidden />
+                  <span className="nm">{s.label}</span>
+                  <span className="bar"><b style={{ width: `${shareOf(s.total)}%`, background: sourceColor(s.key) }} /></span>
+                  <span className="vl">
+                    {fmtNum(s.total)} MLPTS
+                    <small>{shareOf(s.total)}% · {s.events} credit{s.events === 1 ? '' : 's'} · ≈ {fmtMoney(s.kes, 'KES')}</small>
+                  </span>
+                </div>
+              ))}
+            </div>
+            <div className="tiny" style={{ color: 'var(--txt-3)', padding: '12px 0 0' }}>
+              {fmtNum(sources.totals.mlpts)} MLPTS across these {sources.window_days} day{sources.window_days === 1 ? '' : 's'}, worth ≈{' '}
+              {fmtMoney(sources.totals.kes, 'KES')} at {fmtMoney(sources.price_kes, 'KES')} per point
+              {sources.price_source === 'default' ? ' (deployment default rate, not a live quote)' : ''}.
+              {sources.ledger_since ? ` Your ledger is counted from ${dayLabel(sources.ledger_since)}; before that nothing was recorded, which is not the same as earning nothing.` : ''}
+            </div>
+            {!sources.wallet_linked && (
+              <div className="tiny" style={{ color: 'var(--amber)', padding: '6px 0 0' }}>
+                ⚠ This account has no wallet address linked to it, so Mallpoints you bought and Mallcoin you swapped
+                cannot be matched back to you — those two bars stay empty even if the wallet received them. Link the
+                wallet in Profile &amp; Settings to see them.
+              </div>
+            )}
+            {sources.unnamed_stages.length > 0 && (
+              <div className="tiny" style={{ color: 'var(--amber)', padding: '6px 0 0' }}>
+                ⚠ {sources.unnamed_stages.length} credit type{sources.unnamed_stages.length === 1 ? ' was' : 's were'} counted under
+                “Other credits” because this screen does not have a name for it yet: {sources.unnamed_stages.join(', ')}.
+                The bars include the amount; only the label is missing.
+              </div>
+            )}
+          </>
+        )}
+      </div>
     </div>
   );
 }

@@ -585,9 +585,11 @@ export function KycWizard({ stepIndex, data, setData, error, onNext, onBack, onS
       transition={{ duration: 0.3 }}
       className="kyc-wizard"
     >
-      <div className="kyc-bg-a" />
-      <div className="kyc-bg-b" />
-      <div className="kyc-vignette" />
+      <div className="kyc-ambient" aria-hidden="true">
+        <div className="kyc-bg-a" />
+        <div className="kyc-bg-b" />
+      </div>
+      <div className="kyc-vignette" aria-hidden="true" />
 
       <div className="kyc-shell">
       {/* Sidebar stepper */}

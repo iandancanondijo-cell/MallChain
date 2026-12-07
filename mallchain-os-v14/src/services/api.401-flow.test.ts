@@ -101,7 +101,7 @@ describe('401 Authentication Flow Integration Test', () => {
     // handle401Error() delays the redirect by 1s (to let the toast show),
     // so wait for it rather than asserting immediately.
     await new Promise(resolve => setTimeout(resolve, 1100));
-    expect(window.location.hash).toBe('#/landing');
+    expect(window.location.hash).toBe('#/auth?mode=login');
 
     // VERIFICATION 4: Error response was returned
     expect(result).toEqual({
@@ -133,11 +133,10 @@ describe('401 Authentication Flow Integration Test', () => {
     expect(until).not.toBeNull();
     expect(((until as number) - Date.now()) / 60_000).toBeGreaterThan(14);
 
-    // …and lands on the sign-in page, where CooldownCard counts it down.
-    // (window.location is a plain stub in this file, so it holds the assigned
-    // value verbatim — a real browser would render this as '#/auth'.)
+    // …and lands on the sign-in page, where CooldownCard counts it down —
+    // the same destination bootRedirectTarget maps a lapsed session to.
     await new Promise(resolve => setTimeout(resolve, 1100));
-    expect(window.location.hash).toBe('/auth');
+    expect(window.location.hash).toBe('#/auth?mode=login');
   });
 
   // The machine-readable half of the same contract: requireAuth now answers
@@ -273,7 +272,7 @@ describe('401 Authentication Flow Integration Test', () => {
 
     expect(authService.isAuthenticated()).toBe(false);
     await new Promise((resolve) => setTimeout(resolve, 1100));
-    expect(window.location.hash).toBe('#/landing');
+    expect(window.location.hash).toBe('#/auth?mode=login');
   });
 
   it('should handle 401 in transaction flow', async () => {    // SETUP: User has a session but it's rejected by the time the request lands
@@ -299,7 +298,7 @@ describe('401 Authentication Flow Integration Test', () => {
     // VERIFICATION: Session cleared and redirect happened
     expect(authService.isAuthenticated()).toBe(false);
     await new Promise(resolve => setTimeout(resolve, 1100));
-    expect(window.location.hash).toBe('#/landing');
+    expect(window.location.hash).toBe('#/auth?mode=login');
     expect(result.ok).toBe(false);
     expect(result.code).toBe(401);
   }, 10000);
@@ -318,7 +317,7 @@ describe('401 Authentication Flow Integration Test', () => {
 
     expect(authService.isAuthenticated()).toBe(false);
     await new Promise(resolve => setTimeout(resolve, 1100));
-    expect(window.location.hash).toBe('#/landing');
+    expect(window.location.hash).toBe('#/auth?mode=login');
 
     // Reset for next test
     authService.setSession(Math.floor(Date.now() / 1000) + 3600);
@@ -335,7 +334,7 @@ describe('401 Authentication Flow Integration Test', () => {
 
     expect(authService.isAuthenticated()).toBe(false);
     await new Promise(resolve => setTimeout(resolve, 1100));
-    expect(window.location.hash).toBe('#/landing');
+    expect(window.location.hash).toBe('#/auth?mode=login');
   }, 10000);
 
   it('should allow subsequent login after 401 redirect', async () => {
@@ -421,6 +420,6 @@ describe('401 Authentication Flow Integration Test', () => {
 
     // Redirect happened
     await new Promise(resolve => setTimeout(resolve, 1100));
-    expect(window.location.hash).toBe('#/landing');
+    expect(window.location.hash).toBe('#/auth?mode=login');
   }, 10000);
 });

@@ -2118,7 +2118,10 @@ function TreasuryAdmin() {
 
   const load = async () => {
     const [w, l, m, p, f, poolSnap] = await Promise.all([
-      adminApi.listWithdrawals('pending_review'),
+      // Not just pending_review: a payout Safaricom refused is recorded 'failed'
+      // while the sell already broadcast, and that row is the one a human has to
+      // settle. Filtering to pending_review hid every sold-and-unpaid withdrawal.
+      adminApi.listWithdrawals('queued_liquidity,pending_review,resign_required,failed'),
       adminApi.getTreasuryLedger({ limit: 20 }),
       adminApi.getTreasuryMetrics(),
       adminApi.listBurnPolicies(),
@@ -2170,6 +2173,31 @@ function TreasuryAdmin() {
     }
   };
 
+  // A withdrawal is owed a payout once its sell has actually broadcast: the
+  // user's MLCNS is gone, so 'failed' and a 'pending_review' that carries a
+  // sellTxHash both mean "sold and unpaid". These are exactly the two states
+  // the backend now allows /retry and /resolve on.
+  const owesPayout = (w: AdminWithdrawalRequest) =>
+    w.status === 'failed' || (w.status === 'pending_review' && Boolean(w.sellTxHash));
+
+  // The escape hatch for a B2C credential that will not pay: the admin sends
+  // the M-Pesa transfer outside the platform and records it here. This is the
+  // only route that closes a sold-but-unpaid withdrawal while the automated
+  // payout is broken, and it is what the seller's notification is built from.
+  const markPaidManually = async (w: AdminWithdrawalRequest) => {
+    const note = window.prompt(
+      `Confirm you sent ${w.amountMlcns} MLCNS (${formatKes(w.amountKes)}) to ${w.phone} outside the platform. Required reference (M-Pesa code or receipt):`
+    );
+    if (!note || !note.trim()) return;
+    const r = await adminApi.resolveWithdrawal(w._id, 'completed', note.trim());
+    if (r.ok) {
+      toast('Manual payment recorded — seller notified');
+      void load();
+    } else {
+      toast(r.error || 'Could not record the payment', false);
+    }
+  };
+
   // Runs the 72-hour ladder for one held withdrawal now. Not a payout button:
   // the backend decides between paying under the SLA floor, re-pushing a
   // stalled payout, and closing with the user's MLCNS untouched, and reports
@@ -2196,9 +2224,11 @@ function TreasuryAdmin() {
 
       <div className="stat-grid">
         <div className="card">
-          <div className="card-label">Pending withdrawals</div>
+          <div className="card-label">Cash-outs not yet paid</div>
           <div className="card-value">{withdrawals.length}</div>
-          <div className="card-sub">awaiting payout or retry</div>
+          <div className="card-sub">
+            {withdrawals.filter(owesPayout).length} sold and unpaid · {withdrawals.filter((w) => w.sla?.held).length} held by the pool or the ceiling
+          </div>
         </div>
         <div className="card">
           <div className="card-label">Structuring flags</div>
@@ -2435,10 +2465,10 @@ function TreasuryAdmin() {
 
       <div className="card mt">
         <div className="sec-title">
-          <h2>Pending withdrawals</h2>
-          <span className="sub">{withdrawals.length} pending review</span>
+          <h2>Withdrawals still owed money</h2>
+          <span className="sub">{withdrawals.length} held by the pool or the ceiling, or sold without a payout</span>
         </div>
-        {!withdrawals.length && <div className="empty" style={{ color: 'var(--txt-3)', padding: 20 }}>No pending withdrawals.</div>}
+        {!withdrawals.length && <div className="empty" style={{ color: 'var(--txt-3)', padding: 20 }}>Nothing owed — every cash-out is either paid or still with the seller.</div>}
         <table className="tbl">
           <thead>
             <tr>
@@ -2482,9 +2512,16 @@ function TreasuryAdmin() {
                   )}
                 </td>
                 <td>
-                  <button className="btn btn-ghost btn-sm" onClick={() => void retry(w._id)}>
-                    Retry payout
-                  </button>
+                  {owesPayout(w) && (
+                    <>
+                      <button className="btn btn-ghost btn-sm" onClick={() => void retry(w._id)}>
+                        Retry payout
+                      </button>
+                      <button className="btn btn-ghost btn-sm" onClick={() => void markPaidManually(w)}>
+                        Record manual payment
+                      </button>
+                    </>
+                  )}
                   {w.sla?.held && (
                     <button className="btn btn-ghost btn-sm" onClick={() => void settleNow(w.withdrawalId)}>
                       Run ceiling now

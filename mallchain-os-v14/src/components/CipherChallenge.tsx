@@ -202,12 +202,10 @@ export function CipherChallengeHost() {
    * stale relative to the key material on disk, and disconnecting the wallet on
    * the third try over that mismatch would punish the person for a server bug.
    */
-  // `method` is the credential slot this device held the hash/ciphertext in
-  // (legacy records can label a cipher as 'pin'); `trueMethod` is the secret's
-  // real shape — what the person actually set — and is what "active" must show.
+  // `trueMethod` is the secret's real shape — what the person actually set —
+  // and is what "active" must show.
   const tryLocalUnlock = async (secret: string): Promise<{
     phrase: string;
-    method: WalletProtectionMethod;
     trueMethod: WalletProtectionMethod;
     hash: string;
     encryptedMnemonic: string;
@@ -226,7 +224,6 @@ export function CipherChallengeHost() {
       if (decrypted.success && decrypted.decrypted) {
         return {
           phrase: decrypted.decrypted,
-          method,
           trueMethod,
           hash: credential.hash,
           encryptedMnemonic: credential.encryptedMnemonic,
@@ -242,7 +239,6 @@ export function CipherChallengeHost() {
    * the wall submit, the legacy PIN path and the no_pin_set fallback.
    */
   const verifyAndUnlock = async (secret: string): Promise<boolean> => {
-    const inferredMethod: WalletProtectionMethod = /^\d+$/.test(secret) ? 'pin' : 'cipher';
     const base = config.apiBaseUrl.replace(/\/$/, '');
     const postVerify = async (csrf: string | null) => {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -324,39 +320,27 @@ export function CipherChallengeHost() {
       }
 
       if (verifyData.code === 'no_pin_set') {
-        // Accounts created before server-hash syncing existed have no
-        // server-side copy — fall back to the method-specific local bcrypt
-        // hash, then backfill that existing hash through initial enrollment.
-        const credential = store.getWalletCredential(inferredMethod);
-        const localHash = credential?.hash || (deviceStateRef.current.methods.length === 0 ? store.state.wallet.pinHash : '');
-        const encrypted = credential?.encryptedMnemonic || (deviceStateRef.current.methods.length === 0 ? store.state.wallet.pinEncryptedMnemonic : '');
-        if (!localHash || !encrypted) {
-          setBusy(false);
-          setError('No wallet secret record found on this device. Restore your wallet or set a new cipher in Security settings.');
-          return false;
-        }
-        const localOk = await verifyPin(secret, localHash);
-        if (!localOk.success || !localOk.valid) {
-          setBusy(false);
+        // The local credential may sit in either slot: older wallets labelled a
+        // cipher blob as a PIN, and a PIN blob can be mirrored under `cipher`.
+        // Prove against every credential this device actually holds instead of
+        // rejecting a valid PIN because its inferred slot is empty.
+        const local = await tryLocalUnlock(secret);
+        setBusy(false);
+        if (!local) {
           await burnAttempt();
           return false;
         }
-        const fallbackResult = await decryptMnemonic(encrypted, secret);
-        setBusy(false);
-        if (fallbackResult.success && fallbackResult.decrypted) {
-          migrationMnemonicRef.current = fallbackResult.decrypted;
-          // The method that actually opened this device is the truthful "active"
-          // one — record it instead of leaving a pin-first default on screen.
-          await store.recordUnlockedWalletMethod(inferredMethod, { hash: localHash, encryptedMnemonic: encrypted });
-          // Local unlock remains usable if this best-effort repair fails; the
-          // next unlock will try the backfill again.
-          await backfillWalletProtection(secret, inferredMethod).catch((error) => {
-            console.warn('[CipherChallenge] secret-hash backfill failed:', error);
-          });
-          return true;
-        }
-        setError('Failed to decrypt wallet. Please try again.');
-        return false;
+        migrationMnemonicRef.current = local.phrase;
+        await store.recordUnlockedWalletMethod(local.trueMethod, {
+          hash: local.hash,
+          encryptedMnemonic: local.encryptedMnemonic,
+        });
+        // Local unlock remains usable if this best-effort repair fails; the
+        // next unlock will try the backfill again.
+        await backfillWalletProtection(secret, local.trueMethod).catch((error) => {
+          console.warn('[CipherChallenge] secret-hash backfill failed:', error);
+        });
+        return true;
       }
 
       // 401 invalid_secret: the server compared and rejected. Before spending
@@ -377,7 +361,7 @@ export function CipherChallengeHost() {
         // Best-effort: rewrite the stale mirror with the hash that matches the
         // key material that just unlocked (v0 records are replaceable now). A
         // failed repair does not block the unlock; the next one retries it.
-        await backfillWalletProtection(secret, local.method).catch((error) => {
+        await backfillWalletProtection(secret, local.trueMethod).catch((error) => {
           console.warn('[CipherChallenge] stale-mirror repair failed:', error);
         });
         return true;

@@ -21,6 +21,8 @@ vi.mock('../../services/governanceApi', () => ({
     getVotingPower: vi.fn(),
     getRules: vi.fn(),
     getUserVote: vi.fn(),
+    getReviewerCapacity: vi.fn(),
+    voteReviewerCapacity: vi.fn(),
   },
 }));
 
@@ -92,6 +94,45 @@ function votingPower(totalStaked: string, liquidStake: string | null) {
   return { ok: true, data: { address: ADDRESS, totalStaked, liquidStake, denom: 'stake', delegations: [] } } as never;
 }
 
+/**
+ * The reviewer-capacity card with no ballot on the table. These tests are about the
+ * on-chain half; the off-chain card must not put a second pair of Yes/No buttons on
+ * the page while the proposal modal is open.
+ */
+function idleCapacity() {
+  return {
+    ok: true,
+    data: {
+      snapshot: {
+        measured_at: '2026-12-07T12:00:00.000Z',
+        reviewers_per_task: 6,
+        ceiling: 12,
+        staked_reviewers: 3,
+        eligible_reviewers: 3,
+        open_submissions: 1,
+        open_vote_slots: 4,
+        unassigned_submissions: 0,
+        projected_vote_slots: 4,
+        votes_per_reviewer: 2,
+        minutes_per_vote: 2.5,
+        minutes_to_clear: 5,
+        band_minutes: 3,
+        trigger_votes: 5,
+        pending_applicants: 0,
+        approvable_accounts: [],
+        allow_list_readable: true,
+        overloaded: false,
+      },
+      blocker: 'not_overloaded',
+      bonus_reviewers: 0,
+      next_poll_at: null,
+      open_poll: null,
+      can_vote: false,
+      recent: [],
+    },
+  } as never;
+}
+
 describe('Governance', () => {
   beforeEach(() => {
     store.reset();
@@ -101,10 +142,12 @@ describe('Governance', () => {
     vi.mocked(governanceApi.getVotingPower).mockReset();
     vi.mocked(governanceApi.getRules).mockReset();
     vi.mocked(governanceApi.getUserVote).mockReset();
+    vi.mocked(governanceApi.getReviewerCapacity).mockReset();
     vi.mocked(governanceApi.listProposals).mockResolvedValue(emptyList('v1'));
     vi.mocked(governanceApi.getVotingPower).mockResolvedValue(votingPower('0', '99990381'));
     vi.mocked(governanceApi.getRules).mockResolvedValue({ ok: true, data: { rules: RULES } });
     vi.mocked(governanceApi.getUserVote).mockResolvedValue({ ok: true, data: { userVote: { voted: false } } });
+    vi.mocked(governanceApi.getReviewerCapacity).mockResolvedValue(idleCapacity());
     vi.mocked(validatorsApi.list).mockReset().mockResolvedValue({ ok: true, data: { validators: [validator()] } } as never);
     vi.mocked(delegate).mockReset().mockResolvedValue({ txHash: 'DELEGATETXHASH' } as never);
     vi.mocked(submitProposal).mockReset().mockResolvedValue({ txHash: 'PROPOSETXHASH' } as never);

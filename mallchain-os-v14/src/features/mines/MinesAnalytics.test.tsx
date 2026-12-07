@@ -12,24 +12,120 @@
  * /earnings/summary). These also pin the two ways "not measured" differs from
  * "zero", and that an approval rate is never printed without a decided
  * submission to divide by.
+ *
+ * The last two groups cover the platform-level sections, which run on their own
+ * reads and their own failures. GET /analytics/leaders returns one row per
+ * snapshot hour and an hour is not a data point: the screen plots only hours
+ * whose board read succeeded, excludes the rest with the server's stated reason,
+ * and reports coverage as recorded-over-covered rather than as a completeness
+ * percentage — a capped `missing_hours` list is a truncation, not a count.
+ * GET /monthly sets each month's issuance against the on-chain ceiling, and its
+ * subject is honesty about two figures the build cannot truly know: the ceiling
+ * is a compiled constant until the chain counter is readable, and a redemption
+ * total divided out of KES at today's rate is an estimate. Both must say so in
+ * the card rather than in a comment.
  */
 import { describe, test, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
 import MinesAnalytics from './MinesAnalytics';
-import { minesApi, type EarningsSummary } from '../../services/minesApi';
+import { minesApi, type EarningsSummary, type LeaderAnalyticsFeed, type LeaderSnapshotPoint, type MinesMonthlyFeed, type MinesMonthlyRow } from '../../services/minesApi';
 
-vi.mock('../../services/minesApi', () => ({
+// The source colour/label maps stay real on purpose: the monthly stack is only
+// meaningful if the legend under it uses the same words the earnings screen
+// uses, and a mock that returned them would let a rename pass silently.
+vi.mock('../../services/minesApi', async (importActual) => ({
+  ...(await importActual<typeof import('../../services/minesApi')>()),
   minesApi: {
     getEarningsSummary: vi.fn(),
     mySubmissions: vi.fn(),
+    leaderAnalytics: vi.fn(),
+    monthlyPoints: vi.fn(),
   },
 }));
 
 const utcDay = (back: number) => new Date(Date.now() - back * 86_400_000).toISOString().slice(0, 10);
 
+/** Snapshot hour keys as the server writes them: "YYYY-MM-DDTHH", UTC. */
+const utcHour = (back: number) => new Date(Math.floor(Date.now() / 3_600_000) * 3_600_000 - back * 3_600_000).toISOString().slice(0, 13);
+
 const row = (back: number, over: Record<string, number> = {}) => ({
   date: utcDay(back), shown: 0, opened: 0, done: 0, paid_count: 0, paid_mlpts: 0, ...over,
 });
+
+/** `daily` rows are a different shape from `activity` rows: {date, mlpts, count}. */
+const paid = (back: number, mlpts: number) => ({ date: utcDay(back), mlpts, count: mlpts ? 1 : 0 });
+
+/** One hour's snapshot row, exactly as GET /analytics/leaders shapes it. */
+function snapshot(hour: string, over: Partial<LeaderSnapshotPoint> = {}): LeaderSnapshotPoint {
+  return {
+    hour,
+    captured_at: `${hour}:00:00Z`,
+    participants: 12,
+    listed: 10,
+    hidden: 2,
+    board_available: true,
+    board_reason: null,
+    all_time_leader: { name: 'miner-one', earned: 1200, tasks: 40 },
+    hourly_leader: { name: 'miner-two', earned: 30 },
+    hour_total_mlpts: 90,
+    hour_earners: 3,
+    hour_hidden: 1,
+    hour_unaccounted_mlpts: 0,
+    hour_scope: 'the hour before the snapshot',
+    my_position: 4,
+    ...over,
+  };
+}
+
+function leadersFeed(series: LeaderSnapshotPoint[], over: Record<string, unknown> = {}): LeaderAnalyticsFeed {
+  const coverage = {
+    recorded_hours: series.length,
+    span_hours: series.length,
+    missing_hours: [] as string[],
+    earliest: series[0]?.hour ?? null,
+    latest: series[series.length - 1]?.hour ?? null,
+    first_capture: series[0]?.hour ?? null,
+    ...over,
+  };
+  return { series, my_account: 'a2f73349b9c4464552faec93', coverage, source: 'participation_snapshots' } as LeaderAnalyticsFeed;
+}
+
+const CAP = 10_000_000_000;
+
+/** One calendar month of issuance, as GET /monthly shapes it. */
+function monthRow(month: string, over: Record<string, unknown> = {}): MinesMonthlyRow {
+  return {
+    month,
+    created: { tasks: 1200, reviewer: 300, referrals: 100, purchases: 500 },
+    created_total: 2100,
+    created_events: 42,
+    created_kes: 4200,
+    converted: { count: 3, kes: 900, mlcns: 1500, mlpts: 450, estimated: false },
+    swapped_back: { count: 0, mlcns: 0 },
+    cap_mlpts: CAP,
+    remaining_mlpts: CAP - 2100,
+    used_pct: 0.000021,
+    ...over,
+  };
+}
+
+function monthlyFeed(months: MinesMonthlyRow[], over: Record<string, unknown> = {}): MinesMonthlyFeed {
+  return {
+    currency: 'MLPTS',
+    months,
+    cap: {
+      mlpts: CAP,
+      source: 'x/mallpoints/types/consts.go:MonthlyPointsCap',
+      observed_from_chain: false,
+      issued_on_chain: { available: false, reason: 'this node exposes no REST route for the counter' },
+    },
+    price_kes: 2,
+    price_source: 'environment',
+    window_months: Math.max(months.length, 1),
+    source: 'liquidity_pool_activity',
+    ...over,
+  } as MinesMonthlyFeed;
+}
 
 function summary(over: Partial<EarningsSummary> = {}): EarningsSummary {
   return {
@@ -42,7 +138,7 @@ function summary(over: Partial<EarningsSummary> = {}): EarningsSummary {
     pendingCampaignsUnresolved: 0,
     thisWeekMlpts: 15,
     avgRewardMlpts: 15,
-    daily: [row(1), row(0)],
+    daily: [paid(1, 0), paid(0, 15)],
     balanceMlpts: 400,
     tasksCompleted: 4,
     source: 'task_submissions',
@@ -52,11 +148,27 @@ function summary(over: Partial<EarningsSummary> = {}): EarningsSummary {
   } as EarningsSummary;
 }
 
-async function mount(earnings: EarningsSummary) {
+async function mount(
+  earnings: EarningsSummary,
+  feeds: { leaders?: LeaderAnalyticsFeed; monthly?: MinesMonthlyFeed } = {},
+) {
   vi.mocked(minesApi.getEarningsSummary).mockResolvedValue({ ok: true, data: earnings } as never);
   vi.mocked(minesApi.mySubmissions).mockResolvedValue({ ok: true, data: [] } as never);
+  vi.mocked(minesApi.leaderAnalytics).mockResolvedValue(
+    (feeds.leaders ? { ok: true, data: feeds.leaders } : { ok: true, data: leadersFeed([]) }) as never,
+  );
+  vi.mocked(minesApi.monthlyPoints).mockResolvedValue(
+    (feeds.monthly ? { ok: true, data: feeds.monthly } : { ok: true, data: monthlyFeed([]) }) as never,
+  );
   const view = render(<MinesAnalytics />);
-  await waitFor(() => expect(screen.getByText('How your tasks move')).toBeTruthy());
+  // Four reads are fired on mount. Waiting only for the funnel leaves the two
+  // platform sections' state updates to land after the test body returns, which
+  // React reports as an act() violation and turns a later assertion into a race.
+  await waitFor(() => {
+    expect(screen.getByText('How your tasks move')).toBeTruthy();
+    expect(screen.getByText('The board, hour by hour')).toBeTruthy();
+    expect(screen.getByText('Mallpoints issued per month')).toBeTruthy();
+  });
   return view;
 }
 
@@ -165,10 +277,195 @@ describe('when the summary does not load', () => {
   test('says so and draws no cards', async () => {
     vi.mocked(minesApi.getEarningsSummary).mockResolvedValue({ ok: false, error: 'mines offline' } as never);
     vi.mocked(minesApi.mySubmissions).mockResolvedValue({ ok: true, data: [] } as never);
+    // The two platform reads succeed and come back empty, so the one [Retry]
+    // this test finds belongs to the summary and nothing else on the screen.
+    vi.mocked(minesApi.leaderAnalytics).mockResolvedValue({ ok: true, data: leadersFeed([]) } as never);
+    vi.mocked(minesApi.monthlyPoints).mockResolvedValue({ ok: true, data: monthlyFeed([]) } as never);
     render(<MinesAnalytics />);
-    await waitFor(() => expect(screen.getByText(/mines offline/)).toBeTruthy());
+    await waitFor(() => {
+      expect(screen.getByText(/mines offline/)).toBeTruthy();
+      expect(screen.getByText('The board, hour by hour')).toBeTruthy();
+      expect(screen.getByText('Mallpoints issued per month')).toBeTruthy();
+    });
     expect(document.querySelectorAll('.earn-card').length).toBe(0);
+    // Counted after both platform reads have landed, so the single [Retry] here
+    // is proved against the settled screen and not a half-rendered one.
     fireEvent.click(screen.getByText('[Retry]'));
     expect(minesApi.getEarningsSummary).toHaveBeenCalledTimes(2);
+    // The retry fails again. Both halves of that round trip are awaited so the
+    // trailing state updates land inside act rather than after the test ends.
+    await waitFor(() => expect(screen.getByText('Loading…')).toBeTruthy());
+    await waitFor(() => expect(screen.queryByText('Loading…')).toBeNull());
+  });
+});
+
+/** Scopes an assertion to one card so a figure cannot be matched elsewhere. */
+const cardOf = (heading: string) => screen.getByText(heading).closest('.card') as HTMLElement;
+
+describe('the board as it was actually recorded', () => {
+  test('plots the lifetime lead and that hour\'s top earner side by side', async () => {
+    await mount(summary({}), {
+      leaders: leadersFeed([snapshot(utcHour(2)), snapshot(utcHour(1)), snapshot(utcHour(0))]),
+    });
+    await waitFor(() => expect(screen.getByText('The board, hour by hour')).toBeTruthy());
+    const card = cardOf('The board, hour by hour');
+    expect(card.querySelectorAll('svg polyline').length).toBe(2);
+    expect(card.textContent).toContain('Lifetime lead (top of the board)');
+    expect(card.textContent).toContain("That hour's top earner");
+    // The two figures are different claims and must not be merged into one axis.
+    expect(card.textContent).toContain('it can only ever stay flat or rise');
+    expect(card.querySelector('.chart-x')?.textContent).toContain('h');
+  });
+
+  test('drops an hour whose board read failed instead of drawing the lead at zero', async () => {
+    const unreadable = snapshot(utcHour(1), {
+      board_available: false,
+      board_reason: 'leaderboard read timed out',
+      all_time_leader: null,
+      hourly_leader: null,
+      hour_total_mlpts: null,
+      hour_earners: null,
+    });
+    await mount(summary({}), { leaders: leadersFeed([snapshot(utcHour(2)), unreadable, snapshot(utcHour(0))]) });
+    const card = cardOf('The board, hour by hour');
+    expect(card.textContent).toContain('1 recorded hour could not read the board (leaderboard read timed out) and is left out of both lines rather than drawn as zero.');
+    // Only the two readable hours count as the record's length.
+    expect(card.textContent).toContain('led in every one of the 2 recorded hours');
+    expect(screen.getByText('Busiest recorded hour').parentElement?.textContent).not.toMatch(/NaN/);
+  });
+
+  test('counts the hours the lead changed hands from the record itself', async () => {
+    const nine = { name: 'miner-nine', earned: 1500, tasks: 44 };
+    await mount(summary({}), {
+      leaders: leadersFeed([snapshot(utcHour(2)), snapshot(utcHour(1), { all_time_leader: nine }), snapshot(utcHour(0), { all_time_leader: nine })]),
+    });
+    const holder = screen.getByText('Who holds the lead').parentElement as HTMLElement;
+    expect(holder.querySelector('.num')?.textContent?.trim()).toBe('miner-nine');
+    expect(holder.textContent).toContain('Led in 2 of 3 recorded hours; 1 time the lead passed to somebody else.');
+    expect(holder.textContent).toContain('miner-one led 1');
+    expect(holder.querySelector('.src')?.textContent).toContain('participation_snapshots');
+  });
+
+  test('states coverage as recorded over covered, and names where the recorder began', async () => {
+    const firstCapture = utcHour(30);
+    await mount(summary({}), {
+      leaders: leadersFeed(
+        [snapshot(utcHour(4)), snapshot(utcHour(3)), snapshot(utcHour(0))],
+        { span_hours: 5, missing_hours: [utcHour(2), utcHour(1)], first_capture: firstCapture },
+      ),
+    });
+    const complete = screen.getByText('How complete the record is').parentElement as HTMLElement;
+    expect(complete.querySelector('.num')?.textContent?.trim()).toBe('3 / 5');
+    expect(complete.textContent).toContain('2 gaps');
+    // The window start and the recorder's own start are different facts, and
+    // the sentence has to cite the latter.
+    const began = new Date(`${firstCapture}:00:00Z`).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    expect(complete.textContent).toContain(`The recorder began ${began}`);
+  });
+
+  test('says the list was truncated rather than reporting a gap count it capped', async () => {
+    await mount(summary({}), {
+      leaders: leadersFeed([snapshot(utcHour(1)), snapshot(utcHour(0))], { span_hours: 400, missing_hours: ['…'] }),
+    });
+    expect(screen.getByText('How complete the record is').parentElement?.textContent).toContain('with many gaps');
+  });
+
+  test('an unreadable snapshot job does not blank the account\'s own week', async () => {
+    vi.mocked(minesApi.getEarningsSummary).mockResolvedValue({ ok: true, data: summary({}) } as never);
+    vi.mocked(minesApi.mySubmissions).mockResolvedValue({ ok: true, data: [] } as never);
+    vi.mocked(minesApi.leaderAnalytics).mockResolvedValue({ ok: false, error: 'snapshot table empty' } as never);
+    vi.mocked(minesApi.monthlyPoints).mockResolvedValue({ ok: true, data: monthlyFeed([]) } as never);
+    render(<MinesAnalytics />);
+    await waitFor(() => {
+      expect(screen.getByText(/snapshot table empty/)).toBeTruthy();
+      // The screen's own claim is that the other three reads still land, so the
+      // wait has to cover them rather than only the one that failed.
+      expect(screen.getByText('How your tasks move')).toBeTruthy();
+      expect(screen.getByText('The board, hour by hour')).toBeTruthy();
+      expect(screen.getByText('Mallpoints issued per month')).toBeTruthy();
+    });
+  });
+});
+
+describe('Mallpoints issued per month against the ceiling', () => {
+  test('the ceiling is named as a compiled constant while the chain counter is unreadable', async () => {
+    await mount(summary({}), { monthly: monthlyFeed([monthRow('2026-12')]) });
+    const ceiling = screen.getByText('Monthly ceiling').parentElement as HTMLElement;
+    // Grouped digits, because "10000M" is also what the remainder renders as.
+    expect(ceiling.querySelector('.num')?.textContent).toContain('10,000,000,000');
+    expect(ceiling.textContent).toContain('This build cannot read the on-chain counter');
+    expect(ceiling.textContent).not.toContain('Read from the chain.');
+    expect(ceiling.querySelector('.src')?.textContent).toContain('consts.go:MonthlyPointsCap');
+  });
+
+  test('says the ceiling was read from the chain once it can be', async () => {
+    await mount(summary({}), {
+      monthly: monthlyFeed([monthRow('2026-12')], {
+        cap: { mlpts: CAP, source: 'x/mallpoints/params.MonthlyPointsCap', observed_from_chain: true, issued_on_chain: { available: true, reason: '' } },
+      }),
+    });
+    const ceiling = screen.getByText('Monthly ceiling').parentElement as HTMLElement;
+    expect(ceiling.textContent).toContain('Read from the chain.');
+    expect(ceiling.textContent).not.toContain('compiled constant');
+  });
+
+  test('the remainder is a different number from the ceiling it was cut from', async () => {
+    await mount(summary({}), { monthly: monthlyFeed([monthRow('2026-11'), monthRow('2026-12')]) });
+    const left = screen.getByText('Ceiling left this month').parentElement as HTMLElement;
+    const shown = left.querySelector('.num')?.textContent ?? '';
+    expect(shown).toContain('9,999,997,900');
+    // The bug this pins: abbreviated, the ceiling and its remainder were both
+    // "10000M", so the card appeared to say nothing had been issued at all.
+    expect(shown).not.toContain('10,000,000,000');
+    expect(left.textContent).toContain('2.1k has been issued');
+    expect(left.textContent).toContain('is still unclaimed');
+    // A 10-billion ceiling against a few thousand points rounds to 0%, so the
+    // figure is stated as a ratio instead.
+    expect(left.textContent).toMatch(/1 point in /);
+    expect(left.querySelector('.src')?.textContent).toContain('2026-12');
+  });
+
+  test('stacks each month by source using the server\'s own group names', async () => {
+    await mount(summary({}), { monthly: monthlyFeed([monthRow('2026-12')]) });
+    const card = cardOf('Mallpoints issued per month');
+    for (const label of ['Campaign tasks', 'Reviewer work', 'Referrals', 'Mallpoints bought']) {
+      expect(card.textContent).toContain(label);
+    }
+    // A group that paid nothing in the window gets no swatch.
+    expect(card.textContent).not.toContain('Other credits');
+    expect(card.querySelectorAll('.chart-legend').length).toBe(2);
+    expect(card.textContent).toContain('every account, not only yours');
+  });
+
+  test('labels a points figure derived from today\'s rate as an estimate', async () => {
+    await mount(summary({}), {
+      monthly: monthlyFeed([
+        monthRow('2026-11', { converted: { count: 2, kes: 400, mlcns: 600, mlpts: 200, estimated: true } }),
+        monthRow('2026-12'),
+      ]),
+    });
+    const out = screen.getByText('Converted back out').parentElement as HTMLElement;
+    expect(out.textContent).toContain('Taken in 5 exchanges');
+    expect(out.textContent).toContain('1 month of those point figures are derived from today\'s rate');
+    expect(out.querySelector('.src')?.textContent).toContain('mallpoints_convert');
+  });
+
+  test('says nothing left the points economy rather than printing a zero', async () => {
+    await mount(summary({}), {
+      monthly: monthlyFeed([monthRow('2026-12', { converted: { count: 0, kes: 0, mlcns: 0, mlpts: 0, estimated: false } })]),
+    });
+    const out = screen.getByText('Converted back out').parentElement as HTMLElement;
+    expect(out.querySelector('.num')?.textContent).toContain('0');
+    expect(out.textContent).toContain('Nobody has exchanged points for Mallcoin in this window');
+  });
+
+  test('keeps a buy-back leg out of the issued and redeemed bars and says so', async () => {
+    await mount(summary({}), {
+      monthly: monthlyFeed([monthRow('2026-12', { swapped_back: { count: 4, mlcns: 900 } })]),
+    });
+    expect(screen.getByText('Issued against redeemed')).toBeTruthy();
+    expect(cardOf('Issued against redeemed').closest('.card')?.textContent).toContain('is the reverse leg and is kept out of both bars');
+    const groups = document.querySelectorAll('.chart-group');
+    expect(groups.length).toBeGreaterThan(0);
   });
 });

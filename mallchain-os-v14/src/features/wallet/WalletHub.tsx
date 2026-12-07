@@ -37,9 +37,8 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
   // Same shared snapshot the top bar reads, so the wallet's own "Network" row
   // cannot disagree with the chip next to the user's name.
   const netSnap = useNetworkSnapshot();
-  // Verified identity comes before a wallet: this is the second door a signed-in
-  // person can try to attach an address through, and it must not offer what the
-  // server will refuse.
+  // Wallet access is open to signed-in accounts. Cash-outs and cross-account
+  // links enforce verification separately at their own action boundaries.
   const { gate, refresh: refreshGate } = useWalletGate();
 
   // Wallet age is a server fact, not a browser fact. `st.wallet.createdAt`
@@ -99,8 +98,8 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
       navigate('/wallet/connect');
       return;
     }
-    // Restore mode allows exactly one address — the account's own. The button
-    // is rendered from the same verdict, so this is only the race guard.
+    // The wallet door and the action-specific server checks share one verdict.
+    // Keep this guard for stale signed-out state and future action restrictions.
     const refused = linkAttemptGuard(gate, walletAddress);
     if (refused) { toast(refused, false); return; }
     setLinkingWallet(true);
@@ -250,7 +249,7 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
                         ? <span className="chip" style={{ fontSize: 10, color: 'var(--txt-3)' }}>Checking verification…</span>
                         : !gate.allowed
                           ? (
-                            <a className="chip" style={{ fontSize: 10, color: 'var(--gold)' }} href="#/kyc" title="A wallet is attached to an account only after its identity is verified">
+                            <a className="chip" style={{ fontSize: 10, color: 'var(--gold)' }} href="#/kyc" title="Review identity verification and cash-out eligibility">
                               Verification needed
                             </a>
                           )
@@ -281,7 +280,7 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
               ) : gate.state === 'checking' ? (
                 <span className="chip" style={{ fontSize: 11, color: 'var(--txt-3)' }}>Checking…</span>
               ) : (
-                <a className="btn btn-primary btn-sm" href="#/kyc" title="A wallet is attached to an account only after its identity is verified">Verify first</a>
+                <a className="btn btn-primary btn-sm" href="#/kyc" title="Review identity verification and cash-out eligibility">Verify identity</a>
               )}
             </div>
           )}

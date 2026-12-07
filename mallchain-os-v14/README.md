@@ -38,11 +38,35 @@ somewhere else.
 | `VITE_NETWORK` | no | `mainnet` \| `testnet` (default `testnet`). Labelled in the UI; selects the chain parameters used for signing. |
 | `VITE_SESSION_TTL` | no | Idle minutes before logout (default 120). The server mints its own JWT TTL; the shorter wins. |
 | `VITE_CHAIN_ID` / `VITE_CHAIN_PREFIX` / `VITE_GAS_PRICE` | no | `mallchain-1` / `mall` / `0.01stake` — must match `backend/src/config/index.js`. |
+| `VITE_APP_URL` | no | Public address of this app, used for every QR code, invite link and share sheet (`src/services/appLinks.ts`). Unset ⇒ the current origin, falling back to `https://mallchain.network/` when that origin is only reachable from this machine (localhost, `*.local`, non-http schemes). |
 
 Two guards, deliberately: `vite.config.ts`'s `guardProductionApiUrl()` fails
 `vite build` when the API origin is missing, unparseable or loopback, and
 `src/services/config.ts` still refuses to start such a bundle at page load. A
 wrongly-targeted artifact should never reach a user.
+
+### QR codes and shared links
+
+Anything a second device reads is built by `appLink()` and is always an absolute
+`https://` URL into this app — never a bare `mall1…` string, never this client's
+own origin:
+
+| Surface | Payload |
+|---|---|
+| Wallet → Receive | `#/wallet/send?to=<address>[&amount=<stated>][&scan=<one-time code>]` |
+| Settings → Wallet (payment QR) | `#/wallet/send?to=<address>` (the raw address stays visible and copyable for other wallets) |
+| Referrals → invite | `#/auth?ref=<code>` (QR, copy and share all use the one link) |
+
+Deliberately *not* app links: the `otpauth://` codes in Security settings (an
+authenticator app must scan those, a URL would break 2FA enrolment) and the
+private-key QR in the export dialog (it must never become a fetchable link).
+
+Because `#/wallet/send` is guarded, a visitor who is not signed in is bounced to
+the sign-in door on the way to it. `App.tsx` stashes the intended destination in
+session storage (15-minute expiry) and every door that ends a sign-in — password,
+passkey, registration, and the post-auth effect that also handles the OAuth
+callback — reads that same destination, so the scan lands on the payment rather
+than on a dashboard.
 
 ## How data reaches the screen
 
@@ -72,11 +96,14 @@ linked above.
 ### Signing and identity invariants
 
 - The mnemonic is never read directly. `requestMnemonic()`
-  (`src/services/mnemonicAccess.ts`) unlocks it with the PIN, passes it to the
-  signing call and drops the plaintext. Only the PIN-encrypted form is ever
-  persisted, and a credential that cannot unlock the wallet cannot be saved.
-- Wallet creation and wallet linking require a server-verified KYC status; a
-  referral code is assigned only after a wallet actually connects.
+  (`src/services/mnemonicAccess.ts`) unlocks it with the selected PIN or Cipher,
+  passes it to the signing call and drops the plaintext. Only the encrypted form
+  is persisted, and a credential that cannot unlock the wallet cannot be saved.
+- Wallet creation and same-account linking do not require KYC. Unverified
+  outbound spending is capped at KSh 99 per successful spend and three successful
+  spends per Nairobi calendar month. M-Pesa withdrawals require KYC; linking to a
+  different account requires both accounts to be verified and owner-email approval.
+  A referral code is assigned only after a wallet actually connects.
 - Server-supplied paths go through a sanitizer before they reach the DOM, never
   raw: `src/services/assets.ts` resolves `avatarUrl` and other upload paths for
   `img src`, and `src/services/proofLink.ts` (`resolveProofLink`,
@@ -126,7 +153,8 @@ bookmark or old share link now lands somewhere honest.
 ## Feature list
 
 - **Auth:** register/sign in (email, phone, Google OAuth), 18+ age gate, terms
-  acceptance, 2FA, recovery, KYC session, PIN-protected wallet create/import
+  acceptance, 2FA, recovery, optional KYC session, PIN- or Cipher-protected
+  wallet create/import
 - **Wallet:** hub with sessions, send (fee + fiat quote, real `MsgSend`),
   receive (QR, payment polling), swap, history with CSV export, Mallpoints,
   performance, buy/withdraw, address book
@@ -166,6 +194,27 @@ copy and Vite copies it into `dist/`; for Namecheap/Apache it adds HTTPS and
 HSTS, 1-year asset caching and 5-minute `index.html` caching. The full export
 checklist (backend env, uploads persistence, WSS for Socket.IO) is §10 of the
 handoff document.
+
+## Mobile and native shells
+
+The `android/` and `ios/` directories are Capacitor hosts for the same web app.
+`capacitor.config.json` points the shells at `https://mallchain.network`; web
+builds remain portable static assets.
+
+- `npm run native:sync` builds the web app and copies it into the native hosts.
+- `npm run native:android` / `npm run native:ios` open the platform IDE.
+- `npm run apk` builds the signed Android artifact through `scripts/build-apk.sh`.
+- The native status bar follows the selected light/dark theme, the keyboard
+  resizes the WebView body, and Android Back closes the topmost drawer, dialog,
+  or dropdown before navigating back.
+- Layouts respect safe-area insets, modals lock background scrolling, and the
+  admin navigation scrolls independently on short screens.
+- If the shell cannot load the remote app, Capacitor displays the packaged
+  `public/offline.html` page with connection status and a retry action. Wallet
+  keys are not stored in that fallback page.
+
+Native artifact rebuilds and releases are release operations: review the target
+platform, signing configuration, and distribution destination before running them.
 
 ## Project structure
 

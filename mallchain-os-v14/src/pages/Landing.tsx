@@ -7,6 +7,7 @@ import { usePwaState } from '../hooks/usePwa';
 import { config } from '../services/config';
 import { platform } from '../services/platform';
 import { promptInstall } from '../services/pwa';
+import { ThemeToggle } from '../components/ThemeToggle';
 import '../styles/landing.css';
 
 interface LandingProps {
@@ -657,9 +658,10 @@ export default function Landing({ navigate }: LandingProps) {
 
   return (
     <div className="landing-page">
-      {/* Background blobs */}
-      <div className="landing-blob a" aria-hidden="true" />
-      <div className="landing-blob b" aria-hidden="true" />
+      <div className="landing-ambient" aria-hidden="true">
+        <div className="landing-blob a" />
+        <div className="landing-blob b" />
+      </div>
 
       {/* Animated ring */}
       <div className="landing-ring" ref={ringRef} aria-hidden="true">
@@ -706,9 +708,12 @@ export default function Landing({ navigate }: LandingProps) {
       <nav className={menuOpen ? 'menu-open' : ''}>
         <div className="landing-nav-wrap">
           <div className="landing-nav-inner">
-            <div className="landing-logo" onClick={() => goTo('/landing')}>
-              <img src="/mallchain.svg" alt="Mallchain" className="landing-logo-mark" />
-              Mallchain
+            <div className="landing-brand">
+              <div className="landing-logo" onClick={() => goTo('/landing')}>
+                <img src="/mallchain.svg" alt="Mallchain" className="landing-logo-mark" />
+                Mallchain
+              </div>
+              <ThemeToggle />
             </div>
             <div className="landing-nav-links">
               {NAV_LINKS.map((l) => (

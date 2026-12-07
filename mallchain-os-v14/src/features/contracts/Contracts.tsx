@@ -2,8 +2,44 @@ import { useCallback, useEffect, useState } from 'react';
 import { store } from '../../store/store';
 import { useStoreVersion, toast, Modal } from '../../components/ui';
 import { contractsApi, type ContractOfferStatus, type ContractRecord } from '../../services/contractsApi';
+import { requestMnemonic } from '../../services/mnemonicAccess';
+import { deployContract, executeContract, queryContract, WasmTxError } from '../../services/wasmTx';
+import { MAX_WASM_CODE_SIZE } from '../../services/wasmProto';
 
 const fmtDate = (iso?: string | null) => (iso ? new Date(iso).toLocaleDateString() : null);
+
+/**
+ * What the record stores as its `code`. The bytes themselves live on the chain
+ * under the code id, so the record keeps a provenance line instead of a copy of
+ * the module: size plus sha256 identifies exactly the file that was uploaded,
+ * which is what a later re-deploy has to match to reuse the same code id.
+ */
+async function describeModule(bytes: Uint8Array): Promise<string> {
+  const size = `${bytes.length.toLocaleString()} bytes`;
+  if (!globalThis.crypto?.subtle) return `wasm module, ${size}`;
+  try {
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes as unknown as ArrayBuffer);
+    const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+    return `wasm module, ${size}, sha256 ${hex}`;
+  } catch {
+    return `wasm module, ${size}`;
+  }
+}
+
+/** `{ "tip": { "to": … } }` from an action name plus its JSON arguments. */
+function parseArgs(raw: string): { ok: true; value: unknown } | { ok: false; error: string } {
+  const text = raw.trim();
+  if (!text) return { ok: true, value: {} };
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, error: 'Arguments must be a JSON object, like {"to":"mall1…","amount":5}' };
+    }
+    return { ok: true, value: parsed };
+  } catch (e) {
+    return { ok: false, error: `That is not JSON: ${e instanceof Error ? e.message : String(e)}` };
+  }
+}
 
 /**
  * One sentence per offer state. A contract that was never shared returns null
@@ -31,8 +67,8 @@ const NO_CHAIN_ADDRESS_TEXT = 'no recorded chain address';
 
 /**
  * A record may carry no address because nothing was broadcast, or because the
- * backend could not verify one. Say what the record contains instead of
- * inventing an address or claiming independent on-chain verification.
+ * instantiate transaction could not be found on the node when the record was
+ * written. Say what the record contains instead of inventing an address.
  */
 function AddressChip({ contract }: { contract: ContractRecord }) {
   if (!contract.address) {
@@ -50,7 +86,7 @@ function AddressChip({ contract }: { contract: ContractRecord }) {
     <span
       className="chip mono"
       style={{ fontSize: 11, marginLeft: 8 }}
-      title="Address recorded by Mallchain; this page does not independently verify it on-chain."
+      title="Address taken from the contract_address attribute of this instance's wasm_instantiate event."
     >
       {contract.address}
     </span>
@@ -58,9 +94,10 @@ function AddressChip({ contract }: { contract: ContractRecord }) {
 }
 
 /**
- * Contract records and offers are managed off-chain here. Browser deployment
- * and execution remain disabled because the former standard-CosmWasm client
- * does not match this chain's custom message schema or contract ABI.
+ * Contract records, off-chain offers, and the chain itself: a deploy runs
+ * MsgStoreCode then MsgInstantiateContract signed on this device, and the address
+ * recorded is the one the chain emitted. Records whose instantiate never
+ * happened legitimately carry a null address, and those show as such.
  */
 export default function Contracts() {
   useStoreVersion();
@@ -71,12 +108,21 @@ export default function Contracts() {
   const [offersError, setOffersError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [open, setOpen] = useState<'share' | null>(null);
+  const [open, setOpen] = useState<'share' | 'deploy' | 'call' | null>(null);
   const [active, setActive] = useState<ContractRecord | null>(null);
   const [busy, setBusy] = useState(false);
   const [shareTo, setShareTo] = useState('');
   const [shareNote, setShareNote] = useState('');
   const [shareError, setShareError] = useState<string | null>(null);
+  // Deployment. The module is picked as a file: its bytes are what gets stored,
+  // so there is no way to describe a contract the chain never received.
+  const [form, setForm] = useState({ name: '', description: '', label: '', init: '{}', file: null as File | null });
+  const [deployError, setDeployError] = useState<string | null>(null);
+  const [deployStep, setDeployStep] = useState<string | null>(null);
+  // Running or reading an instance: one dialog, two shapes of answer.
+  const [call, setCall] = useState<{ mode: 'run' | 'read'; action: string; args: string }>({ mode: 'run', action: '', args: '{}' });
+  const [callError, setCallError] = useState<string | null>(null);
+  const [callResult, setCallResult] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -137,6 +183,163 @@ export default function Contracts() {
     load();
   };
 
+  const openDeploy = () => {
+    setForm({ name: '', description: '', label: '', init: '{}', file: null });
+    setDeployError(null);
+    setDeployStep(null);
+    setOpen('deploy');
+  };
+
+  /**
+   * Store the module, instantiate it, then ask Mallchain to record what the
+   * chain produced. The address is never one this browser proposed: /deploy reads
+   * it from the instantiate event and overwrites anything claimed here.
+   */
+  const deploy = async () => {
+    const name = form.name.trim();
+    if (!name) {
+      setDeployError('Give the contract a name — it is what the record and the on-chain label both carry.');
+      return;
+    }
+    if (!form.file) {
+      setDeployError('Pick the compiled .wasm module. Nothing can be deployed without the bytes.');
+      return;
+    }
+    const init = parseArgs(form.init);
+    if (!init.ok) {
+      setDeployError(init.error);
+      return;
+    }
+    const bytes = new Uint8Array(await form.file.arrayBuffer());
+    if (!bytes.length) {
+      setDeployError(`${form.file.name} is empty.`);
+      return;
+    }
+    if (bytes.length > MAX_WASM_CODE_SIZE) {
+      setDeployError(
+        `${form.file.name} is ${bytes.length.toLocaleString()} bytes. The chain stores modules up to ${MAX_WASM_CODE_SIZE.toLocaleString()} bytes.`
+      );
+      return;
+    }
+
+    const mnemonic = await requestMnemonic();
+    if (!mnemonic) {
+      setDeployError('Unlock was cancelled, so nothing was signed or sent.');
+      return;
+    }
+
+    setBusy(true);
+    setDeployError(null);
+    try {
+      setDeployStep('Storing the module on chain…');
+      const label = form.label.trim() || name;
+      const result = await deployContract({
+        mnemonic,
+        sender: address,
+        wasmByteCode: bytes,
+        label,
+        initMsg: init.value,
+      });
+      setDeployStep('Recording the deployment…');
+      const res = await contractsApi.deploy({
+        name,
+        type: 'wasm',
+        code: await describeModule(bytes),
+        description: form.description.trim(),
+        storeTxHash: result.storeTxHash || undefined,
+        txHash: result.instantiateTxHash,
+        label,
+        address: result.address || undefined,
+      });
+      if (!res.ok) {
+        // The transactions are already on chain and cannot be undone, so say so
+        // with the hashes rather than letting the failure read as "nothing
+        // happened". Re-deploying the same bytes recovers the code id.
+        setDeployError(
+          `The contract is on chain (code id ${result.codeId}, instantiate ${result.instantiateTxHash.slice(0, 16)}…) but Mallchain could not record it: ${res.error || 'the deploy route refused'}`
+        );
+        return;
+      }
+      toast(result.address ? `Deployed ${result.address}` : `Instantiated, but the chain returned no address for it`);
+      setOpen(null);
+      load();
+    } catch (e) {
+      setDeployError(e instanceof WasmTxError ? e.message : e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+      setDeployStep(null);
+    }
+  };
+
+  const openCall = (c: ContractRecord, mode: 'run' | 'read') => {
+    setActive(c);
+    setCall({ mode, action: mode === 'run' ? 'wasm_execute' : 'get', args: '{}' });
+    setCallError(null);
+    setCallResult(null);
+    setOpen('call');
+  };
+
+  const sendCall = async () => {
+    if (!active?.address) return;
+    const action = call.action.trim();
+    if (!action) {
+      setCallError(call.mode === 'run' ? 'Name the action to run.' : 'Name the field to read.');
+      return;
+    }
+    const args = parseArgs(call.args);
+    if (!args.ok) {
+      setCallError(args.error);
+      return;
+    }
+
+    if (call.mode === 'read') {
+      setBusy(true);
+      setCallError(null);
+      setCallResult(null);
+      try {
+        const res = await queryContract(active.address, { [action]: args.value });
+        setCallResult(JSON.stringify(res.data ?? res.raw, null, 2));
+      } catch (e) {
+        setCallError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
+    const mnemonic = await requestMnemonic();
+    if (!mnemonic) {
+      setCallError('Unlock was cancelled, so nothing was signed or sent.');
+      return;
+    }
+    setBusy(true);
+    setCallError(null);
+    setCallResult(null);
+    try {
+      const { txHash, result } = await executeContract({
+        mnemonic,
+        sender: address,
+        contractAddress: active.address,
+        action,
+        operation: args.value as Record<string, unknown>,
+      });
+      const res = await contractsApi.interact(active._id, action, args.value, txHash);
+      if (!res.ok) {
+        setCallError(
+          `The execution is on chain (${txHash.slice(0, 16)}…) but Mallchain did not count it: ${res.error || 'the interact route refused'}`
+        );
+      } else {
+        setCallResult(result ? `Recorded.\nChain answer: ${result}` : 'Recorded.');
+        toast(`${action} confirmed on ${active.name}`);
+        load();
+      }
+    } catch (e) {
+      setCallError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   if (!address) {
     return (
       <div>
@@ -161,13 +364,17 @@ export default function Contracts() {
     <div>
       <div className="view-head">
         <h1 className="text-gradient">Smart Contracts</h1>
-        <span className="sub">Manage Mallchain contract records and off-chain offers</span>
+        <span className="sub">Deploy a module to the chain, run it, and offer the record to another account</span>
       </div>
 
       <div className="card mb" style={{ borderColor: 'rgba(255,200,61,0.3)', padding: 16 }}>
-        <div className="tiny">
-          <b>Browser deployment and execution are unavailable.</b> This chain uses custom WASM messages and a custom contract ABI;
-          the former standard-CosmWasm client was incompatible. The records and offers below are managed by Mallchain and do not themselves sign a transaction.
+        <div className="row" style={{ gap: 12, alignItems: 'flex-start', flexWrap: 'wrap' }}>
+          <div className="grow tiny" style={{ minWidth: 260 }}>
+            <b>Deploying is a real transaction.</b> A deploy signs two messages on this device — MsgStoreCode, then
+            MsgInstantiateContract — and the code stays on the chain permanently once it is in a block. Running a contract
+            is a third. Each one pays gas from {address.slice(0, 12)}…, and each one needs the wallet unlocked.
+          </div>
+          <button className="btn btn-primary btn-sm" onClick={openDeploy}>Deploy contract</button>
         </div>
       </div>
 
@@ -270,7 +477,16 @@ export default function Contracts() {
             Offered by {c.ownerAddress || 'an account with no linked wallet'}
             {c.respondedAt ? ` · you accepted ${new Date(c.respondedAt).toLocaleDateString()}` : ''}
           </div>
-          <div className="def mt">Your acceptance is stored by Mallchain. It is not a signature and does not change the contract’s on-chain permissions.</div>
+          <div className="def mt">
+            Your acceptance is stored by Mallchain; it signed nothing and changed no permission on the contract. What it
+            does is record you as the counterparty, which is what lets an execution you run be counted against this record.
+          </div>
+          {c.address && (
+            <div className="row mt">
+              <button className="btn btn-primary btn-sm" onClick={() => openCall(c, 'run')}>Execute</button>
+              <button className="btn btn-ghost btn-sm" onClick={() => openCall(c, 'read')}>Read</button>
+            </div>
+          )}
           {!c.address && (
             <div className="tiny mt" style={{ opacity: 0.6 }}>
               This record has no chain address or instantiation transaction behind it.
@@ -285,7 +501,8 @@ export default function Contracts() {
         <div className="empty-state">
           <div className="es-ico">📜</div>
           <div className="es-t">No contract records yet</div>
-          <div className="es-m">Browser deployment is unavailable while the custom WASM client is incomplete. Existing records and offers remain manageable here.</div>
+          <div className="es-m">Deploy a compiled .wasm module to put one on chain, or wait for another account to offer you theirs.</div>
+          <div className="row mt"><button className="btn btn-primary btn-sm" onClick={openDeploy}>Deploy contract</button></div>
         </div>
       )}
 
@@ -308,12 +525,23 @@ export default function Contracts() {
                 No instantiation transaction recorded, so this entry is metadata only.
               </div>
             )}
+            {c.codeId && (
+              <div className="tiny mt mono" style={{ opacity: 0.5 }}>
+                code id {c.codeId}{c.label ? ` · label ${c.label}` : ''} · {c.txs} recorded execution{c.txs === 1 ? '' : 's'}
+              </div>
+            )}
             {offer && (
               <div className="tiny mt">
                 <b>{offer.label}</b> — {offer.detail}
               </div>
             )}
             <div className="row mt">
+              {c.address && (
+                <>
+                  <button className="btn btn-primary btn-sm" onClick={() => openCall(c, 'run')}>Execute</button>
+                  <button className="btn btn-ghost btn-sm" onClick={() => openCall(c, 'read')}>Read</button>
+                </>
+              )}
               {c.offerStatus === 'offered' ? (
                 <>
                   <button className="btn btn-ghost btn-sm" onClick={() => { setActive(c); setShareError(null); setOpen('share'); }}>Change offer</button>
@@ -359,6 +587,116 @@ export default function Contracts() {
             <button className="btn btn-ghost" onClick={() => setOpen(null)}>Cancel</button>
             <button className="btn btn-primary" disabled={busy} onClick={share}>
               {busy && <span className="spin" />} Send offer
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {open === 'deploy' && (
+        <Modal title="Deploy a contract" onClose={() => setOpen(null)}>
+          <div className="field">
+            <label>Name</label>
+            <input className="input" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="Payment router" />
+          </div>
+          <div className="field">
+            <label>Compiled module (.wasm)</label>
+            <input
+              className="input"
+              type="file"
+              accept=".wasm,application/wasm+octet-stream,application/octet-stream"
+              onChange={(e) => setForm({ ...form, file: e.target.files?.[0] ?? null })}
+            />
+            <div className="hint">
+              The chain runs its own wazero engine, not CosmWasm: a module built for wasmd will be stored and then fail to
+              instantiate. The file is capped at {MAX_WASM_CODE_SIZE.toLocaleString()} bytes.
+            </div>
+          </div>
+          <div className="field">
+            <label>Label (optional)</label>
+            <input className="input" value={form.label} onChange={(e) => setForm({ ...form, label: e.target.value })} placeholder={form.name || 'Defaults to the name'} />
+            <div className="hint">Stored on the instantiate event. This is what the chain records, not what this page asserts.</div>
+          </div>
+          <div className="field">
+            <label>Init message (JSON)</label>
+            <textarea className="input mono" rows={3} value={form.init} onChange={(e) => setForm({ ...form, init: e.target.value })} placeholder='{}' />
+            <div className="hint">Handed to the module&apos;s init entry point verbatim.</div>
+          </div>
+          <div className="field">
+            <label>Description (optional)</label>
+            <textarea className="input" rows={2} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} placeholder="What this contract is for" />
+          </div>
+
+          <div className="tiny mt" style={{ marginBottom: 12, opacity: 0.6 }}>
+            Two transactions go out: the module is stored, then an instance is created. Uploading is permanent — the code
+            stays on the chain for good — and both messages pay gas from this wallet. You will be asked to unlock it once.
+          </div>
+
+          {deployError && (
+            <div className="card mb" style={{ backgroundColor: 'var(--red-dark)', borderColor: 'var(--red)', padding: 12 }}>
+              <div style={{ color: 'var(--red)', fontSize: 13 }}>⚠ {deployError}</div>
+            </div>
+          )}
+
+          <div className="modal-actions">
+            <button className="btn btn-ghost" onClick={() => setOpen(null)}>Cancel</button>
+            <button className="btn btn-primary" disabled={busy} onClick={deploy}>
+              {busy && <span className="spin" />} {deployStep || 'Sign and deploy'}
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {open === 'call' && active?.address && (
+        <Modal title={`${call.mode === 'run' ? 'Execute' : 'Read'} — ${active.name}`} onClose={() => setOpen(null)}>
+          <div className="field">
+            <label>{call.mode === 'run' ? 'Action' : 'Field'}</label>
+            <input
+              className="input mono"
+              value={call.action}
+              onChange={(e) => setCall({ ...call, action: e.target.value })}
+              placeholder={call.mode === 'run' ? 'wasm_execute' : 'get'}
+            />
+            <div className="hint">
+              {call.mode === 'run'
+                ? 'wasm_execute runs the module’s own entry point with the arguments below. transfer and approve are answered by the MGP-20 bridge instead.'
+                : 'get, summary and allowance_from are answered by the module. balance and owner are answered by the contract engine itself.'}
+            </div>
+          </div>
+          <div className="field">
+            <label>Arguments (JSON)</label>
+            <textarea
+              className="input mono"
+              rows={4}
+              value={call.args}
+              onChange={(e) => setCall({ ...call, args: e.target.value })}
+              placeholder='{"to":"mall1…","amount":5}'
+            />
+          </div>
+
+          {callResult && (
+            <pre
+              className="input mono"
+              style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-all', fontSize: 12, marginTop: 8, maxHeight: 240, overflow: 'auto' }}
+            >
+              {callResult}
+            </pre>
+          )}
+          {callError && (
+            <div className="card mb" style={{ backgroundColor: 'var(--red-dark)', borderColor: 'var(--red)', padding: 12, marginTop: 8 }}>
+              <div style={{ color: 'var(--red)', fontSize: 13 }}>⚠ {callError}</div>
+            </div>
+          )}
+
+          <div className="tiny mt" style={{ marginBottom: 12, opacity: 0.6 }}>
+            {call.mode === 'run'
+              ? `Signed by ${address.slice(0, 12)}… as an MsgExecuteContract against ${active.address.slice(0, 14)}…. A host call acts as the contract, so it can only move what the contract itself holds or has been granted.`
+              : 'A read costs nothing and signs nothing: the backend asks the node and returns the answer verbatim.'}
+          </div>
+
+          <div className="modal-actions">
+            <button className="btn btn-ghost" onClick={() => setOpen(null)}>Close</button>
+            <button className="btn btn-primary" disabled={busy} onClick={sendCall}>
+              {busy && <span className="spin" />} {call.mode === 'run' ? 'Sign and execute' : 'Run read'}
             </button>
           </div>
         </Modal>

@@ -4,11 +4,21 @@ import { createRoot } from 'react-dom/client';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { bootstrapPlatform } from './services/platformBootstrap';
 import { initPwa } from './services/pwa';
+import { applyThemeMode, DEFAULT_THEME_MODE, storedThemeMode } from './services/themeMode';
 import './styles/global.css';
+// Both palettes are loaded up front, not on switch: they are gated on
+// <html data-theme>, and a dark-mode visitor must not paint one frame of paper
+// before the stylesheet for their chosen mode arrives.
+import './styles/theme-dark.css';
+import './styles/theme-mode.css';
 
 // Install/update listeners attach before the first render so an early
 // `beforeinstallprompt` is not lost; the worker itself is production-only.
 initPwa();
+
+// The inline script in index.html already set this from localStorage; this is
+// the same read through the one function that owns the write.
+applyThemeMode(storedThemeMode() ?? 'light');
 
 // F5: Disable React DevTools in production — prevents state inspection
 // via the browser extension. Must run before createRoot so React doesn't
@@ -35,8 +45,10 @@ async function boot(): Promise<void> {
   // OS-keychain read to await.
   await bootstrapPlatform();
   const { default: App } = await import('./App');
-  // Editorial light theme overrides must land after App (and its feature CSS)
-  // so they can neutralize the scoped dark palettes in auth/admin/folio.
+  // Editorial light overrides must land after App (and its feature CSS) so they
+  // can neutralize the scoped dark palettes in auth/admin/folio. Every rule in
+  // the file is gated on html[data-theme='light'], so in dark mode this import
+  // only costs the stylesheet, not the repaint.
   await import('./styles/theme-light.css');
   root.render(
     <StrictMode>
@@ -54,7 +66,7 @@ void boot().catch((error) => {
       <div className="platform-boot platform-boot--error" role="alert">
         <img src="/mallchain.svg" alt="" width={44} height={44} />
         <strong>Mallchain could not start</strong>
-        <span>Reload the app to try again. Your funds remain on-chain.</span>
+        <span>{navigator.onLine ? 'Reload the app to try again. Your funds remain on-chain.' : 'Connect to the internet, then reload. Your funds remain on-chain.'}</span>
         <button type="button" className="btn btn-primary" onClick={() => window.location.reload()}>
           Reload
         </button>

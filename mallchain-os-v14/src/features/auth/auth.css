@@ -49,8 +49,16 @@
 }
 
 /* ── background layers ── */
-.auth-root .blob {
+.auth-root .auth-ambient {
   position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.auth-root .blob {
+  position: absolute;
   border-radius: 50%;
   filter: blur(120px);
   pointer-events: none;
@@ -130,18 +138,28 @@
   background: radial-gradient(ellipse at center, transparent 35%, rgba(5, 8, 16, 0.88) 100%);
 }
 
-/* ── logo ── */
-.auth-root .logo {
+/* ── logo + theme control ──
+   The fixed anchor and the entrance animation moved onto a wrapper so the light/
+   dark switch sits beside the mark here exactly as it does in the app rail,
+   instead of being pinned to a second set of coordinates that the responsive
+   blocks below would have to track in parallel. */
+.auth-root .auth-brand {
   position: fixed;
   z-index: 5;
   left: max(24px, env(safe-area-inset-left));
   top: max(24px, env(safe-area-inset-top));
   display: flex;
+  gap: 14px;
+  align-items: center;
+  animation: auth-fade-in 0.6s var(--ease) both;
+}
+
+.auth-root .logo {
+  display: flex;
   gap: 11px;
   align-items: center;
   font: 800 24px "Bricolage Grotesque", sans-serif;
   letter-spacing: -0.04em;
-  animation: auth-fade-in 0.6s var(--ease) both;
 }
 
 .auth-root .logo img { width: 28px; height: 28px; display: block; }
@@ -651,9 +669,9 @@
     font-size: clamp(30px, 8vw, 44px);
   }
 
+  .auth-root .auth-brand { left: 16px; top: 16px; gap: 12px; }
+
   .auth-root .logo {
-    left: 16px;
-    top: 16px;
     font-size: 22px;
   }
 
@@ -714,9 +732,9 @@
 
   .auth-root .row { font-size: 13px; }
 
+  .auth-root .auth-brand { left: 12px; top: 12px; gap: 10px; }
+
   .auth-root .logo {
-    left: 12px;
-    top: 12px;
     font-size: 20px;
     gap: 8px;
   }
@@ -753,7 +771,7 @@
     animation: none !important;
   }
 
-  .auth-root .card, .auth-root .card h1, .auth-root .sub, .auth-root .field, .auth-root .status, .auth-root .logo, .auth-root .tag {
+  .auth-root .card, .auth-root .card h1, .auth-root .sub, .auth-root .field, .auth-root .status, .auth-root .logo, .auth-root .tag, .auth-root .auth-brand {
     animation: none !important;
     opacity: 1 !important;
     transform: none !important;

@@ -4,6 +4,7 @@ import Ring from "./Ring";
 import { authApi } from "./authApi";
 import { authService } from "../../services/auth";
 import { passkeysSupported } from "../../services/webauthnApi";
+import { ThemeToggle } from "../../components/ThemeToggle";
 import "./auth.css";
 
 type Mode = "login" | "register";
@@ -387,16 +388,21 @@ export default function AuthPage() {
 
   return (
     <div className="auth-root">
-      <div className="blob a" />
-      <div className="blob b" />
+      <div className="auth-ambient" aria-hidden="true">
+        <div className="blob a" />
+        <div className="blob b" />
+      </div>
       <Particles />
       <Ring />
       <div className="vignette" />
 
-      <a className="logo" href="#/landing">
-        <img src="/mallchain.svg" alt="" width={28} height={28} />
-        Mallchain
-      </a>
+      <div className="auth-brand">
+        <a className="logo" href="#/landing">
+          <img src="/mallchain.svg" alt="" width={28} height={28} />
+          Mallchain
+        </a>
+        <ThemeToggle />
+      </div>
 
       <div className="tag">
         <p>An open network you can use, create on, and learn from.</p>

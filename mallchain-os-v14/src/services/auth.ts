@@ -60,7 +60,38 @@ interface SessionMeta {
  * of this method predate the field, not because the server ever omits it. */
 export type LinkWalletResult =
   | { ok: true; referralCode?: string | null; referralActivated?: boolean }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; owner?: WalletOwnerIdentity };
+
+export type WalletOwnerIdentity = {
+  id: string;
+  email: string;
+  name: string;
+  firstName: string;
+  lastName: string;
+  verified: boolean;
+  kycStatus: string;
+};
+
+export type WalletLinkAuthorizationResult =
+  | { ok: true; authorizationRequired: false; owner: WalletOwnerIdentity | null }
+  | { ok: true; authorizationRequired: true; challengeId: string; owner: WalletOwnerIdentity; expiresAt: string }
+  | { ok: false; reason: string; owner?: WalletOwnerIdentity };
+
+type WalletLinkResponse = {
+  details?: { owner?: WalletOwnerIdentity };
+  referralCode?: string | null;
+  referralActivated?: boolean;
+};
+
+type WalletLinkAuthorizationResponse = {
+  authorizationRequired?: boolean;
+  challengeId?: string;
+  owner?: WalletOwnerIdentity;
+  expiresAt?: string;
+  details?: { owner?: WalletOwnerIdentity };
+};
+
+type WalletLinkApprovalResponse = { approvalToken?: string };
 
 /** Outcome of getServerWalletLink(): `address` is the account's server-side linked wallet, or null when none is linked.
  *  `linkedAt`/`accountCreatedAt` are the server's wallet-age clock (see
@@ -73,6 +104,22 @@ export type ServerWalletLinkResult =
 /** Must match backend/src/mallwallet/security/verifyAdr036.js's linkWalletMessage() exactly. */
 function linkWalletMessage(address: string, timestamp: string): string {
   return `Link wallet ${address} to my Mallchain account at ${timestamp}`;
+}
+
+async function signWalletLinkProof(address: string, mnemonic: string) {
+  const [{ Secp256k1HdWallet, makeSignDoc }, { toBase64, toUtf8 }] = await Promise.all([
+    import('@cosmjs/amino'),
+    import('@cosmjs/encoding'),
+  ]);
+  const wallet = await Secp256k1HdWallet.fromMnemonic(mnemonic, { prefix: chain.addressPrefix });
+  const timestamp = new Date().toISOString();
+  const msg = {
+    type: 'sign/MsgSignData',
+    value: { signer: address, data: toBase64(toUtf8(linkWalletMessage(address, timestamp))) },
+  };
+  const signDoc = makeSignDoc([msg], { gas: '0', amount: [] }, '', '', 0, 0);
+  const { signature } = await wallet.signAmino(address, signDoc);
+  return { address, timestamp, pubKey: signature.pub_key.value, signature: signature.signature };
 }
 
 /**
@@ -100,16 +147,32 @@ class AuthService {
   private sessionLapsed = false;
 
   /**
+   * The `authedUntil` for this page load when localStorage refused the write —
+   * private mode, a "block all site data" setting, a full quota. Without it the
+   * app reports "this device has never signed in" seconds after the backend set
+   * a real session cookie, and the router turns that answer into a redirect off
+   * the app; the session is live, only the hint failed to persist.
+   *
+   * Deliberately only populated on a FAILED write: an in-memory copy that also
+   * tracked successful writes would outlive another tab's sign-out (which
+   * reaches this one as the key disappearing), and cross-tab logout is exactly
+   * what this marker is persisted for.
+   */
+  private memoryAuthedUntil: number | null = null;
+
+  /**
    * Record that the backend just authenticated us and set the session
    * cookie. `expiresAt` is the unix-seconds value the backend returns
    * alongside every login/register/OAuth response.
    */
   setSession(expiresAt: number): void {
     this.sessionLapsed = false;
+    this.memoryAuthedUntil = null;
     try {
       const meta: SessionMeta = { authedUntil: expiresAt };
       localStorage.setItem(SESSION_KEY, JSON.stringify(meta));
     } catch (error) {
+      this.memoryAuthedUntil = expiresAt;
       console.warn('[Auth] Failed to persist session marker:', (error as Error).message);
     }
   }
@@ -117,12 +180,14 @@ class AuthService {
   private readSession(): SessionMeta | null {
     try {
       const raw = localStorage.getItem(SESSION_KEY);
-      if (!raw) return null;
-      const parsed = JSON.parse(raw) as SessionMeta;
-      return typeof parsed?.authedUntil === 'number' ? parsed : null;
+      if (raw) {
+        const parsed = JSON.parse(raw) as SessionMeta;
+        if (typeof parsed?.authedUntil === 'number') return parsed;
+      }
     } catch {
-      return null;
+      /* fall through to the in-memory hint below */
     }
+    return this.memoryAuthedUntil === null ? null : { authedUntil: this.memoryAuthedUntil };
   }
 
   /**
@@ -177,6 +242,10 @@ class AuthService {
     } catch (error) {
       console.warn('[Auth] Failed to clear session marker:', (error as Error).message);
     }
+    // The in-memory hint stands in for exactly the storage that just failed, so
+    // it has to be dropped with it — otherwise a clearSession would leave the
+    // app believing it is signed in.
+    this.memoryAuthedUntil = null;
     this.csrfToken = null;
     this.csrfFetchPromise = null;
   }
@@ -345,50 +414,27 @@ class AuthService {
    * `store.state.wallet.linkedOnServer` so the "Connected" badges and the
    * pre-send check stop re-verifying.
    */
-  async linkWallet(address: string, opts?: { mnemonic?: string }): Promise<LinkWalletResult> {
+  async linkWallet(address: string, opts?: { mnemonic?: string; challengeId?: string; approvalToken?: string }): Promise<LinkWalletResult> {
     if (!address) return { ok: false, reason: 'no_wallet_address' };
     if (!this.isAuthenticated()) return { ok: false, reason: 'not_signed_in' };
     try {
       const mnemonic = opts?.mnemonic ?? (await requestMnemonic());
       if (!mnemonic) return { ok: false, reason: 'pin_cancelled' };
-
-      // @cosmjs/amino + @cosmjs/encoding are ~250 KB gzipped and only needed
-      // when the user actually links an on-chain wallet — pulling them in
-      // statically forced every visitor of the landing page to download them
-      // before first paint. Dynamic import keeps them in the txConfirmation
-      // chunk (already lazy-loaded for other signing flows).
-      const [{ Secp256k1HdWallet, makeSignDoc }, { toBase64, toUtf8 }] = await Promise.all([
-        import('@cosmjs/amino'),
-        import('@cosmjs/encoding'),
-      ]);
-      const wallet = await Secp256k1HdWallet.fromMnemonic(mnemonic, { prefix: chain.addressPrefix });
-      const timestamp = new Date().toISOString();
-      const msg = {
-        type: 'sign/MsgSignData',
-        value: { signer: address, data: toBase64(toUtf8(linkWalletMessage(address, timestamp))) },
-      };
-      const signDoc = makeSignDoc([msg], { gas: '0', amount: [] }, '', '', 0, 0);
-      const { signature } = await wallet.signAmino(address, signDoc);
-
-      const res = await api.post('/api/auth/link-wallet', {
-        address,
-        timestamp,
-        pubKey: signature.pub_key.value,
-        signature: signature.signature,
+      const proof = await signWalletLinkProof(address, mnemonic);
+      const res = await api.post<WalletLinkResponse>('/api/auth/link-wallet', {
+        ...proof,
+        challengeId: opts?.challengeId,
+        approvalToken: opts?.approvalToken,
       });
       if (!res.ok) {
-        // The server's KYC gate (backend/src/middleware/requireKyc.js) refuses
-        // the link for an account whose identity isn't verified, and says so
-        // with a stable token. Keep that token as the machine-readable reason
-        // — the doors turn it into the verification notice (and re-read the
-        // verdict, which was evidently stale) instead of a generic
-        // "couldn't link" toast. Not imported from walletGate.ts to invalidate
-        // the cache here: services/auth.ts is imported by kycApi.ts, which
-        // walletGate.ts imports, and a call-through cycle for one cache clear
-        // isn't worth it — callers do it.
+        // Preserve stable verification refusal codes so callers can refresh a
+        // stale verdict or route a cross-account link through owner approval.
         if (res.code === 403 && res.error === 'kyc_verification_required') {
           console.warn('[Auth] link-wallet blocked: identity not verified');
           return { ok: false, reason: 'kyc_verification_required' };
+        }
+        if (res.data?.details?.owner) {
+          return { ok: false, reason: res.error || 'wallet_link_rejected', owner: res.data.details.owner as WalletOwnerIdentity };
         }
         if (res.code === 503 && res.error === 'kyc_check_unavailable') {
           return { ok: false, reason: 'kyc_check_unavailable' };
@@ -419,6 +465,37 @@ class AuthService {
       return { ok: true, referralCode: body.referralCode ?? null, referralActivated: Boolean(body.referralActivated) };
     } catch (error) {
       console.warn('[Auth] Failed to link wallet address:', (error as Error).message);
+      return { ok: false, reason: (error as Error).message };
+    }
+  }
+
+  async requestWalletLinkAuthorization(address: string, mnemonic: string): Promise<WalletLinkAuthorizationResult> {
+    try {
+      const proof = await signWalletLinkProof(address, mnemonic);
+      const res = await api.post<WalletLinkAuthorizationResponse>('/api/auth/wallet-link/authorize', proof);
+      if (!res.ok) {
+        return { ok: false, reason: res.error || 'wallet_link_authorization_failed', owner: res.data?.details?.owner as WalletOwnerIdentity | undefined };
+      }
+      const body = res.data || {};
+      if (body.authorizationRequired) {
+        if (!body.challengeId || !body.owner || !body.expiresAt) {
+          return { ok: false, reason: 'wallet_link_authorization_incomplete' };
+        }
+        return { ok: true, authorizationRequired: true, challengeId: body.challengeId, owner: body.owner, expiresAt: body.expiresAt };
+      }
+      return { ok: true, authorizationRequired: false, owner: body.owner || null };
+    } catch (error) {
+      return { ok: false, reason: (error as Error).message };
+    }
+  }
+
+  async verifyWalletLinkAuthorization(challengeId: string, code: string): Promise<{ ok: true; approvalToken: string } | { ok: false; reason: string }> {
+    try {
+      const res = await api.post<WalletLinkApprovalResponse>('/api/auth/wallet-link/verify', { challengeId, code });
+      if (!res.ok) return { ok: false, reason: res.error || 'wallet_link_code_invalid' };
+      if (!res.data?.approvalToken) return { ok: false, reason: 'wallet_link_authorization_incomplete' };
+      return { ok: true, approvalToken: res.data.approvalToken };
+    } catch (error) {
       return { ok: false, reason: (error as Error).message };
     }
   }
@@ -463,12 +540,16 @@ class AuthService {
    * Pass `navigate` when called from within a routed component; otherwise
    * falls back to setting the hash directly (the app's router is itself
    * just a `hashchange` listener, so this is equivalent).
+   * `redirectTo` is where the person ends up: the landing page for a sign-out
+   * they chose, the sign-in screen for a session the app ended on them — someone
+   * who was asked to log in and is now logged out does not want a marketing
+   * page, they want the form back.
    *
    * The revocation call is fired in the background (not awaited): the
    * local sign-out must happen instantly regardless of network conditions,
    * and there's nothing left to roll back once local state is cleared here.
    */
-  logout(navigate?: (path: string) => void): void {
+  logout(navigate?: (path: string) => void, redirectTo = '/landing'): void {
     // Only attempt server-side session revocation if we have a valid local
     // session marker. Without it, the POST would just get a 401 and trigger
     // the same logout handler again (infinite loop on unauthenticated pages).
@@ -480,9 +561,9 @@ class AuthService {
     this.clearSession();
     store.resetSession();
     if (navigate) {
-      navigate('/landing');
+      navigate(redirectTo);
     } else {
-      window.location.hash = '#/landing';
+      window.location.hash = `#${redirectTo}`;
     }
   }
 

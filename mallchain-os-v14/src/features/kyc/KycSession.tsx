@@ -124,8 +124,10 @@ function applyDraft(d: Record<string, unknown>): KycForm {
 function WizardShell({ children }: { children: ReactNode }) {
   return (
     <div className="kyc-wizard kyc-session">
-      <div className="kyc-bg-a" aria-hidden="true" />
-      <div className="kyc-bg-b" aria-hidden="true" />
+      <div className="kyc-ambient" aria-hidden="true">
+        <div className="kyc-bg-a" />
+        <div className="kyc-bg-b" />
+      </div>
       <div className="kyc-vignette" aria-hidden="true" />
       <div className="kyc-shell">{children}</div>
     </div>

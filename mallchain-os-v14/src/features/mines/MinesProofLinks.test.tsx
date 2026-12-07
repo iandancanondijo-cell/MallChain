@@ -39,6 +39,9 @@ vi.mock('../../services/minesApi', () => ({
     campaignTask: vi.fn(),
     openCampaignLink: vi.fn(),
     forfeitOpen: vi.fn(),
+    // The participation screen counts the pool still open to you beside the
+    // attempts under test; the call has to exist even in tests that ignore it.
+    availableTasksProjection: vi.fn(),
   },
 }));
 
@@ -87,6 +90,17 @@ beforeEach(() => {
   openWindow.mockImplementation(() => ({ closed: false }) as unknown as Window);
   vi.stubGlobal('open', openWindow);
   vi.mocked(minesApi.getReviewerProfile).mockResolvedValue({ ok: true, data: REVIEWER });
+  // Nothing left to do: the projection contributes no cards to these tests, so
+  // the links and screenshots under test stay the only things on screen.
+  vi.mocked(minesApi.availableTasksProjection).mockResolvedValue({
+    ok: true,
+    data: {
+      currency: 'MLPTS', available_tasks: 0, mlpts_available: 0, kes_available: 0,
+      mlpts_if_repeatable: 0, kes_if_repeatable: 0, single_attempt_only: true,
+      fundable_campaigns: 0, excluded: { own_campaigns: 0, already_touched: 0 },
+      preview: [], truncated: false, scanned: 0, price_kes: 2, price_source: 'environment',
+    },
+  } as never);
   // The queue list only carries this reviewer's slice, so the screen's counts of
   // work the whole network still owes come from a second endpoint.
   vi.mocked(minesApi.reviewerQueueSummary).mockResolvedValue({

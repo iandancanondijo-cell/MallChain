@@ -27,6 +27,12 @@ export interface ContractRecord {
   address: string | null;
   /** null for the same reason: nothing was broadcast, so there is no receipt. */
   txHash: string | null;
+  /** MsgStoreCode's transaction, whose ABCI response carries the code id. */
+  storeTxHash?: string | null;
+  /** Chain-issued id of the stored module, read from that transaction. */
+  codeId?: string | null;
+  /** The label the chain recorded on the instantiate event. */
+  label?: string;
   deployedAt: string;
   txs: number;
   status: 'active' | 'paused';
@@ -64,6 +70,8 @@ class ContractsApi {
     code: string;
     description?: string;
     txHash?: string;
+    storeTxHash?: string;
+    label?: string;
     address?: string;
   }): Promise<ApiResult<ContractRecord>> {
     return unwrap(api.post('/api/contracts/deploy', payload));

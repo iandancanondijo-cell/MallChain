@@ -24,7 +24,9 @@ vi.mock('../wallet/walletGate', () => ({
 
 const CODE = 'MALL-AB12CD34';
 const STATS = { code: CODE, walletConnected: true, earned: 30, count: 3, claimed: 10 };
-const expectedLink = () => `${window.location.origin}${window.location.pathname}#/auth?ref=${CODE}`;
+// The public host, not this client's origin: an invite printed on a screen in a
+// dev build or a native shell still has to open on the visitor's own phone.
+const expectedLink = () => `https://mallchain.network/#/auth?ref=${CODE}`;
 
 function stubClipboard() {
   const writeText = vi.fn().mockResolvedValue(undefined);

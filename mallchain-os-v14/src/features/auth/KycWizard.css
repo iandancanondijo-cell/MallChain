@@ -5,29 +5,31 @@
  */
 
 /* ── local tokens (mirror auth.css) ── */
-.kyc-wizard {
-  --_bg: #050810;
+:where(.kyc-wizard, .kyc-session-loading) {
+  --_bg: var(--bg-0);
   --_gold: var(--accent);
   --_gold-bright: color-mix(in srgb, var(--accent) 65%, white);
   --_gold-deep: var(--accent-2);
   --_red: #ef4444;
   --_blue: #3d63ff;
   --_mint: #34d399;
-  --_paper: #eef2f8;
-  --_dim: #9aa7bd;
-  --_line: rgba(238, 242, 248, 0.1);
-  --_line-strong: rgba(238, 242, 248, 0.18);
-  --_glass: rgba(13, 17, 27, 0.55);
-  --_glass-border: rgba(28, 24, 16, 0.085);
-  --_input-bg: rgba(5, 8, 16, 0.7);
+  --_paper: var(--txt-1);
+  --_dim: var(--txt-2);
+  --_line: var(--border);
+  --_line-strong: var(--line-2);
+  --_glass: var(--glass-bg-heavy);
+  --_glass-border: var(--border);
+  --_input-bg: var(--surface-1);
   --_ease: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.kyc-wizard {
   position: relative;
   min-height: 100svh;
   background: var(--_bg);
   color: var(--_paper);
   font: 400 16px/1.5 var(--font-ui);
   overflow-x: clip;
-  color-scheme: dark;
 }
 
 .kyc-wizard *, .kyc-wizard *::before, .kyc-wizard *::after { box-sizing: border-box; }
@@ -38,8 +40,16 @@
 }
 
 /* ── background layers ── */
-.kyc-bg-a, .kyc-bg-b {
+.kyc-ambient {
   position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.kyc-bg-a, .kyc-bg-b {
+  position: absolute;
   border-radius: 50%;
   filter: blur(120px);
   pointer-events: none;
@@ -73,7 +83,7 @@
   inset: 0;
   z-index: 1;
   pointer-events: none;
-  background: radial-gradient(ellipse at center, transparent 35%, rgba(5, 8, 16, 0.88) 100%);
+  background: radial-gradient(ellipse at center, transparent 35%, color-mix(in srgb, var(--bg-0) 88%, transparent) 100%);
 }
 
 /* ── layout ── */
@@ -98,7 +108,7 @@
   border-right: 1px solid var(--_glass-border);
   background:
     linear-gradient(170deg, color-mix(in srgb, var(--accent) 4%, transparent) 0%, transparent 40%),
-    rgba(13, 17, 27, 0.7);
+    color-mix(in srgb, var(--surface-0) 88%, transparent);
   backdrop-filter: blur(24px);
   -webkit-backdrop-filter: blur(24px);
   overflow-y: auto;
@@ -280,14 +290,14 @@
   padding-right: 40px;
 }
 
-.kyc-field input::placeholder { color: #6b7a94; }
+.kyc-field input::placeholder { color: var(--txt-3); }
 
 .kyc-field input:focus,
 .kyc-field select:focus {
   outline: none;
   border-color: var(--_gold);
   box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 12%, transparent), 0 0 20px color-mix(in srgb, var(--accent) 6%, transparent);
-  background: rgba(5, 8, 16, 0.85);
+  background: var(--_input-bg);
 }
 
 .kyc-field input[aria-invalid="true"],
@@ -297,7 +307,7 @@
 }
 
 .kyc-field input:-webkit-autofill {
-  -webkit-box-shadow: 0 0 0 1000px #0b0e1c inset;
+  -webkit-box-shadow: 0 0 0 1000px var(--_input-bg) inset;
   -webkit-text-fill-color: var(--_paper);
   caret-color: var(--_paper);
 }
@@ -538,7 +548,7 @@
 
 .kyc-checkbox:hover {
   border-color: var(--_line-strong);
-  background: rgba(5, 8, 16, 0.6);
+  background: color-mix(in srgb, var(--_input-bg) 88%, var(--surface-2));
 }
 
 .kyc-checkbox input {
@@ -548,18 +558,18 @@
 }
 
 .kyc-checkbox span {
-  color: #c9cde0;
+  color: var(--_paper);
   line-height: 1.5;
 }
 
 /* ── error ── */
 .kyc-error {
-  color: #fca5a5;
+  color: var(--error);
   font-size: 14px;
   padding: 14px 16px;
   margin-bottom: 20px;
-  background: rgba(239, 68, 68, 0.06);
-  border: 1px solid rgba(239, 68, 68, 0.25);
+  background: var(--error-dim);
+  border: 1px solid var(--error-border);
   border-radius: 14px;
   display: flex;
   align-items: center;

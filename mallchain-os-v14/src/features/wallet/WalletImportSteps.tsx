@@ -201,10 +201,10 @@ export function ConnectImportStep({
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
         <div>
-          <label style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--txt-2)' }}>
+          <label htmlFor="connect-recovery-phrase" style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--txt-2)' }}>
             Recovery phrase <span style={{ color: 'var(--txt-3)', fontWeight: 400 }}>12, 15, 18, 21, or 24 words</span>
           </label>
-          <textarea value={phrase} onChange={(e) => setPhrase(e.target.value)} placeholder="e.g. orbit gravel maple lantern ..."
+          <textarea id="connect-recovery-phrase" value={phrase} onChange={(e) => setPhrase(e.target.value)} placeholder="e.g. orbit gravel maple lantern ..."
             style={{ width: '100%', minHeight: 100, padding: 14, background: 'var(--bg-2)', border: '1px solid var(--border)', borderRadius: 12, color: 'var(--txt)', fontSize: 14, fontFamily: 'monospace', lineHeight: 1.5, resize: 'vertical' }}
           />
         </div>
@@ -214,8 +214,8 @@ export function ConnectImportStep({
         </button>
 
         <div>
-          <label style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--txt-2)' }}>New password for this device</label>
-          <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="At least 8 characters"
+          <label htmlFor="connect-device-password" style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--txt-2)' }}>New password for this device</label>
+          <input id="connect-device-password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="At least 8 characters"
             style={{ width: '100%', padding: 14, background: 'var(--bg-2)', border: '1px solid var(--border)', borderRadius: 12, color: 'var(--txt)', fontSize: 14 }}
           />
         </div>

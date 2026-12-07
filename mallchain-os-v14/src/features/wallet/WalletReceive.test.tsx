@@ -6,7 +6,9 @@
  * old forever-reusable link), a consumed code shows the "generate a new one"
  * state instead of pretending to still work, and the link the QR encodes
  * carries the same token, so the copied link is exactly as single-use as the
- * scan. First visit with nothing to restore mints a code.
+ * scan. The payload is pinned as a full public URL, because a code printed by a
+ * dev build or a native shell still has to open on someone else's phone.
+ * First visit with nothing to restore mints a code.
  */
 import { describe, test, expect, vi, beforeEach } from 'vitest';
 import { render, screen, act } from '@testing-library/react';
@@ -85,8 +87,9 @@ describe('WalletReceive — one-time QR', () => {
     expect(qr).toBeInTheDocument();
 
     const payload = vi.mocked(QRCode.toDataURL).mock.calls.at(-1)?.[0] as string;
-    expect(payload).toContain(`#/wallet/send?to=${ADDRESS}`);
-    expect(payload).toContain(`&scan=${TOKEN}`);
+    // Exactly a public browser URL: whatever host this client runs on, the
+    // scanned string has to open in the payer's browser on the send form.
+    expect(payload).toBe(`https://mallchain.network/#/wallet/send?to=${ADDRESS}&scan=${TOKEN}`);
     expect(screen.getByText(/One-time code — the first scan consumes it/i)).toBeInTheDocument();
   });
 

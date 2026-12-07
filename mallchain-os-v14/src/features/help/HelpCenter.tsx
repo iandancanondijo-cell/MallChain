@@ -224,7 +224,7 @@ const CATEGORIES: HelpCategory[] = [
           { kind: 'note', tone: 'warn', text: 'Large amounts may be held for a manual compliance review before the payout is sent. This is normal for financial platforms — the hold is on the payout, and the notification center tells you when it clears.' },
           { kind: 'links', items: [
             { label: 'Withdraw screen', href: '#/wallet' },
-            { label: 'Identity verification (required before a wallet can link)', href: '#/kyc' },
+            { label: 'Identity verification (required for M-Pesa withdrawals and cross-account wallet links)', href: '#/kyc' },
           ] },
         ],
       },

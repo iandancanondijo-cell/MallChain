@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import QRCode from 'qrcode';
 import { useStoreVersion, fmtNum, toast } from '../../components/ui';
 import { referralsApi, type ReferralStats } from '../../services/referralsApi';
+import { appLink } from '../../services/appLinks';
 import { useWalletGate } from '../wallet/walletGate';
 import WalletGateNotice from '../wallet/WalletGateNotice';
 import { Users, Gift, Copy, Share2, Sparkles, AlertTriangle, TrendingUp } from 'lucide-react';
@@ -40,10 +41,11 @@ export default function Referrals() {
   // One link, three uses (QR, copy, share) so they can never disagree. `?ref=`
   // is what the sign-up page already reads: it switches to the Register tab and
   // writes the code into the referral field, so scanning is enough — the person
-  // only fills their own details and confirms age and terms.
+  // only fills their own details and confirms age and terms. The link names the
+  // public app host, so a code printed here scans open on any phone.
   const inviteLink = useMemo(() => {
     if (!code) return '';
-    return `${window.location.origin}${window.location.pathname}#/auth?ref=${encodeURIComponent(code)}`;
+    return appLink('auth', { ref: code });
   }, [code]);
 
   useEffect(() => {

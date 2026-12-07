@@ -3,6 +3,7 @@ import { api } from '../../services/api';
 import { store } from '../../store/store';
 import { isRateLimited, getRateLimitErrorMessage, resetRateLimit } from '../../services/rateLimit';
 import { config } from '../../services/config';
+import { peekAppIntent } from '../../services/appLinks';
 import { signInWithPasskey as passkeyCeremony } from '../../services/webauthnApi';
 
 export type Result = { ok: boolean; message?: string; /** False when registration succeeded but the verification email could not be sent. */ verificationSent?: boolean; /** Set on a 423 login_cooldown response — seconds until sign-in is allowed again. */ cooldownSeconds?: number; /** Set when the password was accepted but a second factor is still required. */ requires2fa?: boolean };
@@ -85,6 +86,37 @@ function applyAuthUser(u?: AuthUser | null) {
 }
 
 /**
+ * A session this browser cannot hold is not a signed-in user, whatever the
+ * login response said. Reporting it is the difference between a fixable
+ * message and the reported bug: with no `{authedUntil}` marker the router's
+ * guard reads the app as never signed in, so the sign-in succeeds, the screen
+ * changes, and a moment later the user is back on the public landing page with
+ * no explanation.
+ */
+const SESSION_DID_NOT_STICK =
+  'Your credentials worked, but this browser would not keep the session, so you are not signed in. '
+  + 'Use a normal tab (not private/incognito) and allow cookies for this site, then sign in again.';
+
+/** Says so, and leaves the person on the sign-in screen instead of bouncing them. */
+function refuseSessionlessSignIn(): Result {
+  authService.clearSession();
+  return { ok: false, message: SESSION_DID_NOT_STICK };
+}
+
+/**
+ * Where a finished sign-in goes.
+ *
+ * A scanned payment QR points at a guarded route, so this tab may have bounced
+ * off it on the way here; that destination outranks the role's home page.
+ * Otherwise an admin panel or a dashboard is the answer.
+ */
+function postAuthDestination(role: string): string {
+  const intent = peekAppIntent();
+  if (intent) return intent;
+  return role === 'admin' || role === 'superadmin' ? '/admin' : '/';
+}
+
+/**
  * Shared tail of every successful sign-in (password or passkey): adopt the
  * returned identity, drop another account's device state, remember the session
  * lifetime, then route by role — after one /me check so KYC level is fresh.
@@ -108,10 +140,10 @@ async function completeSignIn(loginBody: { user?: AuthUser; expiresAt?: number }
   }
   applyAuthUser(loginBody?.user);
 
-  // Determine redirect based on role — admin/superadmin go to admin panel,
-  // regular users go to dashboard
+  // One destination, decided after the role is known: the role's own home page,
+  // or the screen a scanned code was pointing at before sign-in got in the way.
   const role = store.state.user.role;
-  const adminRedirect = (role === 'admin' || role === 'superadmin') ? '/admin' : '/';
+  const landing = postAuthDestination(role);
 
   // Check KYC status after login
   const meRes = await fetch(`${API_BASE}/auth/me`, { credentials: "include" });
@@ -126,16 +158,21 @@ async function completeSignIn(loginBody: { user?: AuthUser; expiresAt?: number }
       store.state.user.walletAddress = meBody.user.walletAddress || null;
       store.commit();
     }
-    if (meBody.user?.kycLevel === 1 && role === 'user') {
+    // Both sources of `expiresAt` are exhausted here: the login body and /me.
+    // If neither produced a marker this browser kept, every authenticated door
+    // from here on will 401.
+    if (!authService.isAuthenticated()) return refuseSessionlessSignIn();
+    if (meBody.user?.kycLevel === 1 && role === 'user' && landing === '/') {
       // KYC not completed for regular user — dashboard shows the KYC gate modal
-      window.location.hash = "/";
+      window.location.hash = "#/";
       return { ok: true };
     }
-    // KYC completed or admin/superadmin (they bypass KYC gate), go to role-based destination
-    window.location.hash = adminRedirect;
+    // KYC completed or admin/superadmin (they bypass KYC gate), go to the destination
+    window.location.hash = '#' + landing;
   } else {
-    // /me failed but login succeeded — still redirect based on role
-    window.location.hash = adminRedirect;
+    // /me failed but login succeeded — still redirect
+    if (!authService.isAuthenticated()) return refuseSessionlessSignIn();
+    window.location.hash = '#' + landing;
   }
   return { ok: true };
 }
@@ -241,6 +278,12 @@ export const authApi = {
           authService.setSession(body.expiresAt);
         }
         applyAuthUser(body?.user);
+        // Checked before anything else that needs the session: the verification
+        // retry below is a mutating authenticated POST, so on a browser that
+        // dropped the cookie it would answer 401 and the global handler would
+        // log out and redirect — the account would be created, the code never
+        // sent, and the person thrown back to the landing page.
+        if (!authService.isAuthenticated()) return refuseSessionlessSignIn();
         // The backend now emails the signup code from register itself; this
         // call retries if that delivery failed, and the server answers
         // alreadySent inside its window so no duplicate email is produced.
@@ -253,8 +296,10 @@ export const authApi = {
         } catch {
           verificationSent = false;
         }
-        // After successful signup, go to dashboard (KYC gate modal handles verification)
-        window.location.hash = "/";
+        // After successful signup, go to the same place a sign-in would go: the
+        // page a scanned code arrived for, else the dashboard (whose KYC gate
+        // modal handles verification).
+        window.location.hash = '#' + postAuthDestination(store.state.user.role);
         return { ok: true, verificationSent };
       }
 

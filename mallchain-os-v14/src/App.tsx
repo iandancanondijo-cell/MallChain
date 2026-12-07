@@ -21,6 +21,7 @@ import { socketManager } from './services/socket';
 import { applyAccent } from './services/theme';
 import { api } from './services/api';
 import { authService } from './services/auth';
+import { rememberAppIntent, peekAppIntent, clearAppIntent } from './services/appLinks';
 import { useMaintenanceStatus } from './services/maintenanceApi';
 import { 
   AgeVerificationModal, 
@@ -30,11 +31,11 @@ import {
   GeographicRestrictionAlert,
   KYCStatusAlert
 } from './components/ComplianceGates';
-import { KYCGate } from './components/KYCGate';
 import { useWalletGate, invalidateWalletGate, canAttachAddress } from './features/wallet/walletGate';
 import { LoadingState } from './components/LoadingState';
 import { updateSEO, getSEOForRoute, generateCanonicalUrl } from './utils/seo';
 import { onNativeBackButton, subscribeToNetwork } from './services/platform';
+import { handleNativeOverlayBack } from './services/overlayStack';
 import { PwaUpdateBanner } from './components/PwaUpdateBanner';
 import './styles/auth.css';
 import './styles/wallet-data.css';
@@ -93,10 +94,9 @@ export default function App() {
   
   // Compliance state
   const complianceStatus = useComplianceStatus();
-  // Whether this account is allowed to attach a wallet at all. The background
-  // auto-link below is the one place a link happens with nobody pressing a
-  // button, so it is the place that must not spend the user's cipher prompt on
-  // a signature the server is going to refuse.
+  // Whether this account may attach a wallet. Identity verification is optional
+  // for ordinary wallet use; the server still requires it for cross-account
+  // links, which must go through WalletFlow's owner-email authorization.
   const { gate } = useWalletGate();
   const [showAgeVerification, setShowAgeVerification] = useState(false);
   const [showTOSAcceptance, setShowTOSAcceptance] = useState(false);
@@ -275,12 +275,13 @@ export default function App() {
     return () => window.removeEventListener('mallchain:secure-storage-error', onSecureStorageError);
   }, []);
 
-  // Android hardware back closes the drawer first, then returns to the root
+  // Android hardware back closes the topmost overlay, then returns to the root
   // route. At the root it is left unhandled so the OS can exit the shell.
   useEffect(() => {
     let cancelled = false;
     let unsubscribe = () => {};
     void onNativeBackButton(() => {
+      if (handleNativeOverlayBack()) return true;
       const current = nativeBackContext.current;
       if (current.mobileNavOpen) {
         setMobileNavOpen(false);
@@ -423,17 +424,11 @@ export default function App() {
       linkedAddressRef.current = null;
       return;
     }
-    // Verified identity comes before a wallet, on the server and therefore
-    // here too. While the gate refuses — or is still being read — this effect
-    // does nothing at all: linkWallet would open the cipher, ask for a
-    // signature, and get 403'd, which is a prompt the user can never get back.
-    // The address deliberately stays out of linkedAddressRef so the link fires
-    // by itself the moment the verification lands, with no reload.
+    // Signed-in accounts may use wallets without KYC. A leftover wallet from
+    // another account still cannot be attached silently: cross-account links
+    // require owner approval in WalletFlow, so leave this best-effort path to
+    // wallets already authorized on this device.
     if (!gate.allowed) return;
-    // Restore mode is `allowed` for exactly one address — the one the account
-    // already holds. A leftover wallet from another account would be refused
-    // 403 here, so it is not attempted; the person sees nothing, because they
-    // asked for nothing.
     if (!canAttachAddress(gate, st.wallet.address)) return;
     if (st.user.authed && st.wallet.address && st.wallet.address !== linkedAddressRef.current) {
       linkedAddressRef.current = st.wallet.address;
@@ -447,13 +442,9 @@ export default function App() {
           store.state.wallet.linkedOnServer = false;
           store.commit();
         }
-        // The gate said allowed and the server said no — the cached verdict is
-        // wrong (an admin just revoked or downgraded this account, or the KYC
-        // record changed inside the 30s TTL). Drop it so every door in the app
-        // re-reads and shows the verification notice instead of a wallet button
-        // that cannot work; and retry once immediately so the refetched address
-        // isn't left unlinked for the rest of the session.
-        if (res.reason === 'kyc_verification_required' || res.reason === 'kyc_check_unavailable') {
+        // A server-side verification refusal means the cached verdict is stale;
+        // re-read it so the continuous KYC notice reflects the current account.
+        if (res.reason === 'kyc_verification_required' || res.reason === 'wallet_owner_verification_required' || res.reason === 'kyc_check_unavailable') {
           console.warn('[App] Server refused the wallet link on verification (', res.reason, ') while the client gate allowed it — re-reading the verdict');
           invalidateWalletGate();
           linkedAddressRef.current = null;
@@ -500,7 +491,28 @@ export default function App() {
     // 3-second tick flips `authed` off when a session lapses with the tab open,
     // and this effect re-runs on that change.
     const target = bootRedirectTarget(path, st.user.authed, authService.sessionWasLapsed());
-    if (target) navigate(target);
+    if (target) {
+      // A scanned payment link points at a guarded route, so this bounce is the
+      // first thing that happens to it. Keep the destination instead of
+      // rewriting the hash and losing the instruction the code carried.
+      rememberAppIntent(path);
+      navigate(target);
+    }
+  }, [authInitialized, st.user.authed, path, navigate]);
+
+  // …and this is the other half: once there is a session, finish the journey the
+  // QR started. The auth service's own post-sign-in redirect reads the same
+  // destination, so the two doors cannot disagree, and the intent is dropped
+  // when the route is actually reached.
+  useEffect(() => {
+    if (!authInitialized || !st.user.authed) return;
+    const intent = peekAppIntent();
+    if (!intent) return;
+    if (path === intent) {
+      clearAppIntent();
+      return;
+    }
+    navigate(intent);
   }, [authInitialized, st.user.authed, path, navigate]);
 
   const isAuthenticated = st.user.authed;
@@ -768,16 +780,6 @@ export default function App() {
       <ToastHost />
       <CipherChallengeHost />
       <CookieConsentBanner />
-      
-      {/* KYC Gate - Blocks all features if KYC not completed (never over the /kyc wizard itself).
-          Admins and superadmins are exempt: they manage KYC, they don't get gated by it. */}
-      {authInitialized && st.user.authed && !hiddenNav && st.user.kycLevel === 1 && st.user.role !== 'admin' && st.user.role !== 'superadmin' && path.split('?')[0] !== '/kyc' && (
-        <KYCGate 
-          kycLevel={st.user.kycLevel} 
-          userId={st.user.id} 
-          onStartKYC={() => navigate('/kyc')}
-        />
-      )}
       
       {/* Compliance Gates */}
       {authInitialized && st.user.authed && !isPublicReadingRoute(path) && complianceSequence !== 'complete' && (

@@ -8,6 +8,7 @@ import QRCode from 'qrcode';
 import { store } from '../store/store';
 import { useStoreVersion, toast } from '../components/ui';
 import { formatAddressForDisplay } from '../services/wallet';
+import { appLink } from '../services/appLinks';
 import { requestMnemonic } from '../services/mnemonicAccess';
 import { DisconnectWalletButton } from '../features/wallet/DisconnectWalletButton';
 import { ColdWalletPanel } from '../features/wallet/ColdWalletPanel';
@@ -20,10 +21,15 @@ export function WalletSettings() {
   const walletAddress = store.state.wallet?.address || '';
   const requests = store.state.wallet?.requests || [];
 
+  // A bare `mall1…` string scans into a phone that has no idea what to do with
+  // it, so this code carries the app's own send link instead: any camera opens
+  // a browser on the pay-this-wallet screen. Unlike the Receive page's code it
+  // is deliberately reusable — it is the account's standing address, printed
+  // with no one-time token and no stated amount.
   useEffect(() => {
     if (!walletAddress) { setQrDataUrl(null); return; }
     let cancelled = false;
-    QRCode.toDataURL(walletAddress, { width: 140, margin: 1 })
+    QRCode.toDataURL(appLink('wallet/send', { to: walletAddress }), { width: 140, margin: 1 })
       .then((url) => { if (!cancelled) setQrDataUrl(url); })
       .catch((err) => console.error('[WalletSettings] Failed to generate QR code:', err));
     return () => { cancelled = true; };
@@ -89,11 +95,16 @@ export function WalletSettings() {
             {/* Task 7.3: QR Code Display */}
             <div className="qr-section">
               {qrDataUrl ? (
-                <img src={qrDataUrl} alt="Wallet address QR code" width={140} height={140} />
+                <img
+                  src={qrDataUrl}
+                  alt="Wallet payment QR code — opens Mallchain in a browser with this wallet as the recipient"
+                  width={140}
+                  height={140}
+                />
               ) : (
                 <div className="qr-placeholder" />
               )}
-              <p className="qr-label">Scan to receive funds</p>
+              <p className="qr-label">Scan to open Mallchain and pay this wallet</p>
             </div>
 
             {/* Task 7.4: Address Display & Copy Button */}

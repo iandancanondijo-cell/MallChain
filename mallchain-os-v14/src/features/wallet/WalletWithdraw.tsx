@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Building2, Phone, Coins, CheckCircle2, Loader2, Shield, FileText, AlertTriangle, ArrowRight, Flame, Landmark, Clock, Upload } from 'lucide-react';
 import { store } from '../../store/store';
-import { useStoreVersion, toast, fmtMoney } from '../../components/ui';
+import { useStoreVersion, toast, toastKind, fmtMoney } from '../../components/ui';
 import { buyApi, type BuyConfig, type SellPreview, type SellResult, type SellStatus } from '../../services/buyApi';
 import { normalizeSellPriceKes } from '../../services/marketPrice';
 import { withdrawalAmlApi, NATIVE_EARNINGS_SOURCES, type FundsSource } from '../../services/withdrawalAmlApi';
@@ -21,6 +21,15 @@ const STEP_META: { label: string; icon: typeof Building2 }[] = [
 ];
 
 const STEP_INDEX: Record<Step, number> = { form: 0, 'aml-declare': 1, confirm: 2, processing: 3, done: 4 };
+
+/**
+ * Settlement polling, bounded. The backend's per-IP limiter is 300 requests per
+ * 15 minutes, so an open tab polling every few seconds used to be able to rate
+ * limit the whole session out of every other API. Five seconds for ten minutes
+ * keeps the wait observable without eating a tenth of that budget.
+ */
+const POLL_INTERVAL_MS = 5000;
+const POLL_WINDOW_MS = 10 * 60 * 1000;
 
 /** Round to a fixed number of decimals without dragging float noise into the form. */
 const roundTo = (n: number, decimals: number) => {
@@ -42,6 +51,70 @@ const FUNDS_SOURCE_OPTIONS: { value: FundsSource; label: string }[] = [
   { value: 'asset_sale', label: 'Sale of an asset' },
   { value: 'other', label: 'Other' },
 ];
+
+/**
+ * What a submitted cash-out actually did, as opposed to what was asked for.
+ *
+ * A cash-out is two independent legs — the on-chain sell that moves the MALL,
+ * and the M-Pesa B2C payment that moves the KES — and only the second one is
+ * money arriving. The old panel collapsed both into "Cash-out submitted", which
+ * is the reported bug: the wallet said it was done while no payout had been
+ * sent. Every state below has its own wording, and only `paid` reads as success.
+ */
+type PayoutOutcome = 'paid' | 'initiated' | 'sent_pending' | 'on_hold' | 'refused' | 'queued' | 'resign' | 'closed' | 'refunding' | 'refunded';
+
+const OUTCOME_META: Record<PayoutOutcome, { title: string; body: (ctx: { phone: string; deadline: string | null; hours: number }) => string; tone: 'ok' | 'wait' | 'warn' | 'bad' }> = {
+  paid: {
+    title: 'Paid to your phone',
+    body: ({ phone }) => `Safaricom confirmed the money reached ${phone}.`,
+    tone: 'ok',
+  },
+  initiated: {
+    title: 'Payout started',
+    body: () => 'Safaricom has accepted the payment and is processing it. This usually takes a few minutes — we will notify you the moment it lands.',
+    tone: 'wait',
+  },
+  sent_pending: {
+    title: 'Sold — payout not sent yet',
+    body: ({ deadline }) => `Your MALL left your wallet and was converted, but no M-Pesa payment has gone out yet. It is being arranged${deadline ? ` and will be paid or returned by ${deadline}` : ''}. Do not submit this cash-out again — the coins are already with us.`,
+    tone: 'warn',
+  },
+  on_hold: {
+    title: 'Sold — payment queued for retry',
+    body: ({ deadline }) => `The M-Pesa payment could not be started, so it is queued for retry${deadline ? ` and will be paid or returned to you by ${deadline}` : ''}. Nothing further is needed from you, and submitting this cash-out again would only put a second one through for coins you no longer hold.`,
+    tone: 'warn',
+  },
+  refused: {
+    title: 'Sold — M-Pesa refused the payment',
+    body: ({ deadline }) => `The sell went through on-chain and Safaricom then refused to pay out. Your MALL has already been converted and is held on your behalf${deadline ? `; the payment is retried or returned by ${deadline}` : ''}. Our team has been alerted. Do not submit the same cash-out again.`,
+    tone: 'bad',
+  },
+  queued: {
+    title: 'Withdrawal queued',
+    body: ({ deadline, hours }) => `Pool liquidity is temporarily insufficient, so this will process automatically once it recovers. No action is needed, and it will not be left waiting past ${deadline || `the ${hours}-hour limit`}, when it is either paid, pushed again, or closed with your MALL still in your wallet.`,
+    tone: 'warn',
+  },
+  resign: {
+    title: 'Needs your signature again',
+    body: () => 'Your account made another transaction while this was queued, so the held signature is now stale. Nothing has been taken from your wallet — re-sign to continue.',
+    tone: 'warn',
+  },
+  closed: {
+    title: 'Cash-out closed',
+    body: () => 'This cash-out was closed without paying out. If your MALL balance did not come back, contact support with the references below.',
+    tone: 'bad',
+  },
+  refunding: {
+    title: 'Returning your MALL',
+    body: () => 'The M-Pesa payment could not be completed, so the MALL you sold is being sent back to your wallet on-chain. Nothing is required from you — the refund transaction appears below once it is confirmed, and we will email you when it lands.',
+    tone: 'wait',
+  },
+  refunded: {
+    title: 'MALL returned to your wallet',
+    body: () => 'The M-Pesa payment for this cash-out could not be completed, so the full amount you sold was sent back to your wallet on-chain. It may take a few seconds to show in your balance. You can cash out again whenever the payout channel is available.',
+    tone: 'ok',
+  },
+};
 
 /** Withdraw (cash-out) — sell MLCNS on-chain for M-Pesa KES: amount+phone → fee/payout preview → sign & broadcast → poll settlement. */
 export default function WalletWithdraw() {
@@ -68,6 +141,12 @@ export default function WalletWithdraw() {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const pollRef = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
+  /**
+   * Whether this page is still auto-checking the payout. Polling stops on a
+   * terminal state or after POLL_WINDOW_MS, and the panel says so instead of
+   * spinning forever under "processing" — the payment outlives the tab.
+   */
+  const [watching, setWatching] = useState(true);
 
   const [amlReviewStatus, setAmlReviewStatus] = useState<'none' | 'pending' | 'approved' | 'rejected'>('none');
   const [fundsSource, setFundsSource] = useState<FundsSource>('mining_staking_rewards');
@@ -250,6 +329,34 @@ export default function WalletWithdraw() {
     else if (res.data.reviewStatus === 'rejected') { toast(res.data.reviewNotes || 'Verification was not approved. You can submit again with more detail.', false); }
   };
 
+  /**
+   * Follow a submitted cash-out until the money moves or the wait is over.
+   *
+   * `completed` and `failed` are the only states that end the watch on their
+   * own; `payout_initiated`/`payout_pending` keep polling because that is
+   * precisely where the callback changes the answer.
+   */
+  const watchSale = (saleId: string) => {
+    if (pollRef.current) clearInterval(pollRef.current);
+    const until = Date.now() + POLL_WINDOW_MS;
+    setWatching(true);
+    pollRef.current = setInterval(async () => {
+      const st2 = await buyApi.getSellStatus(saleId);
+      if (st2.ok && st2.data) {
+        setStatus(st2.data);
+        if (['completed', 'failed', 'resign_required', 'aml_rejected'].includes(st2.data.overallStatus)) {
+          if (pollRef.current) clearInterval(pollRef.current);
+          setWatching(false);
+          return;
+        }
+      }
+      if (Date.now() >= until) {
+        if (pollRef.current) clearInterval(pollRef.current);
+        setWatching(false);
+      }
+    }, POLL_INTERVAL_MS);
+  };
+
   const confirmAndSell = async () => {
     if (!preview || !config?.chainSettlement?.cashoutReceiverAddress) return;
     setBusy(true);
@@ -267,27 +374,50 @@ export default function WalletWithdraw() {
 
       const sellRes = await buyApi.sell({ sellerAddress: address, amount: preview.amount, txBytes, phone });
 
-      if (!sellRes.ok || !sellRes.data) {
+      // A 502 `payout_refused` is NOT "the cash-out failed": the sell broadcast
+      // and the burn already ran, so returning to the review step invites a
+      // second cash-out for coins the user no longer holds. The server mirrors
+      // the whole outcome into `details` for exactly this case, because the
+      // fetch layer only surfaces error/code/message/details for a non-2xx body.
+      const refusal = sellRes.serverCode === 'payout_refused'
+        ? (sellRes.details as Partial<SellResult> | undefined)
+        : undefined;
+
+      if (!sellRes.data && !refusal) {
         toast(sellRes.error || 'Cash-out failed', false);
         setStep('confirm');
         setBusy(false);
         return;
       }
 
-      setResult(sellRes.data);
+      const submitted: SellResult = {
+        saleId: '', withdrawalId: '',
+        ...(refusal || {}),
+        ...(sellRes.data || {}),
+      };
+
+      setResult(submitted);
       setStep('done');
       setBusy(false);
-      toast(sellRes.data.queued ? 'Withdrawal queued — waiting for pool liquidity' : 'Cash-out submitted — payout is being processed');
 
-      pollRef.current = setInterval(async () => {
-        const st2 = await buyApi.getSellStatus(sellRes.data!.saleId);
-        if (st2.ok && st2.data) {
-          setStatus(st2.data);
-          if (['completed', 'failed', 'resign_required', 'aml_rejected'].includes(st2.data.overallStatus)) {
-            if (pollRef.current) clearInterval(pollRef.current);
-          }
-        }
-      }, 3000);
+      // The toast must not be the one place that still claims success. `moneySent`
+      // is only true once the payout callback confirms delivery, which by
+      // definition has not happened this early, so the tone is chosen from the
+      // payout state rather than from `success`.
+      if (submitted.code === 'payout_refused') {
+        toastKind('MALL sold, but M-Pesa refused the payment — it is queued for retry, not lost', 'warning');
+      } else if (submitted.code === 'payout_on_hold' || submitted.queued) {
+        toastKind(
+          submitted.queued
+            ? 'Withdrawal queued — waiting for pool liquidity'
+            : 'MALL sold — the M-Pesa payment is queued for retry',
+          'warning',
+        );
+      } else {
+        toast('M-Pesa payout started — we will notify you when it lands');
+      }
+
+      watchSale(submitted.saleId);
     } catch (e) {
       setErr(e instanceof MallcoinTxError || e instanceof Error ? e.message : 'Cash-out failed');
       setStep('confirm');
@@ -309,15 +439,8 @@ export default function WalletWithdraw() {
       setBusy(false);
       if (!res.ok) { toast(res.error || 'Re-sign failed', false); return; }
       toast('Re-signed — back in the queue.');
-      pollRef.current = setInterval(async () => {
-        const st2 = await buyApi.getSellStatus(result.saleId);
-        if (st2.ok && st2.data) {
-          setStatus(st2.data);
-          if (['completed', 'failed', 'resign_required'].includes(st2.data.overallStatus)) {
-            if (pollRef.current) clearInterval(pollRef.current);
-          }
-        }
-      }, 3000);
+      setStatus(null);
+      watchSale(result.saleId);
     } catch (e) {
       setBusy(false);
       toast(e instanceof MallcoinTxError || e instanceof Error ? e.message : 'Re-sign failed', false);
@@ -327,8 +450,43 @@ export default function WalletWithdraw() {
   const reset = () => {
     if (pollRef.current) clearInterval(pollRef.current);
     setAmount(''); setPhone(''); setPreview(null); setResult(null); setStatus(null);
-    setErr(''); setNarrative(''); setDocumentFile(null); setAmlReviewStatus('none'); setStep('form');
+    setErr(''); setNarrative(''); setDocumentFile(null); setAmlReviewStatus('none');
+    setWatching(true); setStep('form');
   };
+
+  /**
+   * The single place the panel decides what to claim. The polled status wins
+   * once it arrives (it reads the payout row and the withdrawal together);
+   * before that the submit response is all there is, and `code`/`moneySent`
+   * say the same thing it does.
+   */
+  const outcome: PayoutOutcome = (() => {
+    if (status) {
+      if (status.overallStatus === 'completed' || status.moneySent === true) return 'paid';
+      if (status.overallStatus === 'resign_required') return 'resign';
+      // A refused payout is only a loss until the sold MALL is signed back; once
+      // the refund exists, 'failed' describes the payment leg and nothing else.
+      if (status.refund?.state === 'credited') return 'refunded';
+      if (status.refund?.state === 'pending' || status.refund?.state === 'broadcast') return 'refunding';
+      if (status.overallStatus === 'failed' || status.overallStatus === 'aml_rejected') return 'closed';
+      if (status.overallStatus === 'queued_liquidity') return 'queued';
+      if (status.overallStatus === 'payout_initiated' || status.payoutStatus === 'initiated') return 'initiated';
+      return 'sent_pending';
+    }
+    if (result?.queued) return 'queued';
+    if (result?.code === 'payout_on_hold') return 'on_hold';
+    if (result?.code === 'payout_refused') return 'refused';
+    if (result?.payoutStatus === 'held') return 'on_hold';
+    if (result?.payoutStatus === 'refused') return 'refused';
+    return 'initiated';
+  })();
+
+  const deadlineLabel = (() => {
+    const raw = status?.resolveBy || result?.resolveBy;
+    if (raw) return new Date(raw).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+    const hours = result?.maxDelayHours ?? 72;
+    return preview && !result?.queued ? `${hours}-hour limit` : null;
+  })();
 
   if (!address) {
     return (
@@ -639,44 +797,59 @@ export default function WalletWithdraw() {
           </div>
         )}
 
-        {/* ── Step: done ── */}
+        {/* ── Step: done — reports the payout, not the request ── */}
         {step === 'done' && result && (
           <div style={{ textAlign: 'center', padding: '24px 16px' }}>
             <div style={{
               width: 56, height: 56, borderRadius: '50%',
-              background: status?.overallStatus === 'resign_required' ? 'rgba(251, 191, 36, 0.1)' : status?.payoutStatus === 'succeeded' ? 'rgba(34, 197, 94, 0.1)' : 'rgba(167, 139, 250, 0.1)',
+              background: {
+                ok: 'rgba(34, 197, 94, 0.1)',
+                wait: 'rgba(167, 139, 250, 0.1)',
+                warn: 'rgba(251, 191, 36, 0.1)',
+                bad: 'rgba(239, 68, 68, 0.1)',
+              }[OUTCOME_META[outcome].tone],
               display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginBottom: 16,
             }}>
-              {status?.overallStatus === 'resign_required' ? <AlertTriangle size={24} style={{ color: 'var(--warning)' }} /> :
-               status?.payoutStatus === 'succeeded' ? <CheckCircle2 size={24} style={{ color: 'var(--green)' }} /> :
-               <Loader2 size={24} style={{ color: 'var(--purple)' }} />}
+              {OUTCOME_META[outcome].tone === 'ok' ? <CheckCircle2 size={24} style={{ color: 'var(--green)' }} />
+                : OUTCOME_META[outcome].tone === 'wait' ? <Loader2 size={24} className="wo-spinner" style={{ color: 'var(--purple)' }} />
+                : <AlertTriangle size={24} style={{ color: OUTCOME_META[outcome].tone === 'bad' ? 'var(--red-2)' : 'var(--warning)' }} />}
             </div>
 
-            <div className="wo-status-title">
-              {status ? `Status: ${status.overallStatus}` : result.queued ? 'Withdrawal queued' : 'Cash-out submitted'}
-            </div>
-            <div className="wo-status-text" style={{ maxWidth: 360, margin: '8px auto 0' }}>
-              {status?.overallStatus === 'resign_required'
-                ? 'Your account made another transaction while this was queued, so the held signature is now stale — please re-sign to continue.'
-                : status?.payoutStatus === 'succeeded'
-                  ? 'M-Pesa payout completed.'
-                  : status?.overallStatus === 'queued_liquidity' || (result.queued && !status)
-                    ? `Pool liquidity is temporarily insufficient — this will process automatically once it recovers. No action needed, and it will not be left waiting past ${
-                        result.resolveBy
-                          ? new Date(result.resolveBy).toLocaleString()
-                          : `${result.maxDelayHours ?? 72} hours from now`
-                      }, when it is either paid, pushed again, or closed with your MALL still in your wallet.`
-                    : 'Your M-Pesa payout is being processed — this can take a few minutes.'}
+            <div className="wo-status-title">{OUTCOME_META[outcome].title}</div>
+            <div className="wo-status-text" style={{ maxWidth: 380, margin: '8px auto 0' }}>
+              {OUTCOME_META[outcome].body({ phone, deadline: deadlineLabel, hours: result.maxDelayHours ?? 72 })}
             </div>
 
-            {result.txHash && <div className="wo-hash" style={{ marginTop: 12 }}>tx {result.txHash}</div>}
-            {result.saleId && <div className="wo-hash">sale {result.saleId}</div>}
-
-            {status?.overallStatus === 'resign_required' && (
+            {outcome === 'resign' && (
               <button className="btn btn-primary" onClick={resignAndResubmit} disabled={busy} style={{ marginTop: 16, gap: 6, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
                 {busy ? <span className="wo-spinner" /> : <><Shield size={13} /> Re-sign</>}
               </button>
             )}
+
+            {/* What the platform can be held to: the references, and whether
+                this page is still watching. An unpaid cash-out with no visible
+                id and no deadline is indistinguishable from a lost one. */}
+            <div style={{ marginTop: 16, display: 'grid', gap: 4, justifyItems: 'center' }}>
+              {result.txHash && <div className="wo-hash">tx {result.txHash}</div>}
+              {result.saleId && <div className="wo-hash">sale {result.saleId}</div>}
+              {(result.withdrawalId || status?.withdrawalId) && (
+                <div className="wo-hash">withdrawal {result.withdrawalId || status?.withdrawalId}</div>
+              )}
+              {(result.payoutRef || status?.payoutRef) && (
+                <div className="wo-hash">payout {result.payoutRef || status?.payoutRef}</div>
+              )}
+              {status?.withdrawalStatus && (
+                <div className="wo-hash">withdrawal state {status.withdrawalStatus}</div>
+              )}
+              {status?.refund?.txHash && (
+                <div className="wo-hash">refund tx {status.refund.txHash}</div>
+              )}
+              {outcome !== 'paid' && outcome !== 'refunded' && (
+                <div className="tiny muted" style={{ marginTop: 6 }}>
+                  {watching ? 'Checking every few seconds…' : 'This page has stopped auto-checking — the payout continues either way, and we will notify you when it lands.'}
+                </div>
+              )}
+            </div>
 
             <button className="btn btn-ghost" onClick={reset} style={{ marginTop: 12 }}>New withdrawal</button>
           </div>

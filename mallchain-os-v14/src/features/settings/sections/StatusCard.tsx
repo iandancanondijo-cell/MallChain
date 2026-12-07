@@ -75,8 +75,8 @@ export function StatusCard({ data, onOpenSecurityPage }: { data: SettingsData; o
         note={st.wallet.address ? `${st.wallet.address.slice(0, 12)}… on this device` : 'no address on this device'}
         value={
           st.wallet.linkedOnServer ? '✓ Connected'
-            : !gate.allowed ? <a className="link-btn" href="#/kyc" title="A wallet is attached to an account only after its identity is verified">
-              {gate.state === 'checking' ? 'Checking…' : 'Verify identity first'}
+            : !gate.allowed ? <a className="link-btn" href="#/kyc" title="Review identity verification and cash-out eligibility">
+              {gate.state === 'checking' ? 'Checking…' : 'Verify identity'}
             </a>
               : st.wallet.address ? (
                 <button className="link-btn" onClick={linkWalletNow} disabled={linking}>

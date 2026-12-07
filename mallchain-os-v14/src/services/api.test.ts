@@ -580,7 +580,7 @@ describe('API Service - Real Backend Mode', () => {
 
       // The redirect happens asynchronously in the error handler
       await new Promise(resolve => setTimeout(resolve, 1500));
-      expect(window.location.hash).toBe('#/landing');
+      expect(window.location.hash).toBe('#/auth?mode=login');
     });
 
     it('should handle 401 for POST requests', async () => {
@@ -597,7 +597,7 @@ describe('API Service - Real Backend Mode', () => {
       expect(authService.isAuthenticated()).toBe(false);
 
       await new Promise(resolve => setTimeout(resolve, 1500));
-      expect(window.location.hash).toBe('#/landing');
+      expect(window.location.hash).toBe('#/auth?mode=login');
     });
 
     it('should handle localStorage removal failure on 401', async () => {

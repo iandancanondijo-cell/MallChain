@@ -222,7 +222,7 @@ describe('Staking', () => {
       ok: true,
       data: {
         summary: emptySummary({
-          active: [{ stakeId: 'stake-8', stakedAmount: 10, stakeDate: 1_690_000_000, rewardsEarned: 0, isActive: true, unlockHeight: 1_691_555_200 }],
+          active: [{ stakeId: 'stake-8', stakedAmount: 10, stakeDate: 1_000_000, rewardsEarned: 0, isActive: true, unlockHeight: 2_555_200 }],
         }),
       },
     });

@@ -1,6 +1,21 @@
 import { useCallback, useEffect, useState } from 'react';
-import { useStoreVersion, fmtNum, BarChart, GroupedBarChart, MultiLineChart } from '../../components/ui';
-import { minesApi, type EarningsSummary, type MinesSubmission } from '../../services/minesApi';
+import { useStoreVersion, fmtNum, fmtExact, fmtMoney, BarChart, GroupedBarChart, StackedBarChart, MultiLineChart } from '../../components/ui';
+import {
+  minesApi,
+  sourceColor,
+  sourceLabel,
+  type EarningsSummary,
+  type LeaderAnalyticsFeed,
+  type MinesMonthlyFeed,
+  type MinesSubmission,
+} from '../../services/minesApi';
+
+/** "Dec 5, 14:00" from a snapshot hour key like "2026-12-05T14". */
+const hourLabel = (h: string) =>
+  new Date(`${h}:00:00Z`).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+
+/** The same instant short enough to sit under an hourly column: "12/5 14h". */
+const hourTick = (h: string) => `${Number(h.slice(5, 7))}/${Number(h.slice(8, 10))} ${h.slice(11, 13)}h`;
 
 /**
  * Analytics — GET /api/mines/earnings/summary plus the submission list.
@@ -19,22 +34,48 @@ import { minesApi, type EarningsSummary, type MinesSubmission } from '../../serv
  * exceeds an earlier one is reported as a measurement gap rather than turned
  * into a rate. A server that does not record offers yet says so plainly,
  * instead of drawing a funnel with an empty top and calling the drop 100%.
+ *
+ * Two platform-level sections are appended, because a ranking and a payout
+ * total are both now-shaped and neither answers "did anything change":
+ * GET /analytics/leaders plots the hour-by-hour record the leaderboard is
+ * built from — who held the lifetime lead, who topped a single hour, and which
+ * hours were never snapshotted at all — and GET /monthly sets the Mallpoints
+ * created each month against the on-chain monthly ceiling, with what was
+ * converted back out beside it.
  */
 export default function MinesAnalytics() {
   useStoreVersion();
 
   const [summary, setSummary] = useState<EarningsSummary | null>(null);
   const [submissions, setSubmissions] = useState<MinesSubmission[]>([]);
+  // The two platform-level reads, kept apart from `error` on purpose: a missing
+  // snapshot job or an unreadable cap must not read as "your week could not be
+  // loaded", and vice versa.
+  const [leaders, setLeaders] = useState<LeaderAnalyticsFeed | null>(null);
+  const [leadersError, setLeadersError] = useState<string | null>(null);
+  const [monthly, setMonthly] = useState<MinesMonthlyFeed | null>(null);
+  const [monthlyError, setMonthlyError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
-    const [summaryResult, subResult] = await Promise.all([minesApi.getEarningsSummary(), minesApi.mySubmissions(200)]);
+    setLeadersError(null);
+    setMonthlyError(null);
+    const [summaryResult, subResult, leadersResult, monthlyResult] = await Promise.all([
+      minesApi.getEarningsSummary(),
+      minesApi.mySubmissions(200),
+      minesApi.leaderAnalytics(72),
+      minesApi.monthlyPoints(12),
+    ]);
     if (summaryResult.ok && summaryResult.data) setSummary(summaryResult.data);
     else setError(summaryResult.error || 'Failed to load analytics');
     if (subResult.ok && subResult.data) setSubmissions(subResult.data);
+    if (leadersResult.ok && leadersResult.data) setLeaders(leadersResult.data);
+    else setLeadersError(leadersResult.error || 'The hourly board record could not be read.');
+    if (monthlyResult.ok && monthlyResult.data) setMonthly(monthlyResult.data);
+    else setMonthlyError(monthlyResult.error || 'The monthly issuance record could not be read.');
     setLoading(false);
   }, []);
 
@@ -88,6 +129,81 @@ export default function MinesAnalytics() {
     { label: 'Proof sent', value: proofs },
     { label: 'Approved', value: settled },
   ];
+
+  /* --- The board as it was recorded, hour by hour. --- */
+  // Only hours whose snapshot could read the ranking are plotted. A null leader
+  // there means the board read failed, not that nobody led, and drawing it at
+  // zero would invent a collapse in the lead that never happened.
+  const readableHours = (leaders?.series || []).flatMap((p) =>
+    p.board_available && p.all_time_leader
+      ? [{
+        hour: p.hour,
+        lead: p.all_time_leader,
+        hourLeader: p.hourly_leader,
+        hourTotal: p.hour_total_mlpts ?? 0,
+        earners: p.hour_earners ?? 0,
+        hidden: p.hour_hidden ?? 0,
+        unaccounted: p.hour_unaccounted_mlpts ?? 0,
+      }]
+      : [],
+  );
+  const failedHours = (leaders?.series.length || 0) - readableHours.length;
+  // The server already says why an hour has no board; repeating it once keeps
+  // the exclusion from reading as missing data rather than a failed read.
+  const unreadableReason = (leaders?.series || []).find((p) => !p.board_available)?.board_reason || null;
+  const leadHolders = (() => {
+    const m = new Map<string, number>();
+    for (const r of readableHours) m.set(r.lead.name, (m.get(r.lead.name) ?? 0) + 1);
+    return [...m.entries()].sort((a, b) => b[1] - a[1]);
+  })();
+  const busiest = readableHours.reduce<(typeof readableHours)[number] | null>(
+    (a, r) => (!a || r.hourTotal > a.hourTotal ? r : a),
+    null,
+  );
+  // Hours the lead actually moved, counted from the record rather than inferred
+  // from two page loads a reader happens to remember.
+  const leadChanges = readableHours.reduce((t, r, i) => t + (i > 0 && r.lead.name !== readableHours[i - 1].lead.name ? 1 : 0), 0);
+  // At most ~10 hour labels fit under the plot; the rest stay as columns.
+  const hourStride = Math.max(1, Math.ceil(readableHours.length / 10));
+  const coverage = leaders?.coverage;
+  // Stated as a sentence rather than a percentage, because the honest version of
+  // "the chart is complete" here is a list of the hours nothing was written for.
+  const coverageText = (() => {
+    if (!coverage) return 'The record did not report its own coverage.';
+    const gaps = coverage.missing_hours;
+    const gapText = !gaps.length
+      ? 'no gaps'
+      : gaps[gaps.length - 1] === '…'
+        ? 'many gaps'
+        : `${gaps.length} gap${gaps.length === 1 ? '' : 's'}`;
+    return `Recorded out of the hours the window covers, with ${gapText}. The recorder began ${coverage.first_capture ? hourLabel(coverage.first_capture) : '—'}; nothing earlier is knowable from this table.`;
+  })();
+
+  /* --- Mallpoints created per month, against the monthly ceiling. --- */
+  const monthRows = monthly?.months || [];
+  const monthLabels = monthRows.map((m) =>
+    new Date(`${m.month}-01T12:00:00`).toLocaleDateString(undefined, { month: 'short', year: '2-digit' }));
+  // A group is charted only if it paid something inside the window, so the
+  // legend names what the bars actually hold instead of showing swatches for
+  // sources this platform has never used.
+  const monthSourceKeys = (() => {
+    const totals = new Map<string, number>();
+    for (const m of monthRows) for (const [k, v] of Object.entries(m.created)) totals.set(k, (totals.get(k) ?? 0) + v);
+    return [...totals.entries()].filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]).map(([k]) => k);
+  })();
+  const monthSeries = monthSourceKeys.map((k) => ({
+    name: sourceLabel(k),
+    color: sourceColor(k),
+    data: monthRows.map((m) => m.created[k] ?? 0),
+  }));
+  const cap = monthly?.cap.mlpts ?? 0;
+  const windowCreated = monthRows.reduce((t, m) => t + m.created_total, 0);
+  const windowConverted = monthRows.reduce((t, m) => t + m.converted.mlpts, 0);
+  const windowConversions = monthRows.reduce((t, m) => t + m.converted.count, 0);
+  const estimatedMonths = monthRows.filter((m) => m.converted.estimated).length;
+  const thisMonth = monthRows.length ? monthRows[monthRows.length - 1] : null;
+  /** The cap stated as a ratio, because a percent this small rounds to zero. */
+  const oneIn = (n: number) => (n > 0 && cap > 0 ? `1 point in ${fmtNum(Math.round(cap / n))}` : 'nothing yet against it');
 
   return (
     <div>
@@ -215,6 +331,161 @@ export default function MinesAnalytics() {
             {paidData.length === 0 ? <div className="tiny" style={{ padding: 16 }}>No campaign rewards were paid this week.</div> : <BarChart data={paidData} labels={labels} height={150} />}
           </div>
         </>
+      )}
+
+      {(leaders || leadersError) && (
+        <div className="card card-glow bg-gradient-card mt">
+          <div className="sec-title">
+            <h2>The board, hour by hour</h2>
+            <span className="tiny">{coverage ? `${coverage.recorded_hours} recorded hour${coverage.recorded_hours === 1 ? '' : 's'} · platform-wide` : 'not read'}</span>
+          </div>
+
+          {leadersError && (
+            <div className="tiny" style={{ color: 'var(--red)', paddingBottom: 10 }}>
+              ⚠ {leadersError}{' '}
+              <button onClick={load} style={{ cursor: 'pointer', color: 'var(--cyan)', textDecoration: 'underline', background: 'none', border: 'none', padding: 0 }}>[Retry]</button>
+            </div>
+          )}
+
+          {readableHours.length === 0 ? (
+            !leadersError && (
+              <div className="tiny" style={{ padding: 16 }}>
+                {leaders
+                  ? `The recorder has written ${leaders.series.length} hour${leaders.series.length === 1 ? '' : 's'}, and in ${failedHours} of them the ranking behind the snapshot could not be read${leaders.series[0]?.board_reason ? ` (${leaders.series[0].board_reason})` : ''}. There is no lead to plot yet.`
+                  : 'The hourly record was not read.'}
+              </div>
+            )
+          ) : (
+            <>
+              <MultiLineChart
+                series={[
+                  { name: 'Lifetime lead (top of the board)', color: 'var(--gold)', data: readableHours.map((r) => r.lead.earned) },
+                  { name: "That hour's top earner", color: 'var(--cyan)', data: readableHours.map((r) => r.hourLeader?.earned ?? 0) },
+                ]}
+                labels={readableHours.map((r, i) => (i % hourStride === 0 ? hourTick(r.hour) : ''))}
+                height={170}
+              />
+              <div className="earn-grid" style={{ marginTop: 12 }}>
+                <div className="card earn-card">
+                  <div className="lbl">Who holds the lead</div>
+                  <div className="num" style={{ fontSize: 15 }}>{leadHolders[0][0]}</div>
+                  <div className="def">
+                    {leadHolders.length === 1
+                      ? `The same account led in every one of the ${readableHours.length} recorded hour${readableHours.length === 1 ? '' : 's'}.`
+                      : `Led in ${leadHolders[0][1]} of ${readableHours.length} recorded hours; ${leadChanges} time${leadChanges === 1 ? '' : 's'} the lead passed to somebody else. ${leadHolders.slice(1).map(([n, h]) => `${n} led ${h}`).join(', ')}.`}
+                  </div>
+                  <div className="src">participation_snapshots · all_time</div>
+                </div>
+                <div className="card earn-card">
+                  <div className="lbl">Busiest recorded hour</div>
+                  <div className="num">{fmtNum(busiest?.hourTotal ?? 0)} <span className="unit" style={{ fontSize: 11 }}>MLPTS</span></div>
+                  <div className="def">
+                    {busiest
+                      ? `${hourLabel(busiest.hour)}: ${fmtNum(busiest.earners)} account${busiest.earners === 1 ? '' : 's'} paid${busiest.hourLeader ? `, topped by ${busiest.hourLeader.name} with ${fmtNum(busiest.hourLeader.earned)}` : ''}.${busiest.hidden ? ` ${fmtNum(busiest.hidden)} of those earners hid their activity and were not listed.` : ''}`
+                      : 'No hour in the record carries a measured total.'}
+                  </div>
+                  <div className="src">participation_snapshots · hourly</div>
+                </div>
+                <div className="card earn-card">
+                  <div className="lbl">How complete the record is</div>
+                  <div className="num">{coverage ? `${fmtNum(coverage.recorded_hours)} / ${fmtNum(coverage.span_hours)}` : '—'}</div>
+                  <div className="def">{coverageText}</div>
+                  <div className="src">participation_snapshots · coverage</div>
+                </div>
+              </div>
+              <div className="tiny" style={{ padding: '10px 16px 2px', color: 'var(--txt-3)' }}>
+                The gold line is the whole-history board read at each hour, so it can only ever stay flat or rise; the teal line is what one participant earned inside that single hour.
+                {failedHours > 0 ? ` ${fmtNum(failedHours)} recorded hour${failedHours === 1 ? '' : 's'} could not read the board${unreadableReason ? ` (${unreadableReason})` : ''} and ${failedHours === 1 ? 'is' : 'are'} left out of both lines rather than drawn as zero.` : ''}
+                {readableHours.some((r) => r.unaccounted > 0) ? ' Some hours paid points to accounts the board cannot name; those credits are counted in the hourly total but have no leader row.' : ''}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {(monthly || monthlyError) && (
+        <div className="card card-glow bg-gradient-card mt">
+          <div className="sec-title">
+            <h2>Mallpoints issued per month</h2>
+            <span className="tiny">{monthly ? `${monthly.window_months} months · every account, not only yours` : 'not read'}</span>
+          </div>
+
+          {monthlyError && (
+            <div className="tiny" style={{ color: 'var(--red)', paddingBottom: 10 }}>
+              ⚠ {monthlyError}{' '}
+              <button onClick={load} style={{ cursor: 'pointer', color: 'var(--cyan)', textDecoration: 'underline', background: 'none', border: 'none', padding: 0 }}>[Retry]</button>
+            </div>
+          )}
+
+          {monthly && monthRows.length > 0 && (
+            <>
+              <StackedBarChart
+                series={monthSeries}
+                labels={monthLabels}
+                height={200}
+                formatValue={(v) => `${fmtNum(v)} MLPTS`}
+              />
+              <div className="earn-grid" style={{ marginTop: 14 }}>
+                <div className="card earn-card">
+                  <div className="lbl">Monthly ceiling</div>
+                  <div className="num">{fmtExact(cap)} <span className="unit" style={{ fontSize: 11 }}>MLPTS</span></div>
+                  <div className="def">
+                    What the chain allows to be awarded in one calendar month, platform-wide. {monthly.cap.observed_from_chain
+                      ? 'Read from the chain.'
+                      : `This build cannot read the on-chain counter (${monthly.cap.issued_on_chain.reason}), so the figure is the compiled constant ${monthly.cap.source}, not an observation.`}
+                  </div>
+                  <div className="src">{monthly.cap.source}</div>
+                </div>
+                <div className="card earn-card">
+                  <div className="lbl">Issued in this window</div>
+                  <div className="num">{fmtExact(windowCreated)} <span className="unit" style={{ fontSize: 11 }}>MLPTS</span></div>
+                  <div className="def">
+                    {`Every point credited across ${monthRows.length} months, worth ≈ ${fmtMoney(monthRows.reduce((t, m) => t + m.created_kes, 0), 'KES')} at ${monthly.price_kes} each. That is ${oneIn(windowCreated)} of one month's ceiling.`}
+                  </div>
+                  <div className="src">liquidity ledger · credits{monthly.price_source === 'default' ? ' · deployment default rate' : ''}</div>
+                </div>
+                <div className="card earn-card">
+                  <div className="lbl">Converted back out</div>
+                  <div className="num">{fmtExact(windowConverted)} <span className="unit" style={{ fontSize: 11 }}>MLPTS</span></div>
+                  <div className="def">
+                    {windowConversions
+                      ? <>Taken in {fmtNum(windowConversions)} exchange{windowConversions === 1 ? '' : 's'} for {fmtNum(monthRows.reduce((t, m) => t + m.converted.mlcns, 0))} MLCNS, with ≈ {fmtMoney(monthRows.reduce((t, m) => t + m.converted.kes, 0), 'KES')} paid out in cash.{estimatedMonths ? ` ${estimatedMonths} month${estimatedMonths === 1 ? '' : 's'} of those point figures are derived from today's rate, because the rows did not store them.` : ''}</>
+                      : 'Nobody has exchanged points for Mallcoin in this window, so nothing has left the points economy this way.'}
+                  </div>
+                  <div className="src">liquidity ledger · mallpoints_convert</div>
+                </div>
+                <div className="card earn-card">
+                  <div className="lbl">Ceiling left this month</div>
+                  <div className="num">{fmtExact(thisMonth?.remaining_mlpts ?? cap)} <span className="unit" style={{ fontSize: 11 }}>MLPTS</span></div>
+                  <div className="def">
+                    {thisMonth
+                      ? <>Of the {fmtExact(thisMonth.cap_mlpts)} this month allows, {fmtNum(thisMonth.created_total)} has been issued, so {fmtExact(thisMonth.remaining_mlpts)} is still unclaimed. {oneIn(thisMonth.created_total)}.</>
+                      : 'The current month was not returned.'}
+                  </div>
+                  <div className="src">{thisMonth?.month} · cap − issued</div>
+                </div>
+              </div>
+
+              <div className="sec-title" style={{ marginTop: 16 }}>
+                <h2>Issued against redeemed</h2>
+                <span className="tiny">the same months · one scale</span>
+              </div>
+              <GroupedBarChart
+                series={[
+                  { name: 'Points issued to accounts', color: 'var(--gold)', data: monthRows.map((m) => m.created_total) },
+                  { name: 'Points redeemed for Mallcoin', color: 'var(--purple)', data: monthRows.map((m) => m.converted.mlpts) },
+                ]}
+                labels={monthLabels}
+                height={170}
+                unit="MLPTS"
+              />
+              <div className="tiny" style={{ padding: '10px 16px 2px', color: 'var(--txt-3)' }}>
+                Issuance is counted from the ledger of credits; redemption from the conversion rows, which store the cash taken and the Mallcoin issued and not the points handed over.
+                {monthRows.some((m) => m.swapped_back.count) ? ' A holder buying points back with Mallcoin is the reverse leg and is kept out of both bars.' : ''}
+              </div>
+            </>
+          )}
+        </div>
       )}
     </div>
   );

@@ -76,40 +76,49 @@ export default function MinesMyCampaigns() {
         </div>
       )}
 
-      {(campaigns || []).map((c) => {
-        const link = resolveContentLink(c.content_link);
-        return (
-          <div key={c._id} className="card card-glow bg-gradient-card mb">
-            <div className="row" style={{ alignItems: 'center', gap: 8 }}>
-              {c.platform && <PlatformIcon platform={c.platform} />}
-              <div className="grow"><b>{c.title}</b> <StatusChip status={c.status} /></div>
-              <span className="chip">{fmtNum(c.rate_per_task)} MLPTS/task · budget {fmtNum(c.budget_remaining)}</span>
-            </div>
-            {c.description && <div className="tiny mt" style={{ color: 'var(--txt-2)' }}>{c.description}</div>}
-            {c.directive && <div className="tiny mt" style={{ color: 'var(--txt-3)' }}>Directive: {c.directive}</div>}
-            {link.kind === 'external' ? (
+      {/* A grid, not a stack: campaigns are compared side by side — rate,
+          budget left, completions — and one column per row makes that
+          comparison a scroll instead of a glance. */}
+      <div className="c-grid">
+        {(campaigns || []).map((c) => {
+          const link = resolveContentLink(c.content_link);
+          return (
+            <div key={c._id} className="card card-glow bg-gradient-card camp-card">
+              <div className="row" style={{ alignItems: 'center', gap: 8 }}>
+                {c.platform && <PlatformIcon platform={c.platform} />}
+                <div className="grow"><b>{c.title}</b> <StatusChip status={c.status} /></div>
+              </div>
+              <div className="camp-card-stats">
+                <span className="chip">{fmtNum(c.rate_per_task)} MLPTS/task</span>
+                <span className="chip">budget {fmtNum(c.budget_remaining)}</span>
+                <span className="chip">{c.completions_count} done</span>
+              </div>
+              {c.description && <div className="tiny mt" style={{ color: 'var(--txt-2)' }}>{c.description}</div>}
+              {c.directive && <div className="tiny mt" style={{ color: 'var(--txt-3)' }}>Directive: {c.directive}</div>}
+              {link.kind === 'external' ? (
+                <div className="tiny mt">
+                  <a className="mc-link-open" href={link.href} target="_blank" rel="noopener noreferrer nofollow">🔗 Published task link · {link.label} <span aria-hidden>↗</span></a>
+                </div>
+              ) : c.content_link ? (
+                <div className="tiny mt mc-link-row--blocked" title={blockedLinkTitle(link)}>🔗 {link.display} — participants cannot open it</div>
+              ) : (
+                <div className="tiny mt" style={{ color: 'var(--txt-3)' }}>No task link was published with this campaign.</div>
+              )}
               <div className="tiny mt">
-                <a className="mc-link-open" href={link.href} target="_blank" rel="noopener noreferrer nofollow">🔗 Published task link · {link.label} <span aria-hidden>↗</span></a>
+                {c.completions_count} completions so far
+                {c.performance?.expected_completions != null && ` of the ${c.performance.expected_completions} your budget funded`}
+                {c.performance?.spent_mlpts != null && ` · ${fmtNum(c.performance.spent_mlpts)} MLPTS paid out`}
               </div>
-            ) : c.content_link ? (
-              <div className="tiny mt mc-link-row--blocked" title={blockedLinkTitle(link)}>🔗 {link.display} — participants cannot open it</div>
-            ) : (
-              <div className="tiny mt" style={{ color: 'var(--txt-3)' }}>No task link was published with this campaign.</div>
-            )}
-            <div className="tiny mt">
-              {c.completions_count} completions so far
-              {c.performance?.expected_completions != null && ` of the ${c.performance.expected_completions} your budget funded`}
-              {c.performance?.spent_mlpts != null && ` · ${fmtNum(c.performance.spent_mlpts)} MLPTS paid out`}
+              {c.fundable === false && c.status === 'active' && (
+                <div className="tiny mt" style={{ color: 'var(--amber)' }}>
+                  ⚠ Out of budget — the remaining {fmtNum(c.budget_remaining)} MLPTS cannot cover one {fmtNum(c.rate_per_task)} MLPTS reward,
+                  so this campaign is no longer offered to participants.
+                </div>
+              )}
             </div>
-            {c.fundable === false && c.status === 'active' && (
-              <div className="tiny mt" style={{ color: 'var(--amber)' }}>
-                ⚠ Out of budget — the remaining {fmtNum(c.budget_remaining)} MLPTS cannot cover one {fmtNum(c.rate_per_task)} MLPTS reward,
-                so this campaign is no longer offered to participants.
-              </div>
-            )}
-          </div>
-        );
-      })}
+          );
+        })}
+      </div>
     </div>
   );
 }

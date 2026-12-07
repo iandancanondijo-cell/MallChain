@@ -7,6 +7,8 @@
  * rules therefore keep the same origin contract as the installed PWA.
  */
 
+import { currentThemeMode, onThemeModeChange, THEME_COLOR } from './themeMode';
+
 export type PlatformKind =
   | 'web'
   | 'capacitor-ios'
@@ -141,12 +143,16 @@ export async function initializePlatformShell(): Promise<void> {
         import('@capacitor/status-bar'),
         import('@capacitor/keyboard'),
       ]);
+      const syncTheme = (mode: ReturnType<typeof currentThemeMode>) => Promise.allSettled([
+        StatusBar.setStyle({ style: mode === 'light' ? Style.Dark : Style.Light }),
+        StatusBar.setBackgroundColor({ color: THEME_COLOR[mode] }),
+      ]);
       await Promise.allSettled([
-        StatusBar.setStyle({ style: Style.Dark }),
-        StatusBar.setBackgroundColor({ color: '#050810' }),
+        syncTheme(currentThemeMode()),
         StatusBar.setOverlaysWebView({ overlay: true }),
         keyboard.Keyboard.setResizeMode({ mode: keyboard.KeyboardResize.Body }),
       ]);
+      onThemeModeChange((mode) => { void syncTheme(mode); });
     } catch (error) {
       console.warn('[platform] Native shell chrome setup was unavailable:', error);
     }

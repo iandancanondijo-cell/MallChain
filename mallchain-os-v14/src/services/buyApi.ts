@@ -101,9 +101,23 @@ export interface SellResult {
   burnPercentage?: number;
   burnTxHash?: string | null;
   providerMode?: string;
-  /** Present when the withdrawal was held instead of settled immediately — see `code`. */
+  /**
+   * The two halves of a cash-out, reported separately because they fail
+   * separately: `fundsMoved` is the on-chain leg (the MALL left the wallet),
+   * `moneySent` is the KES leg (Safaricom paid the phone). After the sell
+   * broadcasts, `fundsMoved` is always true and `moneySent` is only true once
+   * the payout callback confirms delivery — so a response can honestly say
+   * "sold, not paid".
+   */
+  fundsMoved?: boolean;
+  moneySent?: boolean;
+  /** What happened to the payout: see backend/src/services/sellExecutionService.js. */
+  payoutStatus?: 'initiated' | 'held' | 'refused';
+  payoutPending?: boolean;
+  error?: string;
+  /** Present when the payout did not go out immediately — see `code`. */
   queued?: boolean;
-  code?: 'queued_liquidity';
+  code?: 'queued_liquidity' | 'payout_on_hold' | 'payout_refused';
   message?: string;
   /**
    * The 72-hour payment ceiling, from backend services/withdrawalSlaService.js:
@@ -142,6 +156,28 @@ export interface SellStatus {
   payoutAmountKes: number | null;
   providerMode: string;
   createdAt: string;
+  /** The sell leg (MALL left the wallet) and the payment leg (KES arrived). */
+  sold?: boolean;
+  moneySent?: boolean;
+  withdrawalId?: string | null;
+  /**
+   * The WithdrawalRequest state, which is where the answer lives when there is
+   * no B2CPayout row yet — a payout that never started has no reference to
+   * report, and only the withdrawal says whether it is still owed.
+   */
+  withdrawalStatus?: string | null;
+  resolveBy?: string | null;
+  /**
+   * What became of the MLCNS after a payout died. `overallStatus: 'failed'` says
+   * the KES never arrived; this says whether the sold coins were signed back, so
+   * the panel can report a refund instead of a loss.
+   */
+  refund?: {
+    state: 'pending' | 'broadcast' | 'credited' | 'abandoned';
+    amountMlcns: number | null;
+    txHash: string | null;
+    refundedAt: string | null;
+  } | null;
 }
 
 export interface BuyQuote {

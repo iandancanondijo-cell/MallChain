@@ -6,6 +6,7 @@ import { castVote, submitProposal, GovernanceTxError, type VoteOption } from '..
 import { delegate, DelegateTxError } from '../../services/stakingDelegateTx';
 import { validatorsApi, type ChainValidator } from '../../services/validatorsApi';
 import { requestMnemonic } from '../../services/mnemonicAccess';
+import ReviewerCapacity from './ReviewerCapacity';
 import { Scale, Vote, FileText, Shield, AlertTriangle, Users, ChevronRight, Gavel } from 'lucide-react';
 
 const VOTE_OPTIONS: { label: string; value: VoteOption; color: string }[] = [
@@ -318,6 +319,10 @@ export default function Governance() {
           <button className="btn btn-primary" onClick={() => setDelegateOpen(true)}>Delegate stake</button>
         </div>
       )}
+
+      {/* Off-chain governance that belongs here: the review pool voting on its own
+          size. Own fetch, own error state, so it cannot blank the proposals below. */}
+      <ReviewerCapacity />
 
       <div className="sec-title">
         <h2>Proposals</h2>

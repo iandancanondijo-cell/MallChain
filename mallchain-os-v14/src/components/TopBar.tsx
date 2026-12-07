@@ -3,7 +3,7 @@
  * with separate settings and notifications panels.
  * Admin route shows only notifications and network status.
  */
-import { useEffect, useState, useMemo, useRef } from 'react';
+import { useEffect, useState, useMemo, useRef, type CSSProperties } from 'react';
 import { Search, Bell, Settings, ShieldAlert, Wrench, Menu, X, ArrowRight, ArrowLeftRight, ShieldCheck, Megaphone, Award, Package, Vote } from 'lucide-react';
 import { store } from '../store/store';
 import { useStoreVersion, fmtNum, toast, BadgeCheckmark } from './ui';
@@ -19,6 +19,7 @@ import { openCommandPalette } from './CommandPalette';
 import { networkLabel, useNetworkSnapshot } from '../hooks/useNetworkIdentity';
 import { useWalletUnlocked } from '../services/walletUnlock';
 import { useContentProtection } from '../hooks/useContentProtection';
+import { registerOverlay } from '../services/overlayStack';
 import { ChevronDown, ChevronUp, Lock } from 'lucide-react';
 const LANGS = ['EN', 'FR', 'ES', 'SW'];
 const ACCENTS = ['gold', 'cyan', 'purple', 'emerald'];
@@ -58,6 +59,8 @@ export default function TopBar({ navigate, isAdminRoute, onToggleMobileNav }: { 
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const nfPanelRef = useRef<HTMLDivElement>(null);
+  const headerRef = useRef<HTMLElement>(null);
+  const [panelTop, setPanelTop] = useState(76);
   useContentProtection(nfPanelRef, openPanel === 'notifications');
   useStoreVersion();
   const unlockedThisTab = useWalletUnlocked();
@@ -90,6 +93,26 @@ export default function TopBar({ navigate, isAdminRoute, onToggleMobileNav }: { 
     if (newestSeenRef.current && at > newestSeenRef.current && !head.read) toastLocal(head.title);
     newestSeenRef.current = Math.max(newestSeenRef.current, at);
   }, [feedState.items]);
+
+  useEffect(() => {
+    const header = headerRef.current;
+    if (!header || typeof ResizeObserver === 'undefined') return;
+    const measure = () => setPanelTop(header.getBoundingClientRect().bottom + 8);
+    const observer = new ResizeObserver(measure);
+    observer.observe(header);
+    measure();
+    window.addEventListener('resize', measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!openPanel) return;
+    const overlay = registerOverlay('panel', () => setOpenPanel(null));
+    return () => overlay.remove();
+  }, [openPanel]);
 
   useEffect(() => {
     if (!openPanel) return;
@@ -163,7 +186,7 @@ export default function TopBar({ navigate, isAdminRoute, onToggleMobileNav }: { 
   const sections = groupByDay(shownEntries);
 
   return (
-    <header className="topbar">
+    <header className="topbar" ref={headerRef}>
       {onToggleMobileNav && (
         <button type="button" className="tb-icon tb-hamburger" aria-label={t('Open navigation menu')} onClick={onToggleMobileNav}>
           <Menu size={18} />
@@ -245,7 +268,7 @@ export default function TopBar({ navigate, isAdminRoute, onToggleMobileNav }: { 
       <div ref={panelRef} style={{ position: 'relative' }}>
         {/* ── Settings panel ── */}
         {openPanel === 'settings' && (
-          <div className="panel tb-settings-panel" style={{ right: 0 }}>
+          <div className="panel tb-settings-panel" style={{ '--panel-top': `${panelTop}px` } as CSSProperties}>
             <div className="panel-head">
               <Settings size={14} aria-hidden="true" style={{ color: 'var(--txt-3)' }} />
               <span className="grow">{t('Settings')}</span>
@@ -293,7 +316,7 @@ export default function TopBar({ navigate, isAdminRoute, onToggleMobileNav }: { 
 
         {/* ── Notifications panel ── */}
         {openPanel === 'notifications' && (
-          <div className="panel tb-notifications-panel" style={{ right: 0 }} ref={nfPanelRef}>
+          <div className="panel tb-notifications-panel" style={{ '--panel-top': `${panelTop}px` } as CSSProperties} ref={nfPanelRef}>
             <div className="panel-head">
               <Bell size={14} aria-hidden="true" style={{ color: 'var(--txt-3)' }} />
               <span className="grow">{t('Notifications')}</span>

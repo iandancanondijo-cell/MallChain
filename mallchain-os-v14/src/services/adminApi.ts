@@ -1226,6 +1226,7 @@ class AdminApi {
     return api.post('/api/admin/treasury/burn-backlog/replay', apply ? { apply: true, limit } : { limit });
   }
 
+  /** `status` accepts a comma-separated list, which the backend runs as $in. */
   async listWithdrawals(status?: string): Promise<ApiResult<{ withdrawals: AdminWithdrawalRequest[]; total: number; paymentCeilingHours?: number }>> {
     return api.get('/api/admin/withdrawals', status ? { status } : undefined);
   }

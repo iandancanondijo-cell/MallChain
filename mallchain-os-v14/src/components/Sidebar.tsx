@@ -14,6 +14,7 @@
  */
 import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
+import { handleTopOverlayEscape, registerOverlay } from '../services/overlayStack';
 import type { LucideIcon } from 'lucide-react';
 import {
   Home, Bell, Wallet, Send, Download, Repeat, History, List,
@@ -25,6 +26,7 @@ import {
 } from 'lucide-react';
 import { store, type AppState } from '../store/store';
 import { useStoreVersion } from './ui';
+import { ThemeToggle } from './ThemeToggle';
 import { t } from '../services/i18n';
 
 export interface NavEntry {
@@ -152,14 +154,13 @@ export default function Sidebar({ path, mobileOpen, onClose }: { path: string; m
   useEffect(() => {
     if (!mobileOpen || !onClose) return;
     const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
+    const overlay = registerOverlay('drawer', onClose);
     const frame = window.requestAnimationFrame(() => closeRef.current?.focus());
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        onClose();
+        handleTopOverlayEscape(overlay.id);
         return;
       }
       if (event.key !== 'Tab' || !asideRef.current) return;
@@ -186,7 +187,7 @@ export default function Sidebar({ path, mobileOpen, onClose }: { path: string; m
       window.cancelAnimationFrame(frame);
       document.removeEventListener('keydown', onKeyDown);
       desktop.removeEventListener('change', onDesktop);
-      document.body.style.overflow = previousOverflow;
+      overlay.remove();
       if (previouslyFocused?.isConnected) previouslyFocused.focus();
     };
   }, [mobileOpen, onClose]);
@@ -203,12 +204,15 @@ export default function Sidebar({ path, mobileOpen, onClose }: { path: string; m
       <button ref={closeRef} type="button" className="side-close" aria-label="Close navigation menu" onClick={() => onClose?.()}>
         <X size={18} aria-hidden="true" />
       </button>
-      <a href="#/" className="side-logo" onClick={() => onClose?.()}>
-        <span className="hex" aria-hidden="true">
-          <img src="/mallchain.svg" alt="Mallchain" width={28} height={28} />
-        </span>
-        <span className="txt">Mallchain</span>
-      </a>
+      <div className="side-brand">
+        <a href="#/" className="side-logo" onClick={() => onClose?.()}>
+          <span className="hex" aria-hidden="true">
+            <img src="/mallchain.svg" alt="Mallchain" width={28} height={28} />
+          </span>
+          <span className="txt">Mallchain</span>
+        </a>
+        <ThemeToggle />
+      </div>
       {/* The list lives in its own scroller so the brand row stays put and the
           nav rows animate against this one scrollport (see .side-scroll). */}
       <div className="side-scroll">

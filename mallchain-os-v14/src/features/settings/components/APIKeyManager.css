@@ -294,15 +294,14 @@
   }
 }
 
-/* Dark Mode / Light Mode Support */
-@media (prefers-color-scheme: dark) {
-  .modal-overlay {
-    background: rgba(0, 0, 0, 0.7);
-  }
+/* Deepened shadow behind the dialog — keyed on the in-app palette so a dark
+   operating system cannot cast it under the light theme. */
+:where(html[data-theme='dark']) .modal-overlay {
+  background: rgba(0, 0, 0, 0.7);
+}
 
-  .modal-content {
-    box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.3);
-  }
+:where(html[data-theme='dark']) .modal-content {
+  box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.3);
 }
 
 /* Accessibility */

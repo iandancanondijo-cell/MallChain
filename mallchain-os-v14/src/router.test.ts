@@ -88,6 +88,29 @@ describe('anonymous (logged-out) routing', () => {
     expect(matchRoute('/marketplace?category=all', false, 'user').path).toBe('/marketplace');
     expect(matchRoute('/devhub', false, 'user').path).toBe('/auth');
   });
+
+  test('a scanned payment link is not an anonymous surface', () => {
+    // The receive and wallet-settings QR codes point at /wallet/send. Rendering
+    // it for a guest showed a Send form whose one-time code cannot be spent
+    // without a session; the '/wallet' entry in the public list must not carry
+    // the pages underneath it along.
+    for (const path of ['/wallet/send', '/wallet/receive', '/wallet/settings', '/wallet/swap']) {
+      expect(isPublicRoute(path), `${path} needs a session`).toBe(false);
+      expect(matchRoute(path, false, 'user').path, `${path} renders the login portal`).toBe('/auth');
+    }
+    // The hub and the import screen keep working without an account, and a
+    // session reaches the deep link untouched.
+    expect(isPublicRoute('/wallet')).toBe(true);
+    expect(isPublicRoute('/wallet/connect')).toBe(true);
+    expect(bootRedirectTarget('/wallet/send', true, false)).toBeNull();
+  });
+
+  test('the bounce off a scanned payment link names a door that can resume it', () => {
+    // App.tsx records this path before navigating, and every sign-in door reads
+    // it back — a bounce to a page that discards the destination is the bug.
+    expect(bootRedirectTarget('/wallet/send?to=mall1abc&scan=3f9c1e7ab24d58e0c7d1a9f4', false, false)).toBe('/landing');
+    expect(bootRedirectTarget('/wallet/send?to=mall1abc', false, true)).toBe('/auth?mode=login');
+  });
 });
 
 describe('boot routing (no dashboard flash before the session is known)', () => {
@@ -110,8 +133,8 @@ describe('boot routing (no dashboard flash before the session is known)', () => 
 
   test('a lapsed session is rendered on the sign-in screen', () => {
     expect(resolveVisiblePath('/', false, true, true)).toBe('/auth?mode=login');
-    // /settings is a private account surface (unlike /wallet/*, which the public
-    // list admits by prefix), so a lapsed session there goes to the login screen.
+    // /settings is a private account surface, so a lapsed session there goes to
+    // the login screen rather than the landing page.
     expect(bootRedirectTarget('/settings', false, true)).toBe('/auth?mode=login');
   });
 

@@ -43,6 +43,38 @@
     <meta name="twitter:image" content="https://mallchain.network/og-image.png" />
 
     <!--
+      Palette choice applied before the first paint. Every stylesheet arrives
+      with the module graph, so without this a visitor who left the app in dark
+      mode would get one frame of cream paper on every load. The writes here are
+      exactly the ones services/themeMode.ts performs afterwards — a fourth write
+      added there needs its twin here, or first paint differs from settled paint.
+    -->
+    <script>
+      (function () {
+        var dark = false;
+        try {
+          dark = localStorage.getItem('mallchain.themeMode') === 'dark';
+        } catch (err) {
+          dark = false; // private mode, or a shell with no storage grant
+        }
+        var values = {
+          'theme-color': dark ? '#0b0d12' : '#f6f3ec',
+          'color-scheme': dark ? 'dark' : 'light',
+        };
+        document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+        Object.keys(values).forEach(function (name) {
+          var meta = document.querySelector('meta[name="' + name + '"]');
+          if (!meta) {
+            meta = document.createElement('meta');
+            meta.setAttribute('name', name);
+            document.head.appendChild(meta);
+          }
+          meta.setAttribute('content', values[name]);
+        });
+      })();
+    </script>
+
+    <!--
       First-paint shell. It is real, visible content for visitors whose browser
       has not run the app yet, and for crawlers that do not execute JavaScript.
       React mounts into #root and replaces these children on first render (this
@@ -75,6 +107,24 @@
       .seo-shell details p { margin: 8px 0 2px; color: #565248; }
       .seo-note { margin-top: 44px; padding-top: 18px; border-top: 1px solid #e3ddce;
                   color: #8a857a; font-size: 14px; max-width: 64ch; }
+      /* The shell is on screen before any of the app's stylesheets load, so it
+         carries its own dark pair rather than flashing paper at someone whose
+         stored mode is dark. Values match theme-dark.css's tokens. */
+      html[data-theme='dark'] { color-scheme: dark; }
+      html[data-theme='dark'] body { background: #0b0d12; color: #ecebe6; }
+      html[data-theme='dark'] .seo-brand { color: #6d7484; }
+      html[data-theme='dark'] .seo-shell a { color: #ffc83d; }
+      html[data-theme='dark'] .seo-shell h1,
+      html[data-theme='dark'] .seo-shell h2,
+      html[data-theme='dark'] .seo-shell summary,
+      html[data-theme='dark'] .seo-shell li strong { color: #ecebe6; }
+      html[data-theme='dark'] .seo-lead,
+      html[data-theme='dark'] .seo-shell li,
+      html[data-theme='dark'] .seo-shell details p { color: #a4aab8; }
+      html[data-theme='dark'] .seo-shell li,
+      html[data-theme='dark'] .seo-shell details,
+      html[data-theme='dark'] .seo-note { border-color: #232a38; }
+      html[data-theme='dark'] .seo-note { color: #6d7484; }
       /* global.css pins html/body/#root to 100%. While the first-paint shell
          is the only content, that box would end at the viewport and clip the
          layout below it. Scoped to the shell so the app keeps its own rules

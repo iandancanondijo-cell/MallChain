@@ -13,13 +13,13 @@
 }
 
 .landing-page {
-  --l-bg: #f6f3ec;
+  --l-bg: var(--bg-0);
   --l-gold: var(--accent);
   --l-red: #b42318;
   --l-blue: #1d4ed8;
   --l-mint: #0f7a54;
-  --l-paper: #1c1b18;
-  --l-dim: #565248;
+  --l-paper: var(--txt-1);
+  --l-dim: var(--txt-2);
   --l-line: rgba(28, 24, 16, 0.14);
 
   width: 100%;
@@ -82,8 +82,16 @@
 }
 
 /* background blobs */
-.landing-blob {
+.landing-ambient {
   position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.landing-blob {
+  position: absolute;
   width: 55vmax;
   height: 55vmax;
   border-radius: 50%;
@@ -2106,12 +2114,12 @@
 /* nav + overlays */
 .landing-page.landing-page nav {
   /* Fully opaque: a translucent bar let the commerce CTA ghost through it. */
-  background: #f6f3ec;
+  background: var(--l-bg);
   border-bottom: 1px solid var(--l-line);
 }
 
 .landing-page.landing-page nav.menu-open {
-  background: #f6f3ec;
+  background: var(--l-bg);
 }
 
 .landing-page.landing-page .landing-mobile-menu {

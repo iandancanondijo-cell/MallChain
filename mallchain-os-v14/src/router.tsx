@@ -170,6 +170,10 @@ export const PUBLIC_ROUTE_PATHS = [
   '/auth',
   '/login',
   '/dmca',
+  // The wallet hub and the import screen only, not everything under /wallet/:
+  // see the exclusion in isPublicRoute. A scanned payment QR points at
+  // /wallet/send, and a guest must be walked to the sign-in door with that
+  // destination kept, not handed a Send page whose code they cannot spend.
   '/wallet',
   '/wallet/connect',
   '/run-node',
@@ -226,6 +230,11 @@ export function isPublicReadingRoute(path: string): boolean {
 /** Exact-or-prefix match, so /explorer/329000 and /auth?mode=login count. */
 export function isPublicRoute(path: string): boolean {
   const clean = (path || '').split('?')[0];
+  // '/wallet' is the hub a guest may open, so its prefix must not carry the rest
+  // of the wallet pages along — /wallet/send, /wallet/receive and every page
+  // added under /wallet/ later belong to an account, matching the default that
+  // requiresWalletUnlock() already applies to them.
+  if (clean.startsWith('/wallet/') && clean !== '/wallet/connect') return false;
   return PUBLIC_ROUTE_PATHS.some((p) => clean === p || clean.startsWith(p + '/'));
 }
 

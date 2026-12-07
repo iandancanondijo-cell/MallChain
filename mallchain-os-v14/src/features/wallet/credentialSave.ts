@@ -160,6 +160,14 @@ function serverFailure(
   return result.error || fallback;
 }
 
+export function captureWalletCredentialRollback(): () => Promise<boolean> {
+  const previous = snapshotWallet(store.state.wallet);
+  return async () => {
+    await restoreWallet(store.state.wallet, previous);
+    return true;
+  };
+}
+
 export async function saveWalletCredential(
   mnemonic: string,
   secret: string,

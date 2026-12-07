@@ -1,5 +1,5 @@
 /**
- * Smart Contracts — the two-party half: an owner offers a contract record to a
+ * Smart Contracts — the record half of the page: an owner offers a contract to a
  * wallet address, the account that has that address linked answers, and the
  * answer is stored by Mallchain without changing on-chain permissions.
  *
@@ -7,9 +7,10 @@
  * that an offers read which FAILED is never narrated as an empty inbox, that
  * accepting is described as a record and not as a signature, that the counter-
  * party cannot be talked into thinking the wasm itself changed hands, and that
- * the server's own reason is what appears when it refuses. Browser deployment
- * and execution controls must stay absent while the custom WASM client is
- * incomplete.
+ * the server's own reason is what appears when it refuses. The deploy and
+ * execute halves are pinned below: a deploy signs on this device only after the
+ * module is named and the wallet is unlocked, and every value written into the
+ * record is one the chain returned.
  */
 import { describe, test, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
@@ -17,6 +18,8 @@ import Contracts from './Contracts';
 import { ToastHost } from '../../components/ui';
 import { store } from '../../store/store';
 import { contractsApi, type ContractRecord } from '../../services/contractsApi';
+import { deployContract, executeContract, queryContract, WasmTxError } from '../../services/wasmTx';
+import { requestMnemonic } from '../../services/mnemonicAccess';
 
 vi.mock('../../services/contractsApi', () => ({
   contractsApi: {
@@ -33,9 +36,30 @@ vi.mock('../../services/contractsApi', () => ({
   },
 }));
 
+// The chain client is a double here: what this page must get right is when it
+// asks for the key and what it does with the values that come back. The signing
+// itself is pinned in services/wasmTx.test.ts.
+vi.mock('../../services/wasmTx', () => ({
+  deployContract: vi.fn(),
+  executeContract: vi.fn(),
+  queryContract: vi.fn(),
+  WasmTxError: class extends Error {
+    code?: string;
+    constructor(message: string, code?: string) {
+      super(message);
+      this.name = 'WasmTxError';
+      this.code = code;
+    }
+  },
+}));
+
+vi.mock('../../services/mnemonicAccess', () => ({ requestMnemonic: vi.fn() }));
+
 const ADDRESS = 'mall1qv8pjfp08fz4qkmxw97g0y5a4zemajw5d9nlcy';
 const OWNER_ADDRESS = 'mall1qvdrzjzlw6x6fw7jayqpwtj9t3ec4gdchnnmtc';
 const PEER_ADDRESS = 'mall1qv9pzxqlyckngw6zf9g9whn9d3eh4qvg6yv336';
+const PHRASE = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+const CHAIN_ADDRESS = 'mall1e5c08e1b2f8e0e4f9c9f2f9e1a5d4c3b2a190';
 
 /** A node whose own text is exactly this — counts sit beside their labels. */
 const textIs = (want: string) => (_content: string, element: Element | null): boolean =>
@@ -182,13 +206,18 @@ describe('an offer waiting on your answer', () => {
     expect(screen.queryByText('Accepted Royalty splitter')).toBeNull();
   });
 
-  test('one you already accepted is a record card with no execution control', async () => {
+  test('one you already accepted offers execution because of its address, not because of the acceptance', async () => {
     await mount();
     const card = await cardFor('Distribution pool');
     expect(card.textContent).toContain(`Offered by ${OWNER_ADDRESS}`);
-    expect(inCard(card, 'Execute')).toBeNull();
+    expect(card.textContent).toContain('it signed nothing and changed no permission on the contract');
+    expect(card.textContent).toContain('which is what lets an execution you run be counted against this record');
+    // The record carries a chain address, so running it is possible; answering
+    // the offer is what makes the run count here, not what authorises it.
+    expect(inCard(card, 'Execute')).toBeTruthy();
+    // Answering is closed: there is nothing left to answer.
     expect(inCard(card, 'Accept contract')).toBeNull();
-    expect(card.textContent).toContain('It is not a signature and does not change the contract’s on-chain permissions.');
+    expect(inCard(card, 'Decline')).toBeNull();
   });
 
   test('a declined offer leaves the inbox instead of sitting there greyed out', async () => {
@@ -397,17 +426,244 @@ describe('the share dialog', () => {
   });
 });
 
-describe('browser deployment and execution stay unavailable', () => {
-  test('the page discloses the incompatibility and exposes no signing controls', async () => {
+/**
+ * Deployment and execution. The client now signs these, so what the page is
+ * responsible for is the ordering: the module and its arguments have to be named
+ * and validated before the wallet is opened, and the record is written from the
+ * values the chain returned rather than from what was typed here.
+ */
+function button(want: string): HTMLElement | undefined {
+  return Array.from(document.querySelectorAll('button')).find((n) => n.textContent?.trim() === want) as
+    | HTMLElement
+    | undefined;
+}
+
+function pickModule(bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])) {
+  const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+  if (!input) throw new Error('the deploy dialog has no module picker');
+  fireEvent.change(input, { target: { files: [new File([bytes], 'jar.wasm', { type: 'application/wasm' })] } });
+}
+
+describe('deploying a module', () => {
+  beforeEach(() => {
+    vi.mocked(requestMnemonic).mockResolvedValue(PHRASE);
+    vi.mocked(deployContract).mockResolvedValue({
+      storeTxHash: 'C'.repeat(64),
+      codeId: '41',
+      instantiateTxHash: 'D'.repeat(64),
+      address: CHAIN_ADDRESS,
+    });
+    vi.mocked(contractsApi.deploy).mockResolvedValue({ ok: true, data: record({ name: 'Settlement rail' }) } as never);
+  });
+
+  test('the page says what a deploy signs before any key is asked for', async () => {
     await mount();
-    await cardFor('Distribution pool');
-    expect(screen.getByText(/Browser deployment and execution are unavailable/)).toBeTruthy();
-    expect(screen.getByText(/custom WASM messages and a custom contract ABI/)).toBeTruthy();
-    expect(screen.queryByRole('button', { name: /deploy contract/i })).toBeNull();
-    expect(screen.queryByRole('button', { name: /^execute$/i })).toBeNull();
+    expect(screen.getByText(/Deploying is a real transaction/)).toBeTruthy();
+    expect(screen.getByText(/MsgStoreCode, then\s*MsgInstantiateContract/)).toBeTruthy();
+    expect(screen.getByText(/the code stays on the chain permanently/)).toBeTruthy();
+    // The disclosure replaces the old "unavailable" banner: the controls are
+    // here now, and the cost of using them is stated beside them.
+    expect(button('Deploy contract')).toBeTruthy();
+  });
+
+  test('a deploy with no module picked is refused before the wallet is opened', async () => {
+    await mount();
+    fireEvent.click(button('Deploy contract') as HTMLElement);
+    fireEvent.change(screen.getByPlaceholderText('Payment router'), { target: { value: 'Settlement rail' } });
+    fireEvent.click(button('Sign and deploy') as HTMLElement);
+
+    expect(await screen.findByText(/Pick the compiled .wasm module/)).toBeTruthy();
+    expect(requestMnemonic).not.toHaveBeenCalled();
+    expect(deployContract).not.toHaveBeenCalled();
     expect(contractsApi.deploy).not.toHaveBeenCalled();
+    // Still open, so the picked name is not lost.
+    expect(button('Sign and deploy')).toBeTruthy();
+  });
+
+  test('an init message that is not JSON is refused before the key is asked for', async () => {
+    await mount();
+    fireEvent.click(button('Deploy contract') as HTMLElement);
+    fireEvent.change(screen.getByPlaceholderText('Payment router'), { target: { value: 'Settlement rail' } });
+    pickModule();
+    const init = screen.getByPlaceholderText('{}') as HTMLTextAreaElement;
+    fireEvent.change(init, { target: { value: 'owner = mall1abc' } });
+    fireEvent.click(button('Sign and deploy') as HTMLElement);
+
+    expect(await screen.findByText(/That is not JSON/)).toBeTruthy();
+    expect(requestMnemonic).not.toHaveBeenCalled();
+    expect(deployContract).not.toHaveBeenCalled();
+  });
+
+  test('a cancelled unlock signs and sends nothing', async () => {
+    vi.mocked(requestMnemonic).mockResolvedValue(null);
+    await mount();
+    fireEvent.click(button('Deploy contract') as HTMLElement);
+    fireEvent.change(screen.getByPlaceholderText('Payment router'), { target: { value: 'Settlement rail' } });
+    pickModule();
+    fireEvent.click(button('Sign and deploy') as HTMLElement);
+
+    expect(await screen.findByText(/Unlock was cancelled, so nothing was signed or sent/)).toBeTruthy();
+    expect(deployContract).not.toHaveBeenCalled();
+    expect(contractsApi.deploy).not.toHaveBeenCalled();
+  });
+
+  test('a deploy records the code id, both hashes and the address the chain emitted', async () => {
+    await mount();
+    fireEvent.click(button('Deploy contract') as HTMLElement);
+    fireEvent.change(screen.getByPlaceholderText('Payment router'), { target: { value: 'Settlement rail' } });
+    pickModule();
+    fireEvent.change(screen.getByPlaceholderText('{}') as HTMLTextAreaElement, {
+      target: { value: '{"owner":"mall1abc"}' },
+    });
+    fireEvent.click(button('Sign and deploy') as HTMLElement);
+
+    await waitFor(() =>
+      expect(deployContract).toHaveBeenCalledWith({
+        mnemonic: PHRASE,
+        // Signed by the wallet the page is showing, not by a field in the form.
+        sender: ADDRESS,
+        wasmByteCode: expect.any(Uint8Array),
+        // No label was typed, so the chain label is the record's name.
+        label: 'Settlement rail',
+        initMsg: { owner: 'mall1abc' },
+      })
+    );
+    await waitFor(() => expect(contractsApi.deploy).toHaveBeenCalled());
+    const payload = vi.mocked(contractsApi.deploy).mock.calls[0][0];
+    expect(payload).toMatchObject({
+      name: 'Settlement rail',
+      type: 'wasm',
+      label: 'Settlement rail',
+      storeTxHash: 'C'.repeat(64),
+      txHash: 'D'.repeat(64),
+      address: CHAIN_ADDRESS,
+    });
+    // The module is stored on chain under its code id, so the record keeps a
+    // provenance line for the file rather than a copy of its bytes.
+    expect(String(payload.code)).toMatch(/^wasm module,/);
+    expect(String(payload.code)).toContain('8 bytes');
+
+    expect(await screen.findByText(`Deployed ${CHAIN_ADDRESS}`)).toBeTruthy();
+    await waitFor(() => expect(contractsApi.list.mock.calls.length).toBeGreaterThan(1));
+  });
+
+  test('the chain’s own refusal is shown verbatim and the dialog stays open', async () => {
+    vi.mocked(deployContract).mockRejectedValue(
+      new WasmTxError('This wallet has no on-chain history yet — it needs a small stake balance for gas first.')
+    );
+    await mount();
+    fireEvent.click(button('Deploy contract') as HTMLElement);
+    fireEvent.change(screen.getByPlaceholderText('Payment router'), { target: { value: 'Settlement rail' } });
+    pickModule();
+    fireEvent.click(button('Sign and deploy') as HTMLElement);
+
+    expect(await screen.findByText(/no on-chain history yet/)).toBeTruthy();
+    expect(contractsApi.deploy).not.toHaveBeenCalled();
+    expect(button('Sign and deploy')).toBeTruthy();
+  });
+
+  test('a record that fails to save still names the transactions already on chain', async () => {
+    // The two messages cannot be recalled, so this has to read as a partial
+    // success with hashes, not as "nothing happened".
+    vi.mocked(contractsApi.deploy).mockResolvedValue({ ok: false, error: 'a contract with that name already exists' } as never);
+    await mount();
+    fireEvent.click(button('Deploy contract') as HTMLElement);
+    fireEvent.change(screen.getByPlaceholderText('Payment router'), { target: { value: 'Settlement rail' } });
+    pickModule();
+    fireEvent.click(button('Sign and deploy') as HTMLElement);
+
+    const shown = await screen.findByText(/but Mallchain could not record it/);
+    expect(shown.textContent).toContain('code id 41');
+    expect(shown.textContent).toContain(`instantiate ${'D'.repeat(16)}…`);
+    expect(shown.textContent).toContain('a contract with that name already exists');
+    expect(screen.queryByText(`Deployed ${CHAIN_ADDRESS}`)).toBeNull();
+  });
+});
+
+describe('running an instance', () => {
+  beforeEach(() => {
+    vi.mocked(requestMnemonic).mockResolvedValue(PHRASE);
+    vi.mocked(executeContract).mockResolvedValue({ txHash: 'E'.repeat(64), result: '{"tippped":true}' });
+    vi.mocked(queryContract).mockResolvedValue({ data: { balance: 7 }, raw: null });
+    vi.mocked(contractsApi.interact).mockResolvedValue({
+      ok: true,
+      data: { txHash: 'E'.repeat(64), status: 'recorded', result: null },
+    } as never);
+  });
+
+  test('executing signs against the recorded address and counts it on the record', async () => {
+    await mount();
+    const card = await cardFor('Escrow vault');
+    fireEvent.click(inCard(card, 'Execute') as HTMLElement);
+    expect(await screen.findByText('Execute — Escrow vault')).toBeTruthy();
+
+    fireEvent.change(screen.getByPlaceholderText('wasm_execute'), { target: { value: 'tip' } });
+    fireEvent.change(screen.getByPlaceholderText('{"to":"mall1…","amount":5}'), {
+      target: { value: '{"to":"mall1xyz","amount":5}' },
+    });
+    fireEvent.click(button('Sign and execute') as HTMLElement);
+
+    await waitFor(() =>
+      expect(executeContract).toHaveBeenCalledWith({
+        mnemonic: PHRASE,
+        sender: ADDRESS,
+        // The address from the record — the chain’s own, never one typed here.
+        contractAddress: 'mall1b453f626eb6a3bd6ab61ba04',
+        action: 'tip',
+        operation: { to: 'mall1xyz', amount: 5 },
+      })
+    );
+    await waitFor(() =>
+      expect(contractsApi.interact).toHaveBeenCalledWith('own-never', 'tip', { to: 'mall1xyz', amount: 5 }, 'E'.repeat(64))
+    );
+    expect(await screen.findByText('tip confirmed on Escrow vault')).toBeTruthy();
+    expect(screen.getByText(/Chain answer: {"tippped":true}/)).toBeTruthy();
+  });
+
+  test('a read asks the node and never opens the key', async () => {
+    await mount();
+    const card = await cardFor('Escrow vault');
+    fireEvent.click(inCard(card, 'Read') as HTMLElement);
+    fireEvent.click(button('Run read') as HTMLElement);
+
+    await waitFor(() => expect(queryContract).toHaveBeenCalledWith('mall1b453f626eb6a3bd6ab61ba04', { get: {} }));
+    expect(requestMnemonic).not.toHaveBeenCalled();
+    expect(executeContract).not.toHaveBeenCalled();
     expect(contractsApi.interact).not.toHaveBeenCalled();
-    expect(contractsApi.broadcast).not.toHaveBeenCalled();
+    expect(await screen.findByText(/"balance": 7/)).toBeTruthy();
+  });
+
+  test('a contract that answers nothing says it answered nothing', async () => {
+    vi.mocked(queryContract).mockResolvedValue({ data: null, raw: null });
+    await mount();
+    const card = await cardFor('Escrow vault');
+    fireEvent.click(inCard(card, 'Read') as HTMLElement);
+    fireEvent.click(button('Run read') as HTMLElement);
+    // null rendered as the string "null" would read like an answer of its own.
+    expect(await screen.findByText('null')).toBeTruthy();
+  });
+
+  test('a read the chain refuses is shown in its words, not as a zero', async () => {
+    vi.mocked(queryContract).mockRejectedValue(new WasmTxError('contract not found'));
+    await mount();
+    const card = await cardFor('Escrow vault');
+    fireEvent.click(inCard(card, 'Read') as HTMLElement);
+    fireEvent.click(button('Run read') as HTMLElement);
+    expect(await screen.findByText(/contract not found/)).toBeTruthy();
+    expect(screen.queryByText('null')).toBeNull();
+  });
+
+  test('an execution that reached the chain but the record refused keeps its hash', async () => {
+    vi.mocked(contractsApi.interact).mockResolvedValue({ ok: false, error: 'this contract is paused' } as never);
+    await mount();
+    const card = await cardFor('Escrow vault');
+    fireEvent.click(inCard(card, 'Execute') as HTMLElement);
+    fireEvent.click(button('Sign and execute') as HTMLElement);
+
+    const shown = await screen.findByText(/but Mallchain did not count it/);
+    expect(shown.textContent).toContain(`The execution is on chain (${'E'.repeat(16)}…)`);
+    expect(shown.textContent).toContain('this contract is paused');
+    expect(screen.queryByText('wasm_execute confirmed on Escrow vault')).toBeNull();
   });
 });
 

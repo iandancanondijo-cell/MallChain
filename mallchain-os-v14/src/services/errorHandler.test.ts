@@ -187,7 +187,15 @@ describe('errorHandler', () => {
   });
 
   describe('handle401Error', () => {
+    // A 401 only ends a session if this browser believed it had one. requireAuth
+    // answers `missing token` to any request that arrives without a cookie —
+    // which is the normal state of a guest page and of a request a sign-in
+    // screen fired a moment earlier. Treating that as a logout is what threw
+    // people from the sign-in form back to the landing page, so every case below
+    // establishes a marker first, and the guest case is asserted separately.
     it('should display session expired message', () => {
+      authService.setSession(Math.floor(Date.now() / 1000) + 3600);
+
       handle401Error({ action: 'loading page' });
 
       expect(toast).toHaveBeenCalledWith(
@@ -198,6 +206,7 @@ describe('errorHandler', () => {
 
     it('should call redirect callback after delay', () => {
       vi.useFakeTimers();
+      authService.setSession(Math.floor(Date.now() / 1000) + 3600);
 
       const callback = vi.fn();
       handle401Error({ action: 'test' }, callback);
@@ -209,20 +218,72 @@ describe('errorHandler', () => {
       vi.useRealTimers();
     });
 
-    it('should redirect to landing by default (via authService.logout)', () => {
+    it('should redirect a dead session to the sign-in screen, not the landing page', () => {
       vi.useFakeTimers();
 
       const originalLocation = window.location;
       delete (window as any).location;
       window.location = { href: '', hash: '' } as any;
 
+      authService.setSession(Math.floor(Date.now() / 1000) + 3600);
+
       handle401Error({ action: 'test' });
 
       vi.advanceTimersByTime(1000);
 
-      expect(window.location.hash).toBe('#/landing');
+      // bootRedirectTarget already sends a lapsed session to /auth?mode=login;
+      // the forced-logout path has to agree with it, or the person who was just
+      // looking at their dashboard lands on marketing copy instead of the form
+      // that gets them back in.
+      expect(window.location.hash).toBe('#/auth?mode=login');
 
       window.location = originalLocation;
+      localStorage.clear();
+      vi.useRealTimers();
+    });
+
+    it('does nothing at all when this browser holds no session', () => {
+      vi.useFakeTimers();
+      localStorage.clear();
+
+      const originalLocation = window.location;
+      delete (window as any).location;
+      window.location = { href: '#/auth?mode=login', hash: '#/auth?mode=login' } as any;
+
+      const callback = vi.fn();
+      handle401Error({ action: 'loading a guest page' }, callback);
+      vi.advanceTimersByTime(1100);
+
+      expect(toast).not.toHaveBeenCalled();
+      expect(callback).not.toHaveBeenCalled();
+      expect(window.location.hash).toBe('#/auth?mode=login');
+
+      window.location = originalLocation;
+      vi.useRealTimers();
+    });
+
+    it('leaves a session that started during the toast window alone', () => {
+      vi.useFakeTimers();
+      localStorage.clear();
+
+      const originalLocation = window.location;
+      delete (window as any).location;
+      window.location = { href: '', hash: '' } as any;
+
+      // The 401 belongs to a request made before the sign-in — it is stale by
+      // the time the timer runs, and must not undo the new session.
+      authService.setSession(Math.floor(Date.now() / 1000) + 1800);
+      handle401Error({ action: 'test' });
+      authService.clearSession();
+      authService.setSession(Math.floor(Date.now() / 1000) + 1800);
+
+      vi.advanceTimersByTime(1100);
+
+      expect(authService.isAuthenticated()).toBe(true);
+      expect(window.location.hash).toBe('');
+
+      window.location = originalLocation;
+      localStorage.clear();
       vi.useRealTimers();
     });
 

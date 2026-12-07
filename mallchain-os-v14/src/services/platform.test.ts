@@ -91,6 +91,40 @@ describe('browser platform adapters', () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
+  it('keeps the Android status bar in sync with the selected palette', async () => {
+    setNavigator('Mozilla/5.0 (Linux; Android 15; Pixel 9)', 'Linux armv8l');
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      isPluginAvailable: () => true,
+    });
+    const setStyle = vi.fn().mockResolvedValue(undefined);
+    const setBackgroundColor = vi.fn().mockResolvedValue(undefined);
+    const setOverlaysWebView = vi.fn().mockResolvedValue(undefined);
+    const setResizeMode = vi.fn().mockResolvedValue(undefined);
+    vi.doMock('@capacitor/status-bar', () => ({
+      StatusBar: { setStyle, setBackgroundColor, setOverlaysWebView },
+      Style: { Dark: 'DARK', Light: 'LIGHT' },
+    }));
+    vi.doMock('@capacitor/keyboard', () => ({
+      Keyboard: { setResizeMode },
+      KeyboardResize: { Body: 'BODY' },
+    }));
+    const theme = await import('./themeMode');
+    theme.applyThemeMode('light');
+    const { initializePlatformShell } = await import('./platform');
+
+    await initializePlatformShell();
+    expect(setStyle).toHaveBeenLastCalledWith({ style: 'DARK' });
+    expect(setBackgroundColor).toHaveBeenLastCalledWith({ color: '#f6f3ec' });
+
+    theme.applyThemeMode('dark');
+    await vi.waitFor(() => expect(setStyle).toHaveBeenLastCalledWith({ style: 'LIGHT' }));
+    expect(setBackgroundColor).toHaveBeenLastCalledWith({ color: '#0b0d12' });
+    vi.doUnmock('@capacitor/status-bar');
+    vi.doUnmock('@capacitor/keyboard');
+  });
+
   it('keeps haptics best-effort and leaves native back handling to the shell', async () => {
     setNavigator('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
     const vibrate = vi.fn();

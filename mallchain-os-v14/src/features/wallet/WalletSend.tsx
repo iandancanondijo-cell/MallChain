@@ -338,8 +338,10 @@ export default function WalletSend() {
           // two it was rather than logging one line for both.
           console.info('[WalletSend] best-effort link skipped:',
             link.reason === 'kyc_verification_required'
-              ? 'the account has no verified identity, and wallets only link to verified accounts'
-              : link.reason);
+              ? 'this account needs identity verification before the link can continue'
+              : link.reason === 'wallet_owner_verification_required'
+                ? 'the current wallet owner must verify before approving a cross-account link'
+                : link.reason);
         }
       }
     }

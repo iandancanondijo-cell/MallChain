@@ -153,6 +153,22 @@ export function handleRateLimitError(context: ErrorContext, retryAfterSeconds?: 
 }
 
 /**
+ * Where a dead session is sent. Mirrors `bootRedirectTarget` (router.tsx): a
+ * session that ended belongs on the sign-in screen — which is also where the
+ * cooldown countdown renders — not on the marketing landing page. The person
+ * arriving here was already signed in and is being asked to sign in again.
+ */
+const DEAD_SESSION_DESTINATION = '/auth?mode=login';
+
+/**
+ * The one scheduled forced logout. A dashboard mount fires a dozen requests, so
+ * a dead session produces a dozen 401s at once; without this each one would
+ * schedule its own logout, and a sign-in that completes inside the toast window
+ * would be cancelled by whichever stale timer fired last.
+ */
+let pendingForcedLogout: ReturnType<typeof setTimeout> | null = null;
+
+/**
  * Handles 401 unauthorized errors with redirect to login
  * 
  * @param context - Context about what operation failed
@@ -193,6 +209,18 @@ export function handle401Error(context: ErrorContext, onRedirect?: () => void): 
     authService.setCooldownUntil(Date.now() + minutes * 60_000);
   }
 
+  // Nothing to end. `missing_token` — what requireAuth answers when no session
+  // cookie arrived at all — is not by itself evidence that this browser ever had
+  // a session: a guest page, a stale tab, or a request the sign-in screen fired
+  // a moment earlier all elicit it. Treating any of them as a logout cleared the
+  // marker, toasted "Your session has expired" and navigated, which is how
+  // someone standing on the sign-in form ended up back on the landing page.
+  //
+  // `session_expired` is the exception because it is the server's own verdict
+  // about a session that existed: another tab may already have dropped the local
+  // marker, and that must not silence this tab's explanation and cooldown.
+  if (!endedByPolicy && !authService.isAuthenticated()) return;
+
   // Clear the local session marker immediately, synchronously — a 401 means
   // the session is already invalid, so the UI must not keep assuming it's
   // authenticated while we wait for the toast to display.
@@ -207,15 +235,19 @@ export function handle401Error(context: ErrorContext, onRedirect?: () => void): 
   // harmless no-op at this point — and best-effort revokes the (already
   // presumably dead) cookie server-side. `onRedirect` is an optional extra
   // hook for callers that need to react to the logout (e.g. tests).
-  setTimeout(() => {
-    if (endedByPolicy) {
-      // logout(navigate) is always invoked with '/landing' — ignore it and
-      // send a policy-locked session straight to the sign-in page, where
-      // the cooldown countdown renders.
-      authService.logout(() => { window.location.hash = '/auth'; });
-    } else {
-      authService.logout();
-    }
+  // One logout per burst, not one per 401 — a dashboard mount fires a dozen
+  // requests and a dead session answers 401 to every one of them. Rescheduling
+  // (rather than ignoring the later ones) keeps the toast visible from the
+  // newest failure and leaves no stale timer behind to fire in someone else's
+  // session.
+  if (pendingForcedLogout) clearTimeout(pendingForcedLogout);
+  pendingForcedLogout = setTimeout(() => {
+    pendingForcedLogout = null;
+    // Re-checked at fire time: a sign-in that completed while the toast was up
+    // is a live session, and tearing it down here is the other half of the
+    // reported bounce — logged in, then thrown out a second later.
+    if (authService.isAuthenticated()) return;
+    authService.logout(undefined, DEAD_SESSION_DESTINATION);
     onRedirect?.();
   }, 1000);
 }
