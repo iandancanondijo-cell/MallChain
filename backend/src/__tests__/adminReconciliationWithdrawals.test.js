@@ -175,6 +175,36 @@ describe('POST /api/admin/withdrawals/:id/retry', () => {
     expect(initiateB2CPayout).not.toHaveBeenCalled();
   });
 
+  test('retries a held-for-review withdrawal whose sell already broadcast', async () => {
+    // sellExecutionService leaves a payout it could not start as
+    // `pending_review` rather than `failed`, so that the SLA sweep can find it.
+    // The treasury must be able to act on the same record before the ceiling.
+    const doc = fakeDoc({
+      _id: 'w1', status: 'pending_review', sellTxHash: 'SELLTX1',
+      phone: '254712345678', amountMlcns: 100, withdrawalId: 'wd1', saleId: 'sale-1', walletAddress: 'mall1holder',
+    });
+    WithdrawalRequest.findById.mockResolvedValue(doc);
+    initiateB2CPayout.mockResolvedValue({ ok: true, payoutRef: 'REF124' });
+
+    const res = await request(app).post('/api/admin/withdrawals/w1/retry');
+
+    expect(res.status).toBe(200);
+    expect(initiateB2CPayout).toHaveBeenCalledWith({ sellerPhone: '254712345678', mlcnsAmount: 100, saleId: 'sale-1' });
+    expect(doc.status).toBe('payout_initiated');
+  });
+
+  test('refuses to re-push a held payout that was never broadcast', async () => {
+    // No sellTxHash means no MLCNS moved: paying it would be a free payout, and
+    // the ceiling ladder (settle-now) is the route that closes it instead.
+    const doc = fakeDoc({ _id: 'w1', status: 'pending_review', phone: '254712345678', withdrawalId: 'wd1' });
+    WithdrawalRequest.findById.mockResolvedValue(doc);
+
+    const res = await request(app).post('/api/admin/withdrawals/w1/retry');
+
+    expect(res.status).toBe(409);
+    expect(initiateB2CPayout).not.toHaveBeenCalled();
+  });
+
   test('403s without paying out when the wallet has not met the cash-out age rule', async () => {
     // A retry moves the same real money as the original request, so it is
     // bound by the 29-day rule too. Without this check, "retry" would be a
@@ -314,6 +344,40 @@ describe('POST /api/admin/withdrawals/:id/resolve', () => {
     WithdrawalRequest.findById.mockResolvedValue(fakeDoc({ _id: 'w1', status: 'completed' }));
     const res = await request(app).post('/api/admin/withdrawals/w1/resolve').send({ outcome: 'refunded', note: 'sent manually' });
     expect(res.status).toBe(409);
+  });
+
+  test('409s for a cash-out that never broadcast, and points at settle-now', async () => {
+    // queued_liquidity means the MLCNS is still in the wallet: resolving it by
+    // hand would mark money paid that was never owed.
+    WithdrawalRequest.findById.mockResolvedValue(fakeDoc({ _id: 'w1', status: 'queued_liquidity' }));
+    const res = await request(app).post('/api/admin/withdrawals/w1/resolve').send({ outcome: 'completed', note: 'paid by hand' });
+    expect(res.status).toBe(409);
+    expect(res.body.error).toMatch(/settle-now/);
+  });
+
+  test('records a manual payment for a withdrawal held on a failed payout', async () => {
+    // The workaround the treasury needs while the B2C credentials are unusable:
+    // the sell broadcast, the payout could not start, and an admin pays the
+    // seller outside Daraja. This record used to be unresolvable, because only
+    // `failed` was accepted and sellExecutionService now holds instead of closing.
+    const doc = fakeDoc({
+      _id: 'w1', status: 'pending_review', withdrawalId: 'wd1', amountMlcns: 100,
+      amountKes: 58, walletAddress: 'mall1holder',
+    });
+    WithdrawalRequest.findById.mockResolvedValue(doc);
+    activityEvents.emitWithdrawalCompleted.mockClear();
+
+    const res = await request(app).post('/api/admin/withdrawals/w1/resolve')
+      .send({ outcome: 'completed', note: 'Paid to 254712345678 via M-Pesa manual transfer, ref MFT1' });
+
+    expect(res.status).toBe(200);
+    expect(doc.status).toBe('completed');
+    expect(doc.notes).toMatch(/MFT1/);
+
+    await flushAsync();
+    expect(activityEvents.emitWithdrawalCompleted).toHaveBeenCalledWith('holder-user-1', expect.objectContaining({
+      amount: 100, asset: 'MLCNS', tx_status: 'completed', reference_id: 'wd1',
+    }));
   });
 
   test('records a manual refund outcome and raises the settlement alert', async () => {
@@ -512,5 +576,66 @@ describe('POST /api/admin/withdrawals/:id/settle-now', () => {
     expect(res.status).toBe(503);
     expect(res.body.code).toBe('pool_state_unreadable');
     expect(AuditLog.create).not.toHaveBeenCalled();
+  });
+});
+
+// The treasury window can only fix a cash-out it can see. A payout Safaricom
+// refused is recorded 'failed' after the sell already broadcast, so a list that
+// filters to pending_review alone hides exactly the rows that need a human.
+describe('GET /api/admin/withdrawals', () => {
+  let app;
+  let capturedQuery;
+  beforeEach(() => {
+    jest.clearAllMocks();
+    app = buildApp();
+    capturedQuery = null;
+    WithdrawalRequest.find.mockImplementation((q) => {
+      capturedQuery = q;
+      return {
+        sort: jest.fn().mockReturnValue({
+          skip: jest.fn().mockReturnValue({
+            limit: jest.fn().mockReturnValue({ lean: jest.fn().mockResolvedValue([]) }),
+          }),
+        }),
+      };
+    });
+    WithdrawalRequest.countDocuments = jest.fn().mockResolvedValue(0);
+  });
+
+  test('runs a comma-separated status filter as $in', async () => {
+    await request(app).get('/api/admin/withdrawals?status=queued_liquidity,pending_review,resign_required,failed');
+
+    expect(capturedQuery.status).toEqual({
+      $in: ['queued_liquidity', 'pending_review', 'resign_required', 'failed'],
+    });
+  });
+
+  test('keeps a single status as an equality filter', async () => {
+    await request(app).get('/api/admin/withdrawals?status=failed');
+    expect(capturedQuery.status).toBe('failed');
+  });
+
+  test('attaches the payment-ceiling view so the countdown renders per row', async () => {
+    WithdrawalRequest.find.mockReturnValue({
+      sort: jest.fn().mockReturnValue({
+        skip: jest.fn().mockReturnValue({
+          limit: jest.fn().mockReturnValue({
+            lean: jest.fn().mockResolvedValue([
+              {
+                _id: 'w1', withdrawalId: 'wd1', status: 'pending_review', walletAddress: 'mall1',
+                amountKes: 5000, amountMlcns: 50, sellTxHash: 'SELL1',
+                slaDeadlineAt: new Date(Date.now() + 3600 * 1000),
+              },
+            ]),
+          }),
+        }),
+      }),
+    });
+
+    const res = await request(app).get('/api/admin/withdrawals?status=pending_review');
+
+    expect(res.status).toBe(200);
+    expect(res.body.withdrawals[0].sla).toMatchObject({ held: true });
+    expect(res.body.paymentCeilingHours).toBeGreaterThan(0);
   });
 });

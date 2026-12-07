@@ -57,6 +57,11 @@ jest.mock('../models/receiveIntent', () => ({
   findActive: jest.fn().mockResolvedValue(null),
   updateOne: jest.fn().mockResolvedValue({ modifiedCount: 0 }),
 }));
+jest.mock('../services/unverifiedSpendService', () => ({
+  reserveUnverifiedSpend: jest.fn(),
+  settleSpendReservation: jest.fn(),
+  releaseSpendReservation: jest.fn(),
+}));
 
 const axios = require('axios');
 const mallcoinService = require('../services/mallcoinService');
@@ -65,6 +70,7 @@ const { errorHandler } = require('../utils/errorHandler');
 const sendRoutes = require('../routes/send');
 const User = require('../models/user');
 const ReceiveIntent = require('../models/receiveIntent');
+const { reserveUnverifiedSpend, settleSpendReservation, releaseSpendReservation } = require('../services/unverifiedSpendService');
 
 // Real, checksum-valid mall1... bech32 addresses — addressSchema
 // (utils/validationSchemas.js) now does a real bech32 decode, not a regex,
@@ -129,6 +135,8 @@ describe('sendController — real mall1... address flow (regression for a81288e)
     ReceiveIntent.findActive.mockResolvedValue(null);
     ReceiveIntent.updateOne.mockResolvedValue({ modifiedCount: 0 });
     ReceiveIntent.toMicro.mockImplementation((mlcns) => Math.round(Number(mlcns) * 1e6));
+    reserveUnverifiedSpend.mockResolvedValue({ reservationId: 'spend-1' });
+    mallcoinService.getMarketPrice.mockResolvedValue({ buyPriceKes: 0.62, sellPriceKes: 0.58, fallback: false, source: 'onchain' });
     app = buildApp();
   });
 
@@ -155,6 +163,59 @@ describe('sendController — real mall1... address flow (regression for a81288e)
         expect.objectContaining({ tx_bytes: VALID_TX_BYTES }),
         expect.any(Object)
       );
+    });
+
+    test('releases the reservation when signed transaction bytes are missing', async () => {
+      setupAuthAndWallet();
+      const res = await request(app).post('/api/send/mallcoins')
+        .set(authHeader())
+        .send({ from: ADDR_A, to: ADDR_B, amount: 100 });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe('INVALID_REQUEST_FORMAT');
+      expect(axios.post).not.toHaveBeenCalled();
+      expect(releaseSpendReservation).toHaveBeenCalledWith('spend-1');
+      expect(settleSpendReservation).not.toHaveBeenCalled();
+    });
+
+    test('settles the spend reservation after a successful broadcast', async () => {
+      setupAuthAndWallet();
+      axios.post.mockResolvedValue({ data: { tx_response: { txhash: 'ABC123', code: 0 } } });
+      const res = await request(app).post('/api/send/mallcoins').set(authHeader())
+        .send({ from: ADDR_A, to: ADDR_B, amount: 100, txBytes: VALID_TX_BYTES });
+      expect(res.status).toBe(200);
+      expect(settleSpendReservation).toHaveBeenCalledWith('spend-1');
+    });
+
+    test('releases the reservation when the chain rejects the transaction', async () => {
+      setupAuthAndWallet();
+      axios.post.mockResolvedValue({ data: { tx_response: { txhash: 'FAILED', code: 5, raw_log: 'insufficient funds' } } });
+      const res = await request(app).post('/api/send/mallcoins').set(authHeader())
+        .send({ from: ADDR_A, to: ADDR_B, amount: 100, txBytes: VALID_TX_BYTES });
+      expect(res.status).toBe(400);
+      expect(releaseSpendReservation).toHaveBeenCalledWith('spend-1');
+      expect(settleSpendReservation).not.toHaveBeenCalled();
+    });
+
+    test('does not broadcast when the allowance refuses the spend', async () => {
+      setupAuthAndWallet();
+      const error = Object.assign(new Error('Limit reached'), { code: 'unverified_monthly_spend_limit_reached', status: 403, expose: true, details: { remaining: 0 } });
+      reserveUnverifiedSpend.mockRejectedValue(error);
+      const res = await request(app).post('/api/send/mallcoins').set(authHeader())
+        .send({ from: ADDR_A, to: ADDR_B, amount: 100, txBytes: VALID_TX_BYTES });
+      expect(res.status).toBe(403);
+      expect(res.body.error).toBe('unverified_monthly_spend_limit_reached');
+      expect(axios.post).not.toHaveBeenCalled();
+    });
+
+    test('fails closed when the MLCNS market quote cannot be verified', async () => {
+      setupAuthAndWallet();
+      mallcoinService.getMarketPrice.mockResolvedValue({ buyPriceKes: 0.62, sellPriceKes: 0.58, fallback: true, source: 'fallback' });
+      const res = await request(app).post('/api/send/mallcoins').set(authHeader())
+        .send({ from: ADDR_A, to: ADDR_B, amount: 100, txBytes: VALID_TX_BYTES });
+      expect(res.status).toBe(503);
+      expect(res.body.error).toBe('market_price_unverified');
+      expect(axios.post).not.toHaveBeenCalled();
     });
 
     test('records the confirmed transfer in the pool activity ledger (informational row)', async () => {
@@ -543,6 +604,7 @@ describe('sendController — real mall1... address flow (regression for a81288e)
       expect(res.status).toBe(400);
       expect(res.body.error).toBe('invalid_mall_address');
       expect(mallcoinService.getWalletBalance).not.toHaveBeenCalled();
+      expect(releaseSpendReservation).toHaveBeenCalledWith('spend-1');
     });
 
     test('rejects insufficient balance before forwarding to broadcast', async () => {
@@ -562,6 +624,8 @@ describe('sendController — real mall1... address flow (regression for a81288e)
       expect(res.status).toBe(400);
       expect(res.body.error).toBe('insufficient_mlcns');
       expect(axios.post).not.toHaveBeenCalled();
+      expect(releaseSpendReservation).toHaveBeenCalledWith('spend-1');
+      expect(settleSpendReservation).not.toHaveBeenCalled();
     });
 
     test('with sufficient balance and txBytes, delegates to the broadcast path', async () => {
@@ -581,6 +645,8 @@ describe('sendController — real mall1... address flow (regression for a81288e)
 
       expect(res.status).toBe(200);
       expect(res.body).toMatchObject({ success: true, txHash: 'MLCNS1' });
+      expect(settleSpendReservation).toHaveBeenCalledWith('spend-1');
+      expect(releaseSpendReservation).not.toHaveBeenCalled();
     });
 
     test('rejects a private-key sign-on-server request (removed for security)', async () => {
@@ -599,6 +665,7 @@ describe('sendController — real mall1... address flow (regression for a81288e)
 
       expect(res.status).toBe(400);
       expect(res.body.error).toBe('txBytes_required');
+      expect(releaseSpendReservation).toHaveBeenCalledWith('spend-1');
     });
   });
 });

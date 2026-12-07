@@ -26,10 +26,18 @@ jest.mock('../services/mallpointsService', () => ({
   syncMallPointAccount: jest.fn().mockResolvedValue({}),
   requireWalletAddress: jest.fn(),
 }));
+// The claim announces itself through the notification layer (an email is the
+// point — the money moved). notificationEngine pulls in models/Notification,
+// which builds a mongoose Schema at require time and so cannot load against the
+// bare mongoose stub above. Same reason the other route suites stub this module.
+jest.mock('../services/activityEvents', () => ({
+  emitReferralClaimed: jest.fn().mockResolvedValue({ success: true, notificationId: 'notif-1', deduped: false }),
+}));
 
 const mongoose = require('mongoose');
 const User = require('../models/user');
 const WalletTransaction = require('../models/WalletTransaction');
+const { emitReferralClaimed } = require('../services/activityEvents');
 const referralsRoutes = require('../routes/referrals');
 
 const WALLET = 'mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg';
@@ -86,6 +94,7 @@ describe('referrals routes', () => {
 
   test('POST /claim credits mlpts_balance and marks the full amount claimed', async () => {
     User.findById.mockResolvedValue({ _id: 'user1', walletAddress: WALLET, referralEarnings: 30, referralClaimed: 10 });
+    WalletTransaction.create.mockResolvedValue([{ _id: 'wt-1' }]);
 
     const res = await request(app).post('/api/referrals/claim');
 
@@ -100,6 +109,14 @@ describe('referrals routes', () => {
       [expect.objectContaining({ user_id: 'user1', amount: 20, type: 'credit' })],
       expect.any(Object)
     );
+
+    // The credit is silent today unless this fires, and it must carry the wallet
+    // row as its dedup key so a retried claim cannot email twice.
+    expect(emitReferralClaimed).toHaveBeenCalledWith('user1', expect.objectContaining({
+      amount: 20,
+      asset: 'MLPTS',
+      eventId: 'referral.claim:wt-1',
+    }));
   });
 
   test('POST /claim rejects when there is nothing unclaimed', async () => {

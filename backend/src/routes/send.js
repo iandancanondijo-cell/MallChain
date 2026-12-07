@@ -10,6 +10,43 @@ const { enforceReceiveIntent, settleReceiveIntent } = require('../middleware/rec
 const { blindIndex } = require('../utils/fieldEncryption');
 const User = require('../models/user');
 const Joi = require('joi');
+const { requireVerifiedMarketPrice } = require('../services/marketPriceContract');
+const { getMarketPrice } = require('../services/mallcoinService');
+const { reserveUnverifiedSpend } = require('../services/unverifiedSpendService');
+
+function reserveSpend(amountFromBody, verifySignedMlcnsAmount = false) {
+  return async (req, res, next) => {
+    try {
+      const body = req.validatedBody || req.body;
+      let amountKes = amountFromBody(body);
+      let market;
+      if (amountKes.mlcns !== undefined) {
+        market = requireVerifiedMarketPrice(await getMarketPrice());
+        amountKes = Number(amountKes.mlcns) * market.sellPriceKes;
+      }
+      const reservation = await reserveUnverifiedSpend({
+        walletAddress: body.from || body.buyerAddress,
+        requester: req.user,
+        amountKes,
+        txBytes: body.txBytes,
+        sellPriceKes: market?.sellPriceKes,
+        expectedAmountMlcns: verifySignedMlcnsAmount ? (body.amount ?? body.amountMlcns) : undefined,
+        expectedFrom: body.from || body.buyerAddress,
+        expectedTo: body.to || body.sellerAddress,
+      });
+      req.spendReservation = reservation;
+      next();
+    } catch (error) {
+      if (error.code === 'market_price_unverified') {
+        return res.status(503).json({ error: error.code, message: error.message });
+      }
+      if (error.expose) {
+        return res.status(error.status).json({ error: error.code, message: error.message, details: error.details });
+      }
+      return next(error);
+    }
+  };
+}
 
 // Keyed by the signing wallet address (from req.body.from), not just IP —
 // these broadcast routes run with no auth middleware (client signs, backend
@@ -146,6 +183,7 @@ router.post('/mallcoins',
   validate(schemas.transfer),
   enforceReceiveIntent,
   settleReceiveIntent,
+  reserveSpend((body) => ({ mlcns: body.amount }), true),
   asyncHandler(sendCtrl.sendMallcoins)
 );
 
@@ -158,6 +196,7 @@ router.post('/payment',
   preventNoSQLInjection,
   sanitizeInputs,
   validate(schemas.mallcoinPayment),
+  reserveSpend((body) => body.amountKES),
   asyncHandler(sendCtrl.processPayment)
 );
 
@@ -210,6 +249,7 @@ router.post('/mlcns/transfer',
   validate(schemas.mlcnsTransfer),
   enforceReceiveIntent,
   settleReceiveIntent,
+  reserveSpend((body) => ({ mlcns: body.amountMlcns }), true),
   asyncHandler(sendCtrl.transferMlcns)
 );
 

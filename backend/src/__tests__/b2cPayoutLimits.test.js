@@ -30,6 +30,13 @@ jest.mock('../services/treasuryLimitsService', () => ({
   checkPayoutLimits: jest.fn(),
   recordPayout: jest.fn().mockResolvedValue(undefined),
 }));
+// initiateB2CPayout checks for an already-sent payout before it dials Safaricom
+// (a re-push from the SLA sweep or the admin retry button must not pay a seller
+// twice), so the model needs a stub — an unmocked mongoose query hangs the run.
+const B2CPayout = require('../models/B2CPayout');
+jest.mock('../models/B2CPayout', () => ({
+  findOne: jest.fn(),
+}));
 const axios = require('axios');
 jest.mock('axios');
 
@@ -41,6 +48,8 @@ describe('initiateB2CPayout — treasury caps', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     getMarketPrice.mockResolvedValue({ buyPriceKes: 0.93, sellPriceKes: 1, fallback: false, source: 'onchain' });
+    B2CPayout.findOne.mockReset();
+    B2CPayout.findOne.mockResolvedValue(null);
   });
 
   test('never calls Safaricom or the treasury ledger when the price is unverified', async () => {
@@ -105,5 +114,46 @@ describe('initiateB2CPayout — treasury caps', () => {
     expect(axios.post).toHaveBeenCalledTimes(1);
     expect(checkPayoutLimits).toHaveBeenCalledWith(87); // 100 MLCNS * clamped 0.87 KES/MLCNS
     expect(recordPayout).toHaveBeenCalledWith(87);
+  });
+
+  // A payout may be re-pushed for the same sale twice: the 72h SLA sweep and the
+  // treasury admin's retry button. Re-sending one Safaricom already accepted is
+  // a real payment of real money, twice.
+  test('returns the existing reference instead of re-sending a payout Safaricom accepted', async () => {
+    checkPayoutLimits.mockResolvedValue({ ok: true });
+    B2CPayout.findOne.mockResolvedValue({ payoutRef: 'conv-earlier', payoutStatus: 'initiated', pesaAmount: 87 });
+
+    const result = await initiateB2CPayout({ sellerPhone: '254700000000', mlcnsAmount: 100, saleId: 'sale-3' });
+
+    expect(result).toMatchObject({ ok: true, payoutRef: 'conv-earlier', deduplicated: true });
+    expect(axios.post).not.toHaveBeenCalled();
+    expect(recordPayout).not.toHaveBeenCalled();
+  });
+
+  test('still re-sends a payout whose previous attempt failed', async () => {
+    checkPayoutLimits.mockResolvedValue({ ok: true });
+    axios.get.mockResolvedValue({ data: { access_token: 'tok' } });
+    axios.post.mockResolvedValue({ data: { ConversationID: 'conv-retry' } });
+    // The query itself excludes 'failed'; assert the filter, not just the result.
+    B2CPayout.findOne.mockResolvedValue(null);
+
+    const result = await initiateB2CPayout({ sellerPhone: '254700000000', mlcnsAmount: 100, saleId: 'sale-4' });
+
+    expect(result).toMatchObject({ ok: true, payoutRef: 'conv-retry' });
+    expect(B2CPayout.findOne).toHaveBeenCalledWith(
+      expect.objectContaining({ saleId: 'sale-4' }),
+    );
+    expect(B2CPayout.findOne.mock.calls[0][0].payoutStatus.$in).toEqual(['pending', 'initiated', 'succeeded']);
+  });
+
+  test('holds rather than risks a double payment when the payout ledger is unreadable', async () => {
+    checkPayoutLimits.mockResolvedValue({ ok: true });
+    axios.get.mockResolvedValue({ data: { access_token: 'tok' } });
+    B2CPayout.findOne.mockRejectedValue(new Error('mongo selection timeout'));
+
+    const result = await initiateB2CPayout({ sellerPhone: '254700000000', mlcnsAmount: 100, saleId: 'sale-5' });
+
+    expect(result).toMatchObject({ ok: false, requiresApproval: true });
+    expect(axios.post).not.toHaveBeenCalled();
   });
 });

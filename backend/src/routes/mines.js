@@ -14,6 +14,9 @@ const CampaignOpen = require('../models/CampaignOpen');
 const CampaignImpression = require('../models/CampaignImpression');
 const WalletTransaction = require('../models/WalletTransaction');
 const MallPointAccount = require('../models/MallPointAccount');
+const LiquidityPoolActivity = require('../models/LiquidityPoolActivity');
+const ParticipationSnapshot = require('../models/ParticipationSnapshot');
+const { getMallpointPeg } = require('../services/economyConstants');
 const { autoAssignReviewers, checkAndResolve } = require('../services/minesReviewService');
 const campaignLifecycle = require('../services/campaignLifecycle');
 const { PLATFORMS, DEFAULT_DAILY_CAP_MLPTS, getDailyCapMlpts } = require('../config/socialRewardRates');
@@ -948,6 +951,93 @@ router.post('/transactions', minesAuth, async (req, res) => {
   } catch (e) { res.status(400).json(fail(e)); }
 });
 
+/**
+ * What a submission is doing, in the participant's words rather than the
+ * database's. `status: 'manual_review'` and `assignment_status: 'voting'` are
+ * two columns; a person reading their own task wants one answer, and the same
+ * row has to read the same way on every Mines panel (the frontend's
+ * submissionState() keeps the four-way chip vocabulary this maps onto).
+ *
+ * Vote counts decide the difference between "with reviewers" meaning *nobody has
+ * looked at it yet* and *half the panel has said no*, which is the only part of
+ * a pending reward a participant can act on.
+ */
+function participationPhase(submission) {
+  const s = submission || {};
+  if (s.status === 'approved' || s.status === 'auto_approved') return 'awarded';
+  if (s.status === 'rejected') return 'refused';
+  if (['vote_complete', 'admin_review'].includes(s.assignment_status)) return 'with_admin';
+  const votes = s.votes || {};
+  if (['assigned', 'voting'].includes(s.assignment_status) && votes.assigned > 0) {
+    return votes.cast > 0 ? 'voting' : 'waiting_first_vote';
+  }
+  return 'queued';
+}
+
+/**
+ * Add the task's name, the account that published it, and the running vote
+ * tally to a participant's own submissions.
+ *
+ * The publisher is a display name or nothing: an email local-part on someone
+ * else's task would be PII on a participant-facing screen, and a raw ObjectId
+ * answers no question. campaign_id/creator_id are Mixed and were written as
+ * strings before they were ObjectIds, so both shapes are matched, the same way
+ * /opens/pending and the pending-reward lookup already do it.
+ */
+async function hydrateParticipation(submissions) {
+  if (!submissions.length) return submissions;
+
+  const campaignIds = [...new Set(submissions.map((s) => String(s.campaign_id || '')).filter(Boolean))];
+  const idFilter = campaignIds.flatMap((id) => (
+    mongoose.isValidObjectId(id) ? [new mongoose.Types.ObjectId(id), id] : [id]
+  ));
+  const campaigns = idFilter.length
+    ? await Campaign.find({ _id: { $in: idFilter } })
+      .select('title creator_id status rate_per_task').lean()
+    : [];
+  const byCampaign = new Map(campaigns.map((c) => [String(c._id), c]));
+
+  const creatorIds = [...new Set(campaigns.map((c) => String(c.creator_id || '')).filter(Boolean))]
+    .filter(mongoose.isValidObjectId);
+  const creators = creatorIds.length
+    ? await User.find({ _id: { $in: creatorIds } }).select('username name').lean()
+    : [];
+  const byCreator = new Map(creators.map((u) => [String(u._id), u]));
+
+  return submissions.map((s) => {
+    const c = byCampaign.get(String(s.campaign_id || '')) || null;
+    const creator = c ? byCreator.get(String(c.creator_id || '')) : null;
+    const assigned = Array.isArray(s.assigned_validators) ? s.assigned_validators.length : 0;
+    const cast = s.validator_votes && typeof s.validator_votes === 'object'
+      ? Object.keys(s.validator_votes).length
+      : (Number(s.votes_yes) || 0) + (Number(s.votes_no) || 0);
+    const votes = {
+      yes: Number(s.votes_yes) || 0,
+      no: Number(s.votes_no) || 0,
+      cast,
+      // `votes_required` is the panel size the votes were collected from; the
+      // number of votes that must be cast before a verdict is possible is the
+      // 2/3 quorum minesReviewService.checkAndResolve() applies.
+      required: Number(s.votes_required) || assigned,
+      assigned,
+      quorum: assigned ? Math.ceil((assigned * 2) / 3) : (Number(s.votes_required) || 0),
+      yes_weight: Number(s.votes_yes_weight) || 0,
+      no_weight: Number(s.votes_no_weight) || 0,
+    };
+    const deadline = s.voting_deadline ? new Date(s.voting_deadline) : null;
+    const hydrated = {
+      ...s,
+      campaign_title: c?.title || s.title || null,
+      publisher: creator?.username || creator?.name || null,
+      campaign_status: c?.status || null,
+      rate_per_task: c?.rate_per_task ?? s.reward_amount ?? null,
+      votes,
+      voting_deadline: deadline && Number.isFinite(deadline.getTime()) ? deadline.toISOString() : null,
+    };
+    return { ...hydrated, phase: participationPhase(hydrated) };
+  });
+}
+
 router.get('/submissions/me', minesAuth, async (req, res) => {
   try {
     const limit = Math.min(parseInt(req.query.limit || '20', 10), 100);
@@ -978,7 +1068,8 @@ router.get('/submissions/me', minesAuth, async (req, res) => {
       }
       out.push(doc.toObject ? doc.toObject() : doc);
     }
-    res.json(ok(out));
+
+    res.json(ok(await hydrateParticipation(out)));
   } catch (e) { respondFailure(res, e, fail); }
 });
 
@@ -1127,6 +1218,590 @@ router.get('/earnings/summary', minesAuth, async (req, res) => {
       source: 'task_submissions',
     }));
   } catch (e) { respondFailure(res, e, fail); }
+});
+
+/**
+ * Where Mallpoints came from, as the ledger recorded it.
+ *
+ * `/earnings/summary` answers "what did campaigns pay me" from settled
+ * TaskSubmissions, which is the right source for that question and the wrong
+ * one for this: a participant who was paid for a referral vote, or who bought
+ * points with M-Pesa, earns nothing on the submissions table, so a chart of
+ * submissions alone draws a week of empty bars around a headline that says
+ * "+38.5 MLPTS".
+ *
+ * Every Mallpoint accrual does land in one place: LiquidityPoolActivity.
+ * syncMallPointAccount() writes a row as a side effect of paying (GATE 61), a
+ * Mallpoints purchase writes its own, and so does the MLCNS→MLPTS swap. That is
+ * what these groups read.
+ *
+ * `reward` rows are signed — creating a campaign debits, an approval credits —
+ * so every group is filtered to positive amounts before it is named. The sign,
+ * not the stage, is what separates reviewer_stake from reviewer_unstake.
+ */
+const EARNING_SOURCES = [
+  { key: 'tasks', label: 'Campaign tasks', stages: ['mining_approval', 'mines_reviewer_miner_reward'] },
+  { key: 'reviewer', label: 'Reviewer work', stages: ['mines_reviewer_vote_reward'] },
+  { key: 'referrals', label: 'Referrals', stages: ['referral_claim'] },
+  { key: 'learning', label: 'Learning rewards', stagePrefix: 'edu_' },
+  { key: 'purchases', label: 'Mallpoints bought', flows: ['mallpoints_purchase'] },
+  { key: 'swaps', label: 'Mallcoin swapped', flows: ['mlcns_swap_to_points'] },
+  { key: 'other', label: 'Other credits', stages: ['admin_balance_credit', 'reviewer_unstake'] },
+];
+
+const LEDGER_CREDIT_FLOWS = ['reward', 'mallpoints_purchase', 'mlcns_swap_to_points'];
+
+// The MLPTS amount rides in a different metadata field per flow, because each
+// writer predates the others: rewards journal a signed `mlptsAmount`, a
+// purchase journals `mallpointsAmount`, a swap journals `mlptsCredited`.
+const LEDGER_VALUE_EXPR = {
+  $switch: {
+    branches: [
+      { case: { $eq: ['$flow', 'reward'] }, then: { $ifNull: ['$metadata.mlptsAmount', 0] } },
+      { case: { $eq: ['$flow', 'mallpoints_purchase'] }, then: { $ifNull: ['$metadata.mallpointsAmount', 0] } },
+      { case: { $eq: ['$flow', 'mlcns_swap_to_points'] }, then: { $ifNull: ['$metadata.mlptsCredited', 0] } },
+    ],
+    default: 0,
+  },
+};
+
+/**
+ * Named group plus whether the stage was recognised. An unrecognised credit
+ * still has to be counted — the bars must add up to what the account was paid —
+ * but `matched: false` is what lets the route list the stage name instead of
+ * quietly labelling a new reward source "Other credits" forever.
+ */
+function sourceOf(flow, stage) {
+  const s = String(stage || '');
+  for (const def of EARNING_SOURCES) {
+    if (def.flows && def.flows.includes(flow)) return { key: def.key, matched: true };
+    if (def.stages && def.stages.includes(s)) return { key: def.key, matched: true };
+    if (def.stagePrefix && s.startsWith(def.stagePrefix)) return { key: def.key, matched: true };
+  }
+  return { key: 'other', matched: false };
+}
+
+router.get('/earnings/sources', minesAuth, async (req, res) => {
+  try {
+    const requested = Number.parseInt(req.query.days || '7', 10);
+    const windowDays = Math.min(Math.max(Number.isFinite(requested) ? requested : 7, 1), 30);
+
+    // Same UTC buckets as /earnings/summary's `activity`, so the two charts on
+    // one screen cannot put the same day in different columns.
+    const days = [];
+    for (let i = windowDays - 1; i >= 0; i -= 1) days.push(dayKey(Date.now() - i * 24 * 60 * 60 * 1000));
+    const since = new Date(`${days[0]}T00:00:00.000Z`);
+
+    // Purchases and swaps are attributed by wallet address, not by user id —
+    // neither writer knows the account, only the address the money moved for.
+    // An account with no linked wallet therefore cannot show those two groups,
+    // which is reported as `wallet_linked: false` rather than drawn as a zero.
+    const userRow = await User.findById(req.userId).select('walletAddress').lean();
+    const wallet = String((userRow && User.decryptUserPii(userRow).walletAddress) || '').trim();
+    const ownerFilter = wallet
+      ? { $or: [{ userId: String(req.userId) }, { walletAddress: wallet }] }
+      : { userId: String(req.userId) };
+
+    const [rows, oldest] = await Promise.all([
+      LiquidityPoolActivity.aggregate([
+        { $match: { ...ownerFilter, flow: { $in: LEDGER_CREDIT_FLOWS }, status: 'success', createdAt: { $gte: since } } },
+        { $addFields: { mlpts: LEDGER_VALUE_EXPR } },
+        { $match: { mlpts: { $gt: 0 } } },
+        { $group: {
+          _id: {
+            day: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
+            flow: '$flow',
+            stage: '$stage',
+          },
+          mlpts: { $sum: '$mlpts' },
+          events: { $sum: 1 },
+        } },
+        { $sort: { '_id.day': 1 } },
+      ]),
+      // Where this account's ledger begins. Rows before it are not zeroes: the
+      // accounting did not exist, and a chart has to say so instead of
+      // plotting an empty stretch as an idle week.
+      LiquidityPoolActivity.findOne({ ...ownerFilter, flow: { $in: LEDGER_CREDIT_FLOWS }, status: 'success' })
+        .sort({ createdAt: 1 }).select('createdAt').lean(),
+    ]);
+
+    const round = (n) => Math.round((Number(n) || 0) * 1000) / 1000;
+    const perDay = new Map(days.map((date) => [date, {
+      date,
+      total: 0,
+      amounts: Object.fromEntries(EARNING_SOURCES.map((s) => [s.key, 0])),
+    }]));
+    const totals = new Map(EARNING_SOURCES.map((s) => [s.key, { key: s.key, label: s.label, total: 0, events: 0 }]));
+    const unnamed = new Set();
+
+    for (const r of rows) {
+      const day = perDay.get(r._id?.day);
+      if (!day) continue;
+      const { key, matched } = sourceOf(r._id.flow, r._id.stage);
+      if (!matched) unnamed.add(`${r._id.flow}:${r._id.stage}`);
+      day.amounts[key] += r.mlpts;
+      day.total += r.mlpts;
+      const t = totals.get(key);
+      t.total += r.mlpts;
+      t.events += r.events;
+    }
+
+    const peg = getMallpointPeg();
+    const kes = (mlpts) => Math.round(round(mlpts) * peg.kes * 100) / 100;
+    const sources = [...totals.values()].map((s) => ({ ...s, total: round(s.total), kes: kes(s.total) }));
+    const grandTotal = sources.reduce((a, s) => a + s.total, 0);
+
+    res.json(ok({
+      currency: 'MLPTS',
+      window_days: windowDays,
+      since: days[0],
+      until: days[days.length - 1],
+      sources,
+      days: [...perDay.values()].map((d) => ({
+        ...d,
+        total: round(d.total),
+        amounts: Object.fromEntries(Object.entries(d.amounts).map(([k, v]) => [k, round(v)])),
+        kes: kes(d.total),
+      })),
+      totals: { mlpts: round(grandTotal), kes: kes(grandTotal) },
+      // A group with no rows is reported as zero events, never omitted: the
+      // chart still draws its legend entry, because "you did no reviewing" is
+      // a fact about the week and not a missing series.
+      wallet_linked: Boolean(wallet),
+      ledger_since: oldest?.createdAt ? dayKey(oldest.createdAt) : null,
+      // Positive credits this route could not name, so a new reward source
+      // shows up as a label instead of disappearing into "Other credits".
+      unnamed_stages: [...unnamed],
+      price_kes: peg.kes,
+      price_source: peg.source,
+      source: 'liquidity_pool_activity',
+    }));
+  } catch (e) { respondFailure(res, e, failRead, { route: 'mines_earnings_sources' }); }
+});
+
+/**
+ * What is still open to this account, and what finishing all of it would pay.
+ *
+ * /campaigns/available answers "what should Discover show" and is deliberately
+ * capped at one page of rows with a budget-aware total (slots × rate, floored by
+ * what the budget can actually pay). That is the right number for a feed and the
+ * wrong one for "how much is left for me to earn": it cannot say how many tasks
+ * exist beyond the page, and it multiplies out repeat slots this platform does
+ * not intend a participant to use twice.
+ *
+ * So this counts the whole fundable pool, applies the same exclusions (own
+ * campaigns, campaigns already opened or submitted to — one task per account),
+ * and totals `rate_per_task` once per campaign. The repeatable figure is still
+ * returned, beside it and labelled, because when a campaign genuinely allows a
+ * second completion the honest reading is "one attempt pays X, this campaign
+ * would let you file twice".
+ */
+const CAMPAIGN_SCAN_CAP = 2000;
+
+router.get('/participation/available', minesAuth, async (req, res) => {
+  try {
+    const userId = String(req.userId);
+    const [rows, opened, submitted, fundableTotal] = await Promise.all([
+      Campaign.find(campaignLifecycle.fundableFilter())
+        .select('title platform creator_id rate_per_task budget_remaining max_completions_per_user')
+        .sort({ rate_per_task: -1 }).limit(CAMPAIGN_SCAN_CAP).lean(),
+      CampaignOpen.distinct('campaign_id', { user_id: req.userId }),
+      TaskSubmission.distinct('campaign_id', { miner_id: req.userId }),
+      Campaign.countDocuments(campaignLifecycle.fundableFilter()),
+    ]);
+
+    const touched = new Set([...opened, ...submitted].map((id) => String(id)));
+    const own = rows.filter((c) => String(c.creator_id || '') === userId).length;
+    const eligible = rows
+      .filter((c) => String(c.creator_id || '') !== userId)
+      .filter((c) => !touched.has(String(c._id)));
+
+    const peg = getMallpointPeg();
+    const round = (n) => Math.round((Number(n) || 0) * 100) / 100;
+    const oneAttempt = eligible.reduce((sum, c) => sum + (Number(c.rate_per_task) || 0), 0);
+    // What the funded budgets could pay if this account used every slot it is
+    // allowed — the ceiling /campaigns/available publishes.
+    const allSlots = eligible.reduce((sum, c) => {
+      const slots = Number(c.max_completions_per_user) || 1;
+      const rate = Number(c.rate_per_task) || 0;
+      const left = Number(c.budget_remaining) || 0;
+      return sum + Math.min(slots * rate, left);
+    }, 0);
+
+    res.json(ok({
+      currency: 'MLPTS',
+      available_tasks: eligible.length,
+      // One completion per account, which is what "earn it by doing the task"
+      // means here: a campaign that pays 40 appears once and adds 40.
+      mlpts_available: round(oneAttempt),
+      kes_available: round(oneAttempt * peg.kes),
+      // Reported separately rather than folded in, so a reader who wants the
+      // repeatable ceiling is not being quietly promised money the campaign
+      // rules may not pay.
+      mlpts_if_repeatable: round(allSlots),
+      kes_if_repeatable: round(allSlots * peg.kes),
+      single_attempt_only: eligible.every((c) => (Number(c.max_completions_per_user) || 1) === 1),
+      fundable_campaigns: fundableTotal,
+      excluded: { own_campaigns: own, already_touched: rows.length - own - eligible.length },
+      preview: eligible.slice(0, 8).map((c) => ({
+        id: String(c._id),
+        title: c.title,
+        platform: c.platform || null,
+        rate_per_task: Number(c.rate_per_task) || 0,
+        kes_per_task: round((Number(c.rate_per_task) || 0) * peg.kes),
+      })),
+      // The scan is bounded; when the pool is bigger than the bound, this count
+      // is a floor and has to be readable as one.
+      truncated: fundableTotal > rows.length,
+      scanned: rows.length,
+      price_kes: peg.kes,
+      price_source: peg.source,
+    }));
+  } catch (e) { respondFailure(res, e, failRead, { route: 'mines_participation_available' }); }
+});
+
+/**
+ * Mallchain's totals since the first block, for the leaderboard footer.
+ *
+ * These are platform aggregates with no per-account detail, so they are safe to
+ * show a signed-in participant, and they answer the question a ranked list
+ * always raises: "ranked 4th out of how many, out of how much".
+ *
+ * `mlpts_earned` is the ledger's positive credit side — tasks, reviewer votes,
+ * referrals, learning rewards, purchases and swaps together — because
+ * summing users.mlpts_balance instead would report what is left rather than what
+ * was ever paid out, and a platform whose holders had spent anything would look
+ * like a platform that had issued nothing.
+ */
+router.get('/lifetime', minesAuth, async (req, res) => {
+  try {
+    const peg = getMallpointPeg();
+    const round = (n) => Math.round((Number(n) || 0) * 1000) / 1000;
+
+    const [
+      campaignsEver,
+      campaignsActive,
+      submissionsEver,
+      awarded,
+      creditRows,
+      convertRows,
+      heldRows,
+      firstCampaign,
+    ] = await Promise.all([
+      Campaign.countDocuments({}),
+      Campaign.countDocuments({ status: 'active' }),
+      TaskSubmission.countDocuments({}),
+      TaskSubmission.countDocuments({ status: { $in: ['approved', 'auto_approved'] } }),
+      LiquidityPoolActivity.aggregate([
+        { $match: { flow: { $in: LEDGER_CREDIT_FLOWS }, status: 'success' } },
+        { $addFields: { mlpts: LEDGER_VALUE_EXPR } },
+        { $match: { mlpts: { $gt: 0 } } },
+        { $group: { _id: { flow: '$flow', stage: '$stage' }, mlpts: { $sum: '$mlpts' }, events: { $sum: 1 } } },
+      ]),
+      // MLPTS→MLCNS conversions. Rows store the KES value and the Mallcoin
+      // issued, never the Mallpoints redeemed, so the points side can only be
+      // back-derived from today's peg — which is a statement about the price,
+      // not about the trade, and is labelled as one.
+      LiquidityPoolActivity.aggregate([
+        { $match: { flow: 'mallpoints_convert', status: 'success' } },
+        { $group: {
+          _id: null,
+          kes: { $sum: '$fiatAmount' },
+          mlcns: { $sum: '$amountMlcns' },
+          count: { $sum: 1 },
+          recorded: { $sum: { $ifNull: ['$metadata.mlptsRedeemed', 0] } },
+        } },
+      ]),
+      User.aggregate([{ $group: { _id: null, mlpts: { $sum: '$mlpts_balance' }, accounts: { $sum: 1 } } }]),
+      Campaign.findOne({}).sort({ created_at: 1, createdAt: 1 }).select('created_at createdAt').lean(),
+    ]);
+
+    const bySource = new Map();
+    let earned = 0;
+    for (const r of creditRows) {
+      const { key, matched } = sourceOf(r._id.flow, r._id.stage);
+      bySource.set(key, (bySource.get(key) || 0) + r.mlpts);
+      if (!matched) bySource.set('unattributed', (bySource.get('unattributed') || 0) + r.mlpts);
+      earned += r.mlpts;
+    }
+    const conversions = convertRows[0] || { kes: 0, mlcns: 0, count: 0, recorded: 0 };
+    const held = heldRows[0] || { mlpts: 0, accounts: 0 };
+    const first = firstCampaign?.created_at || firstCampaign?.createdAt || null;
+
+    res.json(ok({
+      currency: 'MLPTS',
+      tasks_ever_posted: campaignsEver,
+      tasks_active_now: campaignsActive,
+      proofs_ever_filed: submissionsEver,
+      proofs_awarded: awarded,
+      mlpts_earned: round(earned),
+      kes_equivalent: round(earned * peg.kes),
+      mlpts_by_source: Object.fromEntries([...bySource.entries()].map(([k, v]) => [k, round(v)])),
+      mlpts_held_now: round(held.mlpts),
+      accounts: held.accounts,
+      conversions: {
+        count: conversions.count,
+        kes: round(conversions.kes),
+        mlcns: round(conversions.mlcns),
+        mlpts_redeemed_recorded: round(conversions.recorded),
+        // Only a derived estimate: the row never stored the points side, so this
+        // divides the KES by the *current* peg. Exact for trades made at today's
+        // price, wrong by whatever the price has moved since for the rest.
+        mlpts_redeemed_estimated: peg.kes ? round(conversions.kes / peg.kes) : 0,
+        estimated: conversions.recorded === 0,
+      },
+      since: first ? dayKey(first) : null,
+      price_kes: peg.kes,
+      price_source: peg.source,
+      source: 'campaigns,task_submissions,liquidity_pool_activity',
+    }));
+  } catch (e) { respondFailure(res, e, failRead, { route: 'mines_lifetime' }); }
+});
+
+// x/mallpoints/types/consts.go — `MonthlyPointsCap uint64 = 10_000_000_000`.
+// Stated here because the chain has no REST route for its own params (the
+// mallpoints module exposes none for this value), so this is a compiled
+// constant rather than a live read, and the payload says so.
+const MONTHLY_POINTS_CAP_MLPTS = 10_000_000_000;
+
+/**
+ * Per calendar month: what Mallpoints were created from, what was converted
+ * out, and what is left of the monthly issuance cap.
+ *
+ * The cap guards `MsgAwardPoints` on-chain (x/mallpoints/keeper/
+ * msg_server_award_points.go sums a `monthlyPointsIssued/<YYYY-MM>` counter).
+ * That counter is unreadable from here — there is no grpc-gateway route for it
+ * and the store query path this build uses fails on this node (see
+ * chainPositionService) — so `issued_on_chain` is reported as unavailable
+ * rather than as zero. What this route *can* state is what the backend paid,
+ * because every Mallpoint accrual writes a LiquidityPoolActivity row.
+ *
+ * A conversion row stores the KES taken and the Mallcoin issued, never the
+ * Mallpoints redeemed, so the points side is divided out of the KES at the
+ * current peg and marked `estimated`. Newer rows that recorded
+ * `metadata.mlptsRedeemed` are used exactly, so the estimate shrinks over time
+ * instead of becoming permanent history.
+ */
+router.get('/monthly', minesAuth, async (req, res) => {
+  try {
+    const requested = Number.parseInt(req.query.months || '12', 10);
+    const months = Math.min(Math.max(Number.isFinite(requested) ? requested : 12, 1), 24);
+    const peg = getMallpointPeg();
+    const round = (n) => Math.round((Number(n) || 0) * 1000) / 1000;
+
+    const now = new Date();
+    const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - (months - 1), 1));
+    const keys = [];
+    for (let i = months - 1; i >= 0; i -= 1) {
+      const m = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1));
+      keys.push(`${m.getUTCFullYear()}-${String(m.getUTCMonth() + 1).padStart(2, '0')}`);
+    }
+    const MONTH_FORMAT = '%Y-%m';
+
+    const [created, converted, swappedMlcns] = await Promise.all([
+      LiquidityPoolActivity.aggregate([
+        { $match: { createdAt: { $gte: since }, flow: { $in: LEDGER_CREDIT_FLOWS }, status: 'success' } },
+        { $addFields: { mlpts: LEDGER_VALUE_EXPR } },
+        { $match: { mlpts: { $gt: 0 } } },
+        { $group: {
+          _id: {
+            month: { $dateToString: { format: MONTH_FORMAT, date: '$createdAt' } },
+            flow: '$flow',
+            stage: '$stage',
+          },
+          mlpts: { $sum: '$mlpts' },
+          events: { $sum: 1 },
+        } },
+      ]),
+      LiquidityPoolActivity.aggregate([
+        { $match: { createdAt: { $gte: since }, flow: 'mallpoints_convert', status: 'success' } },
+        { $group: {
+          _id: { $dateToString: { format: MONTH_FORMAT, date: '$createdAt' } },
+          kes: { $sum: '$fiatAmount' },
+          mlcns: { $sum: '$amountMlcns' },
+          count: { $sum: 1 },
+          recorded: { $sum: { $ifNull: ['$metadata.mlptsRedeemed', 0] } },
+        } },
+      ]),
+      // Mallcoin handed over in the reverse leg, kept out of the conversion
+      // figure: one is points redeemed for cash-bearing Mallcoin, the other is
+      // a holder buying points back, and summing them reports both directions
+      // of a pair as if it were volume.
+      LiquidityPoolActivity.aggregate([
+        { $match: { createdAt: { $gte: since }, flow: 'mlcns_swap_to_points', status: 'success' } },
+        { $group: {
+          _id: { $dateToString: { format: MONTH_FORMAT, date: '$createdAt' } },
+          mlcns: { $sum: '$amountMlcns' },
+          count: { $sum: 1 },
+        } },
+      ]),
+    ]);
+
+    const byMonth = new Map(keys.map((month) => [month, {
+      month,
+      created: Object.fromEntries(EARNING_SOURCES.map((s) => [s.key, 0])),
+      created_total: 0,
+      created_events: 0,
+    }]));
+
+    for (const r of created) {
+      const row = byMonth.get(r._id?.month);
+      if (!row) continue;
+      const { key } = sourceOf(r._id.flow, r._id.stage);
+      row.created[key] += r.mlpts;
+      row.created_total += r.mlpts;
+      row.created_events += r.events;
+    }
+
+    const convertBy = new Map(converted.map((r) => [r._id, r]));
+    const swapBy = new Map(swappedMlcns.map((r) => [r._id, r]));
+
+    const rows = keys.map((month) => {
+      const base = byMonth.get(month);
+      const cv = convertBy.get(month) || { kes: 0, mlcns: 0, count: 0, recorded: 0 };
+      const sw = swapBy.get(month) || { mlcns: 0, count: 0 };
+      const redeemed = cv.recorded > 0 ? cv.recorded : (peg.kes ? cv.kes / peg.kes : 0);
+      return {
+        month,
+        created: Object.fromEntries(Object.entries(base.created).map(([k, v]) => [k, round(v)])),
+        created_total: round(base.created_total),
+        created_events: base.created_events,
+        created_kes: round(base.created_total * peg.kes),
+        converted: {
+          count: cv.count,
+          kes: round(cv.kes),
+          mlcns: round(cv.mlcns),
+          mlpts: round(redeemed),
+          estimated: cv.recorded === 0 && cv.count > 0,
+        },
+        swapped_back: { count: sw.count, mlcns: round(sw.mlcns) },
+        // Against the cap, which is what makes the monthly figure mean anything:
+        // the cap is per month and platform-wide, so a month that issued 40
+        // points used 4e-9 of it.
+        cap_mlpts: MONTHLY_POINTS_CAP_MLPTS,
+        remaining_mlpts: MONTHLY_POINTS_CAP_MLPTS - round(base.created_total),
+        used_pct: Math.round((base.created_total / MONTHLY_POINTS_CAP_MLPTS) * 1e6) / 1e6,
+      };
+    });
+
+    res.json(ok({
+      currency: 'MLPTS',
+      months: rows,
+      cap: {
+        mlpts: MONTHLY_POINTS_CAP_MLPTS,
+        // 'constant' rather than 'chain' until the store read works: this is a
+        // policy number compiled into the module, not a value observed on it.
+        source: 'x/mallpoints/types/consts.go:MonthlyPointsCap',
+        observed_from_chain: false,
+        issued_on_chain: { available: false, reason: 'no REST route and /abci_query GET fails on this node' },
+      },
+      price_kes: peg.kes,
+      price_source: peg.source,
+      window_months: months,
+      source: 'liquidity_pool_activity',
+    }));
+  } catch (e) { respondFailure(res, e, failRead, { route: 'mines_monthly' }); }
+});
+
+/**
+ * The recorded history behind the leaderboard — GET /api/mines/analytics/leaders
+ *
+ * The board itself is a now-shaped answer: it says who leads at the moment the
+ * page loads. This answers the questions a ranking can never answer on its own
+ * — who has ALWAYS been on top, whether the lead is growing, who earned the
+ * most inside a single hour, and where this account's own position has moved.
+ *
+ * Those facts only exist because jobs/participationSnapshots.js writes one row
+ * per UTC hour. Nothing here is reconstructed from today's totals: a line drawn
+ * from the current board backwards would be a straight line invented rather than
+ * measured.
+ *
+ * `coverage` is part of the answer, not a footnote. The job was added on a
+ * certain date and can be switched off, so the readable statement is "these
+ * hours were recorded, these were not" — otherwise a chart with a three-week
+ * hole in it plots a plateau across it and the plateau is read as a fact about
+ * the players.
+ */
+router.get('/analytics/leaders', minesAuth, async (req, res) => {
+  try {
+    const requested = Number.parseInt(req.query.hours || '72', 10);
+    const hours = Math.min(Math.max(Number.isFinite(requested) ? requested : 72, 1), 24 * 30);
+
+    const rows = await ParticipationSnapshot.find({}).sort({ hour: -1 }).limit(hours).lean();
+    rows.reverse();
+
+    const accountId = String(req.userId);
+    const series = rows.map((r) => ({
+      hour: r.hour,
+      captured_at: r.captured_at,
+      participants: r.all_time?.participants ?? null,
+      listed: r.all_time?.listed ?? null,
+      hidden: r.all_time?.hidden ?? null,
+      board_available: Boolean(r.all_time?.available),
+      board_reason: r.all_time?.reason || null,
+      all_time_leader: r.all_time?.leader
+        ? { name: r.all_time.leader.name, earned: r.all_time.leader.earned, tasks: r.all_time.leader.tasks }
+        : null,
+      hourly_leader: r.hourly?.leader
+        ? { name: r.hourly.leader.name, earned: r.hourly.leader.earned }
+        : null,
+      hour_total_mlpts: r.hourly?.total_mlpts ?? null,
+      hour_earners: r.hourly?.earners ?? null,
+      hour_hidden: r.hourly?.hidden ?? null,
+      hour_unaccounted_mlpts: r.hourly?.unaccounted_mlpts ?? null,
+      hour_scope: r.hourly?.scope || null,
+      // Where this account stood at that instant, if the board showed it. Absent
+      // is not last place: an account with no approved tasks was never in the
+      // ranking, and an account that hid its activity was left out on purpose.
+      my_position: (r.all_time?.top || []).find((t) => String(t.account) === accountId)?.position ?? null,
+    }));
+
+    const recordedHours = new Set(rows.map((r) => r.hour));
+    const missing = [];
+    if (rows.length) {
+      // Walk the span the series claims to cover and name the hours that are
+      // not in it, capped so a two-month hole reports as "many" rather than as
+      // two thousand list items.
+      const first = Date.parse(`${rows[0].hour}:00:00Z`);
+      const last = Date.parse(`${rows[rows.length - 1].hour}:00:00Z`);
+      for (let t = first; Number.isFinite(first) && Number.isFinite(last) && t <= last; t += 3600000) {
+        const key = new Date(t).toISOString().slice(0, 13);
+        if (!recordedHours.has(key)) missing.push(key);
+        if (missing.length >= 48) { missing.push('…'); break; }
+      }
+    }
+
+    // The span is measured from the hours themselves, not counted from
+    // missing.length: that list is capped at 48 entries, so a series with a
+    // two-month hole would report a two-day span.
+    const spanHours = (() => {
+      if (!rows.length) return 0;
+      const first = Date.parse(`${rows[0].hour}:00:00Z`);
+      const last = Date.parse(`${rows[rows.length - 1].hour}:00:00Z`);
+      if (!Number.isFinite(first) || !Number.isFinite(last)) return rows.length;
+      return Math.round((last - first) / 3600000) + 1;
+    })();
+
+    // When the recorder itself started, which is not the same as where this
+    // window starts. A reader shown a single point has to be able to tell
+    // "the platform had one interesting hour" from "the job was installed
+    // yesterday", and the window cannot answer that on its own.
+    const earliestSnapshot = await ParticipationSnapshot.findOne({}).sort({ hour: 1 }).lean();
+
+    res.json(ok({
+      series,
+      my_account: accountId,
+      coverage: {
+        recorded_hours: rows.length,
+        span_hours: spanHours,
+        missing_hours: missing,
+        earliest: rows[0]?.hour || null,
+        latest: rows[rows.length - 1]?.hour || null,
+        first_capture: earliestSnapshot?.hour || rows[0]?.hour || null,
+      },
+      source: 'participation_snapshots',
+    }));
+  } catch (e) { respondFailure(res, e, failRead, { route: 'mines_analytics_leaders' }); }
 });
 
 // Anti-abuse for campaign submissions: caps how many times one user can be
@@ -1717,3 +2392,9 @@ router.post('/balance/deduct', idempotency({ required: true }), requireAdmin, as
 });
 
 module.exports = router;
+// The hourly analytics snapshot (jobs/participationSnapshots.js) records the
+// board, so it has to rank people by exactly these rules rather than
+// re-deriving them: a second implementation of "who is rankable, and what may
+// be shown about them" is how a leaderboard and its own history start telling
+// different stories about the same account on the same day.
+module.exports._internals = { rankedParticipants, listableParticipants, accountsByIdStrings, BOARD_LIMIT };

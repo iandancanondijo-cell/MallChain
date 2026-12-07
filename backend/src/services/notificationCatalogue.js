@@ -133,18 +133,21 @@ const walletTemplates = [
     ['in_app', 'email'],
     'Wallet created successfully'),
 
+  // Both link states are email, not just in-app: the address that is on file
+  // decides where every future money notification goes, so the holder needs to
+  // see the change even when they are not sitting in the app.
   t('wallet.connected', 'wallet.connected', 'system', 'info',
-    ['network_name'],
+    ['network_name', 'wallet_address_short'],
     'Wallet connected',
-    'Your wallet has been connected to {{network_name}}. Review transaction details carefully before approving any request.',
-    ['in_app'],
+    'Your wallet has been connected to {{network_name}}. Review transaction details carefully before approving any request.\n\nWallet: {{wallet_address_short}}\n\nIf you did not connect this wallet, secure your account immediately.',
+    ['in_app', 'email'],
     'Wallet connected'),
 
   t('wallet.disconnected', 'wallet.disconnected', 'system', 'info',
     ['network_name'],
     'Wallet disconnected',
-    'Your wallet has been disconnected from {{network_name}}. This does not necessarily affect funds held on the blockchain.',
-    ['in_app'],
+    'Your wallet has been disconnected from {{network_name}}. This does not necessarily affect funds held on the blockchain.\n\nIf you did not disconnect this wallet, secure your account immediately.',
+    ['in_app', 'email'],
     'Wallet disconnected'),
 
   t('wallet.backup_reminder', 'wallet.backup_reminder', 'security', 'warning', [],
@@ -285,6 +288,62 @@ const walletTemplates = [
     'Your {{asset}} balance changed by {{change_amount}} due to {{change_reason}}.\nReview your transaction history for details.',
     ['in_app'],
     'Balance changed'),
+
+  // ─── Wallet updates that used to be silent ─────────────────────────
+  // Each of these marks money or wallet authority actually moving, and until
+  // now none of them notified the holder at all. Unlike wallet.balance_changed
+  // (which fires on every balance read and must stay in-app), each one is
+  // anchored to a single mutation with a natural idempotency key — a transaction
+  // hash, a WalletTransaction id, or a protection operation id — so the
+  // engine's dedup can suppress a retry instead of emailing twice.
+
+  t('wallet.referral_claimed', 'wallet.referral_claimed', 'transaction', 'success',
+    ['amount', 'asset', 'available_balance', 'reference_id'],
+    'Referral rewards claimed',
+    'You claimed {{amount}} {{asset}} from your referral rewards.\n\nNew available balance: {{available_balance}} {{asset}}.\nReference: {{reference_id}}.',
+    ['in_app', 'email'],
+    'Referral rewards claimed'),
+
+  // Distinct from wallet.referral_claimed: this is the moment the reward becomes
+  // claimable (a referee passing KYC), not the moment it is moved into the
+  // spendable balance. The body must not claim a balance change it did not make.
+  t('wallet.referral_reward_credited', 'wallet.referral_reward_credited', 'transaction', 'success',
+    ['amount', 'asset', 'referral_reference'],
+    'Referral reward credited',
+    '{{amount}} {{asset}} has been added to your referral rewards because an account you referred completed verification.\n\nReferral reference: {{referral_reference}}.\nClaim it from your referrals page to move it into your spendable balance.',
+    ['in_app', 'email'],
+    'Referral reward credited'),
+
+  t('wallet.liquidity_added', 'wallet.liquidity_added', 'transaction', 'info',
+    ['pool_name', 'lp_amount', 'new_position', 'tx_hash_short'],
+    'Liquidity position opened',
+    '{{lp_amount}} LP tokens were added to the {{pool_name}} liquidity pool.\n\nYour position: {{new_position}} LP.\nReference: {{tx_hash_short}}.',
+    ['in_app', 'email'],
+    'Liquidity added to {{pool_name}}'),
+
+  t('wallet.liquidity_removed', 'wallet.liquidity_removed', 'transaction', 'success',
+    ['pool_name', 'lp_amount', 'new_position', 'tx_hash_short'],
+    'Liquidity withdrawn',
+    '{{lp_amount}} LP tokens were removed from the {{pool_name}} liquidity pool.\n\nRemaining position: {{new_position}} LP.\nReference: {{tx_hash_short}}.',
+    ['in_app', 'email'],
+    'Liquidity withdrawn from {{pool_name}}'),
+
+  t('wallet.protection_enabled', 'wallet.protection_enabled', 'security', 'success',
+    ['method_name'],
+    'Wallet protection enabled',
+    'Your wallet now requires {{method_name}} verification before sensitive actions.\n\nIf you did not make this change, secure your account immediately.',
+    ['in_app', 'email'],
+    'Wallet protection enabled'),
+
+  // Phrased around the secret being replaced rather than the method being
+  // switched: a rotation may keep the same method with a new secret, and "was
+  // changed to X" would be wrong in that case.
+  t('wallet.protection_changed', 'wallet.protection_changed', 'security', 'warning',
+    ['method_name'],
+    'Wallet protection changed',
+    'The secret protecting your wallet was replaced. It is now {{method_name}}.\n\nAny older PIN or cipher pattern for this account no longer unlocks it. If you did not make this change, secure your account immediately.',
+    ['in_app', 'email'],
+    'Wallet protection changed'),
 ];
 
 // ─── MALLCOIN (MLCNS) ────────────────────────────────────────────────

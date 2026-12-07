@@ -225,7 +225,7 @@ async function cancelHeldWithdrawal(withdrawal, { reason }) {
 /**
  * Re-initiate the M-Pesa payout for a withdrawal whose sell already broadcast
  * (the user's MLCNS has been sold, only the KES is missing). Mirrors
- * POST /api/admin/withdrawals/:id/retry-payout — the same action a treasury
+ * POST /api/admin/withdrawals/:id/retry — the same action a treasury
  * admin would take, performed on the deadline instead of whenever someone
  * notices.
  */

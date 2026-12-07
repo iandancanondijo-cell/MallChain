@@ -9,9 +9,10 @@ const campaignLifecycle = require('./campaignLifecycle');
 const { syncMallPointAccount, requireWalletAddress } = require('./mallpointsService');
 const { getMallpointPriceKes } = require('./economyConstants');
 const validatorEligibility = require('./validatorEligibility');
+const logger = require('../utils/logger');
 
 /**
- * Mines "Proof Reviewer" content-review game: random 6-reviewer assignment,
+ * Mines "Proof Reviewer" content-review game: random assignment to a few reviewers,
  * reputation-weighted voting with a majority threshold, and reward/penalty
  * payout. Builds on top of the pre-existing (previously unwired) task
  * assignment/voting scaffolding in routes/taskAssignment.js and
@@ -31,12 +32,127 @@ const APPROVAL_THRESHOLD = Number(process.env.MINES_REVIEWER_THRESHOLD || 0.6); 
 const MISSED_VOTE_PENALTY = 5; // reputation points deducted for a no-show
 const SUSPEND_AFTER_MISSES = 3; // consecutive no-shows before stake is suspended
 const REVIEWERS_PER_TASK = 6;
+// The highest a passed capacity poll may raise the number above that (see
+// jobs/reviewCapacityPoll.js). A ceiling is the only thing stopping a run of
+// YES votes from turning every submission into a survey of the whole pool, which
+// would slow assignment down instead of relieving the backlog it was voted for.
+const REVIEWERS_PER_TASK_CEILING = Number(process.env.MINES_REVIEWERS_PER_TASK_CEILING || 12);
 const VOTING_WINDOW_MS = 48 * 60 * 60 * 1000; // matches the existing manual-assign convention
+// A reviewer seat is a fixed term, not a permanent licence: the pool is small,
+// the work is paid, and everyone approved should get a turn at it. At the end of
+// REVIEWER_TERM_DAYS jobs/reviewerTerm.js releases the whole stake and the
+// account waits REVIEWER_RESTAKE_COOLDOWN_HOURS before bonding again.
+const REVIEWER_TERM_DAYS = Number(process.env.MINES_REVIEWER_TERM_DAYS || 19);
+const REVIEWER_RESTAKE_COOLDOWN_HOURS = Number(process.env.MINES_REVIEWER_RESTAKE_COOLDOWN_HOURS || 12);
+
+/** When a term that starts (or started) at `from` stops. */
+function reviewerTermEndsAt(from = new Date()) {
+  return new Date(from.getTime() + REVIEWER_TERM_DAYS * 24 * 60 * 60 * 1000);
+}
+
+/** Earliest date a seat that was given up at `droppedAt` may be filled again. */
+function reviewerRestakeEligibleAt(droppedAt = new Date()) {
+  return new Date(droppedAt.getTime() + REVIEWER_RESTAKE_COOLDOWN_HOURS * 60 * 60 * 1000);
+}
+
+/**
+ * How many reviewers a submission goes to right now: the base rule plus whatever
+ * a passed capacity poll granted (models/ReviewCapacityState.js).
+ *
+ * Read per assignment rather than cached, because the grant has to take effect on
+ * the next submission and not on the next deploy. An unreadable state document
+ * falls back to the constant — losing the bonus is a slowdown, whereas inventing
+ * one would pay reviewers who were never voted in.
+ */
+async function effectiveReviewersPerTask() {
+  try {
+    // Required lazily: this module is loaded by route files whose tests stub the
+    // model layer, and a capacity-poll schema must not be a load-time dependency
+    // of reviewing a submission.
+    const ReviewCapacityState = require('../models/ReviewCapacityState');
+    const state = await ReviewCapacityState.findOne({ _id: 'singleton' }).lean();
+    const bonus = Math.max(0, Math.floor(Number(state?.bonusReviewers) || 0));
+    return Math.min(REVIEWERS_PER_TASK + bonus, REVIEWERS_PER_TASK_CEILING);
+  } catch (err) {
+    logger.warn('minesReviewService', 'reviewer capacity state unreadable, using the base rule', {
+      error: err.message, reviewersPerTask: REVIEWERS_PER_TASK,
+    });
+    return REVIEWERS_PER_TASK;
+  }
+}
 
 function voteRewardMlpts() {
   const priceKes = getMallpointPriceKes();
   if (!(priceKes > 0)) return 0;
   return Math.round((VOTE_REWARD_KES / priceKes) * 1000) / 1000;
+}
+
+/**
+ * What a seat counts for in a task's review pool: the bond it actually holds.
+ * A row whose bond is no longer recorded falls back to the minimum its bond had
+ * to reach to open the seat, so a reviewer is never paid a zero share for work
+ * they did while seated.
+ */
+function stakeWeight(reviewer) {
+  const staked = Number(reviewer?.stakedAmount);
+  if (staked > 0) return staked;
+  const minimum = Number(reviewer?.minRequiredStake);
+  return minimum > 0 ? minimum : 0;
+}
+
+/**
+ * Split one task's reviewer pool by stake: bond a 100 MLPTS seat and the same
+ * vote pays exactly twice what a 50 MLPTS seat pays.
+ *
+ * Weights are the reviewers whose vote matched the majority, so the pool stays
+ * `matcherCount × voteRewardMlpts()` — the same total a task issued under the
+ * flat per-vote rule. Only the distribution changes; no task ever pays more
+ * because some reviewer bonded more, and dissenters and no-shows still get
+ * nothing.
+ *
+ * MLPTS are handed out in 0.001 units, so the split is computed in milli-MLPTS
+ * and the units left over by rounding go to the largest remainders (a tie going
+ * to the bigger bond). Σ shares therefore equals the pool exactly — rounding can
+ * neither mint a fraction nor strand one.
+ *
+ * @param {number} poolMlpts total to divide
+ * @param {Array<{id: string, weight: number}>} entries one per paid reviewer
+ * @returns {Map<string, number>} id -> MLPTS share
+ */
+function reviewerPayShares(poolMlpts, entries) {
+  const shares = new Map(entries.map((entry) => [entry.id, 0]));
+  if (!(poolMlpts > 0) || entries.length === 0) return shares;
+
+  const pool = Math.round(poolMlpts * 1000);
+  let weights = entries.map((entry) => Math.max(0, Number(entry.weight) || 0));
+  // Nothing to weigh anywhere (every seat released before this task settled) —
+  // split evenly rather than pay real votes zero.
+  if (weights.every((weight) => weight <= 0)) weights = weights.map(() => 1);
+  const total = weights.reduce((sum, weight) => sum + weight, 0);
+
+  const exact = weights.map((weight) => (pool * weight) / total);
+  const units = exact.map(Math.floor);
+  let leftover = pool - units.reduce((sum, unit) => sum + unit, 0);
+
+  const byRemainder = exact
+    .map((value, index) => ({ index, remainder: value - units[index], weight: weights[index] }))
+    .sort((a, b) => b.remainder - a.remainder || b.weight - a.weight);
+  for (let i = 0; leftover > 0 && i < byRemainder.length; i += 1, leftover -= 1) {
+    units[byRemainder[i].index] += 1;
+  }
+
+  entries.forEach((entry, index) => shares.set(entry.id, units[index] / 1000));
+  return shares;
+}
+
+/**
+ * What an MLPTS amount is worth in KES at the current peg — for copy that quotes
+ * a fiat figure, which has to track the price rather than repeat the promise made
+ * when the reward policy was written.
+ */
+function kesValue(mlpts) {
+  const priceKes = getMallpointPriceKes();
+  return priceKes > 0 ? Math.round(mlpts * priceKes * 100) / 100 : 0;
 }
 
 /** Reputation (0-100) -> vote weight, floored so a brand-new reviewer (default 50) still counts meaningfully. */
@@ -86,7 +202,7 @@ function shuffle(arr) {
 }
 
 /**
- * Randomly assign up to REVIEWERS_PER_TASK eligible reviewers to a
+ * Randomly assign up to effectiveReviewersPerTask() eligible reviewers to a
  * freshly-submitted task, excluding the submitter. "Eligible" is both halves of
  * the validator rule (see services/validatorEligibility.js): staked AND approved
  * by an admin. The stake-only query this replaces paid MLPTS to anyone who
@@ -114,7 +230,8 @@ async function autoAssignReviewers(task) {
 
   if (eligible.length === 0) return task;
 
-  const picked = shuffle(eligible).slice(0, REVIEWERS_PER_TASK);
+  const perTask = await effectiveReviewersPerTask();
+  const picked = shuffle(eligible).slice(0, perTask);
   const votingDeadline = new Date(Date.now() + VOTING_WINDOW_MS);
 
   task.assigned_validators = picked.map((r) => r.validator_id);
@@ -173,6 +290,61 @@ async function assignPendingTasks(limit = 10) {
     }
   }
   return assigned;
+}
+
+/**
+ * Take a reviewer off the rounds that are still open to them, leaving the ones
+ * they already voted in untouched.
+ *
+ * A seat can be given up while rounds are mid-flight (the term expiring here, an
+ * admin withdrawing approval elsewhere). Two things go wrong if the name is left
+ * on the row: checkAndResolve only settles early when EVERY assigned reviewer has
+ * voted, so a departed reviewer strands the round until its 48h deadline; and the
+ * deadline path then books them a no-show — reputation penalty and, at three in a
+ * row, a suspension they cannot act on because the seat is already gone.
+ *
+ * Votes they did cast stay, and so does their claim on settle(): the reward is
+ * paid per reviewer id, not per active stake, which is what lets a term-end drop
+ * hand back the seat without forfeiting anything already earned.
+ *
+ * A round emptied this way returns to 'none' rather than sitting assigned to
+ * nobody, so assignPendingTasks() re-hands it to whoever is left in the pool.
+ */
+async function releaseReviewerFromOpenAssignments(validatorId) {
+  const open = await TaskSubmission.find({
+    assigned_validators: validatorId,
+    assignment_status: { $in: ['assigned', 'voting'] },
+    [`validator_votes.${validatorId}`]: { $exists: false },
+  }).select('_id assigned_validators').lean();
+
+  let released = 0;
+  for (const row of open) {
+    const remaining = (row.assigned_validators || []).map(String).filter((id) => id !== String(validatorId));
+    const fields = remaining.length > 0
+      ? { assigned_validators: remaining, votes_required: remaining.length }
+      : { assigned_validators: [], votes_required: 0, assignment_status: 'none' };
+    try {
+      // Re-checked in the filter: a round that settled between the read above and
+      // this write must not be pulled back out of its terminal state.
+      const updated = await TaskSubmission.findOneAndUpdate(
+        { _id: row._id, assignment_status: { $in: ['assigned', 'voting'] } },
+        { $set: fields },
+        { new: true }
+      ).lean();
+      if (!updated) continue;
+      released += 1;
+      // Removing a name may complete the round (it needed only this reviewer's
+      // abstained vote, or emptied it). Letting it resolve now is the point —
+      // the submitter should not wait out a deadline for a reviewer who is gone.
+      await checkAndResolve(updated).catch(() => {});
+    } catch (err) {
+      // One bad row cannot hold up the seat being given up; the sweep reports it.
+      logger.warn('minesReviewService', 'failed to release reviewer from a round', {
+        validatorId: String(validatorId), taskId: String(row._id), error: err.message,
+      });
+    }
+  }
+  return released;
 }
 
 /**
@@ -268,6 +440,24 @@ async function settle(task, { approved, reason }) {
           : reason || 'Your Mines submission did not pass reviewer vote',
       });
 
+      // Pay is per task, not per vote: the reviewers who ended up on the winning
+      // side share one pool, weighted by how much each bonded. The split is
+      // computed here, before anyone is paid, because a share depends on what
+      // every other matching reviewer holds. Read inside the transaction so the
+      // bonds used are the ones in force when this task settled.
+      const reviewerRows = await MinesReviewer.find({ validator_id: { $in: assignedIds } })
+        .session(session)
+        .lean();
+      const seatsById = new Map(reviewerRows.map((row) => [String(row.validator_id), row]));
+      const paidMatcherIds = assignedIds.filter((reviewerId) => {
+        const cast = votes[reviewerId];
+        return cast !== undefined && (cast === 'yes') === approved && seatsById.has(reviewerId);
+      });
+      const shares = reviewerPayShares(
+        paidMatcherIds.length * voteRewardMlpts(),
+        paidMatcherIds.map((reviewerId) => ({ id: reviewerId, weight: stakeWeight(seatsById.get(reviewerId)) }))
+      );
+
       for (const reviewerId of assignedIds) {
         const cast = votes[reviewerId];
         if (cast === undefined) {
@@ -292,11 +482,12 @@ async function settle(task, { approved, reason }) {
 
         const matchedMajority = (cast === 'yes') === approved;
         if (matchedMajority) {
-          const rewardMlpts = voteRewardMlpts();
+          const rewardMlpts = shares.get(String(reviewerId)) || 0;
+          const bond = stakeWeight(seatsById.get(reviewerId));
           const reviewer = await MinesReviewer.findOneAndUpdate(
             { validator_id: reviewerId },
             { $inc: { total_earnings: rewardMlpts }, $set: { missedVoteStreak: 0 } },
-            { session, new: true }
+            { session, returnDocument: 'after' }
           );
           if (reviewer) {
             // GATE 61: Atomic balance credit + MallPointAccount sync for reviewer
@@ -318,7 +509,7 @@ async function settle(task, { approved, reason }) {
                   type: 'credit',
                   amount: rewardMlpts,
                   currency: 'MLPTS',
-                  description: 'Mines review reward — vote matched the weighted majority',
+                  description: `Mines review reward — share of the task pool for a vote that matched the majority (bond ${bond} MLPTS)`,
                 },
               ],
               { session }
@@ -327,7 +518,7 @@ async function settle(task, { approved, reason }) {
               userId: reviewerId,
               kind: 'mines',
               title: 'Review reward',
-              body: `Your vote matched the weighted majority — +${rewardMlpts} MLPTS (KSh ${VOTE_REWARD_KES})`,
+              body: `Your vote matched the majority — +${rewardMlpts} MLPTS (about KSh ${kesValue(rewardMlpts)}) from this task's review pool. The pool is split by stake, so a ${bond} MLPTS bond earns a bigger share than a smaller one on the same task.`,
             });
           }
         } else {
@@ -405,17 +596,27 @@ module.exports = {
   MIN_REVIEWER_STAKE,
   VOTE_REWARD_KES,
   voteRewardMlpts,
+  stakeWeight,
+  reviewerPayShares,
+  kesValue,
   APPROVAL_THRESHOLD,
   MISSED_VOTE_PENALTY,
   SUSPEND_AFTER_MISSES,
   REVIEWERS_PER_TASK,
+  REVIEWERS_PER_TASK_CEILING,
+  effectiveReviewersPerTask,
   VOTING_WINDOW_MS,
+  REVIEWER_TERM_DAYS,
+  REVIEWER_RESTAKE_COOLDOWN_HOURS,
+  reviewerTermEndsAt,
+  reviewerRestakeEligibleAt,
   computeWeight,
   computeReputationStats,
   refreshReviewerStats,
   shuffle,
   autoAssignReviewers,
   assignPendingTasks,
+  releaseReviewerFromOpenAssignments,
   checkAndResolve,
   settle,
 };

@@ -1719,7 +1719,15 @@ router.get('/withdrawals', requireCategory('treasury'), async (req, res) => {
   try {
     const { status, page = 0, limit = 100 } = req.query;
     const query = {};
-    if (status) query.status = status;
+    // A comma-separated list is the "everything still owed money" filter the
+    // treasury window needs: `failed` is the historical shape of a refused
+    // payout (the user's MLCNS was sold and no KES was sent), and the ceiling
+    // sweep does not touch it, so hiding those rows would make the only
+    // available fix — recording a manual payment — unreachable.
+    if (status) {
+      const statuses = String(status).split(',').map((s) => s.trim()).filter(Boolean);
+      query.status = statuses.length > 1 ? { $in: statuses } : statuses[0];
+    }
 
     const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
     const skip = Math.max(Number(page) || 0, 0) * safeLimit;
@@ -1770,8 +1778,19 @@ router.post('/withdrawals/:id/retry', requireCategory('treasury'), limiters.stri
   try {
     const withdrawal = await WithdrawalRequest.findById(req.params.id);
     if (!withdrawal) return res.status(404).json({ ok: false, error: 'Withdrawal not found' });
-    if (withdrawal.status !== 'failed') {
-      return res.status(409).json({ ok: false, error: `Only a failed withdrawal can be retried (current status: ${withdrawal.status})` });
+    // Two shapes need a retry, and both are "the MLCNS is gone and the KES is
+    // owed": a record closed as failed, and one held for review after a payout
+    // that never started (sellExecutionService leaves it `pending_review` so the
+    // SLA sweep can see it). A `pending_review` with no sellTxHash was never
+    // broadcast, so re-pushing it would pay for a sell that did not happen —
+    // that one goes through settle-now instead, which cancels it.
+    const retryable = withdrawal.status === 'failed'
+      || (withdrawal.status === 'pending_review' && Boolean(withdrawal.sellTxHash));
+    if (!retryable) {
+      return res.status(409).json({
+        ok: false,
+        error: `Only a withdrawal whose sell broadcast but whose payout did not can be retried (current status: ${withdrawal.status})`,
+      });
     }
 
     // Wallet-age withdrawal rule — a retry initiates the same real B2C payout
@@ -1786,6 +1805,17 @@ router.post('/withdrawals/:id/retry', requireCategory('treasury'), limiters.stri
         error: describeWalletAgeBlock(ageCheck),
         code: ageCheck.code,
         details: ageCheck,
+      });
+    }
+
+    // A refund in flight or already on chain disqualifies a retry outright: the
+    // holder would then have their MLCNS back AND receive the KES for the same
+    // sale. `refundState` is set before anything is signed, so this cannot race
+    // the refund into existence (see services/withdrawalRefundService.js).
+    if (withdrawal.refundState && withdrawal.refundState !== 'abandoned') {
+      return res.status(409).json({
+        ok: false,
+        error: `This cash-out was returned to the holder as ${withdrawal.refundAmountMlcns} MLCNS (refund ${withdrawal.refundState}${withdrawal.refundTxHash ? `, tx ${withdrawal.refundTxHash}` : ''}) — retrying the payout would pay it twice.`,
       });
     }
 
@@ -1935,8 +1965,20 @@ router.post('/withdrawals/:id/resolve', requireCategory('treasury'), limiters.st
 
     const withdrawal = await WithdrawalRequest.findById(req.params.id);
     if (!withdrawal) return res.status(404).json({ ok: false, error: 'Withdrawal not found' });
-    if (withdrawal.status !== 'failed') {
-      return res.status(409).json({ ok: false, error: `Only a failed withdrawal can be manually resolved (current status: ${withdrawal.status})` });
+    // Two states can be resolved by hand, and they are the two where the
+    // platform genuinely owes the seller: a closed `failed` record, and a
+    // `pending_review` whose sell broadcast but whose payout could not be
+    // started (B2C credentials refused, price unverifiable, caps exceeded).
+    // Excluding the second would leave a sold-but-unpaid seller with no route
+    // to their money at all, which is the reported failure.
+    // `queued_liquidity` / `resign_required` are deliberately NOT resolvable
+    // here: nothing has been sold yet, so settle-now (which cancels cleanly and
+    // leaves the MLCNS in the wallet) is the correct action.
+    if (!['failed', 'pending_review'].includes(withdrawal.status)) {
+      return res.status(409).json({
+        ok: false,
+        error: `Only a failed or payout-held withdrawal can be manually resolved (current status: ${withdrawal.status}). A cash-out that has not broadcast yet is closed with settle-now, which leaves the MLCNS in the wallet.`,
+      });
     }
 
     withdrawal.status = outcome;
@@ -2000,6 +2042,74 @@ router.post('/withdrawals/:id/resolve', requireCategory('treasury'), limiters.st
       });
     }
     return res.json({ ok: true, withdrawal });
+  } catch (err) {
+    if (respondDriverError(res, err)) return;
+    logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
+    return res.status(500).json({ ok: false, error: 'internal error' });
+  }
+});
+
+// Returns a dead cash-out's MLCNS to the holder's wallet ON-CHAIN — the action
+// /withdrawals/:id/resolve can only record. The payout callback and the hourly
+// sweep (jobs/withdrawalRefundSweeper.js) normally do this by themselves; this
+// is for the row a treasury admin has decided will never be paid, or one the
+// sweep could not sign (Vault sealed, treasury short) and has now fixed.
+//
+// Whether the holder is owed anything is the service's call, not the caller's:
+// a withdrawal whose sell never broadcast still has its MLCNS in the wallet, and
+// sending more would mint it. Its refundState claim makes a double-click or a
+// concurrent sweep pay once.
+router.post('/withdrawals/:id/refund', requireCategory('treasury'), limiters.strict, async (req, res) => {
+  try {
+    const withdrawal = await WithdrawalRequest.findById(req.params.id);
+    if (!withdrawal) return res.status(404).json({ ok: false, error: 'Withdrawal not found' });
+
+    const { refundFailedWithdrawal } = require('../services/withdrawalRefundService');
+    const outcome = await refundFailedWithdrawal(withdrawal, {
+      trigger: 'admin_retry',
+      actor: req.user?.email || String(req.user?._id || 'admin'),
+    });
+
+    if (outcome.action === 'refunded') {
+      await auditLog('withdrawal_refunded_onchain', req.user, {
+        withdrawalId: withdrawal.withdrawalId,
+        amountMlcns: outcome.amountMlcns,
+        refundTxHash: outcome.txHash,
+      });
+      chainAudit(req, 'admin_withdrawal_refund', `withdrawal:${withdrawal.withdrawalId}`, {
+        amountMlcns: outcome.amountMlcns,
+        refundTxHash: outcome.txHash,
+      });
+      return res.json({ ok: true, outcome, withdrawal: await WithdrawalRequest.findById(req.params.id) });
+    }
+
+    await auditLog('withdrawal_refund_attempt', req.user, {
+      withdrawalId: withdrawal.withdrawalId,
+      outcome: outcome.action,
+      reason: outcome.reason,
+    }, 'failure');
+    chainAudit(req, 'admin_withdrawal_refund', `withdrawal:${withdrawal.withdrawalId}`, {
+      outcome: outcome.action,
+      reason: outcome.reason,
+    });
+
+    if (outcome.action === 'retry_scheduled') {
+      return res.status(202).json({ ok: false, code: 'refund_retry_scheduled', outcome });
+    }
+    return res.status(409).json({ ok: false, error: outcome.reason || 'this cash-out cannot be refunded', outcome });
+  } catch (err) {
+    if (respondDriverError(res, err)) return;
+    logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
+    return res.status(500).json({ ok: false, error: 'internal error' });
+  }
+});
+
+// What the platform still owes holders in MLCNS after payouts died, and what it
+// has stopped retrying. Read-only; the sweep itself runs hourly.
+router.get('/withdrawals/refund-backlog', requireCategory('treasury'), async (req, res) => {
+  try {
+    const { getRefundBacklog } = require('../services/withdrawalRefundService');
+    return res.json({ ok: true, ...(await getRefundBacklog({ limit: req.query.limit })) });
   } catch (err) {
     if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });

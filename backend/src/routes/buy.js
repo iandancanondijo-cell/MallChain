@@ -49,6 +49,7 @@ const {
   userIdForAddress,
 } = require('../services/activityEvents');
 const { isPoolCapReached, getPoolCapStatus } = require('../services/liquidityPoolCapService');
+const { requireVerifiedWalletForCashout } = require('../services/unverifiedSpendService');
 
 const {
   apiBaseUrl: SAFARICOM_API,
@@ -203,6 +204,8 @@ async function initiateMpesaRequest(purchase, phone, amount, description) {
       notifyHolder(purchase.walletAddress, emitMlcnsPurchaseFailed, {
         user_safe_reason: message,
         payment_status: 'not delivered',
+        eventId: `purchase.failed:${purchase._id}`,
+        referenceId: String(purchase._id),
       });
       const err = new Error(message);
       err.status = 400;
@@ -229,6 +232,10 @@ async function initiateMpesaRequest(purchase, phone, amount, description) {
       payment_amount: purchase.fiatAmount,
       payment_currency: purchase.currency || 'KES',
       purchase_status: 'awaiting PIN on your phone',
+      // Keyed to the purchase record, so a client retry of this route cannot
+      // stack a second "we started your payment" email on the first.
+      eventId: `purchase.initiated:${purchase._id}`,
+      referenceId: String(purchase._id),
     });
 
     return { ok: true, paymentId, status: 'payment_initiated', raw: resp, providerMode: 'live' };
@@ -316,6 +323,29 @@ async function ensureLiquidityReconciliation(purchase, reason) {
 async function saleSummary(sale) {
   if (!sale) return null;
   const { payout } = await syncSaleWithPayout(sale);
+  // The payout row only exists once Safaricom has accepted a request, so it
+  // cannot answer "what happened to this cash-out" for the cases that matter
+  // most (payout never started, held for retry, closed as failed). The
+  // withdrawal is the record that carries that state, and it is the one the
+  // user is waiting on.
+  const withdrawal = await WithdrawalRequest.findOne({ saleId: sale.saleId })
+    .select('withdrawalId status notes payoutRef amountKes slaDeadlineAt createdAt refundState refundAmountMlcns refundTxHash refundedAt')
+    .lean();
+
+  const paidThrough = payout?.payoutStatus === 'succeeded';
+  const payoutRejected = payout?.payoutStatus === 'failed';
+  // 'broadcasted' means the MLCNS left the wallet and no B2C request is in
+  // flight — reporting that verbatim as an overall status reads as "done" to
+  // any client, so the unpaid state gets its own name.
+  const overallStatus = paidThrough
+    ? 'completed'
+    : payoutRejected
+      ? 'failed'
+      : payout?.payoutStatus === 'initiated'
+        ? 'payout_initiated'
+        : sale.status === 'broadcasted'
+          ? 'payout_pending'
+          : sale.status;
 
   return {
     saleId: sale.saleId,
@@ -323,14 +353,25 @@ async function saleSummary(sale) {
     amountMlcns: sale.amount,
     phone: MallcoinSale.decryptPhone(sale).phone || null,
     status: sale.status,
-    overallStatus:
-      payout?.payoutStatus === 'succeeded'
-        ? 'completed'
-        : payout?.payoutStatus === 'failed'
-          ? 'failed'
-          : payout?.payoutStatus === 'initiated'
-            ? 'payout_initiated'
-            : sale.status,
+    overallStatus,
+    // Split so a client cannot read the on-chain leg as the payment: `sold` is
+    // what happened to the MLCNS, `moneySent` is what happened to the KES.
+    sold: ['broadcasted', 'completed'].includes(sale.status) || Boolean(sale.txHash),
+    moneySent: paidThrough,
+    withdrawalId: withdrawal?.withdrawalId || null,
+    withdrawalStatus: withdrawal?.status || null,
+    // `overallStatus: 'failed'` stops being the whole story once the sold MLCNS is
+    // signed back to the wallet: the client needs the refund's own state and tx to
+    // tell "lost the money" from "paid back" (services/withdrawalRefundService.js).
+    refund: withdrawal?.refundState
+      ? {
+        state: withdrawal.refundState,
+        amountMlcns: withdrawal.refundAmountMlcns ?? null,
+        txHash: withdrawal.refundTxHash || null,
+        refundedAt: withdrawal.refundedAt || null,
+      }
+      : null,
+    resolveBy: withdrawal?.slaDeadlineAt || withdrawal?.createdAt || null,
     txHash: sale.txHash || null,
     burnAmount: sale.burnAmount || 0,
     treasuryAmount: sale.treasuryAmount || 0,
@@ -516,6 +557,10 @@ async function handleReservedCredit({ quoteId, walletAddress, creditMlcns }) {
     payment_currency: purchase.currency || 'KES',
     purchase_reference: result.transfer?.txHash || purchase.mpesaRef,
     mlcns_balance: result.balance?.availableDisplay,
+    // The transfer hash is the credit's identity; fall back to the purchase id
+    // so a credit recorded without a hash still dedups against its own retries.
+    eventId: `purchase.confirmed:${result.transfer?.txHash || purchase._id}`,
+    referenceId: result.transfer?.txHash || purchase.mpesaRef || String(purchase._id),
   });
 
   return { ok: true, success: true, txHash: result.transfer?.txHash, balance: result.balance, liquidity: liquidityResult };
@@ -761,6 +806,15 @@ router.get('/sell/preview', async (req, res) => {
       ? await requireApprovedAmlReview(sellerAddress, estimatedKes)
       : { ok: true, required: false, thresholdKes: AML_WITHDRAWAL_THRESHOLD_KES, reviewId: null, reviewStatus: 'none' };
     const walletLinked = sellerAddress ? Boolean(await User.findOne({ walletAddress_blind: blindIndex(sellerAddress) }).select('_id').lean()) : false;
+    let cashoutVerification = { verified: false, required: true };
+    if (sellerAddress) {
+      try {
+        await requireVerifiedWalletForCashout(sellerAddress);
+        cashoutVerification = { verified: true, required: false };
+      } catch (error) {
+        if (error.code !== 'kyc_verification_required') throw error;
+      }
+    }
     // Wallet-age rule (services/walletAgeService.js) — reported here so the
     // withdrawal screen can name the unlock date instead of failing on submit.
     const walletAgeCheck = await checkWalletWithdrawalAge(sellerAddress);
@@ -781,6 +835,7 @@ router.get('/sell/preview', async (req, res) => {
       burnAmount,
       treasuryAmount,
       payoutConfigured: isPayoutConfigured(),
+      cashoutVerification,
       note: 'Estimate only — confirmed on submission.',
       minimum: minimumCheck,
       rateLimit: rateLimitCheck,
@@ -834,6 +889,15 @@ router.get('/sell/preview', async (req, res) => {
 router.post('/sell', limiters.financial, validate(schemas.sell), async (req, res) => {
   try {
     const { sellerAddress, amount, txBytes, phone } = req.validatedBody;
+
+    try {
+      await requireVerifiedWalletForCashout(sellerAddress);
+    } catch (error) {
+      if (error.code === 'kyc_verification_required') {
+        return res.status(error.status).json({ error: error.code, message: error.message, details: error.details });
+      }
+      throw error;
+    }
 
     if (!isPayoutConfigured()) {
       return res.status(503).json({ error: 'Safaricom cash-out is not configured yet' });
@@ -1011,6 +1075,14 @@ router.post('/sell/:saleId/resign', limiters.financial, async (req, res) => {
     // to re-enter the queue by presenting a fresh signature, otherwise the
     // 29-day clock would be a one-time submission check instead of a real
     // block on the cash-out.
+    try {
+      await requireVerifiedWalletForCashout(withdrawal.walletAddress || sale.sellerAddress);
+    } catch (error) {
+      if (error.code === 'kyc_verification_required') {
+        return res.status(error.status).json({ error: error.code, message: error.message, details: error.details });
+      }
+      throw error;
+    }
     const resignAgeCheck = await checkWalletWithdrawalAge(withdrawal.walletAddress || sale.sellerAddress);
     if (!resignAgeCheck.ok) {
       return res.status(403).json({

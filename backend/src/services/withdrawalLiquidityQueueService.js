@@ -125,10 +125,17 @@ async function releaseQueuedWithdrawal(withdrawal) {
     estimatedKes: withdrawal.amountKes,
   });
 
-  if (result.status === 200) {
+  // 200 = sold and payout in flight, 202 = sold and payout held for retry. Both
+  // mean the queue did its job (the signature was broadcast and the withdrawal
+  // left the queue), so neither may be reported as a failed release — a release
+  // that "failed" after broadcasting would be re-tried by the next scan and
+  // sell the same MLCNS twice.
+  if (result.status === 200 || result.status === 202) {
     await notifyWithdrawalStateChange(withdrawal, {
       title: 'Withdrawal released',
-      body: 'Pool liquidity has recovered — your withdrawal is now processing.',
+      body: result.status === 202
+        ? 'Pool liquidity has recovered and your MLCNS was cashed out. The M-Pesa payment is queued and will be sent shortly.'
+        : 'Pool liquidity has recovered — your withdrawal is now processing.',
     });
     return { ok: true };
   }

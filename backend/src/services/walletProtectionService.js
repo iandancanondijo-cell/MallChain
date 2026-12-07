@@ -6,6 +6,19 @@ const WalletProtectionOperation = require('../models/WalletProtectionOperation')
 const { logAuditEvent } = require('./auditLogService');
 
 const METHODS = Object.freeze(['pin', 'cipher']);
+const METHOD_LABELS = Object.freeze({ pin: 'PIN', cipher: 'cipher pattern' });
+
+/**
+ * Wallet protection changes are emailed, not just shown in-app. Lazy-required so
+ * the notification engine stays out of this module's load path (and out of any
+ * test that only exercises hashing), and fire-and-forget so a Brevo or Mongo
+ * outage can never fail a protection write the user already completed.
+ */
+function emitProtection(userId, eventType, data) {
+  const { emit } = require('./activityEvents');
+  emit(eventType, userId, data).catch(() => {});
+}
+
 const BCRYPT_HASH = /^\$2[aby]\$(0[4-9]|1[0-5])\$[./A-Za-z0-9]{53}$/;
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{16,128}$/;
 
@@ -327,10 +340,9 @@ async function enrollWalletProtection(userId, input, req) {
     }
 
     // A legacy (pre-versioning) record may be REPLACED by its own owner. This
-    // endpoint already runs behind requireAuth + requireVerifiedKyc, the real
-    // keys never left the device, and the stored hash only throttles guesses —
-    // so replacing it grants nothing an authenticated owner did not already
-    // control. It is also the only way back: rotate needs a proof of a hash
+    // This endpoint runs behind requireAuth. The real keys never left the
+    // device, and the stored hash only throttles guesses — so replacing it
+    // grants nothing an authenticated owner did not already control. It is also the only way back: rotate needs a proof of a hash
     // that (having been written by the old unconditional set-pin) may no longer
     // match anything, and the ciphertext on disk stays locked behind it.
     const wallet = user.wallet || {};
@@ -395,6 +407,12 @@ async function enrollWalletProtection(userId, input, req) {
       details: { method, previousVersion: state.protectionVersion, newVersion: 1, replacedLegacy: legacy, recovery },
       outcome: 'success',
     }, req);
+    // What protects the wallet is exactly the thing an attacker changes first
+    // and the owner notices last, so this is emailed rather than in-app only.
+    emitProtection(String(userId), 'wallet.protection_enabled', {
+      method_name: METHOD_LABELS[method] || method,
+      eventId: `protection.enroll:${userId}:${operation?.id || operation?._id || 'new'}`,
+    });
     return { status: 200, body };
   } catch (error) {
     if (error instanceof WalletProtectionError) return failOperation(operation, error);
@@ -564,6 +582,12 @@ async function rotateWalletProtection(userId, input, req) {
       },
       outcome: 'success',
     }, req);
+    // The version number is a natural idempotency key: it only ever moves
+    // forward, and the CAS above means one write can produce one version.
+    emitProtection(String(userId), 'wallet.protection_changed', {
+      method_name: METHOD_LABELS[input.newMethod] || input.newMethod,
+      eventId: `protection.rotate:${userId}:${input.expectedVersion + 1}`,
+    });
     return { status: 200, body };
   } catch (error) {
     if (error instanceof WalletProtectionError) return failOperation(operation, error);

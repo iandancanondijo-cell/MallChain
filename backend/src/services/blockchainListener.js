@@ -2,8 +2,7 @@ const axios = require('axios')
 const Transaction = require('../models/transaction')
 const logger = require('../utils/logger')
 const { createBlockchainBackoff } = require('../utils/circuitBreaker')
-const { notify, notifyUser } = require('./notify')
-const User = require('../models/user')
+const activityEvents = require('./activityEvents')
 
 const CHAIN_REST = process.env.CHAIN_REST_URL || process.env.CHAIN_REST || 'http://localhost:1317'
 const BASE_POLL_INTERVAL_MS = Number(process.env.BLOCKCHAIN_LISTENER_INTERVAL_MS || 3000)
@@ -65,30 +64,31 @@ async function reconcilePendingTransactions() {
 
         // Send notification when transaction is confirmed or failed
         if (tx.userId && (tx.status === 'confirmed' || tx.status === 'failed')) {
-          const title = tx.status === 'confirmed'
-            ? 'Transaction Confirmed'
-            : 'Transaction Failed'
-          const body = tx.status === 'confirmed'
-            ? `Your transaction of ${tx.amount || ''} ${tx.denom || 'MLCNS'} has been confirmed on-chain.`
-            : `Your transaction failed: ${tx.error || 'Unknown error'}`
-
-          // In-app notification
-          await notify(tx.userId, { kind: 'transaction', title, body })
-
-          // Multi-channel notification (email, SMS, WhatsApp) based on user preferences
-          try {
-            const user = await User.findById(tx.userId).lean()
-            if (user) {
-              await notifyUser(user, {
-                kind: 'transaction',
-                title,
-                body,
-                category: 'transactions',
-              })
-            }
-          } catch (notifyErr) {
-            logger.warn('blockchainListener', 'Failed to send transaction notification', notifyErr, { txHash: tx.txHash, userId: tx.userId })
-          }
+          // This used to call notify() and then notifyUser() — and notifyUser()
+          // calls notify() itself, so every settled transaction was persisted
+          // twice in the inbox with a raw, template-less body. One template
+          // dispatch instead: it persists once, renders the catalogue wording,
+          // and reaches email. eventId is the tx hash plus the verdict, so a
+          // listener restart cannot email the same settlement twice.
+          const asset = tx.denom && tx.denom !== 'mln' ? tx.denom : 'MLCNS';
+          const payload = {
+            amount: tx.amount,
+            asset,
+            eventId: `chain.settled:${tx.txHash}:${tx.status}`,
+            referenceId: tx.txHash,
+          };
+          const dispatch = tx.status === 'confirmed'
+            ? activityEvents.emitTransferSent(tx.userId.toString(), {
+              ...payload,
+              recipient_display: activityEvents.displayAddress(tx.to),
+              transaction_status: 'confirmed on-chain',
+              tx_hash_short: String(tx.txHash).slice(0, 12),
+            })
+            : activityEvents.emitTransferFailed(tx.userId.toString(), {
+              ...payload,
+              user_safe_reason: activityEvents.userSafeReason(tx.error),
+            });
+          dispatch.catch(() => {});
         }
 
         if (global.io) {

@@ -62,6 +62,13 @@ jest.mock('../services/minesReviewService', () => ({
   // TypeError inside the route unless the mock carries the fn too.
   assignPendingTasks: jest.fn().mockResolvedValue(undefined),
   MIN_REVIEWER_STAKE: 50,
+  // The seat-rotation policy the stake/unstake routes read (see
+  // jobs/reviewerTerm.js). Inlined rather than required so a route test never
+  // loads the review service's model graph.
+  REVIEWER_TERM_DAYS: 19,
+  REVIEWER_RESTAKE_COOLDOWN_HOURS: 12,
+  reviewerTermEndsAt: (from = new Date()) => new Date(from.getTime() + 19 * 24 * 60 * 60 * 1000),
+  reviewerRestakeEligibleAt: (from = new Date()) => new Date(from.getTime() + 12 * 60 * 60 * 1000),
 }));
 
 jest.mock('../services/notify', () => ({

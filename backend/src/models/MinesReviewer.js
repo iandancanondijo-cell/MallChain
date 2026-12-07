@@ -22,6 +22,22 @@ const MinesReviewerSchema = new Schema({
   totalSlashed: { type: Number, default: 0 },
   missedVoteStreak: { type: Number, default: 0 },
 
+  // Term of service. A seat in the review pool is scarce and paid work, so it is
+  // held for a fixed window (REVIEWER_TERM_DAYS) and then given up automatically
+  // — see jobs/reviewerTerm.js, which returns the whole stake and starts the
+  // restake cooldown. All three are stamped/cleared together by the two writers:
+  // routes/taskAssignment.js (stake, voluntary unstake) and that job.
+  //   termStartedAt — when this stretch of active reviewing began (null once the
+  //                   seat is given up, so a later re-stake starts a fresh term)
+  //   termEndsAt    — termStartedAt + REVIEWER_TERM_DAYS; the sweep's due date
+  //   eligibleAgainAt — earliest next stake. Set when a seat is given up, whether
+  //                   the drop was forced (term end) or voluntary, because a
+  //                   cooldown that self-unstaking skipped would let one account
+  //                   hold a seat past its term by cycling instead.
+  termStartedAt: { type: Date, default: null },
+  termEndsAt: { type: Date, default: null },
+  eligibleAgainAt: { type: Date, default: null },
+
   // Mining validation stats
   tasks_assigned: { type: Number, default: 0 },
   tasks_voted: { type: Number, default: 0 },
@@ -49,6 +65,8 @@ const MinesReviewerSchema = new Schema({
 MinesReviewerSchema.index({ validator_address: 1 }, { sparse: true })
 MinesReviewerSchema.index({ moniker: 1 }, { sparse: true })
 MinesReviewerSchema.index({ stakeStatus: 1 })
+// The expiry sweep's query: active seats whose term has run out, soonest first.
+MinesReviewerSchema.index({ stakeStatus: 1, termEndsAt: 1 })
 MinesReviewerSchema.index({ mining_reputation: -1 })
 MinesReviewerSchema.index({ total_earnings: -1 })
 MinesReviewerSchema.index({ last_vote_at: -1 })

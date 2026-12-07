@@ -433,10 +433,21 @@ router.post('/convert', async (req, res) => {
         stage: 'liquidity_settled',
         status: 'success',
         poolId: 2,
+        userId: convertedUserId,
         walletAddress: address,
         amountMlcns: mlcoins,
         fiatAmount: kesValue,
         creditTxHash: credit?.transfer?.txHash,
+        // Both sides of the trade, journalled. The row used to store only the
+        // KES taken and the Mallcoin issued, so "how many Mallpoints left the
+        // system in March" could only be back-derived by dividing the KES by
+        // today's peg — wrong for every month the price moved. `mlptsRedeemed`
+        // is the number the holder actually gave up, at the rate that trade ran
+        // at, and it is what /api/mines/monthly and /api/mines/lifetime count.
+        metadata: {
+          mlptsRedeemed: pointsToConvert,
+          rateKesPerMlpts: mlcoinsPerPoint ? kesValue / pointsToConvert / mlcoinsPerPoint : null,
+        },
         note: 'Conversion settled; no pool-reserve change since no new fiat entered (ledger-based pool).',
       }).catch(() => {})
       const liquidityResult = { ledgerTracked: true }

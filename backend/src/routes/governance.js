@@ -41,4 +41,9 @@ router.get('/params', preventNoSQLInjection, governanceCtrl.getGovRules);
 // MLCNS staking pool, is what determines real governance vote weight.
 router.get('/voting-power/:address', preventNoSQLInjection, governanceCtrl.getVotingPower);
 
+// Off-chain capacity governance: reviewers voting on whether the review pool
+// should grow. Mounted here because it belongs on the same page, and it is NOT
+// x/gov — see routes/reviewerCapacity.js.
+router.use('/reviewer-capacity', require('./reviewerCapacity'));
+
 module.exports = router;

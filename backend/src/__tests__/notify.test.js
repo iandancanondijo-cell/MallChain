@@ -144,6 +144,41 @@ describe('notifyUser()', () => {
     await expect(notifyUser({ _id: 'user1', email: 'a@b.com' }, { title: 'X', body: 'y' })).resolves.toBeUndefined();
   });
 
+  test('records the email it actually sent on the notification row', async () => {
+    UserSettings.findOne.mockReturnValue(settingsQuery(null));
+    sendEmail.mockResolvedValue({ success: true, messageId: 'msg-1' });
+
+    await notifyUser({ _id: 'user1', email: 'a@b.com' }, { kind: 'mines', title: 'Reviewer term ended', body: 'Stake returned' });
+
+    // Wallet-affecting notices are audited from these rows: an email that went
+    // out but is not recorded reads as "the user was never told".
+    expect(Notification.findByIdAndUpdate).toHaveBeenCalledWith('n1', {
+      channels: { email: true, sms: false, whatsapp: false, inApp: true },
+      deliveryStatus: { email: 'sent', sms: 'skipped', whatsapp: 'skipped' },
+    });
+  });
+
+  test('records a rejected send as failed instead of leaving it on the default "skipped"', async () => {
+    UserSettings.findOne.mockReturnValue(settingsQuery(null));
+    sendEmail.mockResolvedValue({ success: false, error: 'provider rejected the payload' });
+
+    await notifyUser({ _id: 'user1', email: 'a@b.com' }, { title: 'X', body: 'y' });
+
+    expect(Notification.findByIdAndUpdate).toHaveBeenCalledWith('n1', {
+      channels: { email: true, sms: false, whatsapp: false, inApp: true },
+      deliveryStatus: { email: 'failed', sms: 'skipped', whatsapp: 'skipped' },
+    });
+  });
+
+  test('leaves the row alone when no channel was attempted', async () => {
+    UserSettings.findOne.mockReturnValue(settingsQuery({ notifications: { email: { badgeAlerts: false } } }));
+
+    await notifyUser({ _id: 'user1', email: 'a@b.com' }, { title: 'X', body: 'y' });
+
+    expect(sendEmail).not.toHaveBeenCalled();
+    expect(Notification.findByIdAndUpdate).not.toHaveBeenCalled();
+  });
+
   test('no-ops without throwing when user or title is missing', async () => {
     await expect(notifyUser(null, { title: 'X' })).resolves.toBeUndefined();
     await expect(notifyUser({ _id: 'user1' }, { title: '' })).resolves.toBeUndefined();

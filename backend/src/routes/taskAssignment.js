@@ -459,11 +459,66 @@ router.post('/tasks/:id/final-reject', requireAdmin, async (req, res) => {
 // models/MinesReviewer.js and services/minesReviewService.js.
 
 // Reviewer: stake MLPTS to become (or stay) eligible for random assignment
+//
+// Three gates, in this order, because each one is a different kind of "no": the
+// platform's approval of the account (only for a seat that is not already held),
+// the cooldown on a seat that was recently given up, and the MLPTS balance. Only
+// then does money move.
 router.post('/reviewer/stake', verifyToken, async (req, res) => {
   try {
     const amount = Number(req.body?.amount);
     if (!Number.isFinite(amount) || amount <= 0) {
       return res.status(400).json(fail('amount must be a positive number'));
+    }
+
+    const sitting = await MinesReviewer.findOne({ validator_id: req.userId }).lean();
+    const alreadySeated = sitting?.stakeStatus === 'active';
+
+    // Approval is the gate on BECOMING a reviewer, which is what the rule is for.
+    // An account already holding an active seat is not becoming anything, so it may
+    // top up its bond: refusing that would hold a seated reviewer hostage to the
+    // admin queue the moment they wanted to raise their weight per task, while
+    // assignment itself still requires the approval through the same allow-list
+    // (services/validatorEligibility.js).
+    if (!alreadySeated) {
+      let approvedForReview;
+      try {
+        approvedForReview = (await validatorEligibility.allowedAccountKeys()).has(String(req.userId));
+      } catch (e) {
+        // Failing open here would take money from someone for a role they cannot
+        // fill, so an unreadable allow-list refuses the stake rather than allowing
+        // it. (/reviewer/profile reads the same list and reports null instead — a
+        // read may be silent, a debit may not.)
+        logger.error('taskAssignment', { route: '/reviewer/stake', error: e.message });
+        return res.status(503).json({
+          ok: false,
+          code: 'approval_list_unavailable',
+          error: 'We could not check your validator approval just now, so nothing was staked. Try again in a few minutes.',
+        });
+      }
+      if (!approvedForReview) {
+        return res.status(403).json({
+          ok: false,
+          code: 'validator_approval_required',
+          error: 'A Mallchain admin must approve your validator application before you can fund a reviewer seat. Apply on the Validators page, then come back and stake.',
+        });
+      }
+    }
+
+    // The wait after a seat is given up — 19 days of reviewing (jobs/reviewerTerm.js)
+    // or a voluntary unstake. Enforced on restake rather than only announced,
+    // because a cooldown that unstaking skipped is not a rotation: one account
+    // could release and re-bond every few minutes and never give the seat up.
+    if (sitting?.eligibleAgainAt && new Date(sitting.eligibleAgainAt) > new Date()) {
+      const eligibleAgainAt = new Date(sitting.eligibleAgainAt);
+      const hoursLeft = Math.max(1, Math.ceil((eligibleAgainAt - Date.now()) / (60 * 60 * 1000)));
+      return res.status(409).json({
+        ok: false,
+        code: 'restake_cooldown',
+        eligible_again_at: eligibleAgainAt.toISOString(),
+        hours_left: hoursLeft,
+        error: `Your reviewer seat was given up less than ${minesReviewService.REVIEWER_RESTAKE_COOLDOWN_HOURS} hours ago, so another account gets this term. You can stake again in about ${hoursLeft} hour${hoursLeft === 1 ? '' : 's'}.`,
+      });
     }
 
     const session = await mongoose.startSession();
@@ -487,6 +542,17 @@ router.post('/reviewer/stake', verifyToken, async (req, res) => {
           { session, new: true, upsert: true }
         );
         reviewer.stakeStatus = reviewer.stakedAmount >= reviewer.minRequiredStake ? 'active' : 'unstaked';
+        if (reviewer.stakeStatus === 'active') {
+          // The term is counted from the moment the seat is first filled and a
+          // top-up does not extend it, or the longest-funded wallet would hold
+          // the seat by bonding more before day 19. Rows staked before terms
+          // existed have no termEndsAt and get one now, from now.
+          if (!reviewer.termEndsAt) {
+            reviewer.termStartedAt = new Date();
+            reviewer.termEndsAt = minesReviewService.reviewerTermEndsAt(reviewer.termStartedAt);
+          }
+          reviewer.eligibleAgainAt = null;
+        }
         await reviewer.save({ session });
 
         // GATE 61: Synchronize stake debit to MallPointAccount
@@ -545,6 +611,17 @@ router.post('/reviewer/unstake', verifyToken, async (req, res) => {
       await session.withTransaction(async () => {
         reviewer.stakedAmount -= amount;
         reviewer.stakeStatus = reviewer.stakedAmount >= reviewer.minRequiredStake ? 'active' : 'unstaked';
+        if (reviewer.stakeStatus !== 'active') {
+          // Stepping down early is still stepping down: the seat is open for
+          // someone else to fill, so it goes through the same wait as a term
+          // expiry (jobs/reviewerTerm.js). Above all, unstaking-and-restaking is
+          // how a 19-day rotation would be dodged if only the automatic drop
+          // paid for it. The earnings stay on the row — they are already in the
+          // caller's MLPTS balance, and any round still settling pays them.
+          reviewer.termStartedAt = null;
+          reviewer.termEndsAt = null;
+          reviewer.eligibleAgainAt = minesReviewService.reviewerRestakeEligibleAt(new Date());
+        }
         await reviewer.save({ session });
         const user = await User.findById(req.userId).session(session);
         await User.findByIdAndUpdate(req.userId, { $inc: { mlpts_balance: amount } }).session(session);
@@ -626,6 +703,19 @@ router.get('/reviewer/queue-summary', verifyToken, async (req, res) => {
 // can name the half that is missing. A failed allow-list read is null ("not
 // reported"), never false, because false would tell someone their application
 // was withdrawn when nothing checked it.
+//
+// The term window travels with it (see models/MinesReviewer.js and
+// jobs/reviewerTerm.js): a seat is held for REVIEWER_TERM_DAYS and then given up,
+// so `term_ends_at` is the reviewer's own expiry date and `eligible_again_at` is
+// the earliest they can bond again — the difference between "you are done" and
+// "you are locked out forever", which the page has to be able to say.
+//
+// `payout` is the pay rule as the settle path actually applies it, not a string
+// of copy. A reviewer chooses a bond on this page, and the only reason to choose
+// a bigger one is that a task's reviewer pool is split by bond. The page cannot
+// say that with numbers unless the server lends them: the per-reviewer pool unit
+// moves with MINES_REVIEWER_VOTE_REWARD_KES and the MLPTS oracle, so a hardcoded
+// figure in the UI would go stale the day either changes.
 router.get('/reviewer/profile', verifyToken, async (req, res) => {
   try {
     const reviewer = await MinesReviewer.findOne({ validator_id: req.userId }).lean();
@@ -646,10 +736,34 @@ router.get('/reviewer/profile', verifyToken, async (req, res) => {
       tasks_voted: 0,
       total_earnings: 0,
     };
+    const eligibleAgainAt = reviewer?.eligibleAgainAt ? new Date(reviewer.eligibleAgainAt) : null;
+    const coolingDown = Boolean(eligibleAgainAt && eligibleAgainAt > new Date());
+    const poolUnit = minesReviewService.voteRewardMlpts();
     return res.json(ok({
       ...base,
       validator_allowed: allowed,
       review_eligible: allowed === null ? null : allowed && staked,
+      term_days: minesReviewService.REVIEWER_TERM_DAYS,
+      restake_cooldown_hours: minesReviewService.REVIEWER_RESTAKE_COOLDOWN_HOURS,
+      term_started_at: reviewer?.termStartedAt || null,
+      term_ends_at: reviewer?.termEndsAt || null,
+      days_left_in_term: reviewer?.termEndsAt
+        ? Math.max(0, Math.ceil((new Date(reviewer.termEndsAt) - Date.now()) / (24 * 60 * 60 * 1000)))
+        : null,
+      eligible_again_at: eligibleAgainAt ? eligibleAgainAt.toISOString() : null,
+      restake_cooldown: coolingDown,
+      payout: {
+        // Each reviewer on the winning side of a task adds this much to that
+        // task's pool, and the pool is then divided by bond: two matching
+        // reviewers share 2 × poolUnit, and the larger bond takes the larger half.
+        per_reviewer_mlpts: poolUnit,
+        per_reviewer_kes: minesReviewService.kesValue(poolUnit),
+        reviewers_per_task: minesReviewService.REVIEWERS_PER_TASK,
+        // The live weight this seat carries in the split. 0 when unstaked — an
+        // unstaked account has no weight, it does not get the minimum for free.
+        bond_mlpts: Number(base.stakedAmount) || 0,
+        min_bond_mlpts: base.minRequiredStake || minesReviewService.MIN_REVIEWER_STAKE,
+      },
     }));
   } catch (e) { return respondFailure(res, e, fail); }
 });

@@ -105,6 +105,8 @@ async function processMpesaCallback(data) {
       .then((uid) => uid && emitMlcnsPurchaseFailed(uid, {
         user_safe_reason: purchase.reason,
         payment_status: 'declined',
+        eventId: `purchase.failed:${purchase._id}`,
+        referenceId: purchase.mpesaRef || purchase.paymentId || String(purchase._id),
       }))
       .catch(() => {});
   }

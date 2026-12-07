@@ -7,6 +7,12 @@ const { addLiquidityOnChain, removeLiquidityOnChain, toBaseUnits, getAddressFrom
 // a top-level require is cycle-free.
 const { getPoolReserveState } = require('../services/poolReserveService')
 const { initialMarketPrice, marketPriceFromCents } = require('../services/marketPriceContract')
+// Both liquidity routes are requireAdmin and carry a caller-supplied
+// `userAddress`, so the position moves for someone who is not the person
+// pressing the button. Same shape as routes/withdraw.js: resolve the holder
+// through the address blind index, then emit fire-and-forget so a notification
+// outage can never fail a committed on-chain move.
+const { userIdForAddress, emitLiquidityAdded, emitLiquidityRemoved } = require('../services/activityEvents')
 const { Console } = require('console')
 const { stdout, stderr } = require('process')
 const console = new Console(stdout, stderr)
@@ -380,6 +386,16 @@ async function addLiquidity(req, res) {
     }
 
     const liquidity = await addLiquidityToPool({ poolId, amount0, amount1, userAddress })
+    userIdForAddress(userAddress)
+      .then((uid) => uid && emitLiquidityAdded(uid, {
+        pool_name: liquidity.pool.name,
+        lp_amount: Number(liquidity.lpTokens).toFixed(2),
+        new_position: Number(liquidity.userPosition).toFixed(2),
+        tx_hash_short: liquidity.txHash ? String(liquidity.txHash).slice(0, 12) : 'not yet indexed',
+        eventId: `liquidity.add:${liquidity.txHash || liquidity.height}`,
+        referenceId: liquidity.txHash,
+      }))
+      .catch(() => {})
     return res.json({
       success: true,
       message: liquidity.message,
@@ -474,6 +490,17 @@ async function removeLiquidity(req, res) {
     const shareOfPool = pool.totalLiquidity > 0 ? (((pool.userPositions[userAddress] || 0) / pool.totalLiquidity) * 100) : 0
 
     const txHash = txResult.txHash
+
+    userIdForAddress(userAddress)
+      .then((uid) => uid && emitLiquidityRemoved(uid, {
+        pool_name: pool.name,
+        lp_amount: lp.toFixed(2),
+        new_position: (pool.userPositions[userAddress] || 0).toFixed(2),
+        tx_hash_short: txHash ? String(txHash).slice(0, 12) : 'not yet indexed',
+        eventId: `liquidity.remove:${txHash || `${userAddress}:${Date.now()}`}`,
+        referenceId: txHash,
+      }))
+      .catch(() => {})
 
     return res.json({
       success: true,

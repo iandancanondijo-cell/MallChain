@@ -16,6 +16,10 @@ const CHAIN_REST = config.chain.rest;
 // CometBFT's own tx lookup, used when the LCD cannot answer — see verifyOnChainTx.
 const CHAIN_RPC = String(config.chain.rpc || 'http://127.0.0.1:26657').replace(/\/$/, '');
 const txLimiter = createLimiter({ windowMs: 60 * 1000, max: 30 });
+// Chain reads are proxied straight from the node, so they get their own budget:
+// higher than the broadcast ceiling, still far below what an enumeration of
+// every contract address on the chain would need.
+const readLimiter = createLimiter({ windowMs: 60 * 1000, max: 120 });
 
 // A cosmos bech32 account address: prefix, separator, then the data part in
 // the charset bech32 allows (which excludes 1, b, i and o). Checked rather
@@ -70,6 +74,11 @@ async function lookupViaRest(hash) {
       hash: tx.txhash,
       height: String(tx.height ?? ''),
       code: tx.code ?? 0,
+      // The ABCI `data` of the first message's response. This is where a
+      // MsgStoreCode's code id lives, and the LCD does carry it — dropping it
+      // here would make /chain/code-id answer "unreadable" for every store the
+      // LCD actually managed to decode, which is the common case.
+      data: tx.data ?? null,
       events: Array.isArray(tx.events) ? tx.events : [],
     };
   } catch (e) {
@@ -94,6 +103,7 @@ async function lookupViaRpc(hash) {
         state: 'found',
         height: String(result.height ?? ''),
         code: res.code ?? 0,
+        data: res.data ?? null,
         // CometBFT hands event attribute values back base64-encoded, the same
         // shape the LCD uses, so one reader works for both.
         events: Array.isArray(res.events) ? res.events : [],
@@ -160,31 +170,71 @@ async function verifyOnChainTx(hash) {
     }
   }
   if (Number(seen.code) !== 0) return { status: 'failed', code: seen.code };
-  return { status: 'confirmed', height: seen.height, events: seen.events };
+  return { status: 'confirmed', height: seen.height, events: seen.events, data: seen.data ?? null };
 }
 
 /**
- * Read an attribute off a confirmed transaction's events, decoding the base64
- * the LCD hands back. x/wasm puts the instantiated contract address on an
- * 'instantiate' (older SDK: 'wasm') event under '_contract_address', so that —
- * not whatever the browser claimed — is where this router learns an address.
+ * Read an attribute off a confirmed transaction's events.
+ *
+ * Both the LCD and CometBFT /tx return event keys AND values base64-encoded, so
+ * the key has to be decoded before it can be compared — matching on the raw
+ * string is why this reader used to always miss. x/wasm on this chain emits the
+ * instantiated address on a `wasm_instantiate` event under `contract_address`
+ * (x/wasm/keeper/keeper.go:175-183), together with `code_id` and `label`; that
+ * is the only place this router takes an address from.
  */
 function eventAttr(events, eventType, attrKey) {
-  for (const ev of events || []) {
-    if (ev.type !== eventType) continue;
-    for (const attr of ev.attributes || []) {
-      if (attr.key !== attrKey) continue;
-      try {
-        const decoded = Buffer.from(String(attr.value), 'base64').toString('utf8');
-        // LCD sometimes hands the value back already decoded; control
-        // characters mean the base64 round trip produced garbage, not a bech32
-        // address, so fall through to the raw string in that case only.
-        // eslint-disable-next-line no-control-regex
-        return /[\x00-\x08\x0e-\x1f]/.test(decoded) ? String(attr.value) : decoded;
-      } catch {
-        return String(attr.value);
-      }
+  const decode = (raw) => {
+    const text = String(raw ?? '');
+    try {
+      const decoded = Buffer.from(text, 'base64').toString('utf8');
+      // eslint-disable-next-line no-control-regex
+      if (/[\x00-\x08\x0e-\x1f]/.test(decoded)) return text;
+      // A round trip through base64 only counts when the input really was
+      // base64 of that length; a plain string decodes to garbage, which the
+      // control-character test above catches but a short alphanumeric value
+      // does not. Re-encoding is the cheap, exact check.
+      if (Buffer.from(decoded, 'utf8').toString('base64') !== text) return text;
+      return decoded;
+    } catch {
+      return text;
     }
+  };
+  for (const ev of events || []) {
+    if (decode(ev.type) !== eventType) continue;
+    for (const attr of ev.attributes || []) {
+      if (decode(attr.key) !== attrKey) continue;
+      return decode(attr.value);
+    }
+  }
+  return null;
+}
+
+/**
+ * The code id a MsgStoreCode produced.
+ *
+ * x/wasm emits no event for a store (keeper.go StoreCode returns the id and the
+ * msg server puts it in MsgStoreCodeResponse), so the id travels only in the
+ * transaction's ABCI `data`: the concatenated proto-marshalled responses, here
+ * just `08 <varint>` for field 1. Anything shaped differently is reported as
+ * unknown rather than guessed.
+ */
+function codeIdFromTxData(dataBase64) {
+  if (!dataBase64 || typeof dataBase64 !== 'string') return null;
+  let bytes;
+  try {
+    bytes = Buffer.from(dataBase64, 'base64');
+  } catch {
+    return null;
+  }
+  if (bytes.length < 2 || bytes[0] !== 0x08) return null;
+  let value = 0n;
+  let shift = 0n;
+  for (let i = 1; i < bytes.length; i += 1) {
+    const byte = bytes[i];
+    value |= BigInt(byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) return value > 0n ? value.toString() : null;
+    shift += 7n;
   }
   return null;
 }
@@ -270,6 +320,117 @@ router.post('/broadcast',
   }
 );
 
+// GET /api/contracts/chain/instances - Which contract addresses the chain
+// really has.
+//
+// The node's own list, not the records in this database: a contract deployed
+// from another account, or one whose /deploy record was never written, still
+// exists on-chain, and the Contracts page needs to say so rather than show an
+// empty list. x/wasm's AllContracts query returns instance addresses only.
+router.get('/chain/instances', auth, readLimiter, async (req, res) => {
+  try {
+    const url = `${CHAIN_REST.replace(/\/$/, '')}/marketplace/wasm/v1/contracts`;
+    const r = await axios.get(url, { timeout: 8000 });
+    const contracts = Array.isArray(r.data?.contracts) ? r.data.contracts : null;
+    if (!contracts) {
+      return res.status(502).json(fail('the node did not return a contract list'));
+    }
+    res.json(ok({ contracts }));
+  } catch (e) {
+    if (e.response?.data?.message) {
+      return res.status(502).json(fail(e.response.data.message));
+    }
+    respondFailure(res, e, fail);
+  }
+});
+
+// POST /api/contracts/chain/query - Run a read-only query against a contract.
+//
+// The chain REST port has no CORS, so the browser cannot ask the node directly.
+// x/wasm takes the query body as `bytes`, which proto3 JSON carries as base64 —
+// the client sends readable JSON and it is encoded here rather than in every
+// caller. x/wasm's QueryContract dispatches on the body's `query` key:
+// `balance` and `owner` are answered by the module itself (the MGP-20 bridge),
+// and `wasm_query` runs the contract's own entry point with the rest of the
+// object. A body with no `query` key defaults to `wasm_query` here; a body that
+// names one of its own keeps it, which is how the two keeper queries stay
+// reachable.
+router.post('/chain/query', auth, readLimiter, limitPayloadSize(0.02), async (req, res) => {
+  try {
+    const { address, query } = req.body || {};
+    if (!address || typeof address !== 'string' || !ADDRESS_RE.test(address.trim())) {
+      return reject(res, 400, 'a valid contract address is required');
+    }
+    if (query !== undefined && (typeof query !== 'object' || query === null || Array.isArray(query))) {
+      return reject(res, 400, 'query must be a JSON object');
+    }
+    const body = { query: 'wasm_query', ...(query || {}) };
+    const url = `${CHAIN_REST.replace(/\/$/, '')}/marketplace/wasm/v1/contract/${encodeURIComponent(address.trim())}`;
+    const r = await axios.get(url, {
+      params: { query: Buffer.from(JSON.stringify(body), 'utf8').toString('base64') },
+      timeout: 8000,
+    });
+    const raw = r.data?.response;
+    if (typeof raw !== 'string') return res.json(ok({ address: address.trim(), data: null, raw: null }));
+    const text = Buffer.from(raw, 'base64').toString('utf8');
+    let data = null;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      // A contract that answers with plain text is still an answer; the caller
+      // gets it undecorated rather than as a parse failure.
+    }
+    res.json(ok({ address: address.trim(), data, raw: data === null ? text : null }));
+  } catch (e) {
+    // gRPC-gateway maps an x/wasm NotFound to a 404 whose body is the chain's
+    // own explanation — that is a real answer about the contract, so it is
+    // surfaced as one instead of being flattened into a transport error.
+    const chainMessage = e.response?.data?.message;
+    if (chainMessage) {
+      return res.status(e.response.status === 404 ? 404 : 502).json({
+        ok: false,
+        error: 'contract_query_failed',
+        message: chainMessage,
+      });
+    }
+    respondFailure(res, e, fail);
+  }
+});
+
+// GET /api/contracts/chain/code-id/:txHash - Which code id a MsgStoreCode
+// produced.
+//
+// x/wasm emits no event for a store, so the id only exists inside that
+// transaction's ABCI response — which the browser cannot read: the LCD's tx
+// route is the one place this chain's custom message types trip it, and the
+// client has no CORS path to the node anyway. The caller still has to prove the
+// transaction is really on-chain and succeeded before it gets an id back.
+router.get('/chain/code-id/:txHash', auth, readLimiter, async (req, res) => {
+  const wanted = chainValue(req.params.txHash, TX_HASH_RE, 'transaction hash');
+  if (!wanted.ok || !wanted.value) {
+    return reject(res, 400, wanted.error || 'a valid store transaction hash is required');
+  }
+  const seen = await verifyOnChainTx(wanted.value);
+  if (seen.status === 'unreachable') {
+    return reject(res, 503, 'the node could not be reached to read that transaction', { reason: 'node_unreachable', txHash: wanted.value });
+  }
+  if (seen.status === 'absent') {
+    return reject(res, 404, 'the node does not have that transaction', { reason: 'tx_absent', txHash: wanted.value });
+  }
+  if (seen.status === 'failed') {
+    return reject(res, 400, `that transaction failed on-chain (code ${seen.code})`, { reason: 'tx_failed', txHash: wanted.value, code: seen.code });
+  }
+  const codeId = codeIdFromTxData(seen.data);
+  if (!codeId) {
+    return res.status(404).json({
+      ok: false,
+      error: 'code_id_unreadable',
+      message: 'the transaction is on chain but its response does not carry a readable code id',
+    });
+  }
+  res.json(ok({ codeId, height: seen.height }));
+});
+
 // GET /api/contracts - List user's contracts
 router.get('/', auth, async (req, res) => {
   try {
@@ -282,16 +443,19 @@ router.get('/', auth, async (req, res) => {
 
 // POST /api/contracts/deploy - Record a contract the client deployed.
 //
-// With a MsgInstantiateContract hash the route asks the node for that
-// transaction and takes the contract address from the chain's own
-// '_contract_address' event, so neither value is something the caller asserted.
-// Without a hash it stores the metadata with a null address and null txHash:
-// a real record of a real draft, and nothing that could be mistaken for a
-// deployed contract. It used to invent a 0x… address in that case, which was
-// indistinguishable from a genuine one wherever it was displayed.
+// Two transactions back this: MsgStoreCode (whose code id the route reads out of
+// that tx's ABCI data) and MsgInstantiateContract (whose `wasm_instantiate`
+// event carries the real contract address, code id and label). Nothing here
+// accepts a claim the chain does not corroborate — a record with no confirmed
+// instantiate has a null address, because a contract that was never instantiated
+// does not exist to send to. It used to invent a 0x… address in that case, which
+// was indistinguishable from a genuine one wherever it was displayed.
 router.post('/deploy', auth, preventNoSQLInjection, async (req, res) => {
   try {
-    const { name, type, code, description, txHash, address: claimedAddress } = req.body;
+    const {
+      name, type, code, description,
+      txHash, storeTxHash, address: claimedAddress, label,
+    } = req.body;
     if (!name || !type || !code) {
       return reject(res, 400, 'name, type, and code are required');
     }
@@ -300,8 +464,29 @@ router.post('/deploy', auth, preventNoSQLInjection, async (req, res) => {
     if (!claimed.ok) return reject(res, 400, claimed.error);
     const instantiateTx = chainValue(txHash, TX_HASH_RE, 'transaction hash');
     if (!instantiateTx.ok) return reject(res, 400, instantiateTx.error);
+    const storeTx = chainValue(storeTxHash, TX_HASH_RE, 'store transaction hash');
+    if (!storeTx.ok) return reject(res, 400, storeTx.error);
 
     let address = claimed.value;
+    let codeId = null;
+    let recordedLabel = label || '';
+
+    // A stored module is a fact even without an instance, and its id is only
+    // readable from that transaction, so resolve the store first.
+    if (storeTx.value) {
+      const stored = await verifyOnChainTx(storeTx.value);
+      if (stored.status === 'unreachable') {
+        return reject(res, 503, 'the node could not be reached to verify the stored code — nothing was recorded, retry once the chain is readable', { reason: 'node_unreachable', storeTxHash: storeTx.value });
+      }
+      if (stored.status === 'absent') {
+        return reject(res, 400, 'the node does not have that store transaction — nothing was recorded', { reason: 'tx_absent', storeTxHash: storeTx.value });
+      }
+      if (stored.status === 'failed') {
+        return reject(res, 400, `that store transaction failed on-chain (code ${stored.code}) — nothing was recorded`, { reason: 'tx_failed', storeTxHash: storeTx.value, code: stored.code });
+      }
+      codeId = codeIdFromTxData(stored.data);
+    }
+
     if (instantiateTx.value) {
       const seen = await verifyOnChainTx(instantiateTx.value);
       if (seen.status === 'unreachable') {
@@ -313,16 +498,29 @@ router.post('/deploy', auth, preventNoSQLInjection, async (req, res) => {
       if (seen.status === 'failed') {
         return reject(res, 400, `that instantiation failed on-chain (code ${seen.code}) — nothing was recorded`, { reason: 'tx_failed', txHash: instantiateTx.value, code: seen.code });
       }
-      const fromChain = eventAttr(seen.events, 'instantiate', '_contract_address')
-        || eventAttr(seen.events, 'wasm', '_contract_address');
+      const fromChain = eventAttr(seen.events, 'wasm_instantiate', 'contract_address');
+      const chainCodeId = eventAttr(seen.events, 'wasm_instantiate', 'code_id');
+      const chainLabel = eventAttr(seen.events, 'wasm_instantiate', 'label');
+      if (chainCodeId && codeId && chainCodeId !== codeId) {
+        logger.warn('Contract code id disagreement between its two transactions', { fromStore: codeId, fromInstantiate: chainCodeId });
+      }
+      // The instance's own event wins: the record is of this instance, and its
+      // code id is what a re-instantiation would need.
+      if (chainCodeId) codeId = chainCodeId;
+      if (chainLabel) recordedLabel = chainLabel;
       if (fromChain && ADDRESS_RE.test(fromChain)) {
         if (claimed.value && claimed.value !== fromChain) {
           logger.warn('Deploy address claim corrected from the chain', { claimed: claimed.value, fromChain });
         }
         address = fromChain;
+      } else if (claimed.value) {
+        // The instantiate confirmed but its event carries no readable address.
+        // Keeping an unverifiable claim would be the fabrication this route was
+        // rewritten to stop, so the record goes out with the tx receipt and a
+        // null address instead.
+        logger.warn('Instantiate tx confirmed without a readable contract_address event', { txHash: instantiateTx.value });
+        address = null;
       }
-      // No readable event: keep a shape-valid claim if there was one, otherwise
-      // leave the address null rather than guessing.
     }
 
     const contract = await Contract.create({
@@ -333,6 +531,9 @@ router.post('/deploy', auth, preventNoSQLInjection, async (req, res) => {
       description: description || '',
       address,
       txHash: instantiateTx.value,
+      storeTxHash: storeTx.value,
+      codeId,
+      label: recordedLabel,
       txs: 0,
       status: 'active',
     });

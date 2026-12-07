@@ -11,6 +11,7 @@ const { signAndBroadcastTransfer } = require('../services/mallcoinTxBuilder');
 const { recordTransferActivity } = require('../services/liquidityActivityService');
 const activityEvents = require('../services/activityEvents');
 const { config } = require('../config');
+const { settleSpendReservation, releaseSpendReservation } = require('../services/unverifiedSpendService');
 
 const CHAIN_RPC = process.env.CHAIN_RPC || 'http://localhost:26657';
 const CHAIN_REST = (config.chain.rest || 'http://localhost:1317').replace(/\/$/, '');
@@ -68,6 +69,15 @@ async function broadcastTx(txBytes, mode = 'BROADCAST_MODE_SYNC') {
   }
 }
 
+async function normalizeSpendTxBytes(req, txBytes) {
+  try {
+    return normalizeTxBytes(txBytes);
+  } catch (error) {
+    await releaseSpendReservation(req.spendReservation?.reservationId);
+    throw error;
+  }
+}
+
 /**
  * Send mallcoins from one wallet to another
  * POST /api/send/mallcoins
@@ -83,7 +93,7 @@ exports.sendMallcoins = async (req, res) => {
     throw new AppError(ErrorCodes.INVALID_REQUEST_FORMAT, 'Missing required fields: from, to, amount', 400);
   }
 
-  const normalizedTxBytes = normalizeTxBytes(txBytes);
+  const normalizedTxBytes = await normalizeSpendTxBytes(req, txBytes);
   const txBytesPreview = `${normalizedTxBytes.slice(0, 24)}... (len=${normalizedTxBytes.length})`;
   logger.debug('sendMallcoins', 'txBytes preview', { txBytesPreview });
 
@@ -93,6 +103,7 @@ exports.sendMallcoins = async (req, res) => {
 
   if (code && code !== 0) {
     const errorLog = chainResp.tx_response?.raw_log || chainResp.raw_log;
+    await releaseSpendReservation(req.spendReservation?.reservationId);
     logger.warn('sendMallcoins', 'Transaction failed on chain', { code, txHash, errorLog });
     throw new AppError(
       ErrorCodes.INVALID_TRANSACTION,
@@ -102,6 +113,7 @@ exports.sendMallcoins = async (req, res) => {
     );
   }
 
+  await settleSpendReservation(req.spendReservation?.reservationId);
   logger.info('sendMallcoins', 'Transaction broadcast successfully', { txHash, from, to, amount });
 
   // Pool-ledger coverage: every confirmed P2P MLCNS transfer lands in the
@@ -142,6 +154,12 @@ exports.sendMallcoins = async (req, res) => {
       recipient_display: activityEvents.displayAddress(to),
       transaction_status: 'broadcasted',
       tx_hash_short: `${String(txHash).slice(0, 12)}…`,
+      // Without an eventId the engine's dedup cannot fire at all (it falls back
+      // to a fresh UUID each call), so a retried request emailed twice. The hash
+      // is the transaction's own identity; the listener's later
+      // "confirmed on-chain" email keys on a different eventId on purpose.
+      eventId: `transfer.broadcast:${txHash}`,
+      referenceId: txHash,
     }).catch(() => {});
   }
   if (txHash) {
@@ -153,6 +171,8 @@ exports.sendMallcoins = async (req, res) => {
           asset: 'MLCNS',
           sender_display: activityEvents.displayAddress(from),
           reference_id: txHash,
+          eventId: `transfer.received:${txHash}:${recipientId}`,
+          referenceId: txHash,
         }).catch(() => {});
       })
       .catch(() => {});
@@ -183,7 +203,7 @@ exports.processPayment = async (req, res) => {
     throw new AppError(ErrorCodes.INVALID_REQUEST_FORMAT, 'Missing required payment fields', 400);
   }
 
-  const normalizedTxBytes = normalizeTxBytes(txBytes);
+  const normalizedTxBytes = await normalizeSpendTxBytes(req, txBytes);
 
   const chainResp = await broadcastTx(normalizedTxBytes);
   const txHash = chainResp.tx_response?.txhash || chainResp.txhash;
@@ -191,7 +211,21 @@ exports.processPayment = async (req, res) => {
 
   if (code && code !== 0) {
     const errorLog = chainResp.tx_response?.raw_log || chainResp.raw_log;
+    await releaseSpendReservation(req.spendReservation?.reservationId);
     logger.warn('processPayment', 'Payment transaction failed', { code, txHash, errorLog });
+    // The route throws, so the person sees the failure in the app — but only if
+    // they are still looking at it. Wallet.withdrawal_failed already emails for
+    // the other money path, so a rejected payment must not be the exception.
+    const payerId = req.user?._id || req.user?.id;
+    if (payerId && txHash) {
+      activityEvents.emitTransferFailed(payerId.toString(), {
+        amount: amountKES,
+        asset: 'KES',
+        user_safe_reason: activityEvents.userSafeReason(errorLog),
+        eventId: `transfer.failed:${txHash}`,
+        referenceId: txHash,
+      }).catch(() => {});
+    }
     throw new AppError(
       ErrorCodes.INVALID_TRANSACTION,
       'Payment transaction failed',
@@ -200,6 +234,7 @@ exports.processPayment = async (req, res) => {
     );
   }
 
+  await settleSpendReservation(req.spendReservation?.reservationId);
   logger.info('processPayment', 'Payment broadcast confirmed', { txHash, buyerAddress, sellerAddress, amountKES });
   // Same template-field fix as sendMallcoins. amountKES is the only amount
   // this route carries (the MLCNS figure is inside the opaque signed tx),
@@ -212,7 +247,26 @@ exports.processPayment = async (req, res) => {
       recipient_display: activityEvents.displayAddress(sellerAddress),
       transaction_status: 'broadcasted',
       tx_hash_short: `${String(txHash).slice(0, 12)}…`,
+      eventId: `transfer.broadcast:${txHash}`,
+      referenceId: txHash,
     }).catch(() => {});
+  }
+  // The seller's money arrived whether or not they are watching their own
+  // screen; resolve them the same way the withdrawal routes do.
+  if (txHash) {
+    activityEvents.userIdForAddress(sellerAddress)
+      .then((sellerId) => {
+        if (!sellerId) return;
+        return activityEvents.emitTransferReceived(sellerId, {
+          amount: amountKES,
+          asset: 'KES',
+          sender_display: activityEvents.displayAddress(buyerAddress),
+          reference_id: txHash,
+          eventId: `transfer.received:${txHash}:${sellerId}`,
+          referenceId: txHash,
+        }).catch(() => {});
+      })
+      .catch(() => {});
   }
   return res.json({
     success: true,
@@ -442,6 +496,7 @@ exports.getMlcnsPrice = async (req, res) => {
  *   OR { from, to, amountMlcns, privateKey } — dev/server sign (NODE_ENV !== production only)
  */
 exports.transferMlcns = async (req, res) => {
+  let broadcastAttempted = false;
   try {
     const { from, to, amountMlcns, txBytes, privateKey, memo } = req.body || {};
 
@@ -476,6 +531,7 @@ exports.transferMlcns = async (req, res) => {
       // undefined and reject an otherwise-valid transfer.
       req.body = { from, to, amount, txBytes };
       req.validatedBody = req.body;
+      broadcastAttempted = true;
       return exports.sendMallcoins(req, res);
     }
 
@@ -486,12 +542,19 @@ exports.transferMlcns = async (req, res) => {
       message: 'Sign MsgTransferMallcoin in the wallet client and submit txBytes',
     });
   } catch (err) {
+    if (err instanceof AppError || err.expose) throw err;
     console.error('[MLCNS Transfer]', err.message, err.rawLog || '');
     return res.status(500).json({
       error: 'transfer_failed',
       message: err.message,
       log: err.rawLog,
     });
+  } finally {
+    if (!broadcastAttempted) {
+      await Promise.resolve(releaseSpendReservation(req.spendReservation?.reservationId)).catch((releaseError) => {
+        console.error('[MLCNS Transfer] spend reservation release failed:', releaseError);
+      });
+    }
   }
 };
 

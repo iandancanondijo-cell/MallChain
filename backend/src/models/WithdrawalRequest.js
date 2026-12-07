@@ -60,6 +60,29 @@ const WithdrawalRequestSchema = new mongoose.Schema({
   // Bounds re-attempts for a resolution that failed, so a broken payout is
   // retried on a schedule rather than on every 60-second scan.
   slaLastAttemptAt: { type: Date },
+  // --- the MLCNS refund (services/withdrawalRefundService.js) ---------------
+  // A cash-out whose sell BROADCAST but whose fiat payout then failed has
+  // already lost the MLCNS from the user's wallet, so closing it as `failed`
+  // alone leaves them sold and unpaid. The refund sends that MLCNS back.
+  //
+  // Deliberately NOT a `status` value: 'failed' -> 'refunded' is the whole
+  // user-visible transition (and the post-save hook below journals it), while
+  // these fields carry the mechanics. `refundState` is what makes a retry safe
+  // — 'broadcast' means the transfer is on chain and only its recording is
+  // missing, so the sweeper finishes the bookkeeping instead of signing a
+  // second payment.
+  refundState: { type: String, enum: ['pending', 'broadcast', 'credited', 'abandoned'] },
+  refundAmountMlcns: { type: Number },
+  refundTxHash: { type: String },
+  refundHeight: { type: Number },
+  refundTrigger: {
+    type: String,
+    enum: ['payout_callback', 'payout_status_mirror', 'sla_ceiling', 'scheduled_sweep', 'admin_retry'],
+  },
+  refundInitiatedAt: { type: Date },
+  refundedAt: { type: Date },
+  refundAttempts: { type: Number, default: 0 },
+  refundLastError: { type: String },
   amlReviewId: { type: mongoose.Schema.Types.ObjectId, ref: 'WithdrawalAmlReview' },
 }, {
   timestamps: true,
@@ -86,6 +109,9 @@ WithdrawalRequestSchema.index({ status: 1, queuedAt: 1 })
 // Rolling-window rate-limit/structuring queries (withdrawalRateLimitService.js,
 // withdrawalAmlGateService.js) — both scan "this wallet's requests since N days ago".
 WithdrawalRequestSchema.index({ walletAddress: 1, createdAt: -1 })
+// The refund backlog scan (withdrawalRefundService.js): "failed cash-outs that
+// still owe the user their MLCNS", oldest first.
+WithdrawalRequestSchema.index({ refundState: 1, status: 1, createdAt: 1 })
 
 // Synchronous, zero-argument pre-hook — Mongoose 9's Kareem middleware runner
 // only recognizes this style as promise-returning-or-synchronous. Encrypts

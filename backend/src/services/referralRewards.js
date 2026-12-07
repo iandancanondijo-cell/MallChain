@@ -61,6 +61,18 @@ async function creditReferrerForVerifiedKyc(refereeId) {
     return null;
   }
 
+  // The referrer's reward became claimable here, and until now it happened
+  // entirely in the dark. Emitted from inside the once-only claim so the email
+  // can only ever be produced by the same conditional write that paid.
+  const { emitReferralRewardCredited } = require('./activityEvents');
+  emitReferralRewardCredited(String(referee.referredBy), {
+    amount: REFERRAL_SIGNUP_BONUS,
+    asset: 'MLPTS',
+    referral_reference: String(referee._id),
+    eventId: `referral.credit:${referee._id}`,
+    referenceId: String(referee._id),
+  }).catch(() => {});
+
   return referee.referredBy;
 }
 

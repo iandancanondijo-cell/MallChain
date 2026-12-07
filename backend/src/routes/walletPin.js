@@ -15,7 +15,6 @@
 const express = require('express');
 const router = express.Router();
 const { requireAuth } = require('../middleware/auth');
-const { requireVerifiedKyc } = require('../middleware/requireKyc');
 const {
   WalletProtectionError,
   publicState,
@@ -65,7 +64,7 @@ router.post('/verify-pin', requireAuth, async (req, res) => {
  * An account that already has either hash must use /rotate with proof of its
  * current secret; this endpoint can no longer overwrite a credential.
  */
-router.post('/set-pin', requireAuth, requireVerifiedKyc({ allowExistingWallet: true }), async (req, res) => {
+router.post('/set-pin', requireAuth, async (req, res) => {
   try {
     const result = await enrollWalletProtection(req.user._id || req.user.id, req.body || {}, req);
     return sendResult(res, result);
@@ -84,7 +83,7 @@ router.post('/set-pin', requireAuth, requireVerifiedKyc({ allowExistingWallet: t
  * The new method becomes the single active method. The other enrolled hash is
  * retained, so the user may keep both and unlock with either one.
  */
-router.post('/rotate', requireAuth, requireVerifiedKyc({ allowExistingWallet: true }), async (req, res) => {
+router.post('/rotate', requireAuth, async (req, res) => {
   try {
     const result = await rotateWalletProtection(req.user._id || req.user.id, req.body || {}, req);
     return sendResult(res, result);

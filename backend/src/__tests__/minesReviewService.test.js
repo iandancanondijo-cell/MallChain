@@ -13,6 +13,9 @@ jest.mock('../models/TaskSubmission', () => ({
   findOneAndUpdate: jest.fn(),
   findById: jest.fn(),
   updateOne: jest.fn(),
+  // releaseReviewerFromOpenAssignments lists a departing reviewer's open rounds.
+  find: jest.fn(),
+  countDocuments: jest.fn(),
 }));
 jest.mock('../models/user', () => ({
   findByIdAndUpdate: jest.fn(),
@@ -67,7 +70,14 @@ const {
   autoAssignReviewers,
   assignPendingTasks,
   checkAndResolve,
+  releaseReviewerFromOpenAssignments,
+  reviewerTermEndsAt,
+  reviewerRestakeEligibleAt,
+  REVIEWER_TERM_DAYS,
+  REVIEWER_RESTAKE_COOLDOWN_HOURS,
   voteRewardMlpts,
+  stakeWeight,
+  reviewerPayShares,
   MISSED_VOTE_PENALTY,
   SUSPEND_AFTER_MISSES,
 } = require('../services/minesReviewService');
@@ -81,6 +91,7 @@ const {
 function chainable(resolvedValue) {
   const node = {
     session: jest.fn(() => node),
+    select: jest.fn(() => node),
     lean: jest.fn().mockResolvedValue(resolvedValue),
     then: (onFulfilled, onRejected) => Promise.resolve(resolvedValue).then(onFulfilled, onRejected),
     catch: (onRejected) => Promise.resolve(resolvedValue).catch(onRejected),
@@ -119,6 +130,16 @@ beforeEach(() => {
   User.findByIdAndUpdate.mockReturnValue(chainable({}));
   MinesReviewer.findOneAndUpdate.mockImplementation(async (query) => ({ validator_id: query.validator_id }));
   MinesReviewer.findOne.mockReturnValue(chainable(null));
+  // settle() reads every assigned reviewer's bond in one query to split the
+  // task's review pool by stake. Default the fixtures to equal 100 MLPTS seats:
+  // with equal bonds the split reproduces the flat per-vote reward exactly, so
+  // the payout assertions below still describe the KSh-0.49 promise and only the
+  // dedicated split tests below vary the bonds.
+  MinesReviewer.find.mockImplementation((query) => chainable(
+    (query?.validator_id?.$in || []).map((id) => ({
+      validator_id: id, stakedAmount: 100, minRequiredStake: 50,
+    }))
+  ));
   MinesReviewer.updateMany.mockResolvedValue({});
   // autoAssignReviewers() intersects the staked pool with the admin-approved
   // validator allow-list. Default it to "everything in these fixtures is
@@ -136,6 +157,8 @@ beforeEach(() => {
   // exercise the paid path; the claim-loss test overrides it.
   TaskSubmission.findOneAndUpdate.mockImplementation((_filter, update) => chainable({ ...update.$set }));
   TaskSubmission.findById.mockReturnValue(chainable(null));
+  TaskSubmission.find.mockReturnValue(chainable([]));
+  TaskSubmission.countDocuments.mockResolvedValue(0);
 });
 
 describe('computeWeight', () => {
@@ -476,5 +499,263 @@ describe('checkAndResolve — concurrent settle', () => {
       }),
       expect.any(Object)
     );
+  });
+});
+
+// The 19-day reviewer rotation (models/MinesReviewer.js term fields,
+// jobs/reviewerTerm.js). These two functions are the whole arithmetic of that
+// rule; everything else reads them.
+describe('reviewer term + cooldown arithmetic', () => {
+  test('a seat expires REVIEWER_TERM_DAYS after it is filled', () => {
+    const started = new Date('2026-12-07T00:00:00.000Z');
+    expect(reviewerTermEndsAt(started).getTime() - started.getTime()).toBe(REVIEWER_TERM_DAYS * 24 * 60 * 60 * 1000);
+  });
+
+  // The requirement is 19 days seated and a 12-hour wait before bonding again.
+  // Pinned here so an env override in a deployment is a deliberate change rather
+  // than something a test would not notice.
+  test('the shipped defaults are 19 days and a 12-hour wait', () => {
+    expect(REVIEWER_TERM_DAYS).toBe(19);
+    expect(REVIEWER_RESTAKE_COOLDOWN_HOURS).toBe(12);
+    const dropped = new Date('2026-12-07T00:00:00.000Z');
+    expect(reviewerRestakeEligibleAt(dropped).toISOString()).toBe('2026-12-07T12:00:00.000Z');
+  });
+});
+
+describe('releaseReviewerFromOpenAssignments', () => {
+  // A seat given up mid-round must not strand the submission. Two outcomes are
+  // wrong here: leaving the departed name on the round (checkAndResolve only
+  // settles early when every assigned reviewer voted, so it waits out 48h), and
+  // booking them a no-show penalty for a round they can no longer reach.
+  test('takes the reviewer off open rounds and shrinks what the round needs', async () => {
+    TaskSubmission.find.mockReturnValue(chainable([
+      { _id: 't1', assigned_validators: ['r1', 'r2', 'r3'] },
+    ]));
+
+    const released = await releaseReviewerFromOpenAssignments('r1');
+
+    expect(released).toBe(1);
+    expect(TaskSubmission.findOneAndUpdate).toHaveBeenCalledWith(
+      { _id: 't1', assignment_status: { $in: ['assigned', 'voting'] } },
+      { $set: { assigned_validators: ['r2', 'r3'], votes_required: 2 } },
+      expect.any(Object)
+    );
+  });
+
+  test('hands a round emptied by the release back to the assignment queue', async () => {
+    TaskSubmission.find.mockReturnValue(chainable([
+      { _id: 't2', assigned_validators: ['r1'] },
+    ]));
+
+    await releaseReviewerFromOpenAssignments('r1');
+
+    // 'none', not an empty 'assigned': assignPendingTasks() only re-hands rounds
+    // it recognises as unclaimed, and a round assigned to nobody is invisible to it.
+    expect(TaskSubmission.findOneAndUpdate).toHaveBeenCalledWith(
+      { _id: 't2', assignment_status: { $in: ['assigned', 'voting'] } },
+      { $set: { assigned_validators: [], votes_required: 0, assignment_status: 'none' } },
+      expect.any(Object)
+    );
+  });
+
+  test('leaves rounds the reviewer already voted in alone', async () => {
+    // The query, not the count, carries this rule: a cast vote is both the
+    // reviewer's paid work and a weight in a decision that was made while they
+    // held the seat, so removing it would rewrite an outcome.
+    await releaseReviewerFromOpenAssignments('r1');
+
+    expect(TaskSubmission.find).toHaveBeenCalledWith(
+      expect.objectContaining({
+        assigned_validators: 'r1',
+        assignment_status: { $in: ['assigned', 'voting'] },
+        'validator_votes.r1': { $exists: false },
+      })
+    );
+  });
+
+  test('resolves a round the release completed instead of waiting for its deadline', async () => {
+    TaskSubmission.find.mockReturnValue(chainable([
+      { _id: 't3', assigned_validators: ['r1', 'r2'] },
+    ]));
+    // r2 is the only name left and r2 has voted yes: the round is decided now.
+    TaskSubmission.findOneAndUpdate.mockImplementation(() => chainable({
+      _id: 't3',
+      miner_id: 'submitter1',
+      campaign_id: null,
+      reward_amount: 0,
+      reward_currency: 'MLPTS',
+      assignment_status: 'voting',
+      assigned_validators: ['r2'],
+      validator_votes: { r2: 'yes' },
+      votes_yes_weight: 1,
+      votes_no_weight: 0,
+      voting_deadline: new Date(Date.now() + 60_000),
+    }));
+
+    await releaseReviewerFromOpenAssignments('r1');
+
+    expect(TaskSubmission.findOneAndUpdate).toHaveBeenLastCalledWith(
+      { _id: 't3', assignment_status: { $in: ['assigned', 'voting'] } },
+      expect.objectContaining({ $set: expect.objectContaining({ status: 'auto_approved' }) }),
+      expect.any(Object)
+    );
+  });
+
+  test('one unwritable round does not stop the rest being released', async () => {
+    TaskSubmission.find.mockReturnValue(chainable([
+      { _id: 'bad', assigned_validators: ['r1', 'r2'] },
+      { _id: 'good', assigned_validators: ['r1', 'r3'] },
+    ]));
+    TaskSubmission.findOneAndUpdate.mockImplementation((filter) => {
+      if (filter._id === 'bad') throw new Error('write conflict');
+      return chainable({ ...filter, assignment_status: 'voting', assigned_validators: ['r3'] });
+    });
+
+    await expect(releaseReviewerFromOpenAssignments('r1')).resolves.toBe(1);
+  });
+});
+
+describe('settle — pay a reviewer whose seat has already been given up', () => {
+  // "while it unstakes, it should give them their full payments." A term-expiry
+  // drop clears the stake and starts a cooldown but keeps the MinesReviewer row,
+  // and settle() pays per reviewer id rather than per active stake — which is what
+  // makes a round that settles after the drop still owe the reviewer. Deleting or
+  // gating the row on expiry would silently confiscate that payout.
+  test('a dropped reviewer whose vote matched is still credited', async () => {
+    MinesReviewer.findOneAndUpdate.mockImplementation((query) => ({
+      validator_id: query.validator_id,
+      stakedAmount: 0,
+      stakeStatus: 'unstaked',
+      total_earnings: 0,
+      eligibleAgainAt: new Date(Date.now() + 3600_000),
+    }));
+    User.findById.mockReturnValue(chainable({ _id: 'r1', walletAddress: 'mall1r1' }));
+
+    const task = fakeTask({
+      assigned_validators: ['r1'],
+      validator_votes: { r1: 'yes' },
+      votes_yes_weight: 1,
+      votes_no_weight: 0,
+    });
+
+    await checkAndResolve(task);
+
+    expect(User.findByIdAndUpdate).toHaveBeenCalledWith('r1', expect.objectContaining({
+      $inc: expect.any(Object),
+    }));
+    expect(WalletTransaction.create).toHaveBeenCalledWith(
+      [expect.objectContaining({ user_id: 'r1', type: 'credit', currency: 'MLPTS' })],
+      expect.any(Object)
+    );
+  });
+});
+
+describe('per-task pay, weighted by stake', () => {
+  const reward = voteRewardMlpts();
+
+  // The rule the user asked for, stated as arithmetic: bond 100 MLPTS and the
+  // same vote pays twice what a 50 MLPTS bond pays. MLPTS only come in 0.001
+  // units, so this uses a pool that divides exactly.
+  test('a 100 MLPTS bond earns twice what a 50 MLPTS bond earns from one pool', () => {
+    const shares = reviewerPayShares(0.999, [
+      { id: 'big', weight: 100 },
+      { id: 'small', weight: 50 },
+    ]);
+
+    expect(shares.get('big')).toBe(0.666);
+    expect(shares.get('small')).toBe(0.333);
+  });
+
+  // Rounding must never mint or strand value: whatever the pool was, exactly the
+  // pool goes out, and the leftover units go to the reviewer entitled to more.
+  test('the whole pool is paid and rounding favours the larger bond', () => {
+    const shares = reviewerPayShares(0.49, [
+      { id: 'big', weight: 100 },
+      { id: 'small', weight: 50 },
+    ]);
+
+    expect(shares.get('big')).toBe(0.327);
+    expect(shares.get('small')).toBe(0.163);
+    expect(shares.get('big') + shares.get('small')).toBeCloseTo(0.49, 9);
+  });
+
+  // #225's promise stays intact for the common case: equal bonds split evenly,
+  // so each matching reviewer still nets one voteRewardMlpts().
+  test('equal bonds reproduce the flat per-vote reward exactly', () => {
+    const shares = reviewerPayShares(3 * reward, [
+      { id: 'a', weight: 100 },
+      { id: 'b', weight: 100 },
+      { id: 'c', weight: 100 },
+    ]);
+
+    for (const id of ['a', 'b', 'c']) expect(shares.get(id)).toBeCloseTo(reward, 9);
+  });
+
+  test('a seat with no bond recorded anywhere splits evenly rather than paying zero', () => {
+    const shares = reviewerPayShares(0.49, [
+      { id: 'a', weight: 0 },
+      { id: 'b', weight: 0 },
+    ]);
+
+    expect(shares.get('a')).toBe(0.245);
+    expect(shares.get('b')).toBe(0.245);
+  });
+
+  test('an empty or zero pool pays no one', () => {
+    expect(reviewerPayShares(0, [{ id: 'a', weight: 100 }])).toEqual(new Map([['a', 0]]));
+    expect(reviewerPayShares(0.49, [])).toEqual(new Map());
+  });
+
+  // A seat released mid-term (the 19-day drop zeroes stakedAmount) must not lose
+  // its pay: the minimum its bond had to reach is what the platform still knows.
+  test('a seat weighed by its minimum once the bond is gone', () => {
+    expect(stakeWeight({ stakedAmount: 100, minRequiredStake: 50 })).toBe(100);
+    expect(stakeWeight({ stakedAmount: 0, minRequiredStake: 50 })).toBe(50);
+    expect(stakeWeight(undefined)).toBe(0);
+  });
+
+  test('settle() pays matching reviewers in proportion to their bonds', async () => {
+    MinesReviewer.find.mockReturnValue(chainable([
+      { validator_id: 'r1', stakedAmount: 100, minRequiredStake: 50 },
+      { validator_id: 'r2', stakedAmount: 50, minRequiredStake: 50 },
+    ]));
+
+    await checkAndResolve(fakeTask({
+      assigned_validators: ['r1', 'r2'],
+      validator_votes: { r1: 'yes', r2: 'yes' },
+      votes_yes_weight: 1.5,
+      votes_no_weight: 0,
+    }));
+
+    expect(User.findByIdAndUpdate).toHaveBeenCalledWith('r1', { $inc: { mlpts_balance: 0.327 } });
+    expect(User.findByIdAndUpdate).toHaveBeenCalledWith('r2', { $inc: { mlpts_balance: 0.163 } });
+  });
+
+  // The pool is one reward per *paid* reviewer, so a task where only two of four
+  // matched issues what it issued before — stake weighting redistributes, it does
+  // not inflate. A bigger bond buys a bigger slice, not extra money.
+  test('two matching reviewers out of four split two rewards, not four', async () => {
+    MinesReviewer.find.mockReturnValue(chainable([
+      { validator_id: 'r1', stakedAmount: 100, minRequiredStake: 50 },
+      { validator_id: 'r2', stakedAmount: 50, minRequiredStake: 50 },
+      { validator_id: 'r3', stakedAmount: 200, minRequiredStake: 50 },
+      { validator_id: 'r4', stakedAmount: 200, minRequiredStake: 50 },
+    ]));
+
+    await checkAndResolve(fakeTask({
+      assigned_validators: ['r1', 'r2', 'r3', 'r4'],
+      validator_votes: { r1: 'yes', r2: 'yes', r3: 'no', r4: 'no' },
+      // yes wins: r1 + r2 are the majority side, r3 + r4 are dissenters.
+      votes_yes_weight: 4,
+      votes_no_weight: 1.5,
+      voting_deadline: new Date(Date.now() - 1000),
+    }));
+
+    const credited = User.findByIdAndUpdate.mock.calls
+      .filter(([id]) => ['r1', 'r2', 'r3', 'r4'].includes(id))
+      .map(([, update]) => update.$inc.mlpts_balance);
+
+    expect(credited).toEqual([0.327, 0.163]);
+    expect(credited.reduce((sum, amount) => sum + amount, 0)).toBeCloseTo(2 * reward, 9);
   });
 });

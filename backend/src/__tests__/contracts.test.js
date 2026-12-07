@@ -44,31 +44,70 @@ const CONTRACT_ADDRESS = 'mall1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq';
 // like what a real broadcast returns — '0xREAL' would only ever have exercised
 // the placeholder path this file exists to retire.
 const REAL_HASH = 'A'.repeat(64);
+const STORE_HASH = 'B'.repeat(64);
 
 /**
  * What the LCD's GET /cosmos/tx/v1beta1/txs/<hash> answers for a transaction
  * that is really on the chain. `events` is only filled in for instantiations,
- * because that is where the contract address comes from.
+ * because that is where the contract address comes from; `data` is only filled
+ * in for a store, because that is where its code id comes from.
  */
-function lcdTx({ code = 0, height = '4241', events } = {}) {
+function lcdTx({ code = 0, height = '4241', hash = REAL_HASH, events, data } = {}) {
   return {
     data: {
       tx_response: {
-        txhash: REAL_HASH,
+        txhash: hash,
         code,
         height: String(height),
         ...(code !== 0 ? { raw_log: 'out of gas' } : {}),
         ...(events ? { events } : {}),
+        ...(data ? { data } : {}),
       },
     },
   };
 }
 
-/** base64 the way the LCD sends event values, for a wasm instantiate result. */
-function instantiateEvents(address = CONTRACT_ADDRESS) {
+/** Both node tx endpoints send event attribute keys AND values base64-encoded. */
+const b64 = (value) => Buffer.from(String(value), 'utf8').toString('base64');
+
+/**
+ * What CometBFT's /tx?hash= answers for a MsgStoreCode that succeeded. x/wasm
+ * emits no event for a store, so the new code id travels only in this ABCI
+ * `data` field — the proto-marshalled MsgStoreCodeResponse, which for the single
+ * field it carries is `08 <varint>`.
+ */
+function storeData(codeId) {
+  const bytes = [0x08];
+  let v = BigInt(codeId);
+  for (;;) {
+    const low = Number(v & 0x7fn);
+    v >>= 7n;
+    bytes.push(v > 0n ? low | 0x80 : low);
+    if (v === 0n) break;
+  }
+  return Buffer.from(bytes).toString('base64');
+}
+
+/**
+ * What the chain really emits for MsgInstantiateContract: a `wasm_instantiate`
+ * event carrying `contract_address`, `code_id` and `label`
+ * (x/wasm/keeper/keeper.go:175-183). This is x/wasm written for this chain, not
+ * CosmWasm, so there is no `instantiate` event and no `_contract_address` key,
+ * and a reader that looked for those would find nothing and fall back to the
+ * caller's claim — which is the whole thing this route must not do.
+ */
+function instantiateEvents({ address = CONTRACT_ADDRESS, codeId = '41', label = 'settlement-rail' } = {}) {
+  const attr = (key, value) => ({ key: b64(key), value: b64(value) });
   return [
-    { type: 'instantiate', attributes: [{ key: '_contract_address', value: Buffer.from(address).toString('base64') }] },
-    { type: 'message', attributes: [{ key: 'action', value: Buffer.from('instantiate').toString('base64') }] },
+    {
+      type: b64('wasm_instantiate'),
+      attributes: [
+        attr('contract_address', address),
+        ...(codeId ? [attr('code_id', codeId)] : []),
+        ...(label ? [attr('label', label)] : []),
+      ],
+    },
+    { type: b64('message'), attributes: [attr('action', 'instantiate_contract'), attr('module', 'wasm')] },
   ];
 }
 
@@ -79,8 +118,15 @@ function instantiateEvents(address = CONTRACT_ADDRESS) {
  * documents it, services/explorerService.js:219 works around it the same way),
  * and an unrelated decode failure must not be reported as a fake deployment.
  */
-function rpcTx({ code = 0, height = '4241', events = [] } = {}) {
-  return { data: { result: { height: String(height), tx_result: { code, events } } } };
+function rpcTx({ code = 0, height = '4241', events = [], data } = {}) {
+  return {
+    data: {
+      result: {
+        height: String(height),
+        tx_result: { code, events, ...(data ? { data } : {}) },
+      },
+    },
+  };
 }
 
 // The ways each endpoint can answer. A transaction only counts as missing when
@@ -101,6 +147,24 @@ function nodeLookups({ rest, rpc } = {}) {
     const isLcd = String(url).includes('/cosmos/tx/v1beta1/txs/');
     const answer = isLcd ? rest : rpc;
     if (answer === undefined) throw new Error(`test left the ${isLcd ? 'LCD' : 'RPC'} lookup unanswered`);
+    if (answer.__throw) throw answer.__throw;
+    return answer;
+  });
+}
+
+/**
+ * The same dispatch, but keyed on which transaction is being asked about, so a
+ * deploy backed by two transactions can be given a different receipt for each
+ * rather than the same body twice.
+ */
+function txByHash({ rest = {}, rpc = {} } = {}) {
+  axios.get.mockImplementation(async (url) => {
+    const isLcd = String(url).includes('/cosmos/tx/v1beta1/txs/');
+    const hash = isLcd
+      ? decodeURIComponent(String(url).split('/txs/')[1] || '')
+      : decodeURIComponent((String(url).match(/hash=0x([0-9a-fA-F]+)/) || [])[1] || '');
+    const answer = (isLcd ? rest : rpc)[hash.toUpperCase()];
+    if (answer === undefined) throw new Error(`test left ${hash} unanswered on the ${isLcd ? 'LCD' : 'RPC'}`);
     if (answer.__throw) throw answer.__throw;
     return answer;
   });
@@ -200,7 +264,7 @@ describe('contracts routes', () => {
 
     const res = await request(app)
       .post('/api/contracts/deploy')
-      .send({ name: 'Escrow', type: 'wasm', code: '(module)', txHash: REAL_HASH, address: OWNER_ADDRESS });
+      .send({ name: 'Escrow', type: 'wasm', code: '(module)', txHash: REAL_HASH, address: OWNER_ADDRESS, label: 'my-label' });
 
     expect(res.status).toBe(200);
     expect(axios.get).toHaveBeenCalledWith(
@@ -208,8 +272,114 @@ describe('contracts routes', () => {
       expect.objectContaining({ timeout: expect.any(Number) })
     );
     // OWNER_ADDRESS is a real account address the caller wished the contract
-    // had; the chain says otherwise, and the chain wins.
-    expect(Contract.create).toHaveBeenCalledWith(expect.objectContaining({ address: CONTRACT_ADDRESS, txHash: REAL_HASH }));
+    // had; the chain says otherwise, and the chain wins. The code id and label
+    // are taken from the same event rather than from the request body.
+    expect(Contract.create).toHaveBeenCalledWith(
+      expect.objectContaining({ address: CONTRACT_ADDRESS, txHash: REAL_HASH, codeId: '41', label: 'settlement-rail' })
+    );
+  });
+
+  test('event attributes that arrive already decoded are read the same way', async () => {
+    // The route cannot assume one node build's encoding: CometBFT /tx base64s
+    // attribute keys and values, a REST layer in front of it may hand them back
+    // as text, and both have to yield the same address rather than one of them
+    // silently falling through to the caller's claim.
+    Contract.create.mockResolvedValue(doc());
+    axios.get.mockResolvedValue(
+      lcdTx({ events: [{ type: 'wasm_instantiate', attributes: [{ key: 'contract_address', value: CONTRACT_ADDRESS }] }] })
+    );
+
+    const res = await request(app)
+      .post('/api/contracts/deploy')
+      .send({ name: 'Escrow', type: 'wasm', code: '(module)', txHash: REAL_HASH });
+
+    expect(res.status).toBe(200);
+    expect(Contract.create).toHaveBeenCalledWith(expect.objectContaining({ address: CONTRACT_ADDRESS }));
+  });
+
+  test('a confirmed instantiate whose event carries no address records none', async () => {
+    // The transaction is really there but its wasm_instantiate event has no
+    // readable contract_address. Keeping the caller's string would be the
+    // fabrication this route was rewritten to stop.
+    Contract.create.mockResolvedValue(doc());
+    axios.get.mockResolvedValue(lcdTx({ events: [{ type: b64('message'), attributes: [{ key: b64('action'), value: b64('instantiate_contract') }] }] }));
+
+    const res = await request(app)
+      .post('/api/contracts/deploy')
+      .send({ name: 'Escrow', type: 'wasm', code: '(module)', txHash: REAL_HASH, address: CONTRACT_ADDRESS });
+
+    expect(res.status).toBe(200);
+    expect(Contract.create).toHaveBeenCalledWith(expect.objectContaining({ address: null, txHash: REAL_HASH }));
+  });
+
+  test('the store transaction fills in a code id the instantiate event does not carry', async () => {
+    // MsgStoreCode emits no event, so its id is only in that transaction's ABCI
+    // data (field 1, varint). Here it is 300, which needs two varint bytes, so a
+    // reader that only took bytes[1] would record 44.
+    Contract.create.mockResolvedValue(doc());
+    txByHash({
+      rest: {
+        [STORE_HASH]: lcdTx({ hash: STORE_HASH, height: '4240', data: storeData(300) }),
+        [REAL_HASH]: lcdTx({ hash: REAL_HASH, events: instantiateEvents({ codeId: null, label: null }) }),
+      },
+    });
+
+    const res = await request(app)
+      .post('/api/contracts/deploy')
+      .send({ name: 'Escrow', type: 'wasm', code: '(module)', storeTxHash: STORE_HASH, txHash: REAL_HASH, label: 'settlement-rail' });
+
+    expect(res.status).toBe(200);
+    expect(Contract.create).toHaveBeenCalledWith(
+      expect.objectContaining({ storeTxHash: STORE_HASH, codeId: '300', label: 'settlement-rail' })
+    );
+  });
+
+  test('the instantiate event wins over the store transaction where the two disagree', async () => {
+    // Two receipts for one record can name different codes if a client paired
+    // the wrong store hash. The instance's own event describes this contract, so
+    // that is what the record carries; the disagreement is a warning, not a
+    // refusal, because both transactions really happened.
+    Contract.create.mockResolvedValue(doc());
+    txByHash({
+      rest: {
+        [STORE_HASH]: lcdTx({ hash: STORE_HASH, data: storeData(7) }),
+        [REAL_HASH]: lcdTx({ hash: REAL_HASH, events: instantiateEvents({ codeId: '41' }) }),
+      },
+    });
+
+    const res = await request(app)
+      .post('/api/contracts/deploy')
+      .send({ name: 'Escrow', type: 'wasm', code: '(module)', storeTxHash: STORE_HASH, txHash: REAL_HASH });
+
+    expect(res.status).toBe(200);
+    expect(Contract.create).toHaveBeenCalledWith(expect.objectContaining({ codeId: '41', storeTxHash: STORE_HASH }));
+  });
+
+  test('a store transaction the node does not have stops the whole deploy', async () => {
+    txByHash({
+      rest: { [STORE_HASH]: LCD_MISSING, [REAL_HASH]: lcdTx({ hash: REAL_HASH, events: instantiateEvents() }) },
+      rpc: { [STORE_HASH]: { data: { error: { code: -32603, data: `tx (${STORE_HASH}) not found` } } } },
+    });
+
+    const res = await request(app)
+      .post('/api/contracts/deploy')
+      .send({ name: 'Escrow', type: 'wasm', code: '(module)', storeTxHash: STORE_HASH, txHash: REAL_HASH });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/does not have that store transaction/);
+    expect(Contract.create).not.toHaveBeenCalled();
+  });
+
+  test('a store transaction that failed on-chain is refused by name', async () => {
+    txByHash({ rest: { [STORE_HASH]: lcdTx({ hash: STORE_HASH, code: 3 }) } });
+
+    const res = await request(app)
+      .post('/api/contracts/deploy')
+      .send({ name: 'Escrow', type: 'wasm', code: '(module)', storeTxHash: STORE_HASH });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/store transaction failed on-chain \(code 3\)/);
+    expect(Contract.create).not.toHaveBeenCalled();
   });
 
   test('a deploy hash that is not on the chain records nothing', async () => {
@@ -297,6 +467,207 @@ describe('contracts routes', () => {
 
     expect(res.status).toBe(200);
     expect(Contract.findOneAndDelete).toHaveBeenCalledWith({ _id: 'c1', userId: 'user1' });
+  });
+});
+
+describe('GET /chain/instances', () => {
+  test('hands back the node\'s own list of instantiated addresses', async () => {
+    axios.get.mockResolvedValue({ data: { contracts: [CONTRACT_ADDRESS, PEER_ADDRESS] } });
+
+    const res = await request(app).get('/api/contracts/chain/instances');
+
+    expect(res.status).toBe(200);
+    // x/wasm on this chain, not CosmWasm: the REST path is the marketplace one.
+    expect(axios.get).toHaveBeenCalledWith(
+      expect.stringContaining('/marketplace/wasm/v1/contracts'),
+      expect.objectContaining({ timeout: expect.any(Number) })
+    );
+    expect(res.body.data.contracts).toEqual([CONTRACT_ADDRESS, PEER_ADDRESS]);
+  });
+
+  test('a node that answers with no list is a 502, not an empty chain', async () => {
+    axios.get.mockResolvedValue({ data: {} });
+
+    const res = await request(app).get('/api/contracts/chain/instances');
+
+    expect(res.status).toBe(502);
+    expect(res.body.error).toBe('the node did not return a contract list');
+  });
+
+  test('the chain\'s own refusal is passed through as the error', async () => {
+    axios.get.mockRejectedValue({ response: { data: { message: 'Not Implemented' } } });
+
+    const res = await request(app).get('/api/contracts/chain/instances');
+
+    expect(res.status).toBe(502);
+    expect(res.body.error).toBe('Not Implemented');
+  });
+});
+
+describe('POST /chain/query', () => {
+  /** The base64 query body the route actually put on the node URL. */
+  function sentQuery() {
+    const params = axios.get.mock.calls[0][1].params;
+    return JSON.parse(Buffer.from(params.query, 'base64').toString('utf8'));
+  }
+
+  test('a contract query is sent as base64 and defaults to the contract\'s own entry point', async () => {
+    axios.get.mockResolvedValue({ data: { response: b64('{"balance":5}') } });
+
+    const res = await request(app)
+      .post('/api/contracts/chain/query')
+      .send({ address: CONTRACT_ADDRESS, query: { get: { balance_of: 'mall1abc' } } });
+
+    expect(res.status).toBe(200);
+    expect(axios.get).toHaveBeenCalledWith(
+      expect.stringContaining(`/marketplace/wasm/v1/contract/${CONTRACT_ADDRESS}`),
+      expect.anything()
+    );
+    expect(sentQuery()).toEqual({ query: 'wasm_query', get: { balance_of: 'mall1abc' } });
+    expect(res.body.data).toEqual({ address: CONTRACT_ADDRESS, data: { balance: 5 }, raw: null });
+  });
+
+  test('a query the caller names itself keeps that name, which is how the keeper queries stay reachable', async () => {
+    axios.get.mockResolvedValue({ data: { response: b64('{"balance":"1000"}') } });
+
+    const res = await request(app)
+      .post('/api/contracts/chain/query')
+      .send({ address: CONTRACT_ADDRESS, query: { query: 'balance', address: 'mall1abc' } });
+
+    expect(res.status).toBe(200);
+    expect(sentQuery()).toEqual({ query: 'balance', address: 'mall1abc' });
+  });
+
+  test('an answer that is not JSON is still an answer, handed back as text', async () => {
+    axios.get.mockResolvedValue({ data: { response: b64('no such query: nope') } });
+
+    const res = await request(app).post('/api/contracts/chain/query').send({ address: CONTRACT_ADDRESS, query: { get: {} } });
+
+    expect(res.body.data).toEqual({ address: CONTRACT_ADDRESS, data: null, raw: 'no such query: nope' });
+  });
+
+  test('a node that answers with no response field is an empty answer, not a failure', async () => {
+    axios.get.mockResolvedValue({ data: {} });
+
+    const res = await request(app).post('/api/contracts/chain/query').send({ address: CONTRACT_ADDRESS, query: { get: {} } });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data).toEqual({ address: CONTRACT_ADDRESS, data: null, raw: null });
+  });
+
+  test('a contract the chain does not have is a 404 carrying the chain sentence', async () => {
+    axios.get.mockRejectedValue({ response: { status: 404, data: { message: 'contract not found' } } });
+
+    const res = await request(app).post('/api/contracts/chain/query').send({ address: CONTRACT_ADDRESS, query: { get: {} } });
+
+    expect(res.status).toBe(404);
+    expect(res.body.error).toBe('contract_query_failed');
+    expect(res.body.message).toBe('contract not found');
+  });
+
+  test('an address that is not an address never reaches the node', async () => {
+    const res = await request(app).post('/api/contracts/chain/query').send({ address: '0x471b17cf5b4d1e0d' });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/valid contract address/);
+    expect(axios.get).not.toHaveBeenCalled();
+  });
+
+  test('a query body that is not an object is refused before the node is asked', async () => {
+    const res = await request(app).post('/api/contracts/chain/query').send({ address: CONTRACT_ADDRESS, query: [1, 2] });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('query must be a JSON object');
+    expect(axios.get).not.toHaveBeenCalled();
+  });
+});
+
+describe('GET /chain/code-id/:txHash', () => {
+  test('the code id is read out of the store transaction\'s ABCI data', async () => {
+    // Lower case in, because that is what a client that pasted a hash brings, and
+    // the node only knows the upper case form.
+    axios.get.mockResolvedValue(lcdTx({ hash: STORE_HASH, height: '4240', data: storeData(41) }));
+
+    const res = await request(app).get(`/api/contracts/chain/code-id/${STORE_HASH.toLowerCase()}`);
+
+    expect(res.status).toBe(200);
+    expect(axios.get).toHaveBeenCalledWith(expect.stringContaining(`/cosmos/tx/v1beta1/txs/${STORE_HASH}`), expect.anything());
+    expect(res.body.data).toEqual({ codeId: '41', height: '4240' });
+  });
+
+  test('a multi-byte varint code id is decoded, not truncated to its first byte', async () => {
+    axios.get.mockResolvedValue(lcdTx({ hash: STORE_HASH, data: storeData(300) }));
+
+    const res = await request(app).get(`/api/contracts/chain/code-id/${STORE_HASH}`);
+
+    expect(res.body.data.codeId).toBe('300');
+  });
+
+  test('a store readable only through the RPC still yields its id', async () => {
+    // This chain's LCD panics on some custom message types, so the RPC answer is
+    // the one that carries the data for those.
+    nodeLookups({ rest: LCD_PANIC, rpc: rpcTx({ height: '332512', data: storeData(9) }) });
+
+    const res = await request(app).get(`/api/contracts/chain/code-id/${STORE_HASH}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data).toEqual({ codeId: '9', height: '332512' });
+  });
+
+  test('a response that is not a MsgStoreCodeResponse has no id to report', async () => {
+    // Field 2 (a length-delimited string), not field 1 varint.
+    axios.get.mockResolvedValue(lcdTx({ hash: STORE_HASH, data: Buffer.from([0x12, 0x01, 0x2a]).toString('base64') }));
+
+    const res = await request(app).get(`/api/contracts/chain/code-id/${STORE_HASH}`);
+
+    expect(res.status).toBe(404);
+    expect(res.body.error).toBe('code_id_unreadable');
+  });
+
+  test('a code id of zero is not reported as a code id', async () => {
+    // proto3 would leave the field off entirely; a node that sends `08 00` is
+    // saying nothing, and 0 is not a usable id for MsgInstantiateContract.
+    axios.get.mockResolvedValue(lcdTx({ hash: STORE_HASH, data: Buffer.from([0x08, 0x00]).toString('base64') }));
+
+    const res = await request(app).get(`/api/contracts/chain/code-id/${STORE_HASH}`);
+
+    expect(res.status).toBe(404);
+    expect(res.body.error).toBe('code_id_unreadable');
+  });
+
+  test('a transaction the node does not have earns no id', async () => {
+    nodeLookups({ rest: LCD_MISSING, rpc: { data: { error: { code: -32603, data: `tx (${STORE_HASH}) not found` } } } });
+
+    const res = await request(app).get(`/api/contracts/chain/code-id/${STORE_HASH}`);
+
+    expect(res.status).toBe(404);
+    expect(res.body.error).toMatch(/does not have that transaction/);
+  });
+
+  test('a transaction that failed on-chain is named as such', async () => {
+    axios.get.mockResolvedValue(lcdTx({ hash: STORE_HASH, code: 4 }));
+
+    const res = await request(app).get(`/api/contracts/chain/code-id/${STORE_HASH}`);
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/failed on-chain \(code 4\)/);
+  });
+
+  test('an unreachable node is a 503 rather than an unreadable response', async () => {
+    nodeLookups({ rest: LCD_UNREACHABLE, rpc: RPC_UNREACHABLE });
+
+    const res = await request(app).get(`/api/contracts/chain/code-id/${STORE_HASH}`);
+
+    expect(res.status).toBe(503);
+    expect(res.body.error).toMatch(/could not be reached/);
+  });
+
+  test('a hash that is not a hash is refused before the node is asked', async () => {
+    const res = await request(app).get('/api/contracts/chain/code-id/0xNOTAHASH');
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/transaction hash/);
+    expect(axios.get).not.toHaveBeenCalled();
   });
 });
 

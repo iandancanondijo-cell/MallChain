@@ -24,6 +24,68 @@ const {
 
 const LINK_WALLET_SIGNATURE_MAX_AGE_MS = 10 * 60 * 1000;
 const ADR036_CONSUMED_TTL_SECONDS = 60 * 60;
+const walletLinkAuthorizationService = require('../services/walletLinkAuthorizationService');
+
+function validateWalletLinkProof(body = {}) {
+  const { address, timestamp, pubKey, signature } = body;
+  const { bech32 } = require('bech32');
+  let decoded;
+  try {
+    decoded = bech32.decode(String(address || ''));
+  } catch {
+    const error = new Error('invalid address');
+    error.status = 400;
+    throw error;
+  }
+  if (decoded.prefix !== 'mall' || bech32.fromWords(decoded.words).length !== 20) {
+    const error = new Error('invalid address');
+    error.status = 400;
+    throw error;
+  }
+  if (!timestamp || !pubKey || !signature) {
+    const error = new Error('a wallet signature is required to link this address');
+    error.status = 401;
+    throw error;
+  }
+  const signedAtMs = Date.parse(timestamp);
+  if (!Number.isFinite(signedAtMs) || Math.abs(Date.now() - signedAtMs) > LINK_WALLET_SIGNATURE_MAX_AGE_MS) {
+    const error = new Error('signature expired — please try again');
+    error.status = 401;
+    throw error;
+  }
+  const { verifyLinkWalletSignature } = require('../mallwallet/security/verifyAdr036');
+  if (!verifyLinkWalletSignature({ address, timestamp, pubKeyBase64: pubKey, signatureBase64: signature, addressPrefix: config.chain.prefix })) {
+    const error = new Error('invalid signature — unable to verify you control this wallet');
+    error.status = 401;
+    throw error;
+  }
+  return { address, timestamp, pubKey, signature };
+}
+
+exports.requestWalletLinkAuthorization = async (req, res) => {
+  try {
+    const proof = validateWalletLinkProof(req.body || {});
+    const result = await walletLinkAuthorizationService.requestWalletLinkAuthorization({ requester: req.user, proof });
+    return res.json({ ok: true, ...result });
+  } catch (error) {
+    if (!error.expose) logger.error('auth', 'Wallet owner authorization failed', error);
+    return res.status(error.status || 500).json({ error: error.code || 'wallet_link_authorization_failed', message: error.message, details: error.details });
+  }
+};
+
+exports.verifyWalletLinkAuthorization = async (req, res) => {
+  try {
+    const result = await walletLinkAuthorizationService.verifyWalletLinkAuthorization({
+      requester: req.user,
+      challengeId: req.body?.challengeId,
+      code: req.body?.code,
+    });
+    return res.json({ ok: true, ...result });
+  } catch (error) {
+    if (!error.expose) logger.error('auth', 'Wallet owner code verification failed', error);
+    return res.status(error.status || 500).json({ error: error.code || 'wallet_link_code_invalid', message: error.message });
+  }
+};
 
 // Account lockout after repeated failed logins. limiters.auth (rateLimiter.js)
 // already throttles by IP, which an attacker defeats by rotating IPs; this
@@ -753,6 +815,24 @@ exports.linkWallet = async (req, res) => {
     return res.status(401).json({ error: 'invalid signature — unable to verify you control this wallet' });
   }
 
+  const owner = await User.findOne({ walletAddress_blind: blindIndex(address) }).select('_id kycLevel').lean();
+  if (owner && String(owner._id) !== String(userId)) {
+    try {
+      await walletLinkAuthorizationService.consumeWalletLinkAuthorization({
+        requester: req.user,
+        proof: { address, timestamp, pubKey, signature },
+        challengeId: req.body?.challengeId,
+        approvalToken: req.body?.approvalToken,
+      });
+    } catch (error) {
+      return res.status(error.status || 500).json({
+        error: error.code || 'wallet_link_authorization_failed',
+        message: error.message,
+        details: error.details,
+      });
+    }
+  }
+
   // find→set→save (not findByIdAndUpdate) so the pre-save hook fires —
   // it computes walletAddress_blind and encrypts the address at rest.
   const user = await User.findById(userId).select('-password');
@@ -780,6 +860,18 @@ exports.linkWallet = async (req, res) => {
   // would never see it.
   const { invalidateCachedUser } = require('../middleware/authCache');
   await invalidateCachedUser(String(userId));
+
+  // The linked address is where every future money notification is keyed to, so
+  // the holder is emailed about it rather than only seeing it in-app.
+  // eventId is the link itself (address, not a timestamp) so a double submit or
+  // a retry of this request cannot email twice. Fire-and-forget: a notification
+  // outage must not fail a successful link.
+  activityEvents.emitWalletLinked(String(userId), {
+    network_name: 'Mallchain',
+    wallet_address_short: activityEvents.displayAddress(address),
+    eventId: `wallet.linked:${userId}:${address}`,
+    referenceId: address,
+  }).catch(() => {});
 
   // `referralActivated` is the difference between "here is your code again" and
   // "you just earned one" — the frontend celebrates only the latter, so it must

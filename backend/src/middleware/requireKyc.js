@@ -1,14 +1,13 @@
 /**
- * KYC gate for anything that begins a wallet relationship for an account.
+ * Shared identity verdict and the opt-in KYC middleware for actions that
+ * require it (currently career applications and legacy guarded routes).
  *
- * Product rule (owner, 2026-11-09): no account may create or link a wallet on
- * any device before its identity has been verified, and a referral code — the
- * thing that starts reward accrual — only exists once a wallet is connected.
- * Wallet linkage is the step that turns an identity-less account into one that
- * can hold and move value, so it is the step that carries the requirement.
+ * Wallet access does not use this middleware: ordinary wallet use is open to
+ * signed-in accounts. Cash-outs and cross-account links call kycVerdict at
+ * their action boundary so verification remains available without blocking
+ * signup, wallet creation, mining, or purchases.
  *
- * The verdict is read from the same two sources the rest of the product already
- * treats as authoritative — see routes/auth.js's /compliance-status, which
+ * The verdict is read from the same two sources the rest of the product treats
  * derives `kycStatus` from the latest non-draft KYC record plus `User.kycLevel`:
  *   approved  — KYC doc with status 'approved', or kycLevel >= 2 (what the
  *               admin approval path writes, routes/adminPanel.js:509)
@@ -17,8 +16,8 @@
  *   unverified— nothing submitted
  *
  * Deliberately NOT gating on `kycLevel >= 1`: that is the schema default
- * (models/user.js:90) and every fresh account has it, so a >=1 check would pass
- * the exact accounts this rule exists to stop.
+ * (models/user.js:90) and every fresh account has it, so it cannot establish
+ * that an identity was reviewed.
  *
  * There is no deadlock in this ordering: KYC submission itself
  * (routes/kyc.js, controllers/kycController.js, models/kyc.js) asks only for

@@ -166,6 +166,26 @@ async function emitLargeTransfer(userId, data) {
   return emit('wallet.large_transfer_alert', userId, data);
 }
 
+async function emitWalletLinked(userId, data) {
+  return emit('wallet.connected', userId, data);
+}
+
+async function emitReferralClaimed(userId, data) {
+  return emit('wallet.referral_claimed', userId, data);
+}
+
+async function emitReferralRewardCredited(userId, data) {
+  return emit('wallet.referral_reward_credited', userId, data);
+}
+
+async function emitLiquidityAdded(userId, data) {
+  return emit('wallet.liquidity_added', userId, data);
+}
+
+async function emitLiquidityRemoved(userId, data) {
+  return emit('wallet.liquidity_removed', userId, data);
+}
+
 // ─── MALLCOIN (MLCNS) ───────────────────────────────────────────────
 
 async function emitMlcnsPurchaseInitiated(userId, data) {
@@ -633,6 +653,11 @@ module.exports = {
   emitTransferFailed,
   emitSuspiciousTransfer,
   emitLargeTransfer,
+  emitWalletLinked,
+  emitReferralClaimed,
+  emitReferralRewardCredited,
+  emitLiquidityAdded,
+  emitLiquidityRemoved,
 
   // MLCNS
   emitMlcnsPurchaseInitiated,

@@ -252,7 +252,10 @@ async function dispatchEvent(userId, eventType, data = {}) {
     return { success: false, error: `Unknown event type: ${eventType}` };
   }
 
-  const missing = validateRequired(template, data);
+  // Validated against the same object that gets rendered below: `network_name`
+  // is engine-supplied, so checking the raw caller payload for it aborted
+  // dispatches whose only "missing" field was one about to be filled in.
+  const missing = validateRequired(template, { ...data, network_name: data.network || 'Mallchain' });
   if (missing.length > 0) {
     logger.warn('notificationEngine', 'Missing required fields', { eventType, missing });
     return { success: false, error: `Missing required fields: ${missing.join(', ')}` };
@@ -448,11 +451,19 @@ async function notify(userId, { kind = 'system', title, body = '', data } = {}) 
 /**
  * Multi-channel fan-out with raw title/body.
  * Backward-compatible with existing notifyUser() callers.
+ *
+ * The in-app row is created before any channel runs, and dispatchEvent's
+ * template path writes the channels/deliveryStatus it actually used back onto
+ * that row. This path did not, so a wallet notice that really did email — a
+ * reviewer term ending, a review payout — persisted as channels.email:false /
+ * deliveryStatus.email:'skipped'. Anyone auditing "were users told about money
+ * changes?" from these rows was reading a false negative, so the write-back is
+ * part of the delivery, not decoration.
  */
 async function notifyUser(user, { kind = 'system', title, body = '', category = 'badgeAlerts', data } = {}) {
   if (!user?._id || !title) return;
 
-  await notify(user._id, { kind, title, body, data });
+  const doc = await notify(user._id, { kind, title, body, data });
 
   const prefs = await resolvePreferences(user._id.toString(), category);
   if (!prefs.globalEnabled) return;
@@ -465,14 +476,37 @@ async function notifyUser(user, { kind = 'system', title, body = '', category = 
 
   const rendered = { title, body, subject: title };
 
-  if (prefs.channels.email && recipient.email) {
-    await deliverEmail(recipient, rendered);
-  }
-  if (prefs.channels.sms && recipient.phone) {
-    await deliverSMS(recipient, rendered);
-  }
-  if (prefs.channels.whatsapp && prefs.whatsappOptIn) {
-    await deliverWhatsApp(recipient, rendered, prefs);
+  const emailResult = (prefs.channels.email && recipient.email)
+    ? await deliverEmail(recipient, rendered)
+    : null;
+  const smsResult = (prefs.channels.sms && recipient.phone)
+    ? await deliverSMS(recipient, rendered)
+    : null;
+  const whatsappResult = (prefs.channels.whatsapp && prefs.whatsappOptIn)
+    ? await deliverWhatsApp(recipient, rendered, prefs)
+    : null;
+
+  if (!doc || (!emailResult && !smsResult && !whatsappResult)) return;
+
+  try {
+    await Notification.findByIdAndUpdate(doc._id, {
+      channels: {
+        email: Boolean(emailResult),
+        sms: Boolean(smsResult),
+        whatsapp: Boolean(whatsappResult),
+        inApp: true,
+      },
+      deliveryStatus: {
+        email: emailResult?.status ?? 'skipped',
+        sms: smsResult?.status ?? 'skipped',
+        whatsapp: whatsappResult?.status ?? 'skipped',
+      },
+    });
+  } catch (err) {
+    logger.warn('notificationEngine', 'Failed to update delivery status', {
+      userId: String(user._id),
+      error: err.message,
+    });
   }
 }
 

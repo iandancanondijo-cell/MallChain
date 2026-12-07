@@ -9,6 +9,11 @@ const jwt = require('jsonwebtoken');
 jest.mock('../models/user', () => ({
   findById: jest.fn(),
   findByIdAndUpdate: jest.fn(),
+  findOne: jest.fn(),
+}));
+jest.mock('../utils/fieldEncryption', () => ({
+  blindIndex: jest.fn((value) => `blind:${value}`),
+  decryptField: jest.fn((value) => value),
 }));
 jest.mock('../services/badgeService', () => ({
   getUserBadgeInfo: jest.fn(),
@@ -86,6 +91,7 @@ function mockAuthenticatedUser(userId = 'user-1') {
   const doc = {
     _id: userId,
     email: 'a@b.com',
+    kycLevel: 2,
     save: jest.fn().mockResolvedValue(undefined),
   };
   User.findById.mockReturnValue({ select: jest.fn().mockResolvedValue(doc) });
@@ -104,6 +110,7 @@ describe('POST /api/auth/link-wallet', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    User.findOne.mockReturnValue({ select: jest.fn().mockReturnValue({ lean: jest.fn().mockResolvedValue(null) }) });
     mockAuthenticatedUser();
   });
 

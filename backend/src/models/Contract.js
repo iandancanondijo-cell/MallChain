@@ -24,6 +24,13 @@ const ContractSchema = new Schema({
   // instantiate txHash was recorded nowhere, and the UI's "tx:" line could never
   // render. Declared here so a genuine hash survives the round trip.
   txHash: { type: String, default: null },
+  // x/wasm identifies stored code by a chain-issued numeric id, and a contract
+  // instance is (code id, label). Both come back from the deployment
+  // transactions, never from what the browser asserted, and the id is what a
+  // re-instantiation of the same module needs.
+  codeId: { type: String, default: null },
+  storeTxHash: { type: String, default: null },
+  label: { type: String, default: '' },
   deployedAt: { type: Date, default: Date.now },
   // Number of executions the chain confirmed. Only /interact with a real
   // txHash moves it — a call that broadcast nothing must not inflate a count

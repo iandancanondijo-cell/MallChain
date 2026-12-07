@@ -21,6 +21,7 @@ const optionalAuth = require('../middleware/optionalAuth');
 const { ownsRecord, redactIdentity } = require('../utils/recordOwnership');
 const { appendAuditEvent } = require('../services/auditChainService');
 const { describeSla } = require('../services/withdrawalSlaService');
+const { requireVerifiedWalletForCashout } = require('../services/unverifiedSpendService');
 // This mirror is one of the two ways a withdrawal reaches 'completed' — the
 // other is the payout callback itself, which writes a reserve-moving ledger row
 // and is synced by liquidityActivityService. A movement that settles without
@@ -60,7 +61,10 @@ async function syncWithdrawalStatus(withdrawal) {
     // what the pool may draw.
     //
     // 'completed' publishes to the owner's wallet room; 'failed' does not,
-    // because a failed payout leaves the user's MLCNS exactly where it was.
+    // because for a review-mode cash-out a failed payout leaves the user's MLCNS
+    // exactly where it was. For a SIGNED sell it doesn't — the transfer already
+    // broadcast — and that is what the refund below is for: it returns the MLCNS
+    // on-chain and moves the row to 'refunded', which does publish.
     announceExternalFlow({
       flow: 'withdraw',
       stage: `payout_status_mirror_${withdrawal.status}`,
@@ -78,6 +82,17 @@ async function syncWithdrawalStatus(withdrawal) {
       currency: withdrawal.currency || 'KES',
       note: withdrawal.notes,
     });
+
+    if (withdrawal.status === 'failed') {
+      // Required lazily: the refund service pulls the chain-signing stack, which
+      // has no business being loaded by a route that only reports a status.
+      const { refundFailedWithdrawal } = require('../services/withdrawalRefundService');
+      // Not awaited: this signs and confirms a chain transaction, and a status
+      // read must not block on it. A refund left claimed-but-unfinished here is
+      // picked up by the hourly sweep, never by the next read — the claim is what
+      // stops two writers from signing the same MLCNS twice.
+      refundFailedWithdrawal(withdrawal, { trigger: 'payout_status_mirror' }).catch(() => {});
+    }
   }
 
   return withdrawal;
@@ -103,6 +118,17 @@ function withdrawalSummary(withdrawal) {
     // this names the instant by which it is paid, re-pushed or closed with the
     // user's MLCNS left untouched. See services/withdrawalSlaService.js.
     sla: describeSla(withdrawal),
+    // What became of the MLCNS after a payout died, so the holder's own screen
+    // can show "returned to your wallet" with a transaction hash instead of
+    // leaving them reading `failed` (see services/withdrawalRefundService.js).
+    refund: withdrawal.refundState
+      ? {
+        state: withdrawal.refundState,
+        amountMlcns: withdrawal.refundAmountMlcns ?? null,
+        txHash: withdrawal.refundTxHash || null,
+        refundedAt: withdrawal.refundedAt || null,
+      }
+      : null,
     updatedAt: withdrawal.updatedAt,
     createdAt: withdrawal.createdAt,
   };
@@ -151,6 +177,15 @@ router.post('/mpesa', requireAdmin, idempotency({ required: true }), validateReq
   try {
     const { walletAddress, phone, amountMlcns, amountKes, currency } = req.validatedBody;
     const withdrawalId = crypto.randomBytes(12).toString('hex');
+
+    try {
+      await requireVerifiedWalletForCashout(walletAddress);
+    } catch (error) {
+      if (error.code === 'kyc_verification_required') {
+        return res.status(error.status).json({ ok: false, error: error.code, message: error.message, details: error.details });
+      }
+      throw error;
+    }
 
     // Wallet-age withdrawal rule, applied to the staff-filed path too. It is
     // the same rule as POST /api/buy/sell and the settlement itself, so an
@@ -206,6 +241,8 @@ router.post('/mpesa', requireAdmin, idempotency({ required: true }), validateReq
         asset: 'MLCNS',
         destination_short: 'Safaricom M-Pesa',
         reference_id: withdrawalId,
+        eventId: `withdrawal.requested:${withdrawalId}`,
+        referenceId: withdrawalId,
       }))
       .catch(() => {});
 
