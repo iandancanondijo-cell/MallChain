@@ -1,6 +1,6 @@
 # How to Complete KYC Verification on Mallchain
 
-KYC verification unlocks buying, selling, and staking. Allow 5–30 minutes for review.
+KYC verification is optional when you create an account or wallet. It is required before withdrawing Mallchain funds to M-Pesa and before linking a wallet to a different account. You can complete it at any time from **Profile → Verification**. Allow 5–30 minutes for review.
 
 ## Prerequisites
 

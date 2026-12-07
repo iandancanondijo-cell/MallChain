@@ -18,6 +18,13 @@ info:
     For the marketplace specifically, read `docs/integrations/marketplace-attach.md`
     alongside this file: it carries the response shapes that differ route-to-route,
     the on-chain code grammar, and what an outside origin still cannot call.
+
+    Account verification is optional for registration, wallet creation/connection,
+    mining, buying, and ordinary wallet use. M-Pesa withdrawals always require a
+    verified wallet owner. Unverified wallets may make at most three successful
+    outbound spends per Nairobi calendar month, each worth at most KSh 99 at the
+    verified sell-side market price. Known failed attempts release their monthly
+    reservation; an unknown broadcast outcome remains reserved conservatively.
 servers:
   - url: http://localhost:4000
     description: Local dev
@@ -131,7 +138,85 @@ paths:
   /api/auth/link-wallet:
     post:
       summary: Associate an on-chain wallet address with this account
-      description: Requires an ADR-036 off-chain signature proving ownership of the address.
+      description: |
+        Requires a fresh ADR-036 off-chain signature proving ownership. KYC is not
+        required for a new or same-owner wallet. When another verified account
+        already owns the wallet, both accounts must be verified and the final link
+        must include the single-use approval returned by `/api/auth/wallet-link/verify`.
+        The approval is bound to the target account, owner, wallet, and signer public
+        key; the final proof must be freshly signed but use that same key.
+      tags: [Auth]
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/WalletLinkProof'
+                - type: object
+                  properties:
+                    challengeId: { type: string }
+                    approvalToken: { type: string }
+      responses:
+        '200': { description: Wallet linked }
+        '400': { description: Invalid address, challenge, or approval }
+        '401': { description: Signature verification failed, replayed, or timestamp expired }
+        '403': { description: Either account is unverified, or the approval does not match this connection }
+
+  /api/auth/wallet-link/authorize:
+    post:
+      summary: Start the current owner's email approval for a cross-account wallet link
+      description: |
+        The target account must be verified. If the wallet already belongs to a
+        different account, that owner must also be verified. Sends an 8-character
+        uppercase-alphanumeric code to the owner's registered email, valid for 15
+        minutes with at most five incorrect attempts. Unowned wallets and same-owner
+        reconnects return `authorizationRequired: false` without sending email.
+      tags: [Auth]
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WalletLinkProof'
+      responses:
+        '200':
+          description: No owner challenge needed, or an owner challenge was emailed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, authorizationRequired]
+                properties:
+                  ok: { type: boolean, enum: [true] }
+                  authorizationRequired: { type: boolean }
+                  owner:
+                    type: object
+                    nullable: true
+                    allOf:
+                      - $ref: '#/components/schemas/WalletOwnerIdentity'
+                  challengeId: { type: string }
+                  expiresAt: { type: string, format: date-time }
+        '400': { description: Invalid proof or address }
+        '403':
+          description: Target or current owner is unverified
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, message]
+                properties:
+                  error: { type: string, enum: [wallet_link_verification_required, wallet_owner_verification_required] }
+                  message: { type: string }
+                  details:
+                    type: object
+                    properties:
+                      owner: { $ref: '#/components/schemas/WalletOwnerIdentity' }
+        '503': { description: Owner email is unavailable or delivery failed }
+
+  /api/auth/wallet-link/verify:
+    post:
+      summary: Verify the owner's emailed code and issue a single-use link approval
       tags: [Auth]
       security: [{ bearerAuth: [] }]
       requestBody:
@@ -139,15 +224,24 @@ paths:
           application/json:
             schema:
               type: object
-              required: [address, timestamp, pubKey, signature]
+              required: [challengeId, code]
               properties:
-                address: { type: string }
-                timestamp: { type: string, format: date-time }
-                pubKey: { type: string, description: base64-encoded public key }
-                signature: { type: string, description: base64-encoded ADR-036 signature }
+                challengeId: { type: string }
+                code: { type: string, pattern: '^[A-Z2-9]{8}$' }
       responses:
-        '200': { description: Wallet linked }
-        '401': { description: Signature verification failed, or timestamp expired }
+        '200':
+          description: Code accepted; use the approval token in the final link-wallet request
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, approvalToken, walletAddress]
+                properties:
+                  ok: { type: boolean, enum: [true] }
+                  approvalToken: { type: string }
+                  walletAddress: { type: string }
+        '400': { description: Code is incorrect, expired, or the challenge is no longer available }
+        '429': { description: Five incorrect attempts exhausted; request a new owner email }
 
   /api/gdpr/export:
     get:
@@ -248,7 +342,11 @@ paths:
   /api/withdraw/mpesa:
     post:
       summary: Request a cash-out payout via M-Pesa
-      description: Requires an Idempotency-Key header. May be held for manual review if it exceeds the configured per-tx/daily payout caps (see docs/security/treasury-controls.md).
+      description: |
+        Requires an Idempotency-Key header and a verified wallet owner. Verification
+        is checked against the account that owns the withdrawal wallet, not merely
+        the authenticated caller. May be held for manual review if it exceeds the
+        configured per-tx/daily payout caps (see docs/security/treasury-controls.md).
       tags: [Withdraw]
       parameters:
         - name: Idempotency-Key
@@ -269,6 +367,7 @@ paths:
                 currency: { type: string, default: KES }
       responses:
         '202': { description: 'Accepted — either paid out immediately or queued for manual review (status field distinguishes the two)' }
+        '403': { description: 'Wallet owner is unverified (error: kyc_verification_required)' }
         '502': { description: Payout initiation genuinely failed (not a cap hold) }
 
   /api/withdraw/status/{withdrawalId}:
@@ -590,6 +689,27 @@ components:
       scheme: bearer
       bearerFormat: JWT
   schemas:
+    WalletLinkProof:
+      type: object
+      required: [address, timestamp, pubKey, signature]
+      properties:
+        address: { type: string, description: bech32 Mallchain address with the mall prefix }
+        timestamp: { type: string, format: date-time, description: Must be within ten minutes of server time }
+        pubKey: { type: string, description: base64-encoded signer public key }
+        signature: { type: string, description: base64-encoded ADR-036 signature }
+    WalletOwnerIdentity:
+      type: object
+      description: The current wallet owner's identity, disclosed only to a verified account attempting a cross-account link.
+      required: [id, email, name, firstName, lastName, verified, kycStatus]
+      properties:
+        id: { type: string }
+        email: { type: string, format: email }
+        name: { type: string }
+        firstName: { type: string }
+        lastName: { type: string }
+        verified: { type: boolean }
+        kycStatus: { type: string }
+        verdict: { type: string }
     Currency:
       type: object
       description: 'Sent with every catalog/orders response so no client hardcodes one of the three alone.'

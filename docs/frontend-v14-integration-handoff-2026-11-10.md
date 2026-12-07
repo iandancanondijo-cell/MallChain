@@ -153,12 +153,8 @@ graph, that is the place to extend.
 1. Nothing reads `store.state.wallet.mnemonic` for signing. Everything goes
    through `requestMnemonic()` (`src/services/mnemonicAccess.ts`), which asks
    for the PIN, decrypts in memory and drops the plaintext when the call ends.
-2. The mnemonic is only ever stored encrypted with the PIN-derived key
-   (`wallet.pinEncryptedMnemonic`). A credential that cannot unlock the wallet
-   cannot be saved — see `src/features/wallet/*` tests.
-3. Wallet creation and wallet linking both require a **server-verified KYC
-   status** first (owner rule), client *and* server. A referral code is assigned
-   only after a wallet is successfully connected.
+2. The mnemonic is only stored encrypted with the selected PIN- or Cipher-derived key. A credential that cannot unlock the wallet cannot be saved — see `src/features/wallet/*` tests.
+3. Wallet creation and same-account linking do not require KYC. Linking a wallet to a different account requires both accounts to be verified and a single-use 8-character code emailed to the current owner. A referral code is assigned only after a wallet is successfully connected.
 4. Cross-tab store sync (`src/App.tsx` → `storeSync.initialize()`) broadcasts
    snapshots on the same origin. An inbound snapshot must never replace a
    server-verified identity. This is why §9 of the backend handoff asks for the
@@ -249,8 +245,7 @@ If the other team adds a progress endpoint, delete that sentence with it.
 
 ## 8. Product rules that are owner decisions, not code review opinions
 
-- **KYC before wallet.** No wallet creation or linking before the server reports
-  a verified identity. Both gates exist client and server; keep them.
+- **Optional KYC, action-specific verification.** Signed-in users can create or connect a wallet without KYC. Unverified outbound spending is limited to KSh 99 per successful spend and three successful spends per Nairobi calendar month. M-Pesa withdrawals and cross-account wallet links require verification; the latter also requires owner-email approval. Keep these checks server-authoritative.
 - **Referral code only after a wallet is connected.** A user without a wallet
   does not get a code to share.
 - **Naming.** The product says **MALL** to people. **MLCNS** is the on-chain
@@ -330,7 +325,7 @@ needs a backend origin that serves `/api` over HTTPS.
 5. Backend side of the same deployment: `backend/uploads/` must survive
    redeploys (§3.4), `MALLPOINT_PRICE_KES`, `CHAIN_ID`/`CHAIN_PREFIX`, an
    authenticated Redis, and TLS termination that upgrades `/socket.io`.
-6. Post-deploy checklist: register → age gate → KYC → create wallet → send →
+6. Post-deploy checklist: register → age gate → create wallet without KYC → choose PIN or Cipher → verify the unverified spend limits → complete KYC → connect a second account's wallet through owner-email approval → send →
    stake (ledger row says MALL) → purchase Mallpoints (rate from server,
    quote totals from server) → upload avatar (reloads as a picture) → connect a
    social handle, sign out, sign in again (still there) → transaction row shows

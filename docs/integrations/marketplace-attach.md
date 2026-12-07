@@ -393,9 +393,11 @@ Stated plainly, because "leave a loop" must not become "open the door":
    `index.js:620`) both require `auth`; the files are then served from the same tree under
    `/api/uploads/…` (`index.js:492`) and `/uploads/…`. A third-party catalog that holds its
    own images is fine, but then it owns the URL resolution `assets.ts` normally provides.
-5. **KYC/wallet-link prerequisites carry over.** `requireLinkedWallet()` in
+5. **Wallet-link prerequisites carry over.** `requireLinkedWallet()` in
    `Marketplace.tsx` gates the sell form and checkout on the account having a linked wallet;
-   the API enforces the same thing (§5). An external front-end will see 403s with the
+   the API enforces the same thing (§5). Linking itself no longer requires KYC unless the
+   wallet belongs to a different account; that case requires both accounts to be verified
+   and the current owner's email approval. An external front-end will see 403s with the
    message "Link a wallet to your account before ordering" and must send the user to
    `/wallet/connect` rather than retry.
 
