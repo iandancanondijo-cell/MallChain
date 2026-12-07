@@ -1392,8 +1392,25 @@ io.on('connection', socket => {
     });
   }).then(() => {
     // Start background workers (non-blocking)
-    startBackgroundWorkers().catch(err => logger.error('Background workers failed', { error: err }));
-    
+    startBackgroundWorkers().catch(err => logger.error('workers', 'Background workers failed', err));
+
+    // Each job below reads its own schedule from the environment, so one bad
+    // REVIEW_CAPACITY_CRON value used to take the whole API with it: `start()` is a
+    // bare call in this chain, a throw rejected it, the catch at the bottom logged
+    // "Server startup failed" and exited 1 — every route offline because one timer
+    // could not be parsed. A failing schedule should cost that schedule, not the
+    // process. (`{"error":{}}` in that log line is pino finding no enumerable
+    // message on the thrown value, which is why the failure looked unexplained.)
+    const startJob = (name) => {
+      try {
+        require(`./jobs/${name}`).start();
+      } catch (err) {
+        // logger.error takes (context, message, error, data) — the error goes in the
+        // third slot, which is what fills in errorMessage/errorStack.
+        logger.error('job-boot', `${name} failed to start, its schedule is not running`, err, { job: name });
+      }
+    };
+
     // Reconciles pending/failed transactions against the chain (pull-based;
     // despite the name it emits no socket events).
     const stopBlockListener = startBlockchainListener();
@@ -1418,13 +1435,20 @@ io.on('connection', socket => {
     // Not Redis-gated like startBackgroundWorkers() above — it's a plain
     // node-cron schedule, and the streak check it depends on already
     // degrades gracefully (reads as "no badge") when Redis is unavailable.
-    require('./jobs/badgeSnapshot').start();
+    startJob('badgeSnapshot');
+
+    // Records who led the task economy each hour — both the all-time board at
+    // that instant and who earned the most inside the hour (see
+    // jobs/participationSnapshots.js). This is the only way the leaderboard's
+    // history exists at all: the board is derived from current totals, so an
+    // hour that passed unrecorded can never be redrawn afterwards.
+    startJob('participationSnapshots');
 
     // Auto-tops-up the operator wallet's gas balance from the treasury before
     // it runs dry (see jobs/operatorStakeWatcher.js) — badge issuance,
     // Mallpoints awards, and EDU chain anchoring all sign with the operator
     // key and fail together the moment it hits zero.
-    require('./jobs/operatorStakeWatcher').start();
+    startJob('operatorStakeWatcher');
 
     // Claims the treasury's staking rewards (x/mint inflation via
     // x/distribution) back into its liquid balance — see
@@ -1432,14 +1456,14 @@ io.on('connection', socket => {
     // ongoing source of stake in production rather than something that only
     // ever depletes. No-ops harmlessly until scripts/delegate-treasury.js has
     // bonded some treasury stake to a validator.
-    require('./jobs/treasuryRewardsSweeper').start();
+    startJob('treasuryRewardsSweeper');
 
     // Hourly liquidity-pool reconciliation (see jobs/liquidityReconciliation.js):
     // previously runReconciliationJob was only reachable via
     // POST /api/admin/reconciliation/run, so failed liquidity bookkeeping
     // lingered until an operator noticed. The cron run makes discrepancies
     // self-heal; skipped entirely when DISABLE_CRON=1.
-    require('./jobs/liquidityReconciliation').start();
+    startJob('liquidityReconciliation');
 
     // Daily on-chain anchoring of the tamper-evident audit ledger's head
     // hash (see jobs/auditChainAnchor.js): broadcasts a tx whose memo
@@ -1447,7 +1471,7 @@ io.on('connection', socket => {
     // MongoDB is contradicted by a public on-chain witness. Skipped when
     // DISABLE_CRON=1; degrades to logged anchor intents when no system
     // signer mnemonic is configured.
-    require('./jobs/auditChainAnchor').start();
+    startJob('auditChainAnchor');
 
     // Hourly pending-task email digests to the category admins who own each
     // open queue (validator / kyc / treasury / mining), plus a combined digest
@@ -1455,7 +1479,7 @@ io.on('connection', socket => {
     // adminPanel.js pending filters exactly, and a changed-counts/reminder
     // cooldown keeps "always notify" responsive to new work without re-mailing
     // an unchanged queue every hour. Skipped when DISABLE_CRON=1.
-    require('./jobs/pendingTaskNotifier').start();
+    startJob('pendingTaskNotifier');
 
     // Hourly chain↔ledger balance check (see jobs/chainParityMonitor.js):
     // recomputes x/mlcoin's own supply identity from the raw store read,
@@ -1463,7 +1487,30 @@ io.on('connection', socket => {
     // durable record of the same movement, stores the report, and emails
     // treasury/super admins when the two disagree or a component missed a flow.
     // Read-only — it moves nothing. Skipped when DISABLE_CRON=1.
-    require('./jobs/chainParityMonitor').start();
+    startJob('chainParityMonitor');
+
+    // Hourly refund of cash-outs whose sell broadcast went through but whose
+    // M-Pesa payout died (see jobs/withdrawalRefundSweeper.js): signs the MLCNS
+    // back to the holder from the treasury wallet and marks the row `refunded`,
+    // then emails the treasury admins the refunds it could not sign. Gated on
+    // WITHDRAWAL_AUTO_REFUND_ENABLED and skipped when DISABLE_CRON=1.
+    startJob('withdrawalRefundSweeper');
+
+    // Hourly reviewer rotation (see jobs/reviewerTerm.js): a Proof Reviewer seat
+    // is held for 19 days, then this gives it up, returns the holder's FULL stake
+    // to their MLPTS balance, takes them off the rounds they had not voted in, and
+    // starts their 12-hour restake cooldown — with an email, because both the seat
+    // and the balance changed. Read-and-refund only; it never slashes. Gated on
+    // MINES_REVIEWER_TERM_ENFORCEMENT and skipped when DISABLE_CRON=1.
+    startJob('reviewerTerm');
+
+    // Every 10 minutes (see jobs/reviewCapacityPoll.js): measures how many review
+    // votes each staked reviewer owes and how long the backlog would take to
+    // clear; past the threshold it opens a Governance poll asking the reviewers
+    // themselves whether to raise reviewers-per-task and approve the staked
+    // accounts waiting on approval, then tallies it by stake weight when it
+    // closes. Gated on REVIEW_CAPACITY_POLLS and skipped when DISABLE_CRON=1.
+    startJob('reviewCapacityPoll');
 
     // Cleanup on shutdown. SIGTERM is what `kill`, nodemon, systemd and PM2
     // actually send — handling only SIGINT meant the ordinary restart path
@@ -1481,4 +1528,4 @@ io.on('connection', socket => {
   });
 }
 
-start().catch(err => { logger.error('Server startup failed', { error: err }); process.exit(1); });
+start().catch(err => { logger.error('startup', 'Server startup failed', err); process.exit(1); });
