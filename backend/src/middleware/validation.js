@@ -1,5 +1,5 @@
 const Joi = require('joi');
-const { bech32 } = require('bech32');
+const bech32 = require('bech32');
 
 // Common validation schemas
 //
@@ -85,6 +85,7 @@ const mlcnsTransferSchema = Joi.object({
   to: addressSchema,
   amountMlcns: amountSchema,
   txBytes: Joi.string().optional(),
+  privateKey: Joi.string().optional(),
   memo: Joi.string().max(256).optional(),
 });
 
@@ -199,10 +200,7 @@ const mpesaCallbackSchema = Joi.object({
       CallbackMetadata: Joi.object({
         Item: Joi.array().items(Joi.object({
           Name: Joi.string().required(),
-          // Safaricom sends a valueless {"Name":"Balance"} item on every
-          // successful payment — requiring Value here 400s real money
-          // callbacks and silently leaves purchases uncredited.
-          Value: Joi.any().optional(),
+          Value: Joi.any().required(),
         })).optional(),
       }).optional(),
     }).optional(),

@@ -18,14 +18,12 @@ const axios = require('axios');
 const BadgePurchase = require('../models/BadgePurchase');
 const BadgeIssuance = require('../models/BadgeIssuance');
 const User = require('../models/user');
-const { blindIndex } = require('../utils/fieldEncryption');
 const { validate, schemas } = require('../middleware/validation');
 const verifyWebhookToken = require('../middleware/verifyWebhookToken');
 const { config } = require('../config');
 const { createBlockchainBreaker } = require('../utils/circuitBreaker');
 const { issueBadgeFromMnemonic } = require('../services/badgeTxBuilder');
 const { notifyUser } = require('../services/notify');
-const { describeFailure } = require('../services/mpesaCallbackService');
 const logger = require('../utils/logger');
 
 const {
@@ -33,7 +31,6 @@ const {
   consumerKey: SAFARICOM_KEY,
   consumerSecret: SAFARICOM_SECRET,
   businessShortCode: BUSINESS_SHORT_CODE,
-  tillNumber: MERCHANT_TILL,
   passkey: PASSKEY,
   badgeCallbackUrl: CALLBACK_URL,
 } = config.payment.safaricom;
@@ -70,10 +67,10 @@ function buildStkBody(purchase, phone) {
     BusinessShortCode: BUSINESS_SHORT_CODE,
     Password: password,
     Timestamp: timestamp,
-    TransactionType: 'CustomerBuyGoodsOnline',
+    TransactionType: 'CustomerPayBillOnline',
     Amount: purchase.fiatAmount,
     PartyA: phone,
-    PartyB: MERCHANT_TILL,
+    PartyB: BUSINESS_SHORT_CODE,
     PhoneNumber: phone,
     CallBackURL: CALLBACK_URL,
     AccountReference: purchase.quoteId,
@@ -102,8 +99,6 @@ async function initiateMpesaRequest(purchase, phone) {
   }
 
   const stkBody = buildStkBody(purchase, phone);
-  // Never log the full MSISDN — logs are shipped to aggregators and phone is PII.
-  logger.info('badge', '[BADGE STK] Sending to Safaricom', { phoneLast4: String(phone).slice(-4), businessCode: stkBody.BusinessShortCode });
   const stkRes = await axios.post(
     `${SAFARICOM_API.replace(/\/$/, '')}/mpesa/stkpush/v1/processrequest`,
     stkBody,
@@ -111,24 +106,8 @@ async function initiateMpesaRequest(purchase, phone) {
   );
 
   const resp = stkRes.data || {};
-  // Daraja returns HTTP 200 even when it refuses to deliver the push
-  // (ResponseCode '1' + an errorCode). Only '0' with a CheckoutRequestID means
-  // a prompt actually reached the handset; anything else must not be recorded
-  // as initiated, or the modal polls a quote that can never be paid.
-  const responseCode = String(resp.ResponseCode ?? resp.responseCode ?? '');
   const checkoutId = resp.CheckoutRequestID || resp.checkoutRequestID || '';
-  if (responseCode !== '0' || !checkoutId) {
-    const message = describeFailure(resp.ErrorMessage || resp.ResultDesc || '');
-    purchase.reason = message;
-    await purchase.save();
-    const err = new Error(message);
-    err.status = 400;
-    err.expose = true;
-    err.darajaCode = responseCode || undefined;
-    throw err;
-  }
-
-  const paymentId = checkoutId;
+  const paymentId = checkoutId || `BADGE${Date.now()}${crypto.randomBytes(4).toString('hex')}`;
 
   addPaymentIdToPurchase(purchase, paymentId);
   purchase.status = 'payment_initiated';
@@ -143,13 +122,12 @@ function getMpesaCallbackData(data) {
   return {
     paymentId: callback.CheckoutRequestID || callback.RequestID || '',
     resultCode: typeof callback.ResultCode !== 'undefined' ? callback.ResultCode : 1,
-    resultDesc: callback.ResultDesc || '',
     callbackMetadata: callback.CallbackMetadata?.Item || [],
   };
 }
 
 async function processMpesaCallback(data) {
-  const { paymentId, resultCode, resultDesc, callbackMetadata } = getMpesaCallbackData(data);
+  const { paymentId, resultCode, callbackMetadata } = getMpesaCallbackData(data);
   if (!paymentId) return { ResultCode: 1 };
 
   const purchase = await BadgePurchase.findOne({ $or: [{ paymentId }, { paymentIds: paymentId }] });
@@ -158,12 +136,12 @@ async function processMpesaCallback(data) {
   if (resultCode === 0) {
     const metadata = {};
     callbackMetadata.forEach((item) => { metadata[item.Name] = item.Value; });
-    purchase.status = 'awaiting_admin';
+    purchase.status = 'confirmed';
     purchase.mpesaRef = metadata.MpesaReceiptNumber || purchase.mpesaRef;
-    purchase.reason = 'Payment confirmed — awaiting admin approval for badge issuance.';
+    purchase.reason = 'Safaricom payment confirmed.';
   } else {
     purchase.status = 'failed';
-    purchase.reason = describeFailure(resultDesc);
+    purchase.reason = 'User cancelled or payment failed';
   }
 
   await purchase.save();
@@ -199,8 +177,8 @@ router.post('/reserve', validate(schemas.badgeReserve), async (req, res) => {
       providerMode: getProviderMode(),
     });
   } catch (e) {
-    logger.error('badge', { route: req.originalUrl, error: e.message || String(e) });
-    res.status(500).json({ error: 'internal error' });
+    logger.error('badge', 'reserve error', e);
+    res.status(500).json({ error: e.message });
   }
 });
 
@@ -208,17 +186,13 @@ router.post('/mpesa', validate(schemas.badgeMpesaInitiate), async (req, res) => 
   try {
     const { quoteId, phone } = req.validatedBody;
     const purchase = await BadgePurchase.findOne({ quoteId });
-    if (!purchase) {
-      return res.status(404).json({ error: 'Quote not found' });
-    }
+    if (!purchase) return res.status(404).json({ error: 'Quote not found' });
 
     const response = await initiateMpesaRequest(purchase, phone);
     return res.json({ ...response, quoteId: purchase.quoteId, amountKes: purchase.fiatAmount });
   } catch (e) {
-    const status = e.response?.status || e.status || 500;
-    const message = e.response?.data?.errorMessage || e.response?.data?.message || e.message || 'unknown error';
-    logger.error('badge', { route: req.originalUrl, error: message, status, response: e.response?.data });
-    res.status(status).json({ error: message || (status === 400 ? 'invalid request' : 'internal error') });
+    logger.error('badge', 'M-Pesa initiate error', e);
+    res.status(e.status || 500).json({ error: e.message });
   }
 });
 
@@ -227,37 +201,92 @@ router.post('/mpesa/callback', verifyWebhookToken, validate(schemas.mpesaCallbac
     const result = await processMpesaCallback(req.body);
     return res.json(result);
   } catch (e) {
-    logger.error('badge', { route: req.originalUrl, error: e.message || String(e) });
+    logger.error('badge', 'M-Pesa callback error', e);
     res.json({ ResultCode: 1 });
   }
 });
 
-// After admin-gated flow: the client calls this once payment is confirmed to
-// acknowledge. The actual on-chain issuance is done by the admin via
-// POST /api/admin/badges/approve. This endpoint now just returns current status.
+// Client-triggered final step, once /mpesa/callback has flipped the
+// purchase to 'confirmed'. Same atomic confirmed->processing guard as
+// buy.js's handleReservedCredit, for the same reason: this must only ever
+// run once per purchase even if the client retries the request.
 router.post('/issue', validate(schemas.badgeIssue), async (req, res) => {
   try {
-    const { quoteId } = req.validatedBody;
+    const { quoteId, walletAddress } = req.validatedBody;
 
-    const purchase = await BadgePurchase.findOne({ quoteId });
-    if (!purchase) return res.status(404).json({ error: 'Purchase not found' });
+    const current = await BadgePurchase.findOne({ quoteId });
+    if (!current) return res.status(404).json({ error: 'Purchase not found' });
 
-    if (purchase.status === 'issued') {
-      return res.json({ ok: true, success: true, message: 'Already issued', txHash: purchase.badgeTxHash });
+    if (walletAddress && walletAddress !== current.walletAddress) {
+      return res.status(400).json({ error: 'The requested wallet address does not match the reserved purchase', code: 'wallet_address_mismatch' });
     }
 
-    if (purchase.status === 'awaiting_admin') {
-      return res.json({ ok: true, success: false, message: 'Payment confirmed — awaiting admin approval', status: 'awaiting_admin' });
+    if (current.status === 'issued') {
+      return res.json({ ok: true, success: true, message: 'Already issued', txHash: current.badgeTxHash });
     }
 
-    if (purchase.status === 'rejected') {
-      return res.json({ ok: true, success: false, message: purchase.reason || 'Purchase was rejected by admin', status: 'rejected' });
+    if (current.status !== 'confirmed') {
+      return res.status(400).json({ error: 'The purchase has not been confirmed by the payment provider yet', code: 'payment_not_confirmed', status: current.status });
     }
 
-    return res.json({ ok: true, success: false, message: 'Payment is still being processed', status: purchase.status });
+    const purchase = await BadgePurchase.findOneAndUpdate(
+      { quoteId, status: 'confirmed' },
+      { $set: { status: 'processing' } },
+      { new: true }
+    );
+    if (!purchase) return res.status(409).json({ error: 'Purchase is already being processed' });
+
+    const operatorMnemonic = process.env.OPERATOR_MNEMONIC;
+    if (!operatorMnemonic) {
+      purchase.status = 'confirmed'; // roll back so a later retry (once configured) can proceed
+      await purchase.save();
+      return res.status(503).json({ error: 'Badge issuance is not configured yet' });
+    }
+
+    try {
+      const result = await issueBadgeFromMnemonic({
+        mnemonic: operatorMnemonic,
+        recipient: purchase.walletAddress,
+        badgeType: 'gold',
+      });
+
+      purchase.status = 'issued';
+      purchase.badgeTxHash = result.txHash;
+      await purchase.save();
+
+      const user = await User.findOne({ walletAddress: purchase.walletAddress }).lean();
+      if (user) {
+        await BadgeIssuance.create({
+          userId: user._id,
+          walletAddress: purchase.walletAddress,
+          method: 'purchase',
+          badgeType: 'gold',
+          txHash: result.txHash,
+        });
+        await notifyUser(user, {
+          kind: 'badge',
+          title: 'Badge purchased!',
+          body: 'You can now convert Mallpoints to Mallcoin every month on the 15th.',
+        });
+      } else {
+        await BadgeIssuance.create({
+          walletAddress: purchase.walletAddress,
+          method: 'purchase',
+          badgeType: 'gold',
+          txHash: result.txHash,
+        });
+      }
+
+      return res.json({ ok: true, success: true, txHash: result.txHash });
+    } catch (issueErr) {
+      purchase.status = 'confirmed'; // roll back — payment already succeeded, allow retry
+      purchase.reason = issueErr.message;
+      await purchase.save();
+      throw issueErr;
+    }
   } catch (e) {
-    logger.error('badge', { route: req.originalUrl, error: e.message || String(e) });
-    res.status(500).json({ error: 'internal error' });
+    logger.error('badge', 'issue error', e);
+    res.status(500).json({ error: e.message });
   }
 });
 
@@ -278,8 +307,8 @@ router.get('/status/:quoteId', async (req, res) => {
       reason: purchase.reason || null,
     });
   } catch (e) {
-    logger.error('badge', { route: req.originalUrl, error: e.message || String(e) });
-    res.status(500).json({ error: 'internal error' });
+    logger.error('badge', 'status error', e);
+    res.status(500).json({ error: e.message });
   }
 });
 

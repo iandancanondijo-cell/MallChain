@@ -1,0 +1,193 @@
+================================================================================
+FORENSIC INVESTIGATION SUMMARY
+================================================================================
+Date: Sep 18, 2026
+Investigation Type: Repository Structure & Source Code Integrity
+Status: COMPLETE (Read-Only)
+
+================================================================================
+THE ORIGINAL QUESTION
+================================================================================
+
+Why is DashboardPage.tsx missing from mallchain-app/src/pages/?
+
+App.tsx imports it:
+  import { DashboardPage } from './pages/DashboardPage';
+
+But the file doesn't exist in the current checkout.
+
+================================================================================
+THE INVESTIGATION HYPOTHESIS
+================================================================================
+
+Initial assumption: The file was lost from git history or exists in a 
+more recent commit that the current branch is behind.
+
+Reality: The problem is larger than one missing file.
+
+================================================================================
+CRITICAL FINDINGS (CONFIRMED)
+================================================================================
+
+1. MALLCHAIN-APP IS NOT VERSION CONTROLLED
+   Status: Completely untracked
+   Evidence: git status --short mallchain-app/ → ?? mallchain-app/
+   Verification: git ls-files mallchain-app/ → (no results)
+
+2. MALLCHAIN-APP NEVER EXISTED IN GIT HISTORY
+   Status: Never committed in any branch
+   Evidence: git log --all -- mallchain-app/ → (no results)
+   Verification: git show origin/main:mallchain-app/ → fatal: does not exist
+
+3. DASHBOARD-PAGE-TSX NEVER EXISTED IN GIT HISTORY
+   Status: Never committed anywhere
+   Evidence: git log --all -- mallchain-app/src/pages/DashboardPage.tsx → (no)
+   Verification: Cannot recover from git history
+
+4. MALLCHAIN-APP HAS EXTRACTION/PACKAGE ARTIFACTS
+   Status: Contains .deb files and metadata.json
+   Files: mallchain-app_1.0.0_amd64.deb, Mallchain-App_1.0.0_amd64.deb
+   Meaning: Downloaded/extracted from external source, not cloned
+
+5. ALL FILES HAVE IDENTICAL TIMESTAMPS
+   Status: Sep 16, 2026, 17:13 UTC
+   Significance: Consistent with batch extraction; NOT typical git behavior
+   Implication: Directory was extracted/installed as a package
+
+6. MALLCHAIN-APP IS NOT IN DOCUMENTATION
+   Status: Not mentioned in README.md
+   Finding: README only documents "Frontend UI: mallchain-os-v14/"
+   Significance: mallchain-app is NOT the project's documented architecture
+
+7. ONLY MALLCHAIN-OS-V14 IS VERSION CONTROLLED
+   Status: mallchain-os-v14/ IS in git HEAD
+   Evidence: git ls-tree HEAD | grep mallchain-os-v14 → FOUND
+   Significance: This is the REAL frontend, not mallchain-app
+
+8. NO SPARSE-CHECKOUT, SUBMODULE, OR IGNORE RULES
+   Status: Not excluded by any git configuration
+   Evidence: git config core.sparseCheckout → (not set)
+   Evidence: git submodule status → (empty)
+   Evidence: git check-ignore -v mallchain-app/ → (no match)
+   Implication: Directory exists on disk for unexplained reason
+
+================================================================================
+WHAT THIS MEANS
+================================================================================
+
+MISCONCEPTION:
+  "DashboardPage.tsx was in git but got lost"
+  
+REALITY:
+  "mallchain-app/ is not part of this git repository at all"
+
+IMPLICATION:
+  - The mallchain-app/ directory is from an external source
+  - Its DashboardPage.tsx was never part of this repo
+  - Cannot be "recovered" from git history
+  - Testing with it means testing against unversioned code
+
+================================================================================
+THE TWO FRONTENDS
+================================================================================
+
+1. DOCUMENTED FRONTEND (Version Controlled)
+   Location: mallchain-os-v14/
+   Status: ✓ In git HEAD
+   Status: ✓ In README.md
+   Status: ✓ Tracked and versioned
+   Port: 5173
+   Architecture: Backend-dependent (→ http://localhost:4000)
+   
+2. UNTRACKED DIRECTORY (Origin Unknown)
+   Location: mallchain-app/
+   Status: ✗ NOT in git HEAD
+   Status: ✗ NOT in README.md
+   Status: ✗ Untracked on disk
+   Port: 3000 (configured)
+   Architecture: Direct RPC/REST (→ 127.0.0.1:26657)
+   Origin: Unknown (appears to be package extract)
+
+================================================================================
+ROOT CAUSE
+================================================================================
+
+Question: "Why is DashboardPage.tsx missing?"
+Answer: It never existed in this repository.
+
+Root Cause: mallchain-app/ is not part of this project's version control.
+
+Why: Unknown origin. Possible explanations:
+  a) Downloaded release/package installed into repo directory
+  b) Cached copy from different repository
+  c) Build artifact or deployment package
+  d) Backup/restore operation
+  e) Manual extraction from .deb or tarball
+  
+Evidence: All files dated Sep 16 17:13, includes .deb packages and metadata
+
+================================================================================
+WHAT YOU SHOULD DO
+================================================================================
+
+OPTION 1: USE THE DOCUMENTED FRONTEND (Recommended)
+  - The project documents mallchain-os-v14/ as the frontend
+  - It IS version controlled and tracked
+  - Test blockchain connectivity with mallchain-os-v14/ (port 5173)
+  - Estimated time: 30 minutes to verify blockchain connection
+  
+OPTION 2: CLARIFY MALLCHAIN-APP STATUS FIRST
+  - Determine where mallchain-app/ came from
+  - Decide if it should be included in version control
+  - Clean up repository (add to .gitignore or restore authoritative version)
+  - Then proceed with Option 1
+  - Estimated time: 1-2 hours
+
+OPTION 3: TEST WITH MALLCHAIN-APP AS-IS
+  - Accept it as external component
+  - Add to .gitignore
+  - Note: Test results will be against unversioned code
+  - Estimated time: 45 minutes
+
+================================================================================
+FILES CREATED (READ THESE FOR DETAILS)
+================================================================================
+
+1. FORENSIC_ANALYSIS_CRITICAL_FINDING.md
+   → Complete technical investigation with all findings
+
+2. INVESTIGATION_CONCLUSION.md
+   → Summary and decision tree for next steps
+
+3. NEXT_STEPS_REPOSITORY_RECOVERY.md
+   → Options A, B, C for clarifying and fixing repository
+
+4. FORENSIC_COMMANDS_EXECUTED.md
+   → All git commands run with results (can be re-run to verify)
+
+5. FORENSIC_SUMMARY.txt
+   → This file (quick reference)
+
+================================================================================
+STATUS
+================================================================================
+
+Repository State: UNVERSIONED CODE DETECTED
+mallchain-app Directory: NOT VERSION CONTROLLED
+DashboardPage.tsx: NEVER IN GIT HISTORY
+Blockchain Connection Test: BLOCKED (unclear source)
+Documented Frontend: READY (mallchain-os-v14/)
+
+Investigation: ✓ COMPLETE (read-only)
+Action Taken: NONE (pending user guidance)
+Recommendation: Use documented frontend or clarify mallchain-app origin
+
+================================================================================
+NEXT STEP FOR USER
+================================================================================
+
+Choose Option 1, 2, or 3 from "WHAT YOU SHOULD DO" section above.
+
+Then notify the agent to proceed with that path.
+
+================================================================================

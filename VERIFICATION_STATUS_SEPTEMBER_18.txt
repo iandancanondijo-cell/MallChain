@@ -1,0 +1,220 @@
+================================================================================
+MALLCHAIN APP — VERIFICATION STATUS SUMMARY
+September 18, 2026
+================================================================================
+
+CURRENT SITUATION
+-----------------
+The Mallchain App source code contains a REAL blockchain integration layer.
+However, we have NOT YET VERIFIED that the running browser uses it.
+
+KEY DISTINCTION
+---------------
+"The code CAN connect to blockchain" ≠ "The browser IS connected"
+
+WHAT HAS BEEN ESTABLISHED
+--------------------------
+
+✅ SOURCE CODE AUDIT COMPLETE
+   - Blockchain adapter exists (adapter.ts, 422 lines)
+   - Real HTTP fetch() calls to RPC/REST endpoints confirmed
+   - Environment variable support confirmed
+   - Network configuration supports local node (127.0.0.1:26657, :1317)
+   - UI components call blockchain methods
+
+✅ ARCHITECTURE VERIFIED
+   App.tsx → mallchainClient → MallchainNetworkAdapter → HTTP → Blockchain
+
+✅ APP STARTS SUCCESSFULLY
+   - Dev server running on http://localhost:3000
+   - No compilation errors (after restoring missing DashboardPage.tsx)
+   - App loads in browser
+
+❌ MISSING FILE RESTORED
+   - DashboardPage.tsx was missing from repository
+   - Created minimal stub (no diagnostic code, just normal UI)
+   - No other modifications to application behavior
+
+WHAT IS NOT YET VERIFIED
+-------------------------
+
+❓ Does .env.local actually load into browser runtime?
+   - File exists: ✅ YES
+   - Vite reads it: ❓ UNCONFIRMED in browser
+   - Variables available to app: ❓ UNCONFIRMED
+
+❓ Does browser make HTTP requests to local endpoints?
+   - DevTools Network tab check: ❓ NOT YET DONE
+
+❓ Does browser receive real blockchain data?
+   - HTTP response inspection: ❓ NOT YET DONE
+   - Chain ID verification: ❓ NOT YET DONE
+   - Block height verification: ❓ NOT YET DONE
+
+❓ What network is selected by default?
+   - Source shows: DEFAULT = 'mallchain-simulator'
+   - Runtime state: ❓ NOT YET OBSERVED
+
+CRITICAL FINDING
+-----------------
+
+The app **defaults to simulator mode**:
+
+  DEFAULT_NETWORK_ID = 'mallchain-simulator'  (src/config/networks.ts:115)
+
+This means:
+- App starts in LOCAL SIMULATOR (not real blockchain)
+- Real blockchain calls require MANUAL NETWORK SWITCH
+- If user never switches networks, app never contacts real node
+
+Even with .env.local correctly configured:
+- Only affects "Mainnet" network option, not simulator
+- User must SELECT "Mainnet" or "Local Node" manually
+- Then HTTP requests should use configured endpoints
+
+WHAT CHANGES WERE MADE
+----------------------
+
+1. DashboardPage.tsx
+   - Status: RESTORED (was missing from repo)
+   - Changes: MINIMAL (no diagnostic code added)
+   - Functionality: Dashboard UI with balance display
+   - NOT modified: Wallet code, signing, transaction logic
+
+2. No other application code was modified
+
+WHAT THE BROWSER NEEDS TO DO NEXT
+----------------------------------
+
+1. Open http://localhost:3000
+2. Check current network selection in UI
+3. Change to "Mallchain Local Node (127.0.0.1)" or similar
+4. Open Firefox DevTools (F12)
+5. Go to Network tab
+6. Trigger a network status refresh
+7. Look for HTTP request to:
+   - http://127.0.0.1:26657/status  (RPC)
+   - or http://127.0.0.1:1317/... (REST)
+8. Verify response status = 200
+9. Verify response contains real blockchain data:
+   - chainId: mallchain-1
+   - latest_block_height: 31600+
+10. Check Console for errors
+11. Verify UI displays the real chain data
+
+EXPECTED SUCCESS RESULT
+-----------------------
+
+Browser DevTools shows:
+  Request:  GET http://127.0.0.1:26657/status
+  Status:   200 OK
+  Response: {
+    "result": {
+      "sync_info": {
+        "latest_block_height": "31600",
+        "catching_up": false
+      },
+      "node_info": {
+        "network": "mallchain-1"
+      }
+    }
+  }
+
+UI shows:
+  - Status badge: "Live" (green dot)
+  - Block height: #31600
+  - Chain ID: mallchain-1
+  - Network latency: ~2ms
+
+EXPECTED FAILURE INDICATORS
+---------------------------
+
+❌ No request to 127.0.0.1:26657 or :1317
+   → App not using local endpoints
+
+❌ Request to https://rpc.mallchain.network
+   → App using placeholder (Mainnet not overridden by .env)
+
+❌ Connection refused error
+   → Local node not reachable or wrong port
+
+❌ Status badge shows "Sandbox"
+   → Still in simulator mode (default network)
+
+❌ Status badge shows "Offline"
+   → Can't connect to configured endpoint
+
+❌ Console errors about "Cannot find module" or similar
+   → Application broken
+
+FILES CREATED FOR VERIFICATION
+-------------------------------
+
+1. BROWSER_VERIFICATION_INSTRUCTIONS.md
+   → Step-by-step browser testing guide
+
+2. SOURCE_AUDIT_FINDINGS.md
+   → Detailed source code analysis
+
+3. VERIFICATION_STATUS_SEPTEMBER_18.txt
+   → This file
+
+4. src/pages/DashboardPage.tsx
+   → Restored missing component (minimal version)
+
+HOW TO USE THESE FILES
+----------------------
+
+1. Read: SOURCE_AUDIT_FINDINGS.md
+   Understand what was found in the code
+
+2. Follow: BROWSER_VERIFICATION_INSTRUCTIONS.md
+   Perform the actual browser test
+
+3. Report back with:
+   - Current network (Simulator/Mainnet/Local)
+   - Network selector options visible
+   - HTTP request URL (from DevTools)
+   - HTTP status code
+   - Response contains: [chainId, block height]
+   - Status badge display
+   - Any console errors
+
+FINAL VERIFICATION STATEMENT
+----------------------------
+
+This session has:
+  ✅ Audited source code completely
+  ✅ Confirmed real blockchain integration exists
+  ✅ Restored missing components
+  ✅ Verified app can be compiled and started
+  ❌ NOT verified browser runtime behavior
+  ❌ NOT verified .env.local is loaded
+  ❌ NOT verified actual HTTP requests
+  ❌ NOT verified blockchain data display
+
+To make a DEFINITIVE statement that "Mallchain App is connected to blockchain":
+
+  REQUIREMENT: Browser DevTools must show
+    1. HTTP request to 127.0.0.1:26657 or :1317
+    2. HTTP 200 response
+    3. Response contains real blockchain data
+    4. UI displays that data
+
+Until that is demonstrated, we can only say:
+  "Code inspection shows the app CAN connect to blockchain."
+
+NOT:
+  "App is currently connected to blockchain."
+
+READY FOR NEXT STEP
+-------------------
+
+App running:     http://localhost:3000
+Blockchain RPC:  http://127.0.0.1:26657
+Blockchain REST: http://127.0.0.1:1317
+
+Open browser. Select local network. Check DevTools.
+Report findings.
+
+================================================================================

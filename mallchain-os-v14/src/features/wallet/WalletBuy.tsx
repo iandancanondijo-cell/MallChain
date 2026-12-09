@@ -1,61 +1,37 @@
 import { useEffect, useRef, useState } from 'react';
-import { CreditCard, Phone, Coins, CheckCircle2, Loader2, Smartphone, AlertTriangle, Lock, ArrowRight, Banknote } from 'lucide-react';
 import { store } from '../../store/store';
 import { useStoreVersion, toast } from '../../components/ui';
-import { buyApi, type BuyConfig, type PaymentStatus } from '../../services/buyApi';
-import { useLivePrice } from '../../hooks/useLivePrice';
+import { buyApi, type BuyConfig, type BuyQuote } from '../../services/buyApi';
 
-type Step = 'form' | 'awaiting_payment' | 'stalled' | 'crediting' | 'done';
+type Step = 'form' | 'awaiting_payment' | 'crediting' | 'done';
 
-const STEP_META: { label: string; icon: typeof CreditCard }[] = [
-  { label: 'Details', icon: CreditCard },
-  { label: 'Pay', icon: Smartphone },
-  { label: 'Credit', icon: Loader2 },
-  { label: 'Done', icon: CheckCircle2 },
-];
-
-const STEP_INDEX: Record<Step, number> = { form: 0, awaiting_payment: 1, stalled: 1, crediting: 2, done: 3 };
-
-// Safaricom never calls back when a prompt is left unanswered, so a quote can
-// sit in `payment_initiated` forever. Stop polling before the buyer thinks the
-// push is simply slow.
-const STALL_SECONDS = 120;
-const POLL_MS = 3000;
+const FALLBACK_KES_PER_MLCNS = 0.62; // used only until /api/buy/config's live rate loads
 
 /** Buy Mallcoin with real money via M-Pesa STK push (real API: reserve -> STK -> poll -> on-chain credit). */
-export default function WalletBuy({ navigate }: { navigate: (p: string) => void }) {
+export default function WalletBuy() {
   useStoreVersion();
   const st = store.state;
   const address = st.wallet.address;
 
   const [config, setConfig] = useState<BuyConfig | null>(null);
   const [amount, setAmount] = useState('100');
-  const [fiat, setFiat] = useState('0');
+  const [fiat, setFiat] = useState(String(Math.round(100 * FALLBACK_KES_PER_MLCNS)));
   const [phone, setPhone] = useState('');
   const [busy, setBusy] = useState(false);
   const [step, setStep] = useState<Step>('form');
-  const [quote, setQuote] = useState<PaymentStatus | null>(null);
-  const [secondsLeft, setSecondsLeft] = useState(STALL_SECONDS);
-  const [stallNote, setStallNote] = useState('');
-  const pollRef = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
+  const [quote, setQuote] = useState<BuyQuote | null>(null);
+  const pollRef = useRef<ReturnType<typeof setInterval>>();
 
-  const stopPolling = () => {
-    if (pollRef.current) {
-      clearInterval(pollRef.current);
-      pollRef.current = undefined;
-    }
-  };
-
-  // Live buy price from the single canonical source; /buy/config (below) is the
-  // authoritative value for the actual purchase, but until it loads we show the
-  // same live rate the rest of the platform shows instead of a hardcoded 0.62.
-  const { buyKes } = useLivePrice();
-  const buyRateKes = config?.rates?.buyPriceKes ?? buyKes ?? 0;
+  const buyRateKes = config?.rates?.buyPriceKes || FALLBACK_KES_PER_MLCNS;
   const directBuyLocked = config?.directBuy?.locked ?? false;
 
   useEffect(() => {
     buyApi.getConfig().then((r) => {
-      if (r.ok && r.data) setConfig(r.data);
+      if (r.ok && r.data) {
+        setConfig(r.data);
+        const n = parseFloat(amount);
+        if (Number.isFinite(n)) setFiat(String(Math.round(n * (r.data.rates?.buyPriceKes || FALLBACK_KES_PER_MLCNS))));
+      }
     });
     return () => {
       if (pollRef.current) clearInterval(pollRef.current);
@@ -63,62 +39,29 @@ export default function WalletBuy({ navigate }: { navigate: (p: string) => void 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Recompute the fiat preview whenever the live/configured rate or the amount
-  // changes, so the quote tracks live rate movements.
-  useEffect(() => {
-    const n = parseFloat(amount);
-    if (Number.isFinite(n) && buyRateKes > 0) setFiat(String(Math.round(n * buyRateKes)));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [buyRateKes]);
-
   const onAmountChange = (v: string) => {
     setAmount(v);
     const n = parseFloat(v);
     if (Number.isFinite(n)) setFiat(String(Math.round(n * buyRateKes)));
   };
 
-  const pollStatus = (
-    paymentId: string,
-    handlers: { onConfirmed: () => void; onCredited: () => void; onStalled: () => void },
-  ) => {
-    stopPolling();
-    let remaining = STALL_SECONDS;
-    setSecondsLeft(remaining);
+  const pollStatus = (paymentId: string, onConfirmed: () => void, onCredited: () => void) => {
+    if (pollRef.current) clearInterval(pollRef.current);
     pollRef.current = setInterval(async () => {
-      remaining -= POLL_MS / 1000;
-      setSecondsLeft(Math.max(0, remaining));
-
       const res = await buyApi.getStatus(paymentId);
-      if (res.ok && res.data) {
-        setQuote(res.data);
-        if (res.data.status === 'confirmed') {
-          handlers.onConfirmed();
-          return;
-        }
-        if (res.data.status === 'credited') {
-          handlers.onCredited();
-          return;
-        }
-        if (res.data.status === 'failed') {
-          stopPolling();
-          toast(res.data.reason || 'Payment failed', false);
-          setStep('form');
-          setBusy(false);
-          return;
-        }
+      if (!res.ok || !res.data) return;
+      setQuote(res.data);
+      if (res.data.status === 'confirmed') {
+        onConfirmed();
+      } else if (res.data.status === 'credited') {
+        onCredited();
+      } else if (res.data.status === 'failed') {
+        clearInterval(pollRef.current);
+        toast(res.data.reason || 'Payment failed', false);
+        setStep('form');
+        setBusy(false);
       }
-
-      if (remaining <= 0) {
-        stopPolling();
-        handlers.onStalled();
-      }
-    }, POLL_MS);
-  };
-
-  const cancelPayment = () => {
-    stopPolling();
-    setBusy(false);
-    setStep('form');
+    }, 3000);
   };
 
   const submit = async () => {
@@ -128,7 +71,7 @@ export default function WalletBuy({ navigate }: { navigate: (p: string) => void 
     }
     const mlcns = parseFloat(amount);
     if (!mlcns || mlcns <= 0) {
-      toast('Enter a valid MALL amount', false);
+      toast('Enter a valid MLCNS amount', false);
       return;
     }
     if (!/^254\d{9}$/.test(phone)) {
@@ -154,24 +97,17 @@ export default function WalletBuy({ navigate }: { navigate: (p: string) => void 
 
     setQuote(reserveRes.data.quote);
 
-    // The mount-time config fetch may have failed while the backend was down;
-    // re-check once before declaring M-Pesa unavailable.
-    let stkOk = Boolean(config?.configured.stkPush);
-    if (!stkOk) {
-      const cfgRes = await buyApi.getConfig();
-      if (cfgRes.ok && cfgRes.data?.configured.stkPush) {
-        setConfig(cfgRes.data);
-        stkOk = true;
-      }
-    }
-    if (!stkOk) {
+    if (!config?.configured.stkPush) {
+      // No live Safaricom credentials in this environment — the quote is
+      // reserved, but the STK push (and therefore payment confirmation)
+      // can't actually happen. Surface that clearly instead of hanging.
       toast('Quote reserved, but M-Pesa STK push is not configured in this environment.', false);
       setBusy(false);
       return;
     }
 
     const quoteId = reserveRes.data.quoteId;
-    const mpesaRes = await buyApi.initiateMpesa({ quoteId, phone, amount: mlcns, description: `Buy ${mlcns} MALL` });
+    const mpesaRes = await buyApi.initiateMpesa({ quoteId, phone, amount: mlcns, description: `Buy ${mlcns} MLCNS` });
 
     if (!mpesaRes.ok || !mpesaRes.data) {
       toast(mpesaRes.error || 'Failed to start M-Pesa payment', false);
@@ -179,13 +115,14 @@ export default function WalletBuy({ navigate }: { navigate: (p: string) => void 
       return;
     }
 
-    setStallNote('');
     setStep('awaiting_payment');
     toast('Check your phone for the M-Pesa prompt');
 
-    pollStatus(mpesaRes.data.paymentId, {
-      onConfirmed: async () => {
-        stopPolling();
+    pollStatus(
+      mpesaRes.data.paymentId,
+      async () => {
+        // Payment confirmed by Safaricom's callback — trigger the on-chain credit.
+        if (pollRef.current) clearInterval(pollRef.current);
         setStep('crediting');
         const creditRes = await buyApi.credit({ quoteId });
         if (!creditRes.ok) {
@@ -194,59 +131,32 @@ export default function WalletBuy({ navigate }: { navigate: (p: string) => void 
           setBusy(false);
           return;
         }
-        pollStatus(mpesaRes.data!.paymentId, {
-          onConfirmed: () => {},
-          onCredited: () => {
-            stopPolling();
+        pollStatus(
+          mpesaRes.data!.paymentId,
+          () => {},
+          () => {
+            if (pollRef.current) clearInterval(pollRef.current);
             setStep('done');
             setBusy(false);
             toast('Mallcoin credited to your wallet!');
-          },
-          onStalled: () => {
-            // The money left the buyer's phone but the credit never landed —
-            // say so explicitly instead of spinning, and keep the quote id
-            // visible so support can trace it.
-            setStallNote(`Payment reached us but the on-chain credit has not landed yet. Quote ${quoteId} — contact support with this id.`);
-            setStep('stalled');
-            setBusy(false);
-          },
-        });
+          }
+        );
       },
-      onCredited: () => {
-        stopPolling();
+      () => {
+        if (pollRef.current) clearInterval(pollRef.current);
         setStep('done');
         setBusy(false);
-      },
-      onStalled: () => {
-        setStallNote(`No payment was received from ${phone}. The prompt may have expired or been missed — check the handset and try again.`);
-        setStep('stalled');
-        setBusy(false);
-      },
-    });
+      }
+    );
   };
 
   if (!address) {
     return (
       <div>
-        <div className="wo-hero">
-          <div className="wo-hero-icon" style={{ background: 'color-mix(in srgb, var(--section-accent) 10%, transparent)', color: 'var(--section-accent)' }}>
-            <CreditCard size={22} />
-          </div>
-          <div className="wo-hero-body">
-            <div className="wo-hero-title text-gradient">Buy Mallcoin</div>
-            <div className="wo-hero-sub">Pay with M-Pesa — Mallcoin credited on-chain</div>
-          </div>
-        </div>
-        <div className="wo-card" style={{ maxWidth: 520 }}>
-          <div style={{ textAlign: 'center', padding: '32px 16px' }}>
-            <div style={{ width: 56, height: 56, borderRadius: '50%', background: 'color-mix(in srgb, var(--section-accent) 8%, transparent)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginBottom: 16 }}>
-              <Coins size={24} style={{ color: 'var(--section-accent)', opacity: 0.5 }} />
-            </div>
-            <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 6 }}>No wallet connected</div>
-            <div style={{ fontSize: 13, color: 'var(--txt-3)' }}>Connect a wallet to buy Mallcoin with M-Pesa.</div>
-            <button className="btn btn-primary" style={{ marginTop: 20 }} onClick={() => navigate('/auth')}>
-              Connect a wallet
-            </button>
+        <div className="view-head"><h1>Buy Mallcoin</h1></div>
+        <div className="card">
+          <div className="empty" style={{ color: 'var(--txt-3)', padding: 24, textAlign: 'center' }}>
+            Connect a wallet to buy Mallcoin.
           </div>
         </div>
       </div>
@@ -256,23 +166,15 @@ export default function WalletBuy({ navigate }: { navigate: (p: string) => void 
   if (directBuyLocked) {
     return (
       <div>
-        <div className="wo-hero">
-          <div className="wo-hero-icon" style={{ background: 'rgba(239, 68, 68, 0.1)', color: 'var(--red)' }}>
-            <Lock size={22} />
-          </div>
-          <div className="wo-hero-body">
-            <div className="wo-hero-title text-gradient">Buy Mallcoin</div>
-            <div className="wo-hero-sub">Direct purchases are currently closed</div>
-          </div>
-        </div>
-        <div className="wo-card wo-card--warning" style={{ maxWidth: 520 }}>
-          <div style={{ textAlign: 'center', padding: '24px 16px' }}>
-            <div style={{ width: 56, height: 56, borderRadius: '50%', background: 'rgba(239, 68, 68, 0.08)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginBottom: 16 }}>
-              <Lock size={24} style={{ color: 'var(--red)' }} />
-            </div>
-            <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 8 }}>Direct purchases are closed</div>
-            <div style={{ fontSize: 13, color: 'var(--txt-3)', lineHeight: 1.6, maxWidth: 360, margin: '0 auto' }}>
-              The MALL/KES liquidity pool has reached its threshold. You can still get MALL by converting your Mallpoints or receiving a transfer from another wallet.
+        <div className="view-head"><h1>Buy Mallcoin</h1></div>
+        <div className="card" style={{ maxWidth: 480 }}>
+          <div style={{ textAlign: 'center', padding: 24 }}>
+            <div style={{ fontSize: 40 }}>🔒</div>
+            <h2 style={{ margin: '8px 0' }}>Direct purchases are closed</h2>
+            <div className="muted">
+              The MLCN/KES liquidity pool has reached its threshold, so buying MLCNS directly
+              with fiat is no longer available. You can still get MLCNS by converting your
+              Mallpoints or receiving a transfer from another wallet.
             </div>
           </div>
         </div>
@@ -282,69 +184,34 @@ export default function WalletBuy({ navigate }: { navigate: (p: string) => void 
 
   return (
     <div>
-      {/* ── hero ── */}
-      <div className="wo-hero">
-        <div className="wo-hero-icon" style={{ background: 'color-mix(in srgb, var(--section-accent) 10%, transparent)', color: 'var(--section-accent)' }}>
-          <CreditCard size={22} />
-        </div>
-        <div className="wo-hero-body">
-          <div className="wo-hero-title text-gradient">Buy Mallcoin</div>
-          <div className="wo-hero-sub">Pay with M-Pesa — Mallcoin credited to your wallet on-chain</div>
-        </div>
+      <div className="view-head">
+        <h1>Buy Mallcoin</h1>
+        <span className="sub">Pay with M-Pesa · Mallcoin is credited to your wallet on-chain</span>
       </div>
 
-      {/* ── step indicator ── */}
-      <div className="wo-steps">
-        {STEP_META.map((s, i) => {
-          const cur = STEP_INDEX[step];
-          const cls = i < cur ? 'done' : i === cur ? 'active' : '';
-          return (
-            <div key={s.label} className={`wo-step ${cls}`}>
-              <div className="wo-step-dot"><s.icon size={12} /></div>
-              <span>{s.label}</span>
-              {i < STEP_META.length - 1 && <div className={`wo-step-line ${i < cur ? 'done' : ''}`} />}
-            </div>
-          );
-        })}
-      </div>
-
-      {/* ── STK warning ── */}
       {config && !config.configured.stkPush && (
-        <div className="wo-card wo-info--warning" style={{ maxWidth: 520, marginBottom: 12 }}>
-          <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
-            <AlertTriangle size={16} style={{ color: 'var(--gold)', flexShrink: 0, marginTop: 1 }} />
-            <div style={{ fontSize: 12.5, color: 'var(--txt-2)', lineHeight: 1.5 }}>
-              M-Pesa STK push isn't configured in this environment (missing Safaricom credentials). You can reserve a quote, but payment can't be completed here.
-            </div>
+        <div className="card" style={{ backgroundColor: 'var(--bg-2)', borderLeft: '4px solid var(--gold)', padding: 16, marginBottom: 16 }}>
+          <div style={{ fontSize: 13 }}>
+            ⚠ M-Pesa STK push isn't configured in this environment (missing Safaricom credentials).
+            You can still reserve a quote, but payment can't be completed here.
           </div>
         </div>
       )}
 
-      {/* ── main card ── */}
-      <div className="wo-card card-glow bg-gradient-card" style={{ maxWidth: 520 }}>
+      <div className="card" style={{ maxWidth: 480 }}>
         {step === 'form' && (
           <>
-            <div className="field mb">
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Coins size={13} style={{ color: 'var(--gold)' }} /> Amount (MALL)
-              </label>
+            <div className="field">
+              <label>Amount (MLCNS)</label>
               <input className="input" type="number" min="1" value={amount} onChange={(e) => onAmountChange(e.target.value)} disabled={busy} />
             </div>
-
-            <div className="field mb">
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Banknote size={13} style={{ color: 'var(--green-2)' }} /> You pay (KES)
-              </label>
+            <div className="field">
+              <label>You pay (KES)</label>
               <input className="input" type="number" min="1" value={fiat} onChange={(e) => setFiat(e.target.value)} disabled={busy} />
-              <div className="hint" style={{ fontSize: 11.5, color: 'var(--txt-3)', marginTop: 4 }}>
-                Rate ≈ {buyRateKes.toFixed(2)} KES / MALL
-              </div>
+              <div className="hint">Rate ≈ {buyRateKes.toFixed(2)} KES / MLCNS — adjust if needed.</div>
             </div>
-
-            <div className="field mb">
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Phone size={13} style={{ color: 'var(--cyan)' }} /> M-Pesa phone number
-              </label>
+            <div className="field">
+              <label>M-Pesa phone number</label>
               <input
                 className="input"
                 type="tel"
@@ -354,113 +221,52 @@ export default function WalletBuy({ navigate }: { navigate: (p: string) => void 
                 disabled={busy}
               />
             </div>
-
-            {/* ── preview ── */}
-            <div className="wo-summary" style={{ marginBottom: 16 }}>
-              <div className="wo-summary-row">
-                <span className="wo-summary-label">You receive</span>
-                <span className="wo-summary-value" style={{ color: 'var(--gold)' }}>{amount || '0'} MALL</span>
-              </div>
-              <div className="wo-summary-row">
-                <span className="wo-summary-label">You pay</span>
-                <span className="wo-summary-value">{fiat || '0'} KES</span>
-              </div>
-              <div className="wo-summary-row">
-                <span className="wo-summary-label">Phone</span>
-                <span className="wo-summary-value mono">{phone || '—'}</span>
-              </div>
-              <div className="wo-summary-row total">
-                <span className="wo-summary-label">Rate</span>
-                <span className="wo-summary-value">{buyRateKes.toFixed(2)} KES / MALL</span>
-              </div>
-            </div>
-
-            <button className="btn btn-primary btn-block" onClick={submit} disabled={busy} style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
-              {busy ? <><span className="wo-spinner" /> Processing…</> : <><CreditCard size={14} /> Buy Mallcoin <ArrowRight size={14} /></>}
+            <button className="btn btn-primary btn-block" onClick={submit} disabled={busy}>
+              {busy && <span className="spin" />} Buy Mallcoin
             </button>
           </>
         )}
 
         {step === 'awaiting_payment' && (
-          <div className="wo-status" style={{ textAlign: 'center', padding: '24px 16px' }}>
-            <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginBottom: 16 }}>
-              <div style={{ width: 56, height: 56, borderRadius: '50%', background: 'rgba(34, 211, 238, 0.1)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                <Smartphone size={24} style={{ color: 'var(--cyan)' }} />
-              </div>
-              <div className="wo-pulse-ring" />
+          <div style={{ textAlign: 'center', padding: 20 }}>
+            <div style={{ fontSize: 40 }}>📲</div>
+            <h2 style={{ margin: '8px 0' }}>Check your phone</h2>
+            <div className="muted">
+              Complete the M-Pesa prompt sent to <b>{phone}</b> for {fiat} KES.
             </div>
-            <div className="wo-status-title">Check your phone</div>
-            <div className="wo-status-text">
-              Complete the M-Pesa prompt sent to <b className="mono">{phone}</b> for <b>{fiat} KES</b>.
-            </div>
-            <div className="wo-status-text" style={{ marginTop: 6, fontSize: 12, color: 'var(--txt-3)' }}>
-              Waiting {secondsLeft}s — the prompt expires if left unanswered.
-            </div>
-            {quote && (
-              <div className="wo-hash" style={{ marginTop: 12 }}>Quote {quote.quoteId}</div>
-            )}
-            <button className="btn btn-ghost" onClick={cancelPayment} style={{ marginTop: 16 }}>
-              Cancel
-            </button>
-          </div>
-        )}
-
-        {step === 'stalled' && (
-          <div className="wo-status" style={{ textAlign: 'center', padding: '24px 16px' }}>
-            <div style={{ width: 56, height: 56, borderRadius: '50%', background: 'rgba(251, 191, 36, 0.1)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginBottom: 16 }}>
-              <AlertTriangle size={24} style={{ color: 'var(--gold)' }} />
-            </div>
-            <div className="wo-status-title" style={{ color: 'var(--warning)' }}>No payment received</div>
-            <div className="wo-status-text">{stallNote}</div>
-            {quote && (
-              <div className="wo-hash" style={{ marginTop: 12 }}>Quote {quote.quoteId}</div>
-            )}
-            <div style={{ display: 'flex', gap: 8, justifyContent: 'center', marginTop: 20 }}>
-              <button className="btn btn-primary" onClick={() => { setStallNote(''); setStep('form'); }}>
-                Try again
-              </button>
-              <button className="btn btn-ghost" onClick={() => { setStallNote(''); setQuote(null); setStep('form'); }}>
-                Start over
-              </button>
-            </div>
+            {quote && <div className="mono" style={{ fontSize: 11, marginTop: 12, opacity: 0.6 }}>Quote {quote.quoteId}</div>}
           </div>
         )}
 
         {step === 'crediting' && (
-          <div className="wo-status" style={{ textAlign: 'center', padding: '24px 16px' }}>
-            <div style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginBottom: 16 }}>
-              <div style={{ width: 56, height: 56, borderRadius: '50%', background: 'rgba(34, 197, 94, 0.1)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                <Loader2 size={24} className="wo-spinner" style={{ color: 'var(--green)' }} />
-              </div>
-            </div>
-            <div className="wo-status-title" style={{ color: 'var(--green)' }}>Payment confirmed</div>
-            <div className="wo-status-text">Crediting Mallcoin to your wallet on-chain…</div>
+          <div style={{ textAlign: 'center', padding: 20 }}>
+            <div className="spin" style={{ margin: '0 auto 12px' }} />
+            <h2 style={{ margin: '8px 0' }}>Payment confirmed</h2>
+            <div className="muted">Crediting Mallcoin to your wallet on-chain…</div>
           </div>
         )}
 
         {step === 'done' && quote && (
-          <div style={{ textAlign: 'center', padding: '24px 16px' }}>
-            <div style={{
-              width: 56, height: 56, borderRadius: '50%',
-              background: quote.status === 'credited' ? 'rgba(34, 197, 94, 0.1)' : 'rgba(251, 191, 36, 0.1)',
-              display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginBottom: 16,
-            }}>
-              <CheckCircle2 size={24} style={{ color: quote.status === 'credited' ? 'var(--green)' : 'var(--warning)' }} />
-            </div>
-            <div className="wo-status-title" style={{ color: quote.status === 'credited' ? 'var(--green)' : undefined }}>
+          <div style={{ textAlign: 'center', padding: 20 }}>
+            <div style={{ fontSize: 40 }}>✓</div>
+            <h2 style={{ margin: '8px 0' }}>
               {quote.status === 'credited' ? 'Mallcoin credited' : `Status: ${quote.status}`}
-            </div>
-            {quote.txHash && <div className="wo-hash" style={{ marginTop: 8 }}>{quote.txHash}</div>}
+            </h2>
+            {quote.txHash && <div className="mono" style={{ fontSize: 11, opacity: 0.6 }}>{quote.txHash}</div>}
             {quote.reason && quote.status !== 'credited' && (
-              <div className="wo-status-text" style={{ marginTop: 8 }}>{quote.reason}</div>
+              <div className="muted" style={{ marginTop: 8 }}>{quote.reason}</div>
             )}
-            <button
-              className="btn btn-primary"
-              onClick={() => { setStep('form'); setQuote(null); }}
-              style={{ marginTop: 20 }}
-            >
-              New purchase
-            </button>
+            <div className="modal-actions" style={{ justifyContent: 'center' }}>
+              <button
+                className="btn btn-primary"
+                onClick={() => {
+                  setStep('form');
+                  setQuote(null);
+                }}
+              >
+                New purchase
+              </button>
+            </div>
           </div>
         )}
       </div>

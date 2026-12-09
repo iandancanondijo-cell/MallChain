@@ -1,0 +1,154 @@
+================================================================================
+MALLCHAIN APP — READY FOR BROWSER TEST
+================================================================================
+
+DATE: September 18, 2026
+TIME: ~08:00 AM
+
+CURRENT STATUS
+--------------
+
+All services running:
+  ✅ Blockchain node:        RPC 26657, REST 1317
+  ✅ Backend API:            Port 4000
+  ✅ Mallchain App:          Port 3000
+  ✅ Mission Control V14:     Port 5173
+
+WHAT HAS BEEN COMPLETED
+-----------------------
+
+✅ Source code audit of mallchain-app
+   - Confirmed: Real RPC/REST integration exists
+   - Confirmed: Network adapter makes HTTP calls to blockchain
+   - Confirmed: Configuration supports local node (127.0.0.1:26657, 1317)
+   - Confirmed: .env.local file created with correct endpoints
+   - Confirmed: User can manually select network in UI
+
+✅ Backend dependency issue fixed
+   - Cleaned and reinstalled node_modules
+   - iconv-lite native modules compiled
+   - Backend API responding correctly on port 4000
+
+✅ Mallchain node running and synced
+   - Block height: ~31731+
+   - Chain ID: mallchain-1
+   - Node accepting connections
+
+WHAT STILL NEEDS TO BE VERIFIED
+---------------------------------
+
+❓ Browser verification (CRITICAL):
+   - Does the app actually make HTTP requests to the local node?
+   - Are those requests successful (HTTP 200)?
+   - Does the UI display real blockchain data?
+   - Are environment variables being loaded?
+
+EXACTLY WHAT YOU NEED TO DO
+---------------------------
+
+1. Open Firefox
+2. Go to: http://localhost:3000
+3. Follow instructions in: BROWSER_CONNECTION_TEST_INSTRUCTIONS.md
+
+That document gives step-by-step instructions for:
+   - Selecting the correct network
+   - Opening DevTools
+   - Triggering a network status check
+   - Looking for HTTP requests in the Network tab
+   - Recording the evidence (URL, status, response data)
+
+This is a 5-10 minute test. No coding required.
+
+KEY DISTINCTION
+---------------
+
+Code Audit: "The app contains code that COULD connect to Mallchain"
+Browser Test: "The app IS ACTUALLY connecting to Mallchain"
+
+These are different. The browser test proves the second one.
+
+AFTER YOU COMPLETE THE BROWSER TEST
+-----------------------------------
+
+Report back with:
+1. Screenshot of DevTools Network tab (showing HTTP request)
+2. Block height displayed in UI (if successful)
+3. Any error messages (if failed)
+4. Conclusion: CONNECTED or NOT CONNECTED
+
+Based on that evidence, we'll know whether to:
+   → NEXT: Test wallet account connection
+   → OR: Debug why the connection isn't working
+
+SUPPORTING DOCUMENTS
+-------------------
+
+Read these to understand the situation:
+
+1. BROWSER_CONNECTION_TEST_INSTRUCTIONS.md
+   └─ The actual test you need to perform
+
+2. AUDIT_FINDINGS_AND_NEXT_STEPS.md
+   └─ Detailed findings from the source code audit
+
+3. MAINNET_TESTING_INSTRUCTIONS.txt
+   └─ General reference (from earlier session)
+
+SERVICES ARE READY
+------------------
+
+You don't need to start anything else. Just:
+
+1. Open http://localhost:3000
+2. Select network
+3. Open DevTools
+4. Look at Network tab
+
+Everything else is already running.
+
+KEY URLS FOR REFERENCE
+----------------------
+
+Mallchain App:           http://localhost:3000
+Blockchain RPC:          http://127.0.0.1:26657
+Blockchain REST:         http://127.0.0.1:1317
+
+CURRENT ENVIRONMENT
+-------------------
+
+.env.local exists at:
+  /mallchain-app/.env.local
+
+With correct local endpoints:
+  VITE_MALLCHAIN_MAINNET_RPC_URL="http://127.0.0.1:26657"
+  VITE_MALLCHAIN_MAINNET_REST_URL="http://127.0.0.1:1317"
+  VITE_MALLCHAIN_LOCAL_RPC_URL="http://127.0.0.1:26657"
+  VITE_MALLCHAIN_LOCAL_REST_URL="http://127.0.0.1:1317"
+
+IMPORTANT NOTE
+--------------
+
+Do NOT make changes to the frontend code during this test.
+Just observe what the browser does.
+
+Once we confirm the connection works, then we can:
+   → Add wallet accounts
+   → Query balances
+   → Test signing (read-only)
+   → Plan controlled broadcast
+
+But first: browser verification.
+
+YOUR IMMEDIATE NEXT ACTION
+--------------------------
+
+1. Open Firefox
+2. Navigate to http://localhost:3000
+3. Read BROWSER_CONNECTION_TEST_INSTRUCTIONS.md
+4. Follow the steps
+
+Report your findings.
+
+================================================================================
+READY. App is running. Node is synced. Next step is in your browser.
+================================================================================

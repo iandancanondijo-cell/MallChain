@@ -48,19 +48,18 @@ resource "aws_iam_role" "rds_enhanced_monitoring" {
       }
     ]
   })
-}
 
-resource "aws_iam_role_policy_attachment" "rds_enhanced_monitoring" {
-  role       = aws_iam_role.rds_enhanced_monitoring.name
-  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonRDSEnhancedMonitoringRole"
+  managed_policy_arns = [
+    "arn:aws:iam::aws:policy/service-role/AmazonRDSEnhancedMonitoringRole",
+  ]
 }
 
 resource "random_password" "postgres_master" {
-  length   = 32
-  special  = true
-  upper    = true
-  lower    = true
-  numeric  = true
+  length  = 32
+  special = true
+  upper   = true
+  lower   = true
+  number  = true
 
   keepers = {
     cluster_name = var.cluster_name
@@ -88,9 +87,11 @@ resource "aws_db_instance" "postgres" {
 
   snapshot_identifier = var.snapshot_identifier != "" ? var.snapshot_identifier : null
 
-  backup_retention_period    = var.backup_retention_period_days
-  skip_final_snapshot        = var.environment != "production"
-  final_snapshot_identifier  = var.environment == "production" ? "${var.cluster_name}-${var.environment}-postgres-final-snapshot" : null
+  backup_retention_period          = var.backup_retention_period_days
+  preferred_backup_window          = var.preferred_backup_window
+  preferred_maintenance_window     = var.preferred_maintenance_window
+  skip_final_snapshot              = var.environment != "production"
+  final_snapshot_identifier_prefix = var.environment == "production" ? "${var.cluster_name}-${var.environment}-postgres-final" : null
 
   performance_insights_enabled          = var.performance_insights_enabled
   performance_insights_retention_period = 93

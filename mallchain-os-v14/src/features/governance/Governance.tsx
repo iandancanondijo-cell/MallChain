@@ -6,20 +6,19 @@ import { castVote, submitProposal, GovernanceTxError, type VoteOption } from '..
 import { delegate, DelegateTxError } from '../../services/stakingDelegateTx';
 import { validatorsApi, type ChainValidator } from '../../services/validatorsApi';
 import { requestMnemonic } from '../../services/mnemonicAccess';
-import { Scale, Vote, FileText, Shield, AlertTriangle, Users, ChevronRight } from 'lucide-react';
 
-const VOTE_OPTIONS: { label: string; value: VoteOption; color: string }[] = [
-  { label: 'Yes', value: 'VOTE_OPTION_YES', color: 'var(--green-2)' },
-  { label: 'No', value: 'VOTE_OPTION_NO', color: 'var(--red-2)' },
-  { label: 'Abstain', value: 'VOTE_OPTION_ABSTAIN', color: 'var(--txt-3)' },
-  { label: 'No with veto', value: 'VOTE_OPTION_NO_WITH_VETO', color: 'var(--red)' },
+const VOTE_OPTIONS: { label: string; value: VoteOption }[] = [
+  { label: 'Yes', value: 'VOTE_OPTION_YES' },
+  { label: 'No', value: 'VOTE_OPTION_NO' },
+  { label: 'Abstain', value: 'VOTE_OPTION_ABSTAIN' },
+  { label: 'No with veto', value: 'VOTE_OPTION_NO_WITH_VETO' },
 ];
 
 const STAKE_DECIMALS = 6;
 const toBaseUnits = (display: number) => Math.floor(display * 10 ** STAKE_DECIMALS).toString();
 const toDisplay = (base: string) => Number(base) / 10 ** STAKE_DECIMALS;
 
-/** Governance — civic glassmorphism layout with real on-chain proposals + MsgVote. */
+/** Governance — real on-chain proposals + MsgVote (cosmos.gov.v1, this chain's real module). */
 export default function Governance() {
   useStoreVersion();
   const st = store.state;
@@ -74,7 +73,10 @@ export default function Governance() {
     if (vres.ok && vres.data?.validators?.length) setValidator(vres.data.validators[0]);
   }, [address]);
 
-  useEffect(() => { load(); loadPowerAndParams(); }, [load, loadPowerAndParams]);
+  useEffect(() => {
+    load();
+    loadPowerAndParams();
+  }, [load, loadPowerAndParams]);
 
   const openProposal = async (p: Proposal) => {
     setSel(p);
@@ -95,19 +97,12 @@ export default function Governance() {
       const result = await castVote({ mnemonic, fromAddress: address, proposalId: sel.id, option });
       toast(`Vote cast — tx ${result.txHash.slice(0, 10)}…`);
       setSel((cur) => (cur ? { ...cur, userVote: { voted: true, option } } : cur));
-      
-      // Raise it in the user's notification feed.
-      store.pushNotification(
-        `Vote Cast: ${option}`,
-        `You voted ${option} on proposal #${sel.id}`,
-        'transaction',
-        'governance'
-      );
-      
       load();
     } catch (e) {
       toast(e instanceof GovernanceTxError || e instanceof Error ? e.message : 'Vote failed', false);
-    } finally { setVoting(null); }
+    } finally {
+      setVoting(null);
+    }
   };
 
   const doDelegate = async () => {
@@ -120,9 +115,11 @@ export default function Governance() {
     setDelegating(true);
     try {
       const result = await delegate({
-        mnemonic, fromAddress: address,
+        mnemonic,
+        fromAddress: address,
         validatorAddress: validator.operatorAddress,
-        amount: toBaseUnits(amt), denom: 'stake',
+        amount: toBaseUnits(amt),
+        denom: 'stake',
       });
       toast(`Delegated — tx ${result.txHash.slice(0, 10)}…`);
       setDelegateOpen(false);
@@ -130,7 +127,9 @@ export default function Governance() {
       loadPowerAndParams();
     } catch (e) {
       toast(e instanceof DelegateTxError || e instanceof Error ? e.message : 'Delegation failed', false);
-    } finally { setDelegating(false); }
+    } finally {
+      setDelegating(false);
+    }
   };
 
   const doSubmitProposal = async () => {
@@ -143,26 +142,23 @@ export default function Governance() {
     setSubmitting(true);
     try {
       const result = await submitProposal({
-        mnemonic, fromAddress: address,
-        title: npTitle.trim(), summary: npSummary.trim(),
-        initialDepositAmount: toBaseUnits(amt), denom: 'stake',
+        mnemonic,
+        fromAddress: address,
+        title: npTitle.trim(),
+        summary: npSummary.trim(),
+        initialDepositAmount: toBaseUnits(amt),
+        denom: 'stake',
       });
       toast(`Proposal submitted — tx ${result.txHash.slice(0, 10)}…`);
-      
-      // Raise it in the user's notification feed.
-      store.pushNotification(
-        'Proposal Submitted',
-        `"${npTitle.trim()}" submitted with ${amt} STAKE deposit`,
-        'transaction',
-        'governance'
-      );
-      
       setNewProposalOpen(false);
-      setNpTitle(''); setNpSummary('');
+      setNpTitle('');
+      setNpSummary('');
       load();
     } catch (e) {
       toast(e instanceof GovernanceTxError || e instanceof Error ? e.message : 'Proposal submission failed', false);
-    } finally { setSubmitting(false); }
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const minDepositDisplay = depositParams?.min_deposit?.[0] ? toDisplay(depositParams.min_deposit[0].amount) : null;
@@ -170,96 +166,60 @@ export default function Governance() {
   return (
     <div>
       <div className="view-head">
-        <h1 className="text-gradient">Governance</h1>
-        <span className="sub">On-chain proposals — shape the protocol's future</span>
+        <h1>Governance</h1>
+        <span className="sub">On-chain proposals</span>
         {address && (
           <button className="btn btn-ghost" style={{ marginLeft: 'auto' }} onClick={() => setNewProposalOpen(true)}>
-            <FileText size={14} /> + New proposal
+            + New proposal
           </button>
         )}
       </div>
 
       {error && (
-        <div className="wallet-error-card" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <AlertTriangle size={16} style={{ color: 'var(--red)', flexShrink: 0 }} />
-          <span style={{ color: 'var(--red)', fontSize: 13, flex: 1 }}>{error}</span>
-          <button onClick={load} className="sec-link-btn" style={{ color: 'var(--red)' }}>Retry</button>
+        <div className="card" style={{ backgroundColor: 'var(--red-dark)', borderColor: 'var(--red)', padding: 16, marginBottom: 16 }}>
+          <div style={{ color: 'var(--red)', fontSize: 13 }}>
+            ⚠ {error}{' '}
+            <button onClick={load} style={{ cursor: 'pointer', color: 'var(--cyan)', textDecoration: 'underline', background: 'none', border: 'none', padding: 0 }}>[Retry]</button>
+          </div>
         </div>
       )}
 
-      {/* Hero panel */}
-      <div className="wallet-hero" style={{ opacity: error ? 0.7 : 1 }}>
-        <div className="wallet-hero-left">
-          <div className="wallet-hero-label">Active governance</div>
-          <div className="wallet-hero-balance">
-            <div className="wallet-hero-num">
-              {loading ? '—' : error ? 'N/A' : (stats?.active ?? 0)}
-            </div>
-            <div style={{ fontSize: 14, color: 'var(--txt-3)', marginTop: 2 }}>open proposal{stats?.active !== 1 ? 's' : ''}</div>
+      <div className="stat-grid" style={error ? { opacity: 0.65 } : undefined}>
+        <div className="card">
+          <div className="card-label" style={error ? { color: 'var(--txt-3)' } : undefined}>{error && '⚠ '}Open proposals</div>
+          <div className="card-value" style={error ? { color: 'var(--txt-3)' } : undefined}>
+            {loading ? '—' : error ? 'N/A' : stats?.active ?? 0}
           </div>
-          <div className="wallet-hero-meta">
-            <span className="chip"><Vote size={12} style={{ marginRight: 4 }} />{stats?.total ?? 0} total proposals</span>
-            <span className="chip"><Shield size={12} style={{ marginRight: 4 }} />{votingPower === null ? '—' : `${votingPower.toLocaleString()} STAKE`}</span>
+          <div className="card-sub">{!error ? 'active now' : 'governance service unavailable'}</div>
+        </div>
+        <div className="card">
+          <div className="card-label" style={error ? { color: 'var(--txt-3)' } : undefined}>{error && '⚠ '}Total proposals</div>
+          <div className="card-value" style={error ? { color: 'var(--txt-3)' } : undefined}>
+            {loading ? '—' : error ? 'N/A' : stats?.total ?? 0}
           </div>
         </div>
-        <div className="wallet-hero-right" style={{ justifyContent: 'center' }}>
-          <div style={{ textAlign: 'center', padding: '12px 0' }}>
-            <Scale size={36} style={{ color: 'rgb(var(--section-accent-rgb))', marginBottom: 8 }} />
-            <div style={{ fontSize: 12, color: 'var(--txt-3)' }}>On-chain governance</div>
-            <div style={{ fontSize: 11, color: 'var(--txt-3)', marginTop: 2 }}>cosmos.gov.v1</div>
-          </div>
-        </div>
-      </div>
-
-      {/* Stat cards */}
-      <div className="stat-grid stagger" style={{ opacity: error ? 0.65 : 1 }}>
-        <div className="card card-glow bg-gradient-card" style={{ display: 'flex', alignItems: 'center', gap: 14, padding: 16 }}>
-          <div style={{ width: 40, height: 40, borderRadius: 12, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(var(--section-accent-rgb),0.12)', color: 'rgb(var(--section-accent-rgb))' }}>
-            <Vote size={20} />
-          </div>
-          <div>
-            <div className="card-label">Open proposals</div>
-            <div className="card-value">{loading ? '—' : error ? 'N/A' : stats?.active ?? 0}</div>
-            <div className="card-sub">{!error ? 'active now' : 'service unavailable'}</div>
-          </div>
-        </div>
-        <div className="card card-glow bg-gradient-card" style={{ display: 'flex', alignItems: 'center', gap: 14, padding: 16 }}>
-          <div style={{ width: 40, height: 40, borderRadius: 12, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(var(--section-accent-rgb),0.08)', color: 'rgb(var(--section-accent-rgb))' }}>
-            <FileText size={20} />
-          </div>
-          <div>
-            <div className="card-label">Total proposals</div>
-            <div className="card-value">{loading ? '—' : error ? 'N/A' : stats?.total ?? 0}</div>
-          </div>
-        </div>
-        <div className="card card-glow bg-gradient-card" style={{ display: 'flex', alignItems: 'center', gap: 14, padding: 16 }}>
-          <div style={{ width: 40, height: 40, borderRadius: 12, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(var(--section-accent-rgb),0.08)', color: 'rgb(var(--section-accent-rgb))' }}>
-            <Shield size={20} />
-          </div>
-          <div>
-            <div className="card-label">Your voting power</div>
-            <div className="card-value">{votingPower === null ? '—' : `${votingPower.toLocaleString()} STAKE`}</div>
-            <div className="card-sub">
-              {votingPower === 0 ? (
-                <span style={{ color: 'var(--red)' }}>No delegated stake — vote won't count</span>
-              ) : (
-                <>
-                  Bonded ·{' '}
-                  <button className="link-btn" style={{ background: 'none', border: 'none', padding: 0, color: 'var(--accent)', cursor: 'pointer', font: 'inherit' }} onClick={() => setDelegateOpen(true)}>
-                    Delegate more
-                  </button>
-                </>
-              )}
-            </div>
+        <div className="card">
+          <div className="card-label">Your voting power</div>
+          <div className="card-value">{votingPower === null ? '—' : `${votingPower.toLocaleString()} STAKE`}</div>
+          <div className="card-sub">
+            {votingPower === 0 ? (
+              <span className="red">No delegated stake — your vote won't count toward the tally</span>
+            ) : (
+              <>
+                Bonded to the network validator ·{' '}
+                <button className="link-btn" style={{ background: 'none', border: 'none', padding: 0, color: 'var(--gold)', cursor: 'pointer', font: 'inherit' }} onClick={() => setDelegateOpen(true)}>
+                  Delegate more
+                </button>
+              </>
+            )}
           </div>
         </div>
       </div>
 
       {address && (votingPower === 0 || votingPower === null) && (
-        <div className="card card-glow bg-gradient-card" style={{ padding: 14, marginBottom: 16, display: 'flex', alignItems: 'center', gap: 12 }}>
-          <Users size={18} style={{ color: 'rgb(var(--section-accent-rgb))', flexShrink: 0 }} />
+        <div className="card" style={{ padding: 14, marginBottom: 16, display: 'flex', alignItems: 'center', gap: 12 }}>
           <div className="grow" style={{ fontSize: 13 }}>
-            Real governance voting power comes from bonded stake (x/staking), not your MALL balance. Delegate some STAKE to gain real voting weight.
+            Real governance voting power comes from bonded stake (x/staking), not your MLCNS balance. Delegate some STAKE to gain real voting weight.
           </div>
           <button className="btn btn-primary" onClick={() => setDelegateOpen(true)}>Delegate stake</button>
         </div>
@@ -267,38 +227,33 @@ export default function Governance() {
 
       <div className="sec-title">
         <h2>Proposals</h2>
-        {error && <span className="sub" style={{ color: 'var(--warning)' }}>⚠ service unavailable — showing stale data</span>}
+        {error && <span className="sub" style={{ color: 'var(--gold-2)' }}>⚠ governance service unavailable — showing stale data</span>}
       </div>
 
       {!loading && error && (proposals?.length ?? 0) === 0 && (
         <div className="empty-state">
-          <div className="es-ico"><AlertTriangle size={28} /></div>
+          <div className="es-ico">⚠️</div>
           <div className="es-t">Proposal data unavailable</div>
-          <div className="es-m">Couldn't fetch on-chain proposals right now — retry above.</div>
+          <div className="es-m">Couldn't fetch on-chain proposals right now — check your connection and retry above.</div>
         </div>
       )}
 
       {!loading && !error && (proposals?.length ?? 0) === 0 && (
-        <div className="empty-state"><div className="es-ico"><Scale size={28} /></div><div className="es-t">No proposals yet</div></div>
+        <div className="empty-state"><div className="es-ico">⚖️</div><div className="es-t">No proposals yet</div></div>
       )}
 
-      <div className="vgrid stagger" style={{ display: 'grid', gap: 12 }}>
+      <div className="vgrid" style={{ display: 'grid', gap: 12 }}>
         {((!error && proposals) || []).map((p) => (
-          <div key={p.id} className="card card-hover card-glow bg-gradient-card" style={{ cursor: 'pointer' }} onClick={() => openProposal(p)}>
-            <div className="row" style={{ alignItems: 'center' }}>
-              <span className="chip" style={{ background: 'rgba(var(--section-accent-rgb),0.12)', color: 'rgb(var(--section-accent-rgb))', fontWeight: 700 }}>#{p.id}</span>
+          <div key={p.id} className="card card-hover" style={{ cursor: 'pointer' }} onClick={() => openProposal(p)}>
+            <div className="row">
+              <span className="chip gold">#{p.id}</span>
               <div className="grow"><b>{p.title}</b></div>
               <StatusChip status={p.status} />
-              <ChevronRight size={16} style={{ color: 'var(--txt-3)', marginLeft: 4 }} />
             </div>
-            <div style={{ fontSize: 12, margin: '8px 0', color: 'var(--txt-2)' }}>
-              <span style={{ color: 'var(--green-2)', fontWeight: 600 }}>Yes {p.tally.yesPct.toFixed(1)}%</span>
-              {' · '}
-              <span style={{ color: 'var(--red-2)' }}>No {p.tally.noPct.toFixed(1)}%</span>
-              {' · '}
-              <span style={{ color: 'var(--txt-3)' }}>Abstain {p.tally.abstainPct.toFixed(1)}%</span>
+            <div className="muted" style={{ fontSize: 12, margin: '6px 0' }}>
+              Yes: {p.tally.yesPct.toFixed(1)}% · No: {p.tally.noPct.toFixed(1)}% · Abstain: {p.tally.abstainPct.toFixed(1)}%
             </div>
-            <div className="bar"><i style={{ width: `${p.tally.yesPct}%`, background: 'linear-gradient(90deg, rgb(var(--section-accent-rgb)), var(--green-2))' }} /></div>
+            <div className="bar"><i style={{ width: `${p.tally.yesPct}%` }} /></div>
           </div>
         ))}
       </div>
@@ -319,19 +274,19 @@ export default function Governance() {
           </table>
 
           <div className="sec-title mt"><h3>Vote</h3></div>
-          {!address && <div className="tiny" style={{ color: 'var(--red)', marginBottom: 8 }}>Connect a wallet to vote.</div>}
+          {!address && <div className="tiny red mb">Connect a wallet to vote.</div>}
           {address && (
             <div className="tiny muted mb">
               Voting with weight: {votingPower === null ? '…' : `${votingPower.toLocaleString()} STAKE`}
-              {votingPower === 0 && <span style={{ color: 'var(--red)' }}> — this vote will be recorded but won't count toward the tally until you delegate stake.</span>}
+              {votingPower === 0 && <span className="red"> — this vote will be recorded but won't count toward the tally until you delegate stake.</span>}
             </div>
           )}
           {sel.userVote?.voted ? (
             <span className="chip green mb">You voted: {sel.userVote.option}</span>
           ) : (
-            <div className="row mb" style={{ gap: 8 }}>
+            <div className="row mb">
               {VOTE_OPTIONS.map((o) => (
-                <button key={o.value} className="btn btn-ghost" disabled={!address || voting !== null} onClick={() => vote(o.value)} style={{ borderColor: `rgba(${o.color === 'var(--green-2)' ? '34,197,94' : o.color === 'var(--red-2)' ? '220,38,38' : o.color === 'var(--red)' ? '239,68,68' : '148,163,184'},0.3)` }}>
+                <button key={o.value} className="btn btn-ghost" disabled={!address || voting !== null} onClick={() => vote(o.value)}>
                   {voting === o.value && <span className="spin" />} {o.label}
                 </button>
               ))}

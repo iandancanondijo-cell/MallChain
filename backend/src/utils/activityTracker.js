@@ -9,7 +9,7 @@
 const { config } = require('../config');
 const Redis = require('ioredis');
 const logger = require('./logger');
-const { redisTlsOptions, redisAuthOptions } = require('./redisTlsOptions');
+const { redisTlsOptions } = require('./redisTlsOptions');
 
 const IS_TEST_ENV = process.env.NODE_ENV === 'test';
 
@@ -21,10 +21,8 @@ if (!IS_TEST_ENV) {
   redis = new Redis({
     host: config.redis.host || '127.0.0.1',
     port: config.redis.port || 6379,
-    password: config.redis.password || undefined,
     lazyConnect: true,
     retryStrategy: () => null,
-    ...redisAuthOptions(),
     ...redisTlsOptions(),
   });
 } else {

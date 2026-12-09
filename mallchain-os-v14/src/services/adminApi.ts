@@ -7,7 +7,6 @@
  */
 import { api } from './api';
 import { type ApiResult } from './api';
-import { config } from './config';
 
 export interface CurrentUser {
   _id: string;
@@ -16,10 +15,6 @@ export interface CurrentUser {
   username: string | null;
   role: 'user' | 'admin' | 'superadmin';
   banned?: boolean;
-  // Present for role==='admin'. null/undefined for superadmin (sees all)
-  // and for non-admins. Used by AdminApp to land the user in the correct
-  // category window and gate the Reports UI on its own category.
-  adminCategory?: 'users' | 'blockchain' | 'validator' | 'kyc' | 'mining' | 'treasury' | 'marketplace' | 'mlpts' | 'reports' | null;
 }
 
 export interface AdminDashboardStats {
@@ -36,7 +31,6 @@ export interface AdminUser {
   role: 'user' | 'admin' | 'superadmin';
   banned: boolean;
   banReason?: string;
-  adminCategory?: string | null;
   mlpts_balance: number;
   mallcoin_balance: number;
   createdAt: string;
@@ -65,49 +59,6 @@ export interface AdminKycSubmission {
   riskLevel: 'low' | 'medium' | 'high';
   status: 'pending' | 'approved' | 'rejected' | 'review';
   submittedAt: string;
-  /**
-   * What services/amlProvider.js actually did for this submission.
-   * `screened: false` means no sanctions/PEP/adverse-media/watchlist list was
-   * ever consulted, so riskLevel then means "unvetted — review carefully",
-   * not "the lists found nothing". Records saved before the field existed
-   * report it as unscreened, which is the honest reading of unknown
-   * provenance.
-   */
-  amlChecks?: {
-    screened?: boolean;
-    sanctions?: boolean;
-    pep?: boolean;
-    adverseMedia?: boolean;
-    watchlist?: boolean;
-    provider?: string;
-  } | null;
-}
-
-/** A decided KYC record from GET /api/admin/kyc/reviewed. */
-export interface AdminReviewedKyc extends AdminKycSubmission {
-  reviewedAt?: string;
-  reviewedBy?: { _id: string; email: string; username: string | null } | string | null;
-  reviewedScreenshotRef?: string;
-  notes?: string;
-}
-
-/** A decided AML review from GET /api/admin/aml-reviews/reviewed. */
-export interface AdminReviewedAml extends AdminAmlReview {
-  reviewedBy?: { _id: string; email: string; username: string | null } | string | null;
-}
-
-/** Identity bundle returned by GET /api/admin/kyc/user/:userId. */
-export interface AdminKycUserDetail {
-  user: { _id: string; email: string | null; username: string | null; role: string; kycLevel: number; banned: boolean; createdAt: string };
-  kyc: { total: number; latest: { status: string; submittedAt: string; reviewedAt?: string; riskLevel: string; idType: string } | null; history: Array<{ status: string; submittedAt: string; reviewedAt?: string; riskLevel: string; idType: string }> };
-  aml: { total: number; pending: number };
-}
-
-export interface GovernanceStats {
-  total: number;
-  voting: number;
-  passed: number;
-  rejected: number;
 }
 
 export interface AdminAmlReview {
@@ -141,13 +92,8 @@ export interface AdminCampaign {
   creator_id: string;
   title: string;
   description?: string;
-  content_link?: string;
-  // Required by the Campaign schema, but this endpoint returns raw `.lean()`
-  // documents, so a campaign written before the field existed has no rate. The
-  // admin surfaces render that case explicitly (campaignRateLabel) instead of
-  // showing a blank cell next to a payout that silently pays nothing.
-  rate_per_task?: number;
-  budget_remaining?: number;
+  rate_per_task: number;
+  budget_remaining: number;
   status: 'active' | 'paused' | 'completed';
   completions_count: number;
 }
@@ -160,7 +106,6 @@ export interface AdminSubmission {
   proof_url?: string;
   campaign_id?: string;
   status: string;
-  reward_amount?: number;
   created_at: string;
 }
 
@@ -171,7 +116,7 @@ export interface AdminBadgePurchase {
   phone: string;
   fiatAmount: number;
   currency: string;
-  status: 'pending' | 'payment_initiated' | 'confirmed' | 'awaiting_admin' | 'processing' | 'issued' | 'failed' | 'rejected';
+  status: 'pending' | 'payment_initiated' | 'confirmed' | 'processing' | 'issued' | 'failed';
   mpesaRef?: string;
   badgeTxHash?: string;
   reason?: string;
@@ -188,16 +133,6 @@ export interface AdminBadgeIssuance {
   issuedAt: string;
 }
 
-export interface BadgeDesignRecord {
-  _id: string;
-  imageUrl: string;
-  originalName?: string;
-  month: number;
-  year: number;
-  active: boolean;
-  createdAt: string;
-}
-
 export interface AuditLogEntry {
   _id: string;
   action: string;
@@ -207,58 +142,9 @@ export interface AuditLogEntry {
   createdAt: string;
 }
 
-// ---- audit-chain integrity (GET/POST /api/admin/integrity/*) ----
-export interface IntegrityDivergence {
-  seq: number;
-  reason: string;
-}
-
-export interface IntegrityStatus {
-  ok: boolean;
-  chain: {
-    length: number;
-    headSeq: number;
-    headHash: string | null;
-    valid: boolean;
-    firstDivergence: IntegrityDivergence | null;
-  };
-  anchors: {
-    mismatch: boolean;
-    chainBroken: boolean;
-    chainIssue: (IntegrityDivergence & { date?: string }) | null;
-    total: number;
-    last: {
-      date: string;
-      headSeq: number;
-      headHash: string;
-      status: string;
-      onChainTxHash: string | null;
-    } | null;
-    lastConfirmedAt: string | null;
-  };
-  mode: 'anchored' | 'unanchored-mode';
-  hmacSecretConfigured: boolean;
-}
-
-export interface IntegrityVerifyResult {
-  ok: boolean;
-  valid: boolean;
-  headSeq: number;
-  headHash: string | null;
-  totalEntries: number;
-  firstDivergence: IntegrityDivergence | null;
-  anchorMismatch: boolean;
-  anchorChain: { broken: boolean; reason?: string; seq?: number; date?: string; totalAnchors?: number };
-  checkedAt: string;
-}
-
 export interface LiquidityActivityItem {
   _id: string;
-  // Free-form on purpose: the backend enum grows over time (buy, withdraw,
-  // reconciliation, mallpoints_convert + mallpoints_purchase, reward,
-  // transfer, faucet, refund, …). Panels must render unknown flows
-  // gracefully — see LIQUIDITY_FLOW_LABELS in CategoryPage.
-  flow: string;
+  flow: 'buy' | 'withdraw' | 'reconciliation' | 'mallpoints_convert';
   stage: string;
   status: 'pending' | 'success' | 'failed' | 'info';
   poolId?: number;
@@ -352,36 +238,6 @@ export interface TreasuryMetricTotal {
   count: number;
 }
 
-export interface ChainStatus {
-  blockHeight: number;
-  blockTime: string | null;
-  chainId: string;
-  nodeVersion: string;
-  moniker: string;
-  syncing: boolean;
-  latestBlockHash: string | null;
-  peerCount: number;
-  txCountInBlock: number;
-}
-
-export interface ChainBlock {
-  height: number;
-  hash: string;
-  proposer: string;
-  time: string;
-  txCount: number;
-}
-
-export interface ChainValidator {
-  moniker: string;
-  operatorAddress: string;
-  consensusAddress: string;
-  status: string;
-  tokens: string;
-  commission: string;
-  jailed: boolean;
-}
-
 class AdminApi {
   async getMe(): Promise<ApiResult<{ user: CurrentUser }>> {
     return api.get('/api/auth/me');
@@ -426,39 +282,8 @@ class AdminApi {
     return api.get('/api/admin/kyc/pending');
   }
 
-  /** Decision history (approved/rejected) with reviewedBy/reviewedAt, paginated. */
-  async listReviewedKyc(params?: { page?: number; limit?: number }): Promise<ApiResult<{ submissions: AdminReviewedKyc[]; total: number; page: number; limit: number }>> {
-    const query: Record<string, string | number> = {};
-    if (params?.page) query.page = params.page;
-    if (params?.limit) query.limit = params.limit;
-    return api.get('/api/admin/kyc/reviewed', Object.keys(query).length ? query : undefined);
-  }
-
-  /** Identity bundle a KYC reviewer needs to expand an applicant row. */
-  async getKycUserDetail(userId: string): Promise<ApiResult<AdminKycUserDetail>> {
-    return api.get(`/api/admin/kyc/user/${encodeURIComponent(userId)}`);
-  }
-
-  async listReviewedAml(params?: { page?: number; limit?: number }): Promise<ApiResult<{ reviews: AdminReviewedAml[]; total: number; page: number; limit: number }>> {
-    const query: Record<string, string | number> = {};
-    if (params?.page) query.page = params.page;
-    if (params?.limit) query.limit = params.limit;
-    return api.get('/api/admin/aml-reviews/reviewed', Object.keys(query).length ? query : undefined);
-  }
-
-  // Screenshot proof upload used by every admin review action below.
-  // Backend (/api/admin/proof) writes the file under PROOFS_UPLOAD_DIR
-  // with the admin's userId as filename prefix; the returned documentRef
-  // must then be sent with reviewKyc / approveSubmission / rejectSubmission
-  // or the backend 400s with "screenshotRef is required".
-  async uploadAdminProof(file: File): Promise<ApiResult<{ ok: true; documentRef: string }>> {
-    const fd = new FormData();
-    fd.append('proof', file);
-    return api.upload<{ ok: true; documentRef: string }>('/api/admin/proof', fd);
-  }
-
-  async reviewKyc(id: string, action: 'approved' | 'rejected', screenshotRef: string, notes?: string): Promise<ApiResult<{ kyc: AdminKycSubmission }>> {
-    return api.post(`/api/admin/kyc/${encodeURIComponent(id)}/review`, { action, notes, screenshotRef });
+  async reviewKyc(id: string, action: 'approved' | 'rejected', notes?: string): Promise<ApiResult<{ kyc: AdminKycSubmission }>> {
+    return api.post(`/api/admin/kyc/${encodeURIComponent(id)}/review`, { action, notes });
   }
 
   async listPendingAmlReviews(): Promise<ApiResult<{ reviews: AdminAmlReview[]; total: number }>> {
@@ -485,15 +310,12 @@ class AdminApi {
     return api.get('/api/admin/mining/submissions/pending');
   }
 
-  async approveSubmission(id: string, screenshotRef: string, rewardAmount?: number): Promise<ApiResult<{ submission: AdminSubmission }>> {
-    return api.post(`/api/admin/mining/submissions/${encodeURIComponent(id)}/approve`, {
-      screenshotRef,
-      ...(rewardAmount ? { rewardAmount } : {}),
-    });
+  async approveSubmission(id: string, rewardAmount?: number): Promise<ApiResult<{ submission: AdminSubmission }>> {
+    return api.post(`/api/admin/mining/submissions/${encodeURIComponent(id)}/approve`, rewardAmount ? { rewardAmount } : {});
   }
 
-  async rejectSubmission(id: string, screenshotRef: string, note?: string): Promise<ApiResult<{ submission: AdminSubmission }>> {
-    return api.post(`/api/admin/mining/submissions/${encodeURIComponent(id)}/reject`, { screenshotRef, note });
+  async rejectSubmission(id: string, note?: string): Promise<ApiResult<{ submission: AdminSubmission }>> {
+    return api.post(`/api/admin/mining/submissions/${encodeURIComponent(id)}/reject`, { note });
   }
 
   /** Campaign creation lives on /api/mines (requireAdmin-gated), not /api/admin. */
@@ -501,28 +323,8 @@ class AdminApi {
     return api.post('/api/mines/campaigns', payload);
   }
 
-  /** On-chain governance counters — safe for the blockchain category admin
-   *  (requireCategory('blockchain')), unlike /api/admin/dashboard which is
-   *  superadmin-only. */
-  async getGovernanceStats(): Promise<ApiResult<{ ok: boolean; stats: GovernanceStats; proposals: unknown[]; note?: string }>> {
-    return api.get('/api/admin/governance/stats');
-  }
-
-  async getAuditLog(params?: { limit?: number; action?: string; actor?: string; page?: number }): Promise<ApiResult<{ logs: AuditLogEntry[]; total: number; page: number; limit: number }>> {
-    const query: Record<string, string | number> = { limit: params?.limit ?? 50 };
-    if (params?.action) query.action = params.action;
-    if (params?.actor) query.actor = params.actor;
-    if (params?.page) query.page = params.page;
-    return api.get('/api/admin/audit', query);
-  }
-
-  // ============ AUDIT-CHAIN INTEGRITY (superadmin only) ============
-  async getIntegrityStatus(): Promise<ApiResult<IntegrityStatus>> {
-    return api.get('/api/admin/integrity/status');
-  }
-
-  async runIntegrityVerify(): Promise<ApiResult<IntegrityVerifyResult>> {
-    return api.post('/api/admin/integrity/verify', {});
+  async getAuditLog(limit = 50): Promise<ApiResult<{ logs: AuditLogEntry[] }>> {
+    return api.get('/api/admin/audit', { limit });
   }
 
   async listBadgePurchases(status?: string): Promise<ApiResult<{ purchases: AdminBadgePurchase[]; total: number }>> {
@@ -539,31 +341,6 @@ class AdminApi {
 
   async voidBadgePurchase(quoteId: string, reason?: string): Promise<ApiResult<{ purchase: AdminBadgePurchase }>> {
     return api.post(`/api/admin/badges/purchases/${encodeURIComponent(quoteId)}/void`, { reason });
-  }
-
-  async approveBadge(quoteId: string, walletAddress: string): Promise<ApiResult<{ purchase: AdminBadgePurchase; txHash: string }>> {
-    return api.post('/api/admin/badges/approve', { quoteId, walletAddress });
-  }
-
-  async rejectBadge(quoteId: string, reason: string): Promise<ApiResult<{ purchase: AdminBadgePurchase }>> {
-    return api.post('/api/admin/badges/reject', { quoteId, reason });
-  }
-
-  async uploadBadgeDesign(file: File): Promise<ApiResult<{ design: BadgeDesignRecord }>> {
-    // Backend field name is `image` (uploadBadgeImage.single('image')); the
-    // month/year are taken from the server clock, not the client.
-    const fd = new FormData();
-    fd.append('image', file);
-    return api.upload<{ design: BadgeDesignRecord }>('/api/admin/badges/design', fd);
-  }
-
-  /** Absolute URL for the active badge design image (streams via GET /badges/design/image). */
-  badgeDesignImageUrl(): string {
-    return `${config.apiBaseUrl}/api/admin/badges/design/image?t=${Date.now()}`;
-  }
-
-  async getBadgeDesign(): Promise<ApiResult<{ design: BadgeDesignRecord | null }>> {
-    return api.get('/api/admin/badges/design');
   }
 
   async listLiquidityActivity(params?: {
@@ -645,18 +422,6 @@ class AdminApi {
     return api.get('/api/admin/treasury/metrics');
   }
 
-  /**
-   * Live escrow deals for the Marketplace window — GET /api/marketplace/escrow
-   * relays the x/marketplace on-chain escrow query (chain REST on :1317).
-   * Public by design (external e-commerce integration), not admin-gated.
-   */
-  async listMarketplaceEscrows(params?: { buyer?: string; seller?: string }): Promise<ApiResult<{ success: boolean; escrows?: unknown[]; error?: string }>> {
-    const query: Record<string, string> = {};
-    if (params?.buyer) query.buyer = params.buyer;
-    if (params?.seller) query.seller = params.seller;
-    return api.get('/api/marketplace/escrow', Object.keys(query).length ? query : undefined);
-  }
-
   async getMaintenance(): Promise<ApiResult<MaintenanceState>> {
     return api.get('/api/admin/maintenance');
   }
@@ -665,73 +430,6 @@ class AdminApi {
   async setMaintenance(payload: { global?: boolean; scope?: string; paused?: boolean; reason?: string }): Promise<ApiResult<MaintenanceState>> {
     return api.post('/api/admin/maintenance', payload);
   }
-
-  async getChainStatus(): Promise<ApiResult<{ status: ChainStatus }>> {
-    return api.get('/api/admin/chain/status');
-  }
-
-  async getChainBlocks(limit = 10): Promise<ApiResult<{ blocks: ChainBlock[] }>> {
-    return api.get('/api/admin/chain/blocks', { limit });
-  }
-
-  async getChainValidators(): Promise<ApiResult<{ validators: ChainValidator[]; bondedTokens: string }>> {
-    return api.get('/api/admin/chain/validators');
-  }
-
-  async broadcastNotification(payload: { title: string; message: string; type?: string; channels?: { email?: boolean; sms?: boolean; whatsapp?: boolean; inApp?: boolean } }): Promise<ApiResult<{ recipientCount: number }>> {
-    return api.post('/api/admin/notifications/broadcast', payload);
-  }
-
-  // ============ CATEGORY ADMIN PROVISIONING (superadmin only) ============
-  async createCategoryAdmin(payload: { email: string; password: string; name?: string; adminCategory: string }): Promise<ApiResult<{ user: AdminUser }>> {
-    return api.post('/api/admin/users', payload);
-  }
-
-  async reassignCategory(userId: string, adminCategory: string): Promise<ApiResult<{ user: AdminUser }>> {
-    return api.patch(`/api/admin/users/${userId}/category`, { adminCategory });
-  }
-
-  // ============ PRESENCE ============
-  async getPresence(): Promise<ApiResult<PresenceState>> {
-    return api.get('/api/admin/presence');
-  }
-
-  // ============ REPORTS ============
-  async submitReport(payload: { subject: string; body: string }): Promise<ApiResult<{ report: ReportRecord }>> {
-    return api.post('/api/admin/reports', payload);
-  }
-
-  async listReports(): Promise<ApiResult<{ reports: ReportRecord[] }>> {
-    return api.get('/api/admin/reports');
-  }
-
-  async markReportRead(id: string): Promise<ApiResult<{ report: ReportRecord }>> {
-    return api.patch(`/api/admin/reports/${id}/read`);
-  }
-
-  async markReportActioned(id: string, reply?: string): Promise<ApiResult<{ report: ReportRecord }>> {
-    return api.patch(`/api/admin/reports/${id}/action`, { reply });
-  }
-}
-
-export interface PresenceState {
-  ok: boolean;
-  superadminOnline: boolean;
-  lastSeenAt: string | null;
-  lastSeenEmail: string | null;
-}
-
-export interface ReportRecord {
-  _id: string;
-  fromCategory: 'users' | 'blockchain' | 'validator' | 'kyc' | 'mining' | 'treasury' | 'marketplace' | 'mlpts' | 'reports';
-  subject: string;
-  body: string;
-  status: 'sent' | 'read' | 'actioned';
-  createdAt: string;
-  readAt?: string;
-  actionedAt?: string;
-  superadminReply?: string;
-  repliedAt?: string;
 }
 
 export interface MaintenanceState {

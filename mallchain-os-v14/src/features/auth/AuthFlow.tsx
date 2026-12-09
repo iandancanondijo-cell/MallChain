@@ -11,20 +11,36 @@ import { generateNewMnemonic, deriveAddressFromMnemonic } from '../../services/w
 import { config, chain } from '../../services/config';
 import { useWizard } from '../../hooks/useWizard';
 import WalletFlow from '../wallet/WalletFlow';
-import { useWalletGate, invalidateWalletGate } from '../wallet/walletGate';
-import { KycWizard, type KycData } from './KycWizard';
-import BlockchainLogo from './BlockchainLogo';
-import './AuthFlow.css';
-import { Mail, Lock, Eye, EyeOff, ArrowRight, AlertTriangle, Sparkles, Shield, Zap, Globe, AlertCircle, LogIn, UserPlus } from 'lucide-react';
+import { Mail, Lock, Eye, EyeOff, ArrowRight, Check, AlertTriangle, Sparkles, Shield, Zap, Globe, Upload, FileText, User, MapPin, Phone, Calendar, CreditCard, AlertCircle, ChevronRight, ChevronLeft } from 'lucide-react';
 
 /**
- * KYC wizard steps. 'inactive' means the flow hasn't started — kept as
- * steps[0] so `kyc.stepIndex` lines up: 1=Create, 2=Verify .. 7=Review.
- * The wizard IS the signup flow — account creation and email verification
- * are steps 1 and 2, replacing the old separate signup form.
+ * KYC wizard steps. 'inactive' means the KYC flow hasn't started — kept as
+ * steps[0] so `kyc.stepIndex` lines up with the legacy 0-5 numbering used
+ * throughout this file's render logic (1=Personal .. 5=Review).
  */
-const KYC_STEPS = ['inactive', 'create', 'verify', 'personal', 'address', 'identity', 'selfie', 'review'] as const;
+const KYC_STEPS = ['inactive', 'personal', 'address', 'identity', 'financial', 'review'] as const;
 type KycStep = typeof KYC_STEPS[number];
+
+type KycData = {
+  firstName: string;
+  lastName: string;
+  dateOfBirth: string;
+  nationality: string;
+  address: string;
+  city: string;
+  country: string;
+  postalCode: string;
+  phoneNumber: string;
+  idType: string;
+  idNumber: string;
+  idExpiry: string;
+  idDocumentUrl: string;
+  occupation: string;
+  sourceOfFunds: string;
+  annualIncome: string;
+  politicalExposure: boolean;
+  acceptTerms: boolean;
+};
 
 /**
  * Shape of authController.js's toPublicUser(), returned by
@@ -40,11 +56,6 @@ interface AuthResponse {
 }
 
 const INITIAL_KYC_DATA: KycData = {
-  email: '',
-  password: '',
-  confirmPassword: '',
-  referralCode: '',
-  otp: '',
   firstName: '',
   lastName: '',
   dateOfBirth: '',
@@ -58,54 +69,17 @@ const INITIAL_KYC_DATA: KycData = {
   idNumber: '',
   idExpiry: '',
   idDocumentUrl: '',
-  selfieUrl: '',
   occupation: '',
   sourceOfFunds: '',
   annualIncome: '',
   politicalExposure: false,
   acceptTerms: false,
-  confirmAge: false,
 };
 
 /** Auth flow — sign in / sign up → wallet create/import → security → dashboard. */
-
-/**
- * Client-side mirror of the backend register password rule (Joi schema in
- * backend/src/middleware/inputValidation.js: min 8 + at least one uppercase,
- * one lowercase and one digit). The "Continue" gate used to check only length,
- * so a long lowercase-only password passed the client, hit the server, and came
- * back as an opaque "validation failed" — the single most common reason people
- * got stuck registering. Validating the same rule here turns it into a clear,
- * immediate message before the request is ever sent.
- */
-function registerPasswordError(pw: string): string | null {
-  if (!pw || pw.length < 8) return 'Password must be at least 8 characters.';
-  if (!/[A-Z]/.test(pw)) return 'Password must include at least one uppercase letter (A–Z).';
-  if (!/[a-z]/.test(pw)) return 'Password must include at least one lowercase letter (a–z).';
-  if (!/[0-9]/.test(pw)) return 'Password must include at least one number (0–9).';
-  return null;
-}
-
-/**
- * Client-side mirror of the backend email rule: a real address needs a dot with
- * a 2+ character TLD ("someone@somewhere" is rejected server-side as
- * "Invalid email format"). The old client check was just `email.includes('@')`,
- * which let a guessed domain like that reach the server.
- */
-function registerEmailError(em: string): string | null {
-  if (!em || !em.trim()) return 'Email address is required.';
-  if (!/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(em.trim())) {
-    return 'Enter a valid email address (e.g. you@example.com).';
-  }
-  return null;
-}
-
 export default function AuthFlow({ navigate }: { navigate: (p: string) => void }) {
   useStoreVersion();
   const st = store.state;
-  // Wallets attach to verified identities, so the paths below that mint or
-  // restore a key on this device ask the same question the server asks.
-  const { gate } = useWalletGate();
   // If user is authenticated and has wallet connected, go to dashboard
   // If user is authenticated but no wallet, go to wallet connection
   // If user is not authenticated, go to login/signup
@@ -120,19 +94,17 @@ export default function AuthFlow({ navigate }: { navigate: (p: string) => void }
   // defaulting to sign-in and having to notice/click "Create account".
   const [mode, setMode] = useState<'login' | 'signup'>(() => {
     const match = /[?&]mode=([^&]+)/.exec(window.location.hash);
-    return match && (match[1] === 'signup' || match[1] === 'register') ? 'signup' : 'login';
+    return match && match[1] === 'signup' ? 'signup' : 'login';
   });
   const [email, setEmail] = useState('');
   const [pass, setPass] = useState('');
-  const [referralCode] = useState(() => {
+  const [confirmPass, setConfirmPass] = useState('');
+  const [referralCode, setReferralCode] = useState(() => {
     const match = /[?&]ref=([^&]+)/.exec(window.location.hash);
     return match ? decodeURIComponent(match[1]) : '';
   });
-  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [showPass, setShowPass] = useState(false);
-  const [recoveryMode, setRecoveryMode] = useState(false);
-  const [recoveryMnemonic, setRecoveryMnemonic] = useState('');
-  const [recoveryPassword, setRecoveryPassword] = useState('');
+  const [showConfirmPass, setShowConfirmPass] = useState(false);
   // Set once the backend reports this account has real 2FA enabled — see
   // authController.js's checkTwoFactor(). Shows a code input and blocks
   // submission until a valid TOTP/backup code is provided.
@@ -151,75 +123,10 @@ export default function AuthFlow({ navigate }: { navigate: (p: string) => void }
     key: 'kyc',
     tier: 'session',
     steps: KYC_STEPS,
-    initialData: { ...INITIAL_KYC_DATA, referralCode },
-    initialStep: mode === 'signup' ? 'create' : 'inactive',
+    initialData: INITIAL_KYC_DATA,
   });
-  const kycStep = kyc.stepIndex; // 0=inactive .. 7=review
+  const kycStep = kyc.stepIndex; // 0=inactive .. 5=review, matches the legacy numeric steps below
   const kycData = kyc.data;
-
-  // Load saved KYC draft from backend on mount — lets a user resume their
-  // registration after closing the browser. Only runs once the user is
-  // authenticated (st.user.authed) and the KYC flow hasn't already started
-  // (kyc.stepIndex === 0, i.e. 'inactive'). The draft is merged into the
-  // local wizard state so the user picks up exactly where they left off.
-  useEffect(() => {
-    if (!st.user.authed || kyc.stepIndex !== 0) return;
-    let cancelled = false;
-    (async () => {
-      try {
-        const res = await api.get<{ ok: boolean; step: KycStep | null; data: Partial<KycData> | null; updatedAt: string | null }>('/api/kyc/draft');
-        if (cancelled) return;
-        if (res.ok && res.data?.step && res.data?.data) {
-          // Map backend step names to wizard step names (they match 1:1).
-          const step = res.data.step as KycStep;
-          if (KYC_STEPS.includes(step)) {
-            // Merge draft data into the wizard — only fields that are
-            // actually present, so we don't overwrite anything the user
-            // may have already typed in this session.
-            kyc.setData(res.data.data as Partial<KycData>);
-            kyc.goTo(step);
-          }
-        }
-      } catch (err) {
-        // Draft load failure is non-fatal — the user just starts fresh.
-        console.warn('Failed to load KYC draft:', err);
-      }
-    })();
-    return () => { cancelled = true; };
-  }, [st.user.authed]);
-
-  // Auto-save draft progress to backend as the user moves through steps.
-  // Debounced by 500ms so rapid typing doesn't spam the API, and only
-  // fires for real KYC steps (not 'inactive' or 'review').
-  useEffect(() => {
-    if (!st.user.authed || kyc.stepIndex === 0 || kyc.stepIndex >= KYC_STEPS.length - 1) return;
-    const step = kyc.step as KycStep;
-    const timer = setTimeout(() => {
-      api.patch('/api/kyc/draft', { step, data: kycData }).catch((err) => {
-        console.warn('Failed to save KYC draft:', err);
-      });
-    }, 500);
-    return () => clearTimeout(timer);
-  }, [kycData, kyc.step, st.user.authed]);
-
-  // Keep the auth screen in sync when the hash router changes only the query
-  // string, such as switching from /auth?mode=login to /auth?mode=signup.
-  useEffect(() => {
-    const syncModeFromHash = () => {
-      const match = /[?&]mode=([^&]+)/.exec(window.location.hash);
-      const nextMode = match?.[1] === 'signup' || match?.[1] === 'register' ? 'signup' : 'login';
-      setMode(nextMode);
-
-      if (nextMode === 'signup' && kyc.stepIndex === 0) {
-        kyc.goTo('create');
-      } else if (nextMode === 'login' && kyc.stepIndex > 0) {
-        kyc.reset();
-      }
-    };
-
-    window.addEventListener('hashchange', syncModeFromHash);
-    return () => window.removeEventListener('hashchange', syncModeFromHash);
-  }, [kyc.stepIndex]);
 
   // Required fields per step, matching backend/src/routes/kyc.js's Joi schema
   // exactly (every field there is .required()). Previously Next/Submit had no
@@ -227,11 +134,10 @@ export default function AuthFlow({ navigate }: { navigate: (p: string) => void }
   // fields and hit a 400 "validation_failed" from the backend — silently,
   // before the error-banner fix, and still avoidably even after it.
   const KYC_REQUIRED_FIELDS: Record<number, (keyof KycData)[]> = {
-    1: ['email', 'password', 'confirmPassword', 'acceptTerms'],
-    2: ['otp'],
-    3: ['firstName', 'lastName', 'dateOfBirth', 'nationality'],
-    4: ['address', 'city', 'country', 'postalCode', 'phoneNumber'],
-    5: ['idType', 'idNumber', 'idExpiry'],
+    1: ['firstName', 'lastName', 'dateOfBirth', 'nationality'],
+    2: ['address', 'city', 'country', 'postalCode', 'phoneNumber'],
+    3: ['idType', 'idNumber', 'idExpiry', 'idDocumentUrl'],
+    4: ['occupation', 'sourceOfFunds', 'annualIncome'],
   };
   const isKycStepValid = (step: number): boolean => {
     const fields = KYC_REQUIRED_FIELDS[step];
@@ -257,34 +163,38 @@ export default function AuthFlow({ navigate }: { navigate: (p: string) => void }
     }
   };
 
-  // No AML state lives here on purpose. The screening result is input for the
-  // admin reviewer (see the KYC category in the admin panel, which shows what
-  // actually ran); echoing it back to the applicant would disclose the
-  // heuristic behind a manual review decision without changing anything the
-  // applicant can do. The response's `riskLevel` is therefore not read.
+  const [amlRiskLevel, setAmlRiskLevel] = useState<'low' | 'medium' | 'high' | null>(null);
+  // Populated by the (removed) AML-check step; always unchecked today since
+  // submitKYC's response — not a separate AML call — is what sets amlRiskLevel.
+  const [amlChecks] = useState({
+    sanctions: false,
+    pep: false,
+    adverseMedia: false,
+    watchlist: false
+  });
 
   // Generate the mnemonic entirely client-side — it never transits the
   // network this way, unlike the old POST /api/wallet/generate-mnemonic.
-  // Nothing is generated while the verification gate is down: showing a
-  // 24-word phrase the account is not allowed to turn into a wallet invites
-  // the person to write it down for a wallet that cannot exist yet.
   useEffect(() => {
-    if (step === 1 && !mnemonic && gate.allowed) {
+    if (step === 1 && !mnemonic) {
       try {
         setMnemonic(generateNewMnemonic(24));
       } catch (err) {
         console.error('Failed to generate mnemonic:', err);
       }
     }
-  }, [step, mnemonic, gate.allowed]);
+  }, [step, mnemonic]);
+
+  const strength = () => {
+    let s = 0;
+    if (pass.length >= 8) s++;
+    if (/[A-Z]/.test(pass)) s++;
+    if (/[a-z]/.test(pass)) s++;
+    if (/[0-9]/.test(pass)) s++;
+    return s;
+  };
 
   const createWallet = async (mnemonicToUse?: string) => {
-    if (!gate.allowed) {
-      setErr(gate.state === 'checking'
-        ? 'Checking your verification status — this page will let you continue in a moment.'
-        : gate.message);
-      return;
-    }
     setBusy(true);
     try {
       const mnemonicPhrase = mnemonicToUse || mnemonic;
@@ -302,7 +212,8 @@ export default function AuthFlow({ navigate }: { navigate: (p: string) => void }
       st.wallet.address = info.address;
       st.wallet.accountId = info.address;
       st.wallet.chainId = chain.chainId;
-      st.wallet.createdAt = Date.now();
+      st.wallet.mnemonic = mnemonicPhrase; // Store encrypted in production
+      st.wallet.createdAt = Date.now(); // Record wallet creation time
       store.commit();
       toast(`Wallet created — ${info.address.slice(0, 8)}...${info.address.slice(-6)}`);
       setBusy(false);
@@ -325,57 +236,21 @@ export default function AuthFlow({ navigate }: { navigate: (p: string) => void }
     await createWallet(importMnemonic.trim());
   };
 
-  const recoverWallet = async () => {
-    setErr('');
-    const words = recoveryMnemonic.trim().split(/\s+/);
-    if (words.length !== 12 && words.length !== 24) {
-      setErr('Recovery phrase must be 12 or 24 words');
-      return;
-    }
-    if (recoveryPassword.length < 8) {
-      setErr('New password must be at least 8 characters');
-      return;
-    }
-    setBusy(true);
-    try {
-      await createWallet(recoveryMnemonic.trim());
-      toast('Wallet recovered from mnemonic. Set a new password going forward.');
-      setRecoveryMode(false);
-      setRecoveryMnemonic('');
-      setRecoveryPassword('');
-    } catch {
-      setErr('Recovery failed — check your mnemonic phrase');
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const submitKYC = async () => {
     setBusy(true);
     setErr('');
     try {
+      console.log('Submitting KYC data:', kycData);
       const res = await api.post<{ success: boolean; kycId: string; riskLevel: 'low' | 'medium' | 'high'; status: 'pending' }>('/api/kyc/submit', kycData);
 
       if (res.ok && res.data?.success) {
+        setAmlRiskLevel(res.data.riskLevel);
         // Every submission now requires a real admin decision — kycLevel
-        // stays at 1 (unverified) until an admin approves it, whatever the
-        // server's risk signal says.
-        toast('KYC submitted — a reviewer will decide. You can use the dashboard while it is in review; connecting a wallet waits for that approval.');
-        // The wallet doors cache the verification verdict; this submission
-        // changes what they may offer, so drop the cache rather than let them
-        // sit on a verdict the KYC page just made stale.
-        invalidateWalletGate();
-        // Clear the saved draft — the user has completed the flow, so a
-        // stale "resume" prompt on next login would be confusing.
-        api.delete('/api/kyc/draft').catch(() => {});
+        // stays at 1 (unverified) until an admin approves it, regardless of
+        // the automated risk signal.
+        toast('KYC submitted — under review');
         setBusy(false);
-        // Reset the KYC wizard so the user doesn't get stuck in the flow
-        // when navigating to the dashboard — kycStep goes back to 0 ('inactive'),
-        // letting the dashboard render normally with the pending-KYC banner.
-        kyc.reset();
-        // Navigate to dashboard instead of keeping user in KYC flow — they
-        // can explore with limited functionality while KYC is pending.
-        navigate('/');
+        kyc.next(); // financial → review (AML)
       } else {
         console.error('KYC submission error:', res);
         setErr(res.error || 'KYC submission failed');
@@ -394,158 +269,935 @@ export default function AuthFlow({ navigate }: { navigate: (p: string) => void }
 
   const submitAuth = async () => {
     setErr('');
-    setFieldErrors({});
-
+    
+    // Common validation
     if (!email.includes('@')) { setErr('Enter a valid email address.'); return; }
     if (pass.length < 8) { setErr('Password must be at least 8 characters.'); return; }
-
-    setBusy(true);
-
-    const res = await api.post<AuthResponse>('/api/auth/login', { email, password: pass, otp: otp || undefined });
-
-    if (res.ok && res.data?.requires2fa) {
-      setRequires2fa(true);
-      setBusy(false);
-      return;
+    
+    // Signup-specific validation
+    if (mode === 'signup') {
+      if (pass !== confirmPass) { setErr('Passwords do not match.'); return; }
+      if (strength() < 2) { setErr('Password is too weak. Please use a stronger password.'); return; }
     }
-
-    if (res.ok && res.data) {
-      authService.setSession(res.data.expiresAt);
-
-      const u = res.data.user;
-      if (store.state.user.id !== (u?.id || '')) {
-        store.reset();
-      }
-      store.state.user = {
-        ...store.state.user,
-        id: u?.id || '',
-        authed: true,
-        name: u?.name || u?.username || email.split('@')[0].replace(/[._-]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+    
+    setBusy(true);
+    
+    if (mode === 'signup') {
+      // Signup flow
+      const res = await api.post<AuthResponse>('/api/auth/register', {
         email,
-        avatarInitial: email[0].toUpperCase(),
-        frozen: !!u?.banned,
-        kycLevel: u?.kycLevel ?? 1,
-        role: u?.role || 'user',
-      };
-      store.commit();
-      // No `socketManager.reauth()` here any more: App.tsx re-establishes the
-      // realtime connection whenever the session identity changes, which
-      // covers sign-in, account switch, the OAuth callback and the 401
-      // expiry — and takes it back down to anonymous on logout.
-      // subscribeUser() is safe to call before that new handshake lands;
-      // the manager records the intent and replays it on connect.
-      if (u?.id) socketManager.subscribeUser(u.id);
-      toast('Welcome back to Mallchain!');
-      setBusy(false);
-      const role = u?.role || 'user';
-      navigate(role === 'admin' || role === 'superadmin' ? '/admin' : '/');
+        password: pass,
+        referralCode: referralCode.trim() || undefined,
+      });
+
+      if (res.ok && res.data) {
+        // The JWT was set as an httpOnly cookie by this same response —
+        // only the non-secret expiry hint is recorded client-side.
+        authService.setSession(res.data.expiresAt);
+
+        // A brand-new account must start from a clean slate — reset first,
+        // so any stale local data left over from a previous session/account
+        // on this browser (wallet, balances, mines/staking/governance
+        // caches, etc.) doesn't leak into it and make a new signup look
+        // like "the same app state as before." (store.reset() reassigns
+        // store.state to a fresh object, so read it fresh afterward rather
+        // than the possibly-stale `st` closure captured at render time.)
+        store.reset();
+
+        // Update store auth state — id/banned/kycLevel/role come from the
+        // real backend user object (toPublicUser() in authController.js),
+        // not derived client-side.
+        const u = res.data.user;
+        store.state.user = {
+          ...store.state.user,
+          id: u?.id || '',
+          authed: true,
+          // Prefer a real name (KYC-derived) or chosen username over a guessed one.
+          name: u?.name || u?.username || email.split('@')[0].replace(/[._-]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+          email,
+          avatarInitial: email[0].toUpperCase(),
+          frozen: !!u?.banned,
+          kycLevel: u?.kycLevel ?? 1,
+          role: u?.role || 'user',
+        };
+        store.commit();
+        // App.tsx's own subscribeUser() call only runs once, at boot — for
+        // a real signup/login within an already-open tab (no reload), that
+        // effect already ran and finished before this token existed, so it
+        // never fires again on its own. Without this, real-time
+        // notification push (badges, governance, etc.) would silently never
+        // activate for anyone who doesn't hard-refresh after signing up.
+        // reauth() first — the socket connected anonymously (no token yet)
+        // when App.tsx booted, and the backend's io.use() JWT middleware
+        // only reads the token at connection time, so subscribeUser() below
+        // would otherwise be rejected as unauthenticated.
+        socketManager.reauth();
+        if (u?.id) socketManager.subscribeUser(u.id);
+        toast('Account created successfully!');
+        setBusy(false);
+        kyc.goTo('personal'); // Start KYC process
+      } else {
+        const errorMsg = res.error || 'Registration failed';
+        console.error('Registration error details:', res);
+        console.error('Validation details:', (res as any).details);
+        // Show detailed validation error if available
+        if ((res as any).details && (res as any).details.length > 0) {
+          const fieldErrors = (res as any).details.map((d: any) => `${d.field}: ${d.message}`).join(', ');
+          setErr(`Validation failed: ${fieldErrors}`);
+        } else {
+          setErr(errorMsg);
+        }
+        handleApiError({ ok: res.ok, error: res.error, code: res.code } as any, 
+          { action: 'creating account', endpoint: '/api/auth/register' }, 
+          false
+        );
+        setBusy(false);
+      }
     } else {
-      const errorMsg = res.error || 'Login failed';
-      setErr(errorMsg);
-      handleApiError({ ok: res.ok, error: res.error, code: res.code } as any,
-        { action: 'signing in', endpoint: '/api/auth/login' },
-        false
-      );
-      setBusy(false);
+      // Login flow
+      const res = await api.post<AuthResponse>('/api/auth/login', { email, password: pass, otp: otp || undefined });
+
+      if (res.ok && res.data?.requires2fa) {
+        setRequires2fa(true);
+        setBusy(false);
+        return;
+      }
+
+      if (res.ok && res.data) {
+        // The JWT was set as an httpOnly cookie by this same response —
+        // only the non-secret expiry hint is recorded client-side.
+        authService.setSession(res.data.expiresAt);
+
+        const u = res.data.user;
+        // Only reset if this browser's cached local data belongs to a
+        // DIFFERENT account than the one signing in (including the common
+        // case of stale/demo data with no account attached at all, where
+        // the cached id is ''). If the same account is logging back in on
+        // this browser, leave local state (wallet, caches) untouched —
+        // there's no server-side wallet↔account link (walletCreationController
+        // never persists it), so resetting here could orphan a real wallet.
+        if (store.state.user.id !== (u?.id || '')) {
+          store.reset();
+        }
+        store.state.user = {
+          ...store.state.user,
+          id: u?.id || '',
+          authed: true,
+          // Prefer a real name (KYC-derived) or chosen username over a guessed one.
+          name: u?.name || u?.username || email.split('@')[0].replace(/[._-]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+          email,
+          avatarInitial: email[0].toUpperCase(),
+          frozen: !!u?.banned,
+          kycLevel: u?.kycLevel ?? 1,
+          role: u?.role || 'user',
+        };
+        store.commit();
+        // See the matching comment in the signup branch above — App.tsx's
+        // boot-time subscribeUser() call has already run and won't fire
+        // again for a login that happens within an already-open tab, and
+        // reauth() is needed so the socket carries this session's token.
+        socketManager.reauth();
+        if (u?.id) socketManager.subscribeUser(u.id);
+        toast('Welcome back to Mallchain!');
+        setBusy(false);
+        // Admin/superadmin credentials go straight to the admin control
+        // center — an operator signing in has no reason to land on the
+        // regular user dashboard first.
+        const role = u?.role || 'user';
+        navigate(role === 'admin' || role === 'superadmin' ? '/admin' : '/');
+      } else {
+        const errorMsg = res.error || 'Login failed';
+        setErr(errorMsg);
+        handleApiError({ ok: res.ok, error: res.error, code: res.code } as any, 
+          { action: 'signing in', endpoint: '/api/auth/login' }, 
+          false
+        );
+        setBusy(false);
+      }
     }
   };
 
+  const renderKYCFlow = () => {
+    const steps = [
+      { title: 'Personal Information', icon: User },
+      { title: 'Address & Contact', icon: MapPin },
+      { title: 'Identity Verification', icon: FileText },
+      { title: 'Financial Information', icon: CreditCard },
+      { title: 'AML Review', icon: Shield }
+    ];
+
+    return (
+      <motion.div
+        initial={{ opacity: 0, y: 20 }}
+        animate={{ opacity: 1, y: 0 }}
+        exit={{ opacity: 0, y: -20 }}
+        transition={{ duration: 0.3 }}
+        style={{ 
+          maxWidth: 600, 
+          margin: '0 auto', 
+          padding: '40px 20px'
+        }}
+      >
+        {/* Progress Header */}
+        <div style={{ marginBottom: 32 }}>
+          <div style={{ 
+            display: 'flex', 
+            alignItems: 'center', 
+            justifyContent: 'center',
+            gap: 8,
+            marginBottom: 16
+          }}>
+            <Shield size={24} style={{ color: 'var(--gold)' }} />
+            <h1 style={{ fontSize: 24, fontWeight: 700 }}>
+              KYC & AML Verification
+            </h1>
+          </div>
+          <p style={{ 
+            textAlign: 'center', 
+            color: 'var(--txt-3)', 
+            fontSize: 14,
+            marginBottom: 24
+          }}>
+            Complete verification to unlock full platform access
+          </p>
+          
+          {/* Progress Steps */}
+          <div style={{ display: 'flex', gap: 8, marginBottom: 24 }}>
+            {steps.map((step, i) => {
+              const StepIcon = step.icon;
+              const isActive = i + 1 === kycStep;
+              const isCompleted = i + 1 < kycStep;
+              return (
+                <div
+                  key={i}
+                  style={{
+                    flex: 1,
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8
+                  }}
+                >
+                  <div style={{
+                    width: 32,
+                    height: 32,
+                    borderRadius: '50%',
+                    background: isCompleted ? 'var(--green)' : isActive ? 'var(--gold)' : 'var(--bg-2)',
+                    border: `1px solid ${isActive ? 'var(--gold)' : 'var(--border)'}`,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    color: isCompleted ? 'var(--gold-ink)' : isActive ? 'var(--gold-ink)' : 'var(--txt-3)',
+                    fontSize: 12,
+                    fontWeight: 600
+                  }}>
+                    {isCompleted ? <Check size={16} /> : i + 1}
+                  </div>
+                  {i < steps.length - 1 && (
+                    <div style={{ 
+                      flex: 1, 
+                      height: 2, 
+                      background: isCompleted ? 'var(--green)' : 'var(--border-soft)' 
+                    }} />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Error */}
+        <AnimatePresence>
+          {err && (
+            <motion.div
+              role="alert"
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: 'auto' }}
+              exit={{ opacity: 0, height: 0 }}
+              style={{
+                color: 'var(--red)',
+                fontSize: 13,
+                padding: 12,
+                marginBottom: 20,
+                background: 'var(--red-dim)',
+                borderRadius: 10,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8
+              }}
+            >
+              <AlertTriangle size={16} aria-hidden="true" />
+              {err}
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* Step Content */}
+        <motion.div
+          key={kycStep}
+          initial={{ opacity: 0, x: 20 }}
+          animate={{ opacity: 1, x: 0 }}
+          transition={{ duration: 0.3 }}
+        >
+          {kycStep === 1 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+              <h2 style={{ fontSize: 18, fontWeight: 700, marginBottom: 8 }}>
+                Personal Information
+              </h2>
+              
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+                <div>
+                  <label htmlFor="kyc-first-name" style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--txt-2)' }}>
+                    First Name
+                  </label>
+                  <input
+                    id="kyc-first-name"
+                    type="text"
+                    value={kycData.firstName}
+                    onChange={(e) => kyc.setData({ firstName: e.target.value })}
+                    placeholder="John"
+                    autoComplete="given-name"
+                    autoCapitalize="words"
+                    style={{
+                      width: '100%',
+                      padding: '12px 14px',
+                      background: 'var(--bg-2)',
+                      border: '1px solid var(--border)',
+                      borderRadius: 10,
+                      color: 'var(--txt)',
+                      fontSize: 14
+                    }}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="kyc-last-name" style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--txt-2)' }}>
+                    Last Name
+                  </label>
+                  <input
+                    id="kyc-last-name"
+                    type="text"
+                    value={kycData.lastName}
+                    onChange={(e) => kyc.setData({ lastName: e.target.value })}
+                    placeholder="Doe"
+                    autoComplete="family-name"
+                    autoCapitalize="words"
+                    style={{
+                      width: '100%',
+                      padding: '12px 14px',
+                      background: 'var(--bg-2)',
+                      border: '1px solid var(--border)',
+                      borderRadius: 10,
+                      color: 'var(--txt)',
+                      fontSize: 14
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="kyc-dob" style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--txt-2)' }}>
+                  Date of Birth
+                </label>
+                <div style={{ position: 'relative' }}>
+                  <Calendar size={18} aria-hidden="true" style={{
+                    position: 'absolute',
+                    left: 14,
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    color: 'var(--txt-3)'
+                  }} />
+                  <input
+                    id="kyc-dob"
+                    type="date"
+                    value={kycData.dateOfBirth}
+                    onChange={(e) => kyc.setData({ dateOfBirth: e.target.value })}
+                    autoComplete="bday"
+                    style={{
+                      width: '100%',
+                      padding: '12px 14px 12px 44px',
+                      background: 'var(--bg-2)',
+                      border: '1px solid var(--border)',
+                      borderRadius: 10,
+                      color: 'var(--txt)',
+                      fontSize: 14
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="kyc-nationality" style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--txt-2)' }}>
+                  Nationality
+                </label>
+                <input
+                  id="kyc-nationality"
+                  type="text"
+                  value={kycData.nationality}
+                  onChange={(e) => kyc.setData({ nationality: e.target.value })}
+                  placeholder="United States"
+                  autoComplete="off"
+                  autoCapitalize="words"
+                  style={{
+                    width: '100%',
+                    padding: '12px 14px',
+                    background: 'var(--bg-2)',
+                    border: '1px solid var(--border)',
+                    borderRadius: 10,
+                    color: 'var(--txt)',
+                    fontSize: 14
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {kycStep === 2 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+              <h2 style={{ fontSize: 18, fontWeight: 700, marginBottom: 8 }}>
+                Address & Contact
+              </h2>
+
+              <div>
+                <label htmlFor="kyc-address" style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--txt-2)' }}>
+                  Street Address
+                </label>
+                <input
+                  id="kyc-address"
+                  type="text"
+                  value={kycData.address}
+                  onChange={(e) => kyc.setData({ address: e.target.value })}
+                  placeholder="123 Main Street"
+                  autoComplete="address-line1"
+                  style={{
+                    width: '100%',
+                    padding: '12px 14px',
+                    background: 'var(--bg-2)',
+                    border: '1px solid var(--border)',
+                    borderRadius: 10,
+                    color: 'var(--txt)',
+                    fontSize: 14
+                  }}
+                />
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+                <div>
+                  <label htmlFor="kyc-city" style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--txt-2)' }}>
+                    City
+                  </label>
+                  <input
+                    id="kyc-city"
+                    type="text"
+                    value={kycData.city}
+                    onChange={(e) => kyc.setData({ city: e.target.value })}
+                    placeholder="New York"
+                    autoComplete="address-level2"
+                    autoCapitalize="words"
+                    style={{
+                      width: '100%',
+                      padding: '12px 14px',
+                      background: 'var(--bg-2)',
+                      border: '1px solid var(--border)',
+                      borderRadius: 10,
+                      color: 'var(--txt)',
+                      fontSize: 14
+                    }}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="kyc-postal-code" style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--txt-2)' }}>
+                    Postal Code
+                  </label>
+                  <input
+                    id="kyc-postal-code"
+                    type="text"
+                    value={kycData.postalCode}
+                    onChange={(e) => kyc.setData({ postalCode: e.target.value })}
+                    placeholder="10001"
+                    autoComplete="postal-code"
+                    inputMode="text"
+                    style={{
+                      width: '100%',
+                      padding: '12px 14px',
+                      background: 'var(--bg-2)',
+                      border: '1px solid var(--border)',
+                      borderRadius: 10,
+                      color: 'var(--txt)',
+                      fontSize: 14
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="kyc-country" style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--txt-2)' }}>
+                  Country
+                </label>
+                <input
+                  id="kyc-country"
+                  type="text"
+                  value={kycData.country}
+                  onChange={(e) => kyc.setData({ country: e.target.value })}
+                  placeholder="United States"
+                  autoComplete="country-name"
+                  autoCapitalize="words"
+                  style={{
+                    width: '100%',
+                    padding: '12px 14px',
+                    background: 'var(--bg-2)',
+                    border: '1px solid var(--border)',
+                    borderRadius: 10,
+                    color: 'var(--txt)',
+                    fontSize: 14
+                  }}
+                />
+              </div>
+
+              <div>
+                <label htmlFor="kyc-phone" style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--txt-2)' }}>
+                  Phone Number
+                </label>
+                <div style={{ position: 'relative' }}>
+                  <Phone size={18} aria-hidden="true" style={{
+                    position: 'absolute',
+                    left: 14,
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    color: 'var(--txt-3)'
+                  }} />
+                  <input
+                    id="kyc-phone"
+                    type="tel"
+                    value={kycData.phoneNumber}
+                    onChange={(e) => kyc.setData({ phoneNumber: e.target.value })}
+                    placeholder="+1 (555) 123-4567"
+                    autoComplete="tel"
+                    inputMode="tel"
+                    style={{
+                      width: '100%',
+                      padding: '12px 14px 12px 44px',
+                      background: 'var(--bg-2)',
+                      border: '1px solid var(--border)',
+                      borderRadius: 10,
+                      color: 'var(--txt)',
+                      fontSize: 14
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {kycStep === 3 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+              <h2 style={{ fontSize: 18, fontWeight: 700, marginBottom: 8 }}>
+                Identity Verification
+              </h2>
+
+              <div>
+                <label htmlFor="kyc-id-type" style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--txt-2)' }}>
+                  ID Type
+                </label>
+                <select
+                  id="kyc-id-type"
+                  value={kycData.idType}
+                  onChange={(e) => kyc.setData({ idType: e.target.value })}
+                  style={{
+                    width: '100%',
+                    padding: '12px 14px',
+                    background: 'var(--bg-2)',
+                    border: '1px solid var(--border)',
+                    borderRadius: 10,
+                    color: 'var(--txt)',
+                    fontSize: 14
+                  }}
+                >
+                  <option value="">Select ID type</option>
+                  <option value="passport">Passport</option>
+                  <option value="drivers_license">Driver's License</option>
+                  <option value="national_id">National ID Card</option>
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="kyc-id-number" style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--txt-2)' }}>
+                  ID Number
+                </label>
+                <input
+                  id="kyc-id-number"
+                  type="text"
+                  value={kycData.idNumber}
+                  onChange={(e) => kyc.setData({ idNumber: e.target.value })}
+                  placeholder="A12345678"
+                  autoComplete="off"
+                  autoCapitalize="characters"
+                  style={{
+                    width: '100%',
+                    padding: '12px 14px',
+                    background: 'var(--bg-2)',
+                    border: '1px solid var(--border)',
+                    borderRadius: 10,
+                    color: 'var(--txt)',
+                    fontSize: 14
+                  }}
+                />
+              </div>
+
+              <div>
+                <label htmlFor="kyc-id-expiry" style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--txt-2)' }}>
+                  ID Expiry Date
+                </label>
+                <div style={{ position: 'relative' }}>
+                  <Calendar size={18} aria-hidden="true" style={{
+                    position: 'absolute',
+                    left: 14,
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    color: 'var(--txt-3)'
+                  }} />
+                  <input
+                    id="kyc-id-expiry"
+                    type="date"
+                    value={kycData.idExpiry}
+                    onChange={(e) => kyc.setData({ idExpiry: e.target.value })}
+                    style={{
+                      width: '100%',
+                      padding: '12px 14px 12px 44px',
+                      background: 'var(--bg-2)',
+                      border: '1px solid var(--border)',
+                      borderRadius: 10,
+                      color: 'var(--txt)',
+                      fontSize: 14
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="kyc-doc-upload" style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--txt-2)' }}>
+                  Upload ID Document
+                </label>
+                <input
+                  id="kyc-doc-upload"
+                  ref={docInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,application/pdf"
+                  style={{ display: 'none' }}
+                  onChange={(e) => handleDocumentSelect(e.target.files?.[0])}
+                />
+                <div
+                  role="button"
+                  tabIndex={0}
+                  aria-describedby="kyc-doc-upload-hint"
+                  onClick={() => docInputRef.current?.click()}
+                  onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); docInputRef.current?.click(); } }}
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => { e.preventDefault(); handleDocumentSelect(e.dataTransfer.files?.[0]); }}
+                  style={{
+                    padding: 24,
+                    background: 'var(--bg-2)',
+                    border: `2px dashed ${kycData.idDocumentUrl ? 'var(--green-2)' : 'var(--border)'}`,
+                    borderRadius: 12,
+                    textAlign: 'center',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <Upload size={32} aria-hidden="true" style={{ color: kycData.idDocumentUrl ? 'var(--green-2)' : 'var(--txt-3)', marginBottom: 8 }} />
+                  <div style={{ fontSize: 13, color: 'var(--txt-3)' }}>
+                    {docUploading
+                      ? 'Uploading…'
+                      : kycData.idDocumentUrl
+                      ? `${docFileName || 'Document'} uploaded — click to replace`
+                      : 'Click to upload or drag and drop'}
+                  </div>
+                  <div id="kyc-doc-upload-hint" style={{ fontSize: 11, color: 'var(--txt-3)', marginTop: 4 }}>
+                    PNG, JPG, or PDF up to 10MB
+                  </div>
+                </div>
+                {docError && <div role="alert" style={{ color: 'var(--red-2)', fontSize: 12.5, marginTop: 8 }}>⚠ {docError}</div>}
+              </div>
+            </div>
+          )}
+
+          {kycStep === 4 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+              <h2 style={{ fontSize: 18, fontWeight: 700, marginBottom: 8 }}>
+                Financial Information
+              </h2>
+
+              <div>
+                <label htmlFor="kyc-occupation" style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--txt-2)' }}>
+                  Occupation
+                </label>
+                <input
+                  id="kyc-occupation"
+                  type="text"
+                  value={kycData.occupation}
+                  onChange={(e) => kyc.setData({ occupation: e.target.value })}
+                  placeholder="Software Engineer"
+                  autoComplete="organization-title"
+                  autoCapitalize="words"
+                  style={{
+                    width: '100%',
+                    padding: '12px 14px',
+                    background: 'var(--bg-2)',
+                    border: '1px solid var(--border)',
+                    borderRadius: 10,
+                    color: 'var(--txt)',
+                    fontSize: 14
+                  }}
+                />
+              </div>
+
+              <div>
+                <label htmlFor="kyc-source-of-funds" style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--txt-2)' }}>
+                  Source of Funds
+                </label>
+                <select
+                  id="kyc-source-of-funds"
+                  value={kycData.sourceOfFunds}
+                  onChange={(e) => kyc.setData({ sourceOfFunds: e.target.value })}
+                  style={{
+                    width: '100%',
+                    padding: '12px 14px',
+                    background: 'var(--bg-2)',
+                    border: '1px solid var(--border)',
+                    borderRadius: 10,
+                    color: 'var(--txt)',
+                    fontSize: 14
+                  }}
+                >
+                  <option value="">Select source</option>
+                  <option value="employment">Employment Income</option>
+                  <option value="investments">Investments</option>
+                  <option value="inheritance">Inheritance</option>
+                  <option value="business">Business Income</option>
+                  <option value="other">Other</option>
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="kyc-annual-income" style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--txt-2)' }}>
+                  Annual Income Range
+                </label>
+                <select
+                  id="kyc-annual-income"
+                  value={kycData.annualIncome}
+                  onChange={(e) => kyc.setData({ annualIncome: e.target.value })}
+                  style={{
+                    width: '100%',
+                    padding: '12px 14px',
+                    background: 'var(--bg-2)',
+                    border: '1px solid var(--border)',
+                    color: 'var(--txt)',
+                    fontSize: 14
+                  }}
+                >
+                  <option value="">Select range</option>
+                  <option value="0-25000">$0 - $25,000</option>
+                  <option value="25000-50000">$25,000 - $50,000</option>
+                  <option value="50000-100000">$50,000 - $100,000</option>
+                  <option value="100000-250000">$100,000 - $250,000</option>
+                  <option value="250000+">$250,000+</option>
+                </select>
+              </div>
+
+              <label style={{ 
+                display: 'flex', 
+                alignItems: 'flex-start', 
+                gap: 10, 
+                fontSize: 13, 
+                color: 'var(--txt-3)', 
+                lineHeight: 1.5 
+              }}>
+                <input 
+                  type="checkbox" 
+                  checked={kycData.politicalExposure}
+                  onChange={(e) => kyc.setData({ politicalExposure: e.target.checked })}
+                  style={{ marginTop: 2, accentColor: 'var(--gold)' }} 
+                />
+                <span>
+                  I am a Politically Exposed Person (PEP) or have close family members who are PEPs
+                </span>
+              </label>
+            </div>
+          )}
+
+          {kycStep === 5 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+              <h2 style={{ fontSize: 18, fontWeight: 700, marginBottom: 8 }}>
+                AML Risk Assessment
+              </h2>
+
+              <div style={{
+                padding: 20,
+                background: 'var(--bg-2)',
+                borderRadius: 12,
+                border: '1px solid var(--border)'
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
+                  <AlertCircle size={20} style={{ color: amlRiskLevel === 'low' ? 'var(--green)' : amlRiskLevel === 'medium' ? 'var(--gold)' : 'var(--red)' }} />
+                  <span style={{ fontSize: 14, fontWeight: 600 }}>
+                    Risk Level: {amlRiskLevel?.toUpperCase() || 'PENDING'}
+                  </span>
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  {Object.entries({
+                    sanctions: 'Sanctions Screening',
+                    pep: 'PEP Screening',
+                    adverseMedia: 'Adverse Media Check',
+                    watchlist: 'Watchlist Screening'
+                  }).map(([key, label]) => (
+                    <div key={key} style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <div style={{
+                        width: 20,
+                        height: 20,
+                        borderRadius: '50%',
+                        background: amlChecks[key as keyof typeof amlChecks] ? 'var(--green)' : 'var(--bg)',
+                        border: `1px solid ${amlChecks[key as keyof typeof amlChecks] ? 'var(--green)' : 'var(--border)'}`,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center'
+                      }}>
+                        {amlChecks[key as keyof typeof amlChecks] && <Check size={12} style={{ color: 'var(--gold-ink)' }} />}
+                      </div>
+                      <span style={{ fontSize: 13, color: 'var(--txt-2)' }}>{label}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {amlRiskLevel && (
+                <div style={{
+                  padding: 16,
+                  background: 'var(--gold-dim)',
+                  borderRadius: 10,
+                  border: '1px solid var(--gold)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 12
+                }}>
+                  <AlertTriangle size={20} style={{ color: 'var(--gold)' }} />
+                  <span style={{ fontSize: 13, color: 'var(--gold)' }}>
+                    Your documents are under review. An admin will verify your identity —
+                    you'll be notified once a decision is made.
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+        </motion.div>
+
+        {/* Navigation Buttons */}
+        <div style={{ 
+          display: 'flex', 
+          gap: 12, 
+          marginTop: 32,
+          justifyContent: 'space-between'
+        }}>
+          {kycStep > 1 && kycStep < 5 && (
+            <button
+              onClick={() => kyc.back()}
+              style={{
+                padding: '12px 24px',
+                background: 'transparent',
+                border: '1px solid var(--border)',
+                borderRadius: 10,
+                color: 'var(--txt-3)',
+                fontSize: 14,
+                fontWeight: 600,
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8
+              }}
+            >
+              <ChevronLeft size={16} />
+              Back
+            </button>
+          )}
+
+          {kycStep < 4 && (
+            <button
+              onClick={() => { if (isKycStepValid(kycStep)) kyc.next(); else setErr('Please fill in all fields before continuing.'); }}
+              disabled={!isKycStepValid(kycStep)}
+              title={!isKycStepValid(kycStep) ? 'Fill in all fields to continue' : undefined}
+              style={{
+                padding: '12px 24px',
+                background: 'linear-gradient(135deg, var(--gold), #c9781a)',
+                border: 'none',
+                borderRadius: 10,
+                color: 'var(--gold-ink)',
+                fontSize: 14,
+                fontWeight: 700,
+                cursor: isKycStepValid(kycStep) ? 'pointer' : 'not-allowed',
+                opacity: isKycStepValid(kycStep) ? 1 : 0.5,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                marginLeft: 'auto'
+              }}
+            >
+              Next
+              <ChevronRight size={16} />
+            </button>
+          )}
+
+          {kycStep === 4 && (
+            <button
+              onClick={submitKYC}
+              disabled={busy || !isKycStepValid(4)}
+              title={!isKycStepValid(4) ? 'Fill in all fields to submit' : undefined}
+              style={{
+                padding: '12px 24px',
+                background: 'linear-gradient(135deg, var(--gold), #c9781a)',
+                border: 'none',
+                borderRadius: 10,
+                color: 'var(--gold-ink)',
+                fontSize: 14,
+                fontWeight: 700,
+                cursor: (busy || !isKycStepValid(4)) ? 'not-allowed' : 'pointer',
+                opacity: (busy || !isKycStepValid(4)) ? 0.5 : 1,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                marginLeft: 'auto'
+              }}
+            >
+              {busy ? 'Processing...' : 'Submit KYC'}
+              <ArrowRight size={16} />
+            </button>
+          )}
+
+          {kycStep === 5 && amlRiskLevel !== null && (
+            <button
+              onClick={() => { kyc.complete(); setStep(1); }}
+              style={{
+                padding: '12px 24px',
+                background: 'linear-gradient(135deg, var(--gold), #c9781a)',
+                border: 'none',
+                borderRadius: 10,
+                color: 'var(--gold-ink)',
+                fontSize: 14,
+                fontWeight: 700,
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                marginLeft: 'auto'
+              }}
+            >
+              Continue to Wallet Setup
+              <ArrowRight size={16} />
+            </button>
+          )}
+        </div>
+      </motion.div>
+    );
+  };
 
   if (kycStep > 0) {
-    return (
-      <KycWizard
-        stepIndex={kycStep}
-        data={kycData}
-        setData={(data) => kyc.setData(data)}
-        error={err}
-        onNext={async () => {
-          setErr('');
-          if (kyc.stepIndex === 1) {
-            // Step 1: Create account — validate and register
-            const { email: em, password: pw, confirmPassword: cpw, acceptTerms: terms, confirmAge: ageOk } = kycData;
-            const emailErr = registerEmailError(em);
-            if (emailErr) { setErr(emailErr); return; }
-            const pwErr = registerPasswordError(pw);
-            if (pwErr) { setErr(pwErr); return; }
-            if (pw !== cpw) { setErr('Passwords do not match.'); return; }
-            if (!ageOk) { setErr('You must confirm you are at least 18 years old.'); return; }
-            if (!terms) { setErr('You must agree to the Terms of Service.'); return; }
-            setBusy(true);
-            const res = await api.post<AuthResponse>('/api/auth/register', {
-              email: em,
-              password: pw,
-              referralCode: kycData.referralCode.trim() || undefined,
-            });
-            if (res.ok && res.data) {
-              authService.setSession(res.data.expiresAt);
-              store.reset();
-              const u = res.data.user;
-              store.state.user = {
-                ...store.state.user,
-                id: u?.id || '',
-                authed: true,
-                name: u?.name || u?.username || em.split('@')[0].replace(/[._-]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
-                email: em,
-                avatarInitial: em[0].toUpperCase(),
-                frozen: !!u?.banned,
-                kycLevel: u?.kycLevel ?? 1,
-                role: u?.role || 'user',
-              };
-              store.commit();
-              // App.tsx re-establishes the realtime connection on this
-              // session change; the intent recorded below is replayed on the
-              // new handshake.
-              if (u?.id) socketManager.subscribeUser(u.id);
-              toast('Account created! Check your email for the verification code.');
-              setBusy(false);
-              kyc.next();
-            } else {
-              const errorMsg = res.error || 'Registration failed';
-              const parsed: Record<string, string> = {};
-              if ((res as any).details && Array.isArray((res as any).details)) {
-                for (const d of (res as any).details) {
-                  if (d.field && d.message) parsed[d.field] = d.message;
-                }
-              }
-              setErr(Object.values(parsed).join('; ') || errorMsg);
-              setBusy(false);
-            }
-          } else {
-            kyc.next();
-          }
-        }}
-        onBack={() => {
-          setErr('');
-          if (kyc.stepIndex <= 1) {
-            kyc.reset();
-            navigate('/landing');
-          } else {
-            kyc.back();
-          }
-        }}
-        onSubmit={async () => {
-          setBusy(true);
-          setErr('');
-          try {
-            const res = await kycApi.submit(kycData);
-            if (!res.ok) {
-              setErr(res.error || 'Failed to submit KYC');
-              setBusy(false);
-              return;
-            }
-            toast('KYC submitted successfully! We\'ll review your information.', true);
-            invalidateWalletGate();
-            kyc.reset();
-            navigate('/');
-          } catch (e) {
-            setErr(e instanceof Error ? e.message : 'Failed to submit KYC');
-          } finally {
-            setBusy(false);
-          }
-        }}
-        busy={busy}
-      />
-    );
+    return renderKYCFlow();
   }
 
   if (step === 1 || step === 2) {
@@ -563,7 +1215,7 @@ export default function AuthFlow({ navigate }: { navigate: (p: string) => void }
       <div className="view-head">
         <h1>You're already signed in</h1>
         <div className="row mt">
-          <button className="btn btn-primary" onClick={() => navigate('/')}>Go to Mallchain Network</button>
+          <button className="btn btn-primary" onClick={() => navigate('/')}>Go to Mission Control</button>
           <button className="btn btn-ghost" onClick={() => authService.logout(navigate)}>Sign out</button>
         </div>
       </div>
@@ -581,522 +1233,635 @@ export default function AuthFlow({ navigate }: { navigate: (p: string) => void }
     );
   }
 
-  const renderAuthForm = () => {
-    return (
-      <div className="auth-container">
-        {/* Tab switcher */}
-        <div className="auth-tabs" role="tablist" aria-label="Account access">
-          <button
-            onClick={() => { setMode('login'); setErr(''); kyc.reset(); }}
-            className={`auth-tab${mode === 'login' ? ' active' : ''}`}
-            role="tab"
-            aria-selected={mode === 'login'}
-            aria-label="Sign in"
-          >
-            <LogIn size={20} />
-          </button>
-          <button
-            onClick={() => { setMode('signup'); setErr(''); kyc.goTo('create'); }}
-            className={`auth-tab${mode === 'signup' ? ' active' : ''}`}
-            role="tab"
-            aria-selected={mode === 'signup'}
-            aria-label="Create account"
-          >
-            <UserPlus size={20} />
-          </button>
+  const renderAuthForm = () => (
+    <motion.div
+      initial={{ opacity: 0, y: 20 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: -20 }}
+      transition={{ duration: 0.3 }}
+      style={{ 
+        maxWidth: 480, 
+        margin: '0 auto', 
+        padding: '40px 20px'
+      }}
+    >
+      {/* Header */}
+      <motion.div 
+        initial={{ opacity: 0, scale: 0.95 }}
+        animate={{ opacity: 1, scale: 1 }}
+        transition={{ duration: 0.4, delay: 0.1 }}
+        style={{ textAlign: 'center', marginBottom: 40 }}
+      >
+        <div style={{ 
+          display: 'inline-flex', 
+          alignItems: 'center', 
+          justifyContent: 'center',
+          width: 80, 
+          height: 80, 
+          borderRadius: '50%',
+          background: 'linear-gradient(135deg, var(--gold), #c9781a)',
+          marginBottom: 20,
+          boxShadow: '0 8px 32px rgba(255, 211, 92, 0.3)'
+        }}>
+          <span style={{ 
+            fontSize: 36, 
+            fontWeight: 800, 
+            color: 'var(--gold-ink)',
+            fontFamily: 'var(--font-display)'
+          }}>M</span>
         </div>
-
-        {/* Form container */}
-        <div>
-          <AnimatePresence mode="wait">
-            {mode === 'login' ? (
-              <motion.div
-                key="login"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.2 }}
-              >
-                {/* Header */}
-                <div className="auth-header">
-                  <BlockchainLogo />
-                  <h1 className="auth-title">
-                    Welcome <em>back.</em>
-                  </h1>
-                  <p className="auth-subtitle">
-                    Sign in to your commerce hub.
-                  </p>
-                </div>
-
-                {/* Error */}
-                <AnimatePresence>
-                  {err && (
-                    <motion.div
-                      role="alert"
-                      initial={{ opacity: 0, height: 0 }}
-                      animate={{ opacity: 1, height: 'auto' }}
-                      exit={{ opacity: 0, height: 0 }}
-                      className="auth-error"
-                    >
-                      <AlertTriangle size={16} aria-hidden="true" />
-                      {err}
-                    </motion.div>
-                  )}
-                </AnimatePresence>
-
-                {/* Email */}
-                <div className="auth-field">
-                  <label htmlFor="auth-email-login">Email address</label>
-                  <div className="auth-input-wrap">
-                    <Mail className="auth-input-icon" size={18} aria-hidden="true" />
-                    <input
-                      id="auth-email-login"
-                      className="auth-input auth-input--with-icon-left"
-                      type="email"
-                      value={email}
-                      onChange={(e) => { setEmail(e.target.value); setFieldErrors({}); }}
-                      placeholder="you@example.com"
-                      autoComplete="email"
-                      autoCapitalize="off"
-                    />
-                  </div>
-                </div>
-
-                {/* Password */}
-                <div className="auth-field">
-                  <label htmlFor="auth-password-login">Password</label>
-                  <div className="auth-input-wrap">
-                    <Lock className="auth-input-icon" size={18} aria-hidden="true" />
-                    <input
-                      id="auth-password-login"
-                      className="auth-input auth-input--with-icon-left auth-input--with-icon-right"
-                      type={showPass ? 'text' : 'password'}
-                      value={pass}
-                      onChange={(e) => { setPass(e.target.value); setFieldErrors({}); }}
-                      placeholder="Enter your password"
-                      autoComplete="current-password"
-                    />
-                    <button
-                      type="button"
-                      className="auth-pass-toggle"
-                      aria-label={showPass ? 'Hide password' : 'Show password'}
-                      onClick={() => setShowPass((visible) => !visible)}
-                    >
-                      {showPass ? <EyeOff size={18} /> : <Eye size={18} />}
-                    </button>
-                  </div>
-                </div>
-
-                {/* 2FA if needed */}
-                {requires2fa && (
-                  <div className="auth-field">
-                    <label htmlFor="auth-otp-login">Authenticator code</label>
-                    <input
-                      id="auth-otp-login"
-                      type="text"
-                      inputMode="numeric"
-                      value={otp}
-                      onChange={(e) => setOtp(e.target.value)}
-                      placeholder="6-digit code"
-                      autoComplete="one-time-code"
-                    />
-                  </div>
-                )}
-
-                {/* Remember me + Forgot password */}
-                <div className="auth-options">
-                  <label className="auth-checkbox">
-                    <input type="checkbox" defaultChecked />
-                    <span>Remember me on this device</span>
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => { setRecoveryMode(true); setErr(''); }}
-                    className="auth-footer-btn"
-                  >
-                    Forgot password?
-                  </button>
-                </div>
-
-                {/* Sign in button */}
-                <button
-                  onClick={submitAuth}
-                  disabled={busy || (requires2fa && !otp)}
-                  className="auth-submit"
-                >
-                  {busy ? 'Processing...' : 'Sign in'}
-                </button>
-
-                {/* Google login */}
-                <button
-                  onClick={() => {
-                    window.location.href = `${config.apiBaseUrl}/api/auth/google`;
-                  }}
-                  className="auth-social-btn"
-                >
-                  <Globe size={16} style={{ color: '#4285F4' }} />
-                  Continue with Google
-                </button>
-
-                {/* Recovery mode */}
-                {recoveryMode && (
-                  <div className="auth-recovery">
-                    <h3 className="auth-recovery-title">Recover wallet</h3>
-                    <p className="auth-recovery-desc">
-                      Enter your recovery phrase to restore access.
-                    </p>
-                    <div className="auth-field">
-                      <label>Recovery phrase</label>
-                      <textarea
-                        value={recoveryMnemonic}
-                        onChange={(e) => setRecoveryMnemonic(e.target.value)}
-                        placeholder="word1 word2 word3 ..."
-                        rows={3}
-                        className="auth-recovery-input auth-recovery-textarea"
-                      />
-                    </div>
-                    <div className="auth-field">
-                      <label>New password</label>
-                      <input
-                        type="password"
-                        value={recoveryPassword}
-                        onChange={(e) => setRecoveryPassword(e.target.value)}
-                        placeholder="Min 8 characters"
-                        className="auth-recovery-input"
-                      />
-                    </div>
-                    <div style={{ display: 'flex', gap: 8 }}>
-                      <button
-                        onClick={recoverWallet}
-                        disabled={busy}
-                        className="auth-recovery-submit"
-                      >
-                        Recover wallet
-                      </button>
-                      <button
-                        onClick={() => { setRecoveryMode(false); setRecoveryMnemonic(''); setRecoveryPassword(''); }}
-                        className="auth-recovery-back"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </motion.div>
-            ) : (
-              <motion.div
-                key="signup"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.2 }}
-              >
-                {/* Header */}
-                <div className="auth-header">
-                  <BlockchainLogo />
-                  <h1 className="auth-title">
-                    Create your <em>account.</em>
-                  </h1>
-                  <p className="auth-subtitle">
-                    Start your journey on the decentralized web.
-                  </p>
-                </div>
-
-                {/* Step indicator dots */}
-                <div className="auth-steps" aria-label="Step 1 of 7">
-                  <span />
-                  <span />
-                  <span />
-                  <span />
-                  <span />
-                  <span />
-                  <span />
-                </div>
-
-                {/* Error */}
-                <AnimatePresence>
-                  {err && (
-                    <motion.div
-                      role="alert"
-                      initial={{ opacity: 0, height: 0 }}
-                      animate={{ opacity: 1, height: 'auto' }}
-                      exit={{ opacity: 0, height: 0 }}
-                      className="kyc-error"
-                      style={{ marginBottom: 20 }}
-                    >
-                      <AlertTriangle size={16} aria-hidden="true" />
-                      {err}
-                    </motion.div>
-                  )}
-                </AnimatePresence>
-
-                {/* Email */}
-                <div className="kyc-field">
-                  <label htmlFor="auth-email-signup">Email address</label>
-                  <input
-                    id="auth-email-signup"
-                    type="email"
-                    value={kycData.email}
-                    onChange={(e) => kyc.setData({ email: e.target.value })}
-                    placeholder="you@example.com"
-                    autoComplete="email"
-                    autoCapitalize="off"
-                  />
-                </div>
-
-                {/* Password */}
-                <div className="kyc-field">
-                  <label htmlFor="auth-password-signup">Password</label>
-                  <div className="auth-input-wrap">
-                    <input
-                      id="auth-password-signup"
-                      className="kyc-pass-input"
-                      type={showPass ? 'text' : 'password'}
-                      value={kycData.password}
-                      onChange={(e) => kyc.setData({ password: e.target.value })}
-                      placeholder="Min 8 characters"
-                      autoComplete="new-password"
-                    />
-                    <button
-                      type="button"
-                      className="auth-pass-toggle"
-                      aria-label={showPass ? 'Hide password' : 'Show password'}
-                      onClick={() => setShowPass((visible) => !visible)}
-                    >
-                      {showPass ? <EyeOff size={18} /> : <Eye size={18} />}
-                    </button>
-                  </div>
-                </div>
-
-                {/* Confirm password */}
-                <div className="kyc-field">
-                  <label htmlFor="auth-confirm-signup">Confirm password</label>
-                  <div className="auth-input-wrap">
-                    <input
-                      id="auth-confirm-signup"
-                      className="kyc-pass-input"
-                      type={showPass ? 'text' : 'password'}
-                      value={kycData.confirmPassword}
-                      onChange={(e) => kyc.setData({ confirmPassword: e.target.value })}
-                      placeholder="Repeat your password"
-                      autoComplete="new-password"
-                    />
-                    <button
-                      type="button"
-                      className="auth-pass-toggle"
-                      aria-label={showPass ? 'Hide password' : 'Show password'}
-                      onClick={() => setShowPass((visible) => !visible)}
-                    >
-                      {showPass ? <EyeOff size={18} /> : <Eye size={18} />}
-                    </button>
-                  </div>
-                </div>
-
-                {/* Referral code */}
-                <div className="kyc-field">
-                  <label htmlFor="auth-referral">Referral code (optional)</label>
-                  <input
-                    id="auth-referral"
-                    type="text"
-                    value={kycData.referralCode}
-                    onChange={(e) => kyc.setData({ referralCode: e.target.value })}
-                    placeholder="MALL-XXXXXXXX"
-                    autoComplete="off"
-                  />
-                </div>
-
-                {/* Checkboxes */}
-                <label className="kyc-checkbox" style={{ marginBottom: 12 }}>
-                  <input
-                    type="checkbox"
-                    checked={kycData.confirmAge}
-                    onChange={(e) => kyc.setData({ confirmAge: e.target.checked })}
-                  />
-                  <span>I confirm I am at least 18 years old</span>
-                </label>
-
-                <label className="kyc-checkbox" style={{ marginBottom: 24 }}>
-                  <input
-                    type="checkbox"
-                    checked={kycData.acceptTerms}
-                    onChange={(e) => kyc.setData({ acceptTerms: e.target.checked })}
-                  />
-                  <span>I agree to the Terms of Service and Privacy Policy</span>
-                </label>
-
-                {/* Continue button */}
-                <button
-                  onClick={async () => {
-                    setErr('');
-                    const { email: em, password: pw, confirmPassword: cpw, acceptTerms: terms, confirmAge: ageOk } = kycData;
-                    const emailErr = registerEmailError(em);
-                    if (emailErr) { setErr(emailErr); return; }
-                    const pwErr = registerPasswordError(pw);
-                    if (pwErr) { setErr(pwErr); return; }
-                    if (pw !== cpw) { setErr('Passwords do not match.'); return; }
-                    if (!ageOk) { setErr('You must confirm you are at least 18 years old.'); return; }
-                    if (!terms) { setErr('You must agree to the Terms of Service.'); return; }
-                    setBusy(true);
-                    const res = await api.post<AuthResponse>('/api/auth/register', {
-                      email: em,
-                      password: pw,
-                      referralCode: kycData.referralCode.trim() || undefined,
-                    });
-                    if (res.ok && res.data) {
-                      authService.setSession(res.data.expiresAt);
-                      store.reset();
-                      const u = res.data.user;
-                      store.state.user = {
-                        ...store.state.user,
-                        id: u?.id || '',
-                        authed: true,
-                        name: u?.name || u?.username || em.split('@')[0],
-                        email: em,
-                        avatarInitial: em[0].toUpperCase(),
-                        frozen: !!u?.banned,
-                        kycLevel: u?.kycLevel ?? 1,
-                        role: u?.role || 'user',
-                      };
-                      store.commit();
-                      // App.tsx re-establishes the realtime connection on
-                      // this session change.
-                      if (u?.id) socketManager.subscribeUser(u.id);
-                      toast('Account created! Check your email for the verification code.');
-                      setBusy(false);
-                      kyc.next();
-                    } else {
-                      setErr(res.error || 'Registration failed');
-                      setBusy(false);
-                    }
-                  }}
-                  disabled={busy}
-                  className="auth-submit"
-                >
-                  {busy ? 'Creating account...' : 'Continue'}
-                </button>
-
-                {/* Google login */}
-                <button
-                  onClick={() => {
-                    window.location.href = `${config.apiBaseUrl}/api/auth/google`;
-                  }}
-                  className="auth-social-btn"
-                >
-                  <Globe size={16} style={{ color: '#4285F4' }} />
-                  Continue with Google
-                </button>
-              </motion.div>
-            )}
-          </AnimatePresence>
-        </div>
-      </div>
-    );
-  };
-
-  // Dust particle animation
-  const dustRef = useRef<HTMLCanvasElement>(null);
-  useEffect(() => {
-    const canvas = dustRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const particles: { x: number; y: number; vx: number; vy: number; r: number }[] = [];
-    const count = 60;
-    let animId = 0;
-
-    function resize() {
-      canvas!.width = window.innerWidth;
-      canvas!.height = window.innerHeight;
-    }
-    resize();
-    window.addEventListener('resize', resize);
-
-    for (let i = 0; i < count; i++) {
-      particles.push({
-        x: Math.random() * canvas.width,
-        y: Math.random() * canvas.height,
-        vx: (Math.random() - 0.5) * 0.3,
-        vy: (Math.random() - 0.5) * 0.3,
-        r: Math.random() * 1.5 + 0.5,
-      });
-    }
-
-    function draw() {
-      ctx!.clearRect(0, 0, canvas!.width, canvas!.height);
-      particles.forEach((p) => {
-        p.x += p.vx;
-        p.y += p.vy;
-        if (p.x < 0) p.x = canvas!.width;
-        if (p.x > canvas!.width) p.x = 0;
-        if (p.y < 0) p.y = canvas!.height;
-        if (p.y > canvas!.height) p.y = 0;
-
-        ctx!.beginPath();
-        ctx!.arc(p.x, p.y, p.r, 0, Math.PI * 2);
-        ctx!.fillStyle = 'rgba(243, 241, 234, 0.4)';
-        ctx!.fill();
-      });
-
-      // Draw connections
-      for (let i = 0; i < particles.length; i++) {
-        for (let j = i + 1; j < particles.length; j++) {
-          const dx = particles[i].x - particles[j].x;
-          const dy = particles[i].y - particles[j].y;
-          const dist = Math.sqrt(dx * dx + dy * dy);
-          if (dist < 120) {
-            ctx!.beginPath();
-            ctx!.moveTo(particles[i].x, particles[i].y);
-            ctx!.lineTo(particles[j].x, particles[j].y);
-            ctx!.strokeStyle = `rgba(243, 241, 234, ${0.15 * (1 - dist / 120)})`;
-            ctx!.lineWidth = 0.5;
-            ctx!.stroke();
+        <h1 style={{ 
+          fontSize: 32, 
+          fontWeight: 800, 
+          marginBottom: 8,
+          background: 'linear-gradient(135deg, var(--txt), var(--gold))',
+          WebkitBackgroundClip: 'text',
+          WebkitTextFillColor: 'transparent',
+          backgroundClip: 'text'
+        }}>
+          {mode === 'login' ? 'Welcome back' : 'Join Mallchain'}
+        </h1>
+        <p style={{ 
+          color: 'var(--txt-3)', 
+          fontSize: 15,
+          lineHeight: 1.6
+        }}>
+          {mode === 'login' 
+            ? 'Sign in to access your decentralized commerce hub'
+            : 'Create your account and start building on the decentralized web'
           }
-        }
-      }
+        </p>
+      </motion.div>
 
-      animId = requestAnimationFrame(draw);
-    }
-    draw();
+      {/* Mode Toggle */}
+      <motion.div
+        initial={{ opacity: 0, y: 10 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.3, delay: 0.15 }}
+        style={{ 
+          display: 'flex',
+          background: 'var(--bg-2)',
+          borderRadius: 12,
+          padding: 4,
+          marginBottom: 32
+        }}
+      >
+        <button
+          onClick={() => { setMode('login'); setErr(''); setConfirmPass(''); setRequires2fa(false); setOtp(''); }}
+          style={{
+            flex: 1,
+            padding: 12,
+            background: mode === 'login' ? 'var(--gold)' : 'transparent',
+            border: 'none',
+            borderRadius: 10,
+            color: mode === 'login' ? 'var(--gold-ink)' : 'var(--txt-3)',
+            fontSize: 14,
+            fontWeight: 700,
+            cursor: 'pointer',
+            transition: 'all 0.2s'
+          }}
+        >
+          Sign in
+        </button>
+        <button
+          onClick={() => { setMode('signup'); setErr(''); setConfirmPass(''); setRequires2fa(false); setOtp(''); }}
+          style={{
+            flex: 1,
+            padding: 12,
+            background: mode === 'signup' ? 'var(--gold)' : 'transparent',
+            border: 'none',
+            borderRadius: 10,
+            color: mode === 'signup' ? 'var(--gold-ink)' : 'var(--txt-3)',
+            fontSize: 14,
+            fontWeight: 700,
+            cursor: 'pointer',
+            transition: 'all 0.2s'
+          }}
+        >
+          Create account
+        </button>
+      </motion.div>
 
-    return () => {
-      cancelAnimationFrame(animId);
-      window.removeEventListener('resize', resize);
-    };
-  }, []);
+      {/* Social Login (Demo) */}
+      <motion.div
+        initial={{ opacity: 0, y: 10 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.3, delay: 0.2 }}
+        style={{ marginBottom: 24 }}
+      >
+        <div style={{ 
+          display: 'flex', 
+          alignItems: 'center', 
+          gap: 16, 
+          marginBottom: 16 
+        }}>
+          <div style={{ flex: 1, height: 1, background: 'var(--border-soft)' }} />
+          <span style={{ fontSize: 12, color: 'var(--txt-3)', fontWeight: 600 }}>
+            {mode === 'login' ? 'Or continue with' : 'Quick signup'}
+          </span>
+          <div style={{ flex: 1, height: 1, background: 'var(--border-soft)' }} />
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: 12 }}>
+          {/* Apple/GitHub removed — there's no backend OAuth support for
+              either (only Google has a real passport strategy wired up in
+              backend/src/routes/auth.js), so those buttons only ever showed
+              a "(demo)" toast. A button that can't do anything is worse than
+              no button. */}
+          <button
+            onClick={() => {
+              const ref = referralCode.trim();
+              window.location.href = `${config.apiBaseUrl}/api/auth/google${ref ? `?ref=${encodeURIComponent(ref)}` : ''}`;
+            }}
+            style={{
+              padding: 12,
+              background: 'var(--bg-2)',
+              border: '1px solid var(--border)',
+              borderRadius: 10,
+              cursor: 'pointer',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 8,
+              transition: 'all 0.2s'
+            }}
+            onMouseEnter={(e) => e.currentTarget.style.borderColor = 'var(--gold)'}
+            onMouseLeave={(e) => e.currentTarget.style.borderColor = 'var(--border)'}
+          >
+            <Globe size={20} style={{ color: '#4285F4' }} />
+            <span style={{ fontSize: 13, fontWeight: 600 }}>Continue with Google</span>
+          </button>
+        </div>
+      </motion.div>
 
-  // Reached only when step === 0 && kycStep === 'inactive'
+      {/* Form */}
+      <motion.div
+        initial={{ opacity: 0, y: 10 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.3, delay: 0.25 }}
+        style={{ display: 'flex', flexDirection: 'column', gap: 20 }}
+      >
+        {/* Email */}
+        <div>
+          <label htmlFor="auth-email" style={{
+            display: 'block',
+            fontSize: 13,
+            fontWeight: 600,
+            marginBottom: 8,
+            color: 'var(--txt-2)'
+          }}>
+            Email address
+          </label>
+          <div style={{ position: 'relative' }}>
+            <Mail size={18} aria-hidden="true" style={{
+              position: 'absolute',
+              left: 14,
+              top: '50%',
+              transform: 'translateY(-50%)',
+              color: 'var(--txt-3)'
+            }} />
+            <input
+              id="auth-email"
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="you@example.com"
+              autoComplete="email"
+              autoCapitalize="off"
+              autoCorrect="off"
+              inputMode="email"
+              aria-invalid={err && !email.includes('@') ? true : undefined}
+              aria-describedby={err ? 'auth-form-error' : undefined}
+              style={{
+                width: '100%',
+                padding: '14px 14px 14px 44px',
+                background: 'var(--bg-2)',
+                border: `1px solid ${err && !email.includes('@') ? 'var(--red)' : 'var(--border)'}`,
+                borderRadius: 12,
+                color: 'var(--txt)',
+                fontSize: 14,
+                transition: 'border-color 0.2s'
+              }}
+              onFocus={(e) => e.currentTarget.style.borderColor = 'var(--gold)'}
+              onBlur={(e) => e.currentTarget.style.borderColor = err && !email.includes('@') ? 'var(--red)' : 'var(--border)'}
+            />
+          </div>
+        </div>
+
+        {/* Password */}
+        <div>
+          <label htmlFor="auth-password" style={{
+            display: 'block',
+            fontSize: 13,
+            fontWeight: 600,
+            marginBottom: 8,
+            color: 'var(--txt-2)'
+          }}>
+            Password
+          </label>
+          <div style={{ position: 'relative' }}>
+            <Lock size={18} aria-hidden="true" style={{
+              position: 'absolute',
+              left: 14,
+              top: '50%',
+              transform: 'translateY(-50%)',
+              color: 'var(--txt-3)'
+            }} />
+            <input
+              id="auth-password"
+              type={showPass ? 'text' : 'password'}
+              value={pass}
+              onChange={(e) => setPass(e.target.value)}
+              placeholder="••••••••"
+              autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+              aria-invalid={err && pass.length < 8 ? true : undefined}
+              aria-describedby={err ? 'auth-form-error' : undefined}
+              style={{
+                width: '100%',
+                padding: '14px 44px 14px 44px',
+                background: 'var(--bg-2)',
+                border: `1px solid ${err && pass.length < 8 ? 'var(--red)' : 'var(--border)'}`,
+                borderRadius: 12,
+                color: 'var(--txt)',
+                fontSize: 14,
+                transition: 'border-color 0.2s'
+              }}
+              onFocus={(e) => e.currentTarget.style.borderColor = 'var(--gold)'}
+              onBlur={(e) => e.currentTarget.style.borderColor = err && pass.length < 8 ? 'var(--red)' : 'var(--border)'}
+            />
+            <button
+              type="button"
+              aria-label={showPass ? 'Hide password' : 'Show password'}
+              aria-pressed={showPass}
+              onClick={() => setShowPass(!showPass)}
+              style={{
+                position: 'absolute',
+                right: 14,
+                top: '50%',
+                transform: 'translateY(-50%)',
+                background: 'transparent',
+                border: 'none',
+                cursor: 'pointer',
+                color: 'var(--txt-3)',
+                padding: 4
+              }}
+            >
+              {showPass ? <EyeOff size={18} aria-hidden="true" /> : <Eye size={18} aria-hidden="true" />}
+            </button>
+          </div>
+
+          {/* 2FA challenge — shown once the backend reports this account has
+              real TOTP enabled (checkTwoFactor() in authController.js). */}
+          {mode === 'login' && requires2fa && (
+            <div style={{ marginTop: 12 }}>
+              <label htmlFor="auth-otp" style={{ display: 'block', marginBottom: 8, fontSize: 13, fontWeight: 600, color: 'var(--txt-2)' }}>
+                Authenticator code
+              </label>
+              <input
+                id="auth-otp"
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                autoFocus
+                value={otp}
+                onChange={(e) => setOtp(e.target.value)}
+                placeholder="6-digit code or backup code"
+                style={{
+                  width: '100%',
+                  padding: '14px',
+                  background: 'var(--bg-2)',
+                  border: '1px solid var(--border)',
+                  borderRadius: 12,
+                  color: 'var(--txt)',
+                  fontSize: 14,
+                }}
+              />
+            </div>
+          )}
+
+          {/* Password Strength */}
+          {mode === 'signup' && pass.length > 0 && (
+            <div style={{ marginTop: 10 }}>
+              <div style={{ 
+                display: 'flex', 
+                gap: 4, 
+                marginBottom: 6 
+              }}>
+                {[1, 2, 3, 4].map((i) => (
+                  <div
+                    key={i}
+                    style={{
+                      flex: 1,
+                      height: 4,
+                      borderRadius: 2,
+                      background: i <= strength() 
+                        ? strength() >= 3 ? 'var(--green)' 
+                        : strength() >= 2 ? 'var(--gold)' 
+                        : 'var(--red)'
+                        : 'var(--border)'
+                    }}
+                  />
+                ))}
+              </div>
+              <div style={{ 
+                fontSize: 12, 
+                color: strength() >= 3 ? 'var(--green)' : strength() >= 2 ? 'var(--gold)' : 'var(--txt-3)',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 4
+              }}>
+                {strength() >= 3 ? <Check size={12} /> : null}
+                {['Very weak', 'Weak', 'Fair', 'Good', 'Strong'][strength()]}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Confirm Password */}
+        {mode === 'signup' && (
+          <div>
+            <label htmlFor="auth-confirm-password" style={{
+              display: 'block',
+              fontSize: 13,
+              fontWeight: 600,
+              marginBottom: 8,
+              color: 'var(--txt-2)'
+            }}>
+              Confirm password
+            </label>
+            <div style={{ position: 'relative' }}>
+              <Lock size={18} aria-hidden="true" style={{
+                position: 'absolute',
+                left: 14,
+                top: '50%',
+                transform: 'translateY(-50%)',
+                color: 'var(--txt-3)'
+              }} />
+              <input
+                id="auth-confirm-password"
+                type={showConfirmPass ? 'text' : 'password'}
+                value={confirmPass}
+                onChange={(e) => setConfirmPass(e.target.value)}
+                placeholder="••••••••"
+                autoComplete="new-password"
+                aria-invalid={err && pass !== confirmPass ? true : undefined}
+                aria-describedby={err ? 'auth-form-error' : undefined}
+                style={{
+                  width: '100%',
+                  padding: '14px 44px 14px 44px',
+                  background: 'var(--bg-2)',
+                  border: `1px solid ${err && pass !== confirmPass ? 'var(--red)' : 'var(--border)'}`,
+                  borderRadius: 12,
+                  color: 'var(--txt)',
+                  fontSize: 14,
+                  transition: 'border-color 0.2s'
+                }}
+                onFocus={(e) => e.currentTarget.style.borderColor = 'var(--gold)'}
+                onBlur={(e) => e.currentTarget.style.borderColor = err && pass !== confirmPass ? 'var(--red)' : 'var(--border)'}
+              />
+              <button
+                type="button"
+                aria-label={showConfirmPass ? 'Hide password' : 'Show password'}
+                aria-pressed={showConfirmPass}
+                onClick={() => setShowConfirmPass(!showConfirmPass)}
+                style={{
+                  position: 'absolute',
+                  right: 14,
+                  top: '50%',
+                  transform: 'translateY(-50%)',
+                  background: 'transparent',
+                  border: 'none',
+                  cursor: 'pointer',
+                  color: 'var(--txt-3)',
+                  padding: 4
+                }}
+              >
+                {showConfirmPass ? <EyeOff size={18} aria-hidden="true" /> : <Eye size={18} aria-hidden="true" />}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Referral code (signup only) */}
+        {mode === 'signup' && (
+          <div>
+            <label htmlFor="auth-referral" style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--txt-2)' }}>
+              Referral code (optional)
+            </label>
+            <input
+              id="auth-referral"
+              type="text"
+              value={referralCode}
+              onChange={(e) => setReferralCode(e.target.value)}
+              placeholder="MALL-XXXXXXXX"
+              autoComplete="off"
+              autoCapitalize="characters"
+              style={{
+                width: '100%',
+                padding: '14px',
+                background: 'var(--bg-2)',
+                border: '1px solid var(--border)',
+                borderRadius: 12,
+                color: 'var(--txt)',
+                fontSize: 14,
+              }}
+            />
+          </div>
+        )}
+
+        {/* Error */}
+        <AnimatePresence>
+          {err && (
+            <motion.div
+              id="auth-form-error"
+              role="alert"
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: 'auto' }}
+              exit={{ opacity: 0, height: 0 }}
+              style={{
+                color: 'var(--red)',
+                fontSize: 13,
+                padding: 12,
+                background: 'var(--red-dim)',
+                borderRadius: 10,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8
+              }}
+            >
+              <AlertTriangle size={16} aria-hidden="true" />
+              {err}
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* Terms */}
+        <label style={{ 
+          display: 'flex', 
+          alignItems: 'flex-start', 
+          gap: 10, 
+          fontSize: 13, 
+          color: 'var(--txt-3)', 
+          lineHeight: 1.5 
+        }}>
+          <input 
+            type="checkbox" 
+            defaultChecked 
+            style={{ marginTop: 2, accentColor: 'var(--gold)' }} 
+          />
+          <span>
+            {mode === 'login' 
+              ? 'Remember me on this device'
+              : 'I agree to the Terms of Service and Privacy Policy'
+            }
+          </span>
+        </label>
+
+        {/* Submit Button */}
+        <button
+          onClick={submitAuth}
+          disabled={busy || (mode === 'signup' && !confirmPass) || (requires2fa && !otp)}
+          style={{
+            width: '100%',
+            padding: 16,
+            background: 'linear-gradient(135deg, var(--gold), #c9781a)',
+            border: 'none',
+            borderRadius: 12,
+            color: 'var(--gold-ink)',
+            fontSize: 15,
+            fontWeight: 700,
+            cursor: busy || (mode === 'signup' && !confirmPass) ? 'not-allowed' : 'pointer',
+            opacity: busy || (mode === 'signup' && !confirmPass) ? 0.5 : 1,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 8,
+            boxShadow: '0 4px 20px rgba(255, 211, 92, 0.3)',
+            transition: 'all 0.2s'
+          }}
+          onMouseEnter={(e) => !busy && !(mode === 'signup' && !confirmPass) && (e.currentTarget.style.transform = 'translateY(-2px)')}
+          onMouseLeave={(e) => e.currentTarget.style.transform = 'translateY(0)'}
+        >
+          {busy ? (
+            <>
+              <span className="spin" style={{ width: 16, height: 16, border: '2px solid var(--gold-ink)', borderTopColor: 'transparent' }} />
+              Processing...
+            </>
+          ) : (
+            <>
+              {mode === 'login' ? (requires2fa ? 'Verify code' : 'Sign in') : 'Create account'}
+              <ArrowRight size={18} />
+            </>
+          )}
+        </button>
+
+        {/* Footer Links */}
+        <div style={{ textAlign: 'center', fontSize: 13 }}>
+          {mode === 'login' ? (
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 16 }}>
+              <button 
+                onClick={() => toast('Password reset (demo)')}
+                style={{ 
+                  background: 'transparent', 
+                  border: 'none', 
+                  color: 'var(--txt-3)', 
+                  cursor: 'pointer',
+                  fontSize: 13
+                }}
+              >
+                Forgot password?
+              </button>
+              <span style={{ color: 'var(--border-soft)' }}>·</span>
+              <button 
+                onClick={() => toast('2FA setup (demo)')}
+                style={{ 
+                  background: 'transparent', 
+                  border: 'none', 
+                  color: 'var(--txt-3)', 
+                  cursor: 'pointer',
+                  fontSize: 13
+                }}
+              >
+                2FA / recovery
+              </button>
+            </div>
+          ) : (
+            <span style={{ color: 'var(--txt-3)' }}>
+              Already have an account?{' '}
+              <button
+                onClick={() => { setMode('login'); setErr(''); setConfirmPass(''); setRequires2fa(false); setOtp(''); }}
+                style={{
+                  background: 'transparent',
+                  border: 'none',
+                  color: 'var(--gold)',
+                  cursor: 'pointer',
+                  fontSize: 13,
+                  fontWeight: 600
+                }}
+              >
+                Sign in
+              </button>
+            </span>
+          )}
+        </div>
+      </motion.div>
+
+      {/* Features */}
+      <motion.div
+        initial={{ opacity: 0, y: 10 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.3, delay: 0.35 }}
+        style={{ 
+          marginTop: 40, 
+          padding: 24, 
+          background: 'var(--bg-2)', 
+          borderRadius: 16,
+          border: '1px solid var(--border-soft)'
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
+          <Sparkles size={20} style={{ color: 'var(--gold)' }} />
+          <span style={{ fontSize: 14, fontWeight: 600 }}>Why Mallchain?</span>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 16 }}>
+          {[
+            { icon: Shield, title: 'Secure', desc: 'Bank-grade security' },
+            { icon: Zap, title: 'Fast', desc: 'Instant transactions' },
+            { icon: Globe, title: 'Global', desc: 'Worldwide access' }
+          ].map((feature) => (
+            <div key={feature.title} style={{ textAlign: 'center' }}>
+              <div style={{ 
+                width: 40, 
+                height: 40, 
+                borderRadius: 10, 
+                background: 'var(--gold-dim)', 
+                display: 'flex', 
+                alignItems: 'center', 
+                justifyContent: 'center',
+                margin: '0 auto 8'
+              }}>
+                <feature.icon size={20} style={{ color: 'var(--gold)' }} />
+              </div>
+              <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 2 }}>{feature.title}</div>
+              <div style={{ fontSize: 11, color: 'var(--txt-3)' }}>{feature.desc}</div>
+            </div>
+          ))}
+        </div>
+      </motion.div>
+    </motion.div>
+  );
+
+  // Reached only when step === 0 && kycStep === 'inactive' — every other
+  // step value already returned early above (KYC flow, wallet create/import,
+  // already-signed-in, wallet connection), so this only ever renders the
+  // auth form.
   return (
-    <div className="auth-page">
-      <canvas ref={dustRef} className="auth-dust" aria-hidden="true" />
-      <div className="auth-ring" aria-hidden="true">
-        <svg viewBox="0 0 400 400">
-          <defs>
-            <path id="auth-tp" d="M200,200 m-182,0 a182,182 0 1,1 364,0 a182,182 0 1,1 -364,0" />
-          </defs>
-          <g className="s5">
-            <text>
-              <textPath href="#auth-tp">BUY IT · SELL IT · BUILD IT · STUDY IT · BUY IT · SELL IT · BUILD IT · STUDY IT · BUY IT · SELL IT · BUILD IT · STUDY IT ·</textPath>
-            </text>
-          </g>
-          <g className="s1">
-            <circle cx="200" cy="200" r="152" fill="none" stroke="#FFC83D" strokeWidth="22" strokeDasharray="64 10 16 10" />
-          </g>
-          <g className="s2">
-            <circle cx="200" cy="200" r="126" fill="none" stroke="#FF4A3D" strokeWidth="17" strokeDasharray="34 14 9 14" />
-          </g>
-          <g className="s3">
-            <circle cx="200" cy="200" r="104" fill="none" stroke="#3D63FF" strokeWidth="15" strokeDasharray="22 8" />
-          </g>
-          <g className="s4">
-            <circle cx="200" cy="200" r="84" fill="none" stroke="#5CF2C0" strokeWidth="10" strokeDasharray="10 7 3 7" />
-          </g>
-          <circle cx="200" cy="200" r="66" fill="#04050D" stroke="#F3F1EA" strokeWidth="3" opacity="0.9" />
-          <circle cx="200" cy="200" r="15" fill="#F3F1EA" />
-          <circle cx="222" cy="222" r="5" fill="#3D63FF" />
-        </svg>
-      </div>
-      <div className="auth-vignette" />
+    <div style={{
+      minHeight: '100vh',
+      background: 'linear-gradient(135deg, var(--bg) 0%, var(--bg-2) 100%)',
+      display: 'flex',
+      alignItems: 'center',
+      padding: '20px'
+    }}>
       <AnimatePresence mode="wait">
         {renderAuthForm()}
       </AnimatePresence>

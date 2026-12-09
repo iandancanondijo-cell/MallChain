@@ -1,0 +1,170 @@
+MALLCHAIN APP — PRE-BROWSER TEST CHECKLIST
+===========================================
+
+BEFORE YOU OPEN FIREFOX
+=======================
+
+Run these commands to verify everything is ready:
+
+☐ Check blockchain RPC is listening:
+  curl -s http://127.0.0.1:26657/status | jq '.result.sync_info.latest_block_height'
+  Expected: A number like 31731 or higher
+  
+☐ Check blockchain REST is listening:
+  curl -s http://127.0.0.1:1317/cosmos/base/tendermint/v1beta1/node_info | jq '.default_node_info.network'
+  Expected: "mallchain-1"
+
+☐ Check .env.local exists:
+  cat mallchain-app/.env.local | head -5
+  Expected: VITE_MALLCHAIN_MAINNET_RPC_URL="http://127.0.0.1:26657"
+
+☐ Check app dev server is running:
+  ps aux | grep vite | grep 3000 | grep -v grep
+  Expected: One line showing vite running
+
+☐ Check app is accessible:
+  curl -s http://localhost:3000 | grep -o '<title>.*</title>'
+  Expected: <title>Mallchain App</title>
+
+WHEN ALL ABOVE PASS:
+====================
+
+✅ Blockchain node is running and synced
+✅ App dev server is running
+✅ Environment variables are ready
+✅ Configuration is correct
+✅ Ready for browser test
+
+BROWSER TEST PROCEDURE
+======================
+
+1. Open Firefox (or any modern browser)
+
+2. Navigate to:
+   http://localhost:3000
+
+3. Look at the header (top of page)
+   - Should see a small badge showing network status
+   - It will likely show "Sandbox" (purple) because it defaults to simulator
+
+4. Press F12 to open DevTools
+
+5. Click the Network tab
+
+6. Click the network status badge again
+   - It should open a modal with network diagnostics
+   - Click "Refresh Node" button
+
+7. Watch the Network tab
+   - Should see a request appear
+   - Look for: http://127.0.0.1:26657/status (or similar)
+
+8. Click on the request
+   - Look at Response tab
+   - Should show JSON with chainId and block height
+
+9. Check the HTTP status
+   - Should be 200 (green)
+   - NOT 404, 500, or "Connection refused"
+
+10. Look at browser Console
+    - Should have no red error messages
+    - May have blue info messages (that's OK)
+
+IMPORTANT BEFORE YOU START
+==========================
+
+DO NOT:
+   ✗ Modify any code
+   ✗ Change configuration files
+   ✗ Restart services
+   ✗ Run npm commands
+
+Just:
+   ✓ Open browser
+   ✓ Look at DevTools
+   ✓ Record what you see
+   ✓ Report back
+
+THE TEST IS PURE OBSERVATION, NOT MODIFICATION
+
+WHAT YOU'RE LOOKING FOR
+=======================
+
+SUCCESS (Connected):
+   ✅ HTTP request to http://127.0.0.1:26657/status or 1317/...
+   ✅ HTTP status 200
+   ✅ Response contains chainId: "mallchain-1"
+   ✅ Response contains latest_block_height: number
+   ✅ UI badge shows green dot and "Live"
+   ✅ No red errors in Console
+
+FAILURE (Not Connected):
+   ❌ No HTTP request appears in Network tab
+   ❌ HTTP status is 404 or "Connection refused"
+   ❌ UI badge shows red dot and "Offline" or "Sandbox"
+   ❌ Red error message in Console saying "Failed to fetch"
+
+WHAT TO REPORT AFTER TEST
+==========================
+
+Screenshot or paste:
+
+1. DevTools Network tab screenshot
+   (Shows the HTTP request or "no requests")
+
+2. HTTP request URL
+   (What exact URL was requested?)
+
+3. HTTP status code
+   (200, 404, "Connection refused", etc?)
+
+4. chainId from response
+   (Should be "mallchain-1")
+
+5. Block height from response
+   (Should be non-zero)
+
+6. UI badge color and text
+   (Green "Live", red "Offline", purple "Sandbox"?)
+
+7. Any error messages from Console
+   (Paste exact error if any)
+
+CONCLUSION
+==========
+
+After the test, answer this one question:
+
+Is the BROWSER APPLICATION making actual HTTP requests to the LOCAL MALLCHAIN NODE?
+
+YES or NO (with evidence)
+
+That's all we need to know.
+
+IF YES:
+   → Connection works at code level and runtime level
+   → Next: Test wallet account integration
+   → Next: Query balances
+   → Next: Test signing and broadcast
+
+IF NO:
+   → We diagnose why:
+     - Is .env.local not being loaded?
+     - Is the network selector not working?
+     - Is there a CORS issue?
+     - Is something else wrong?
+   → We fix it
+   → We test again
+
+READY?
+======
+
+✅ All services running
+✅ All checks passed
+✅ Documentation prepared
+✅ Ready for browser test
+
+Open Firefox. Go to http://localhost:3000. Follow the test.
+
+Next step is in your browser, not on the command line.

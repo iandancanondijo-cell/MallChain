@@ -14,16 +14,12 @@ import { calculateFee, GasPrice } from '@cosmjs/stargate';
 import { toBase64, fromBase64 } from '@cosmjs/encoding';
 import { TxRaw } from 'cosmjs-types/cosmos/tx/v1beta1/tx';
 import { SignMode } from 'cosmjs-types/cosmos/tx/signing/v1beta1/signing';
-import { api, RateLimitError } from './api';
+import { api } from './api';
 import { chain } from './config';
-import { estimateGas } from './gasEstimation';
-import { broadcastWithRetry } from './broadcastWithRetry';
-import { waitForConfirmation, TxConfirmationError } from './txConfirmation';
 import { MSG_TRANSFER_MALLCOIN, createMlcoinRegistry } from './mlcoinProto';
-import { ReceiveAmountMismatchError } from './receiveApi';
 
 const MLCNS_DECIMALS = 6;
-const PLACEHOLDER_GAS_LIMIT = 0;
+const DEFAULT_GAS_LIMIT = 250000;
 
 export class MallcoinTxError extends Error {
   code?: string;
@@ -83,29 +79,7 @@ export async function buildSignedTxBytes(opts: {
   });
 
   const pubkey = encodePubkey({ type: 'tendermint/PubKeySecp256k1', value: toBase64(account.pubkey) });
-
-  // Build unsigned tx with placeholder fee for simulation
-  const placeholderFee = calculateFee(PLACEHOLDER_GAS_LIMIT, GasPrice.fromString(chain.gasPrice));
-  const placeholderAuthInfoBytes = makeAuthInfoBytes(
-    [{ pubkey, sequence: BigInt(sequence) }],
-    placeholderFee.amount,
-    Number(placeholderFee.gas),
-    undefined,
-    undefined,
-    SignMode.SIGN_MODE_DIRECT
-  );
-
-  const placeholderTxRaw = TxRaw.encode({
-    bodyBytes,
-    authInfoBytes: placeholderAuthInfoBytes,
-    signatures: [new Uint8Array()],
-  }).finish();
-
-  // Estimate gas via backend simulation
-  const gasLimit = await estimateGas(toBase64(placeholderTxRaw));
-
-  // Rebuild with estimated gas
-  const fee = calculateFee(gasLimit, GasPrice.fromString(chain.gasPrice));
+  const fee = calculateFee(DEFAULT_GAS_LIMIT, GasPrice.fromString(chain.gasPrice));
   const authInfoBytes = makeAuthInfoBytes(
     [{ pubkey, sequence: BigInt(sequence) }],
     fee.amount,
@@ -132,15 +106,9 @@ export interface SendMallcoinResult {
   from: string;
   to: string;
   amount: number;
-  /** False when the tx was broadcast but confirmation polling timed out — funds may still have landed; the caller must present this as "pending", never as a failure. Omitted (treated as confirmed) by legacy callers/mocks. */
-  confirmed?: boolean;
-  /** Block height the tx was included at (only when confirmed). */
-  height?: string;
-  /** Node-reported inclusion timestamp (only when confirmed). */
-  timestamp?: string;
 }
 
-/** Signs and broadcasts a real MALL transfer. Throws MallcoinTxError with a user-facing message on failure, or RateLimitError when the backend answers 429. */
+/** Signs and broadcasts a real MALL transfer. Throws MallcoinTxError with a user-facing message on failure. */
 export async function sendMallcoinTransfer(opts: {
   mnemonic: string;
   fromAddress: string;
@@ -150,50 +118,21 @@ export async function sendMallcoinTransfer(opts: {
 }): Promise<SendMallcoinResult> {
   const txBytes = await buildSignedTxBytes(opts);
 
-  let data;
-  try {
-    data = await broadcastWithRetry('/api/send/mallcoins', {
-      from: opts.fromAddress,
-      to: opts.toAddress,
-      amount: opts.amountMlcns,
-      txBytes,
-    });
-  } catch (err) {
-    // Rate limiting is actionable state (cool-down window), not a send
-    // failure — keep it typed so the caller can gate the PIN UI on it.
-    if (err instanceof RateLimitError) throw err;
-    // Stated-amount mismatch is likewise structured state for the UI —
-    // keep the expected figure instead of flattening to a generic error.
-    if (err instanceof ReceiveAmountMismatchError) throw err;
-    throw new MallcoinTxError(err instanceof Error ? err.message : 'Transaction failed during broadcast');
-  }
-
-  // Confirmation polling: an honest timeout does NOT mean the transfer
-  // failed — the broadcast already settled into CheckTx. Return it as
-  // confirmed:false so the Sent step can say exactly that instead of
-  // throwing a failure the user can't act on.
-  let confirmed = true;
-  let height: string | undefined;
-  let timestamp: string | undefined;
-  try {
-    const confirmation = await waitForConfirmation(data.txHash);
-    height = confirmation.height;
-    timestamp = confirmation.timestamp;
-  } catch (err) {
-    if (err instanceof TxConfirmationError && err.kind === 'timeout') {
-      confirmed = false;
-    } else {
-      throw err;
-    }
-  }
-
-  return {
-    txHash: data.txHash,
+  const res = await api.post<{ success: boolean; txHash: string }>('/api/send/mallcoins', {
     from: opts.fromAddress,
     to: opts.toAddress,
     amount: opts.amountMlcns,
-    confirmed,
-    height,
-    timestamp,
+    txBytes,
+  });
+
+  if (!res.ok || !res.data?.txHash) {
+    throw new MallcoinTxError(res.error || 'Transaction failed during broadcast');
+  }
+
+  return {
+    txHash: res.data.txHash,
+    from: opts.fromAddress,
+    to: opts.toAddress,
+    amount: opts.amountMlcns,
   };
 }

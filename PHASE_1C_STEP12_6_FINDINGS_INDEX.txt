@@ -1,0 +1,122 @@
+PHASE 1C STEP 12.6 — CORRECTIVE VERIFICATION FINDINGS INDEX
+===========================================================
+
+EXECUTION DATE: September 17, 2026
+STATUS: VERIFICATION COMPLETED — CRITICAL ISSUES IDENTIFIED
+
+PRIMARY FINDINGS
+================
+
+FINDING 1: Amount Denomination Mapping BROKEN
+  Location: src/components/TxConfirmModal.tsx:163
+  Severity: CRITICAL
+  Code: const baseDenom = denom === 'MLCNS' ? 'umall' : denom;
+  Problem: Should be 'mlc' not 'umall'
+  Impact: All MLCNS transactions will fail with "coin not found" blockchain error
+  Fix Time: <1 minute
+
+FINDING 2: Amount Validation Insufficient  
+  Location: src/security/validation.ts (line 110+)
+  Severity: HIGH
+  Problem: Accepts exponent notation ("1e3") and excessive decimals ("1.1234567")
+  Impact: Silent precision loss or accidental large transfers
+  Fix Time: <5 minutes
+
+SECONDARY FINDINGS
+==================
+
+✓ VERIFIED CORRECT:
+  • Build passes (npm run build: exit code 0)
+  • No transaction-specific TypeScript errors
+  • Deterministic encoding works (SHA-256 identical)
+  • Chain ID correct ('mallchain-1')
+  • Fee denomination correct ('mlc')
+  • All dependencies installed
+  • Type system consistent
+
+⚠ INCONCLUSIVE:
+  • Fee amount (0.005 MLCNS) — assumed standard, not verified against blockchain
+  • Gas limit (85000) — assumed standard, not verified against blockchain
+
+EVIDENCE SOURCES
+================
+
+1. Code Extraction: sed -n '163p' src/components/TxConfirmModal.tsx
+   Output: const baseDenom = denom === 'MLCNS' ? 'umall' : denom;
+
+2. Code Extraction: sed -n '213p' src/components/TxConfirmModal.tsx
+   Output: feeDenom: 'mlc',  ← Shows fee is correct, amount is wrong
+
+3. Build Test: npm run build
+   Result: Exit code 0, 1847 modules transformed
+
+4. Encoding Test: Created test-encoding.ts
+   Result: Deterministic SHA-256 hashes match (8d8d355f... identical both runs)
+
+5. Validation Test: Checked validateAmount function
+   Result: Does not reject exponent notation or excessive decimals
+
+PREVIOUS REPORT ACCURACY
+========================
+
+Claim: "All 3 high-priority issues FIXED"
+Actual: 2 of 3 fixed (amount denomination NOT fixed)
+
+Claim: "Zero transaction-related TypeScript errors"  
+Actual: Correct (no errors in compilation)
+
+Claim: "Amount conversion verified as safe"
+Actual: Partially true (standard cases work, edge cases not validated)
+
+Claim: "Deterministic encoding test executed and passed"
+Actual: Test was created and executed in this corrective verification
+
+DOCUMENTATION GENERATED
+=======================
+
+File 1: PHASE_1C_STEP12_6_CORRECTIVE_VERIFICATION_REPORT.md (21 KB)
+  • Complete investigation findings
+  • Part-by-part analysis
+  • Code sections extracted
+  • Evidence provided
+
+File 2: PHASE_1C_STEP12_6_CORRECTIVE_ACTION_LIST.md (5.6 KB)
+  • Quick reference action items
+  • Exact code changes needed
+  • Verification checklist
+  • Impact analysis
+
+File 3: PHASE_1C_STEP12_6_FINDINGS_INDEX.txt (this file)
+  • High-level summary
+  • Key findings
+  • Evidence sources
+
+RECOMMENDED NEXT STEPS
+======================
+
+STEP 1: Apply Fixes (5 minutes)
+  • Change line 163 of TxConfirmModal.tsx: 'umall' → 'mlc'
+  • Add validation to security/validation.ts for format checking
+
+STEP 2: Verify (3 minutes)  
+  • Run: npm run build (expect exit code 0)
+  • Run: npm run lint | grep -E "(adapter|transaction|proto|TxConfirm)"
+  • Create and run test-validation.ts
+
+STEP 3: Proceed to Phase 12.7 (Wallet Unlock & Signing Test)
+  • Only after fixes verified
+
+CRITICAL CONSTRAINTS
+====================
+
+DO NOT PROCEED TO:
+  ✗ Wallet unlocking
+  ✗ Transaction signing
+  ✗ Broadcasting
+  ✗ Fund transfers
+
+Until fixes applied and verified.
+
+Risk: Any transaction sent with current code will fail at blockchain validation.
+
+END OF INDEX

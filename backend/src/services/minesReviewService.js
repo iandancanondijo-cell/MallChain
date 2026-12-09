@@ -1,12 +1,9 @@
 const mongoose = require('mongoose');
 const MinesReviewer = require('../models/MinesReviewer');
-const TaskSubmission = require('../models/TaskSubmission');
 const User = require('../models/user');
 const WalletTransaction = require('../models/WalletTransaction');
 const Campaign = require('../models/Campaign');
 const { notify } = require('./notify');
-const { syncMallPointAccount, requireWalletAddress } = require('./mallpointsService');
-const validatorEligibility = require('./validatorEligibility');
 
 /**
  * Mines "Proof Reviewer" content-review game: random 6-reviewer assignment,
@@ -73,15 +70,10 @@ function shuffle(arr) {
 }
 
 /**
- * Randomly assign up to REVIEWERS_PER_TASK eligible reviewers to a
- * freshly-submitted task, excluding the submitter. "Eligible" is both halves of
- * the validator rule (see services/validatorEligibility.js): staked AND approved
- * by an admin. The stake-only query this replaces paid MLPTS to anyone who
- * deposited 50 of them, whoever they were — approval was checked by no caller at
- * all. If zero reviewers are eligible, leaves the task untouched — it falls back
- * to the existing admin manual-review queue (status stays 'manual_review'), and
- * that is also what a failed allow-list read does: guessing who is approved is
- * the one thing this pool must not do.
+ * Randomly assign up to REVIEWERS_PER_TASK eligible (staked & active) reviewers
+ * to a freshly-submitted task, excluding the submitter. If zero reviewers are
+ * eligible, leaves the task untouched — it falls back to the existing
+ * admin manual-review queue (status stays 'manual_review').
  */
 async function autoAssignReviewers(task) {
   const pool = await MinesReviewer.find({
@@ -89,19 +81,9 @@ async function autoAssignReviewers(task) {
     validator_id: { $ne: task.miner_id },
   }).lean();
 
-  let allowedKeys = null;
-  try {
-    allowedKeys = await validatorEligibility.allowedAccountKeys();
-  } catch (err) {
-    allowedKeys = null;
-  }
-  const eligible = allowedKeys === null
-    ? []
-    : pool.filter((r) => allowedKeys.has(String(r.validator_id)));
+  if (pool.length === 0) return task;
 
-  if (eligible.length === 0) return task;
-
-  const picked = shuffle(eligible).slice(0, REVIEWERS_PER_TASK);
+  const picked = shuffle(pool).slice(0, REVIEWERS_PER_TASK);
   const votingDeadline = new Date(Date.now() + VOTING_WINDOW_MS);
 
   task.assigned_validators = picked.map((r) => r.validator_id);
@@ -143,34 +125,14 @@ async function settle(task, { approved, reason }) {
   const pendingNotifications = [];
 
   const session = await mongoose.startSession();
-  // settle() is reachable from three places at once — a reviewer casting the
-  // deciding vote, another reviewer opening their queue (the lazy sweep), and
-  // the miner reading their own list. Writing the terminal status through
-  // task.save() matched only _id, so two of them running together each paid
-  // the miner and credited every majority-matching reviewer. The claim below
-  // keys on the still-open voting state, so only the first writer gets past
-  // it; the losers stop before any money moves.
-  const terminalFields = {
-    status: approved ? 'auto_approved' : 'rejected',
-    assignment_status: approved ? 'approved' : 'rejected',
-    completed_at: new Date(),
-    reward_amount: finalReward,
-  };
-  if (!approved && reason) terminalFields.rejection_note = reason;
-  let claimLost = false;
-
   try {
     await session.withTransaction(async () => {
-      const claimed = await TaskSubmission.findOneAndUpdate(
-        { _id: task._id, assignment_status: { $in: ['assigned', 'voting'] } },
-        { $set: terminalFields },
-        { new: true, session }
-      ).lean();
-      if (!claimed) {
-        claimLost = true;
-        return;
-      }
-      Object.assign(task, terminalFields);
+      task.status = approved ? 'auto_approved' : 'rejected';
+      task.assignment_status = approved ? 'approved' : 'rejected';
+      task.completed_at = new Date();
+      task.reward_amount = finalReward;
+      if (!approved && reason) task.rejection_note = reason;
+      await task.save({ session });
 
       if (approved && finalReward > 0) {
         await WalletTransaction.create(
@@ -185,17 +147,7 @@ async function settle(task, { approved, reason }) {
           ],
           { session }
         );
-        // GATE 61: Atomic balance credit + MallPointAccount sync
-        const miner = await User.findById(task.miner_id).session(session);
-        if (miner) {
-          // GATE 61.1: Wallet-first enforcement — reject reward if no wallet linked
-          requireWalletAddress(miner, { userId: task.miner_id, flow: 'mines_reviewer_miner_reward' });
-          await User.findByIdAndUpdate(task.miner_id, { $inc: { mlpts_balance: finalReward } }).session(session);
-          await syncMallPointAccount(User.decryptUserPii(miner).walletAddress, finalReward, session, {
-            userId: task.miner_id,
-            flow: 'mines_reviewer_miner_reward',
-          });
-        }
+        await User.findByIdAndUpdate(task.miner_id, { $inc: { mlpts_balance: finalReward } }).session(session);
       }
 
       if (task.campaign_id && approved) {
@@ -243,30 +195,7 @@ async function settle(task, { approved, reason }) {
             { session, new: true }
           );
           if (reviewer) {
-            // GATE 61: Atomic balance credit + MallPointAccount sync for reviewer
-            const reviewerUser = await User.findById(reviewerId).session(session);
-            // GATE 61.1: Wallet-first enforcement — reject reward if no wallet linked
-            requireWalletAddress(reviewerUser, { userId: reviewerId, flow: 'mines_reviewer_vote_reward' });
             await User.findByIdAndUpdate(reviewerId, { $inc: { mlpts_balance: VOTE_REWARD } }).session(session);
-            await syncMallPointAccount(User.decryptUserPii(reviewerUser).walletAddress, VOTE_REWARD, session, {
-              userId: reviewerId,
-              flow: 'mines_reviewer_vote_reward',
-            });
-            // Without this row the reviewer's payout is invisible to
-            // GET /api/mines/transactions and the wallet history: the balance
-            // moves, but nothing explains why.
-            await WalletTransaction.create(
-              [
-                {
-                  user_id: reviewerId,
-                  type: 'credit',
-                  amount: VOTE_REWARD,
-                  currency: 'MLPTS',
-                  description: 'Mines review reward — vote matched the weighted majority',
-                },
-              ],
-              { session }
-            );
             pendingNotifications.push({
               userId: reviewerId,
               kind: 'mines',
@@ -285,14 +214,6 @@ async function settle(task, { approved, reason }) {
     });
   } finally {
     session.endSession();
-  }
-
-  if (claimLost) {
-    // Another writer already settled and paid this task. Return its stored
-    // outcome so callers show the real status instead of the stale
-    // still-'voting' copy they handed in.
-    const settledRow = await TaskSubmission.findById(task._id).lean();
-    return settledRow || task;
   }
 
   for (const n of pendingNotifications) {

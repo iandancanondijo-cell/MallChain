@@ -42,34 +42,6 @@ func (k Keeper) InitGenesis(ctx context.Context, genState types.GenesisState) er
 		return err
 	}
 
-	// Initialize transactions from genesis
-	for _, tx := range genState.TransactionMap {
-		if err := k.Transactions.Set(ctx, tx.TxId, tx); err != nil {
-			return err
-		}
-	}
-
-	// Initialize transaction count sequence
-	if genState.TransactionCount > 0 {
-		if err := k.TransactionCount.Set(ctx, genState.TransactionCount); err != nil {
-			return err
-		}
-	}
-
-	// Initialize market price from genesis
-	if genState.MarketPrice != nil {
-		if err := k.MarketPrice.Set(ctx, *genState.MarketPrice); err != nil {
-			return err
-		}
-	}
-
-	// Initialize trade history from genesis
-	for _, trade := range genState.TradeHistory {
-		if err := k.TradeHistory.Set(ctx, trade.TxId, trade); err != nil {
-			return err
-		}
-	}
-
 	if err := k.Params.Set(ctx, genState.Params); err != nil {
 		return err
 	}
@@ -90,30 +62,10 @@ func (k Keeper) ExportGenesis(ctx context.Context) (*types.GenesisState, error) 
 	// start with an empty genesis state so we only export on-chain data
 	genesis := &types.GenesisState{}
 	genesis.Params, err = k.Params.Get(ctx)
-	if errors.Is(err, collections.ErrNotFound) {
-		// Params were never written because this module did not exist when the
-		// chain's genesis was created; export must still succeed, so fall back
-		// to the genesis defaults instead of failing (and panicking) the export.
-		genesis.Params = types.DefaultParams()
-		err = nil
-	}
 	if err != nil {
 		return nil, err
 	}
-	if err := k.WalletBalance.Walk(ctx, nil, func(key string, val types.WalletBalance) (stop bool, err error) {
-		// InitGenesis re-inserts by elem.Index, so an export that leaves Index
-		// blank collapses every wallet onto the same key and destroys the state
-		// on restart. Records written through the keeper paths (mint/transfer/
-		// staking) never set Index, but their store key IS the bech32 address,
-		// so restore both identity fields from the key. Records that came from a
-		// genesis which set Index are exported exactly as imported, keeping the
-		// InitGenesis/ExportGenesis round-trip faithful.
-		if val.Index == "" {
-			val.Index = key
-			if val.Address == "" {
-				val.Address = key
-			}
-		}
+	if err := k.WalletBalance.Walk(ctx, nil, func(_ string, val types.WalletBalance) (stop bool, err error) {
 		genesis.WalletBalanceMap = append(genesis.WalletBalanceMap, val)
 		return false, nil
 	}); err != nil {
@@ -130,44 +82,6 @@ func (k Keeper) ExportGenesis(ctx context.Context) (*types.GenesisState, error) 
 		return nil, err
 	}
 	genesis.FeesAccumulated = feesAcc
-
-	// Export transactions
-	if err := k.Transactions.Walk(ctx, nil, func(_ string, val types.Transaction) (stop bool, err error) {
-		genesis.TransactionMap = append(genesis.TransactionMap, val)
-		return false, nil
-	}); err != nil {
-		return nil, err
-	}
-
-	// Export transaction count sequence (Peek returns next value without incrementing)
-	txCount, err := k.TransactionCount.Peek(ctx)
-	if err != nil && !errors.Is(err, collections.ErrNotFound) {
-		return nil, err
-	}
-	genesis.TransactionCount = txCount
-
-	// Export market price
-	marketPrice, err := k.MarketPrice.Get(ctx)
-	if err != nil && !errors.Is(err, collections.ErrNotFound) {
-		return nil, err
-	}
-	genesis.MarketPrice = &marketPrice
-
-	// Export KES balances
-	if err := k.KesBalance.Walk(ctx, nil, func(_ string, val types.KesBalance) (stop bool, err error) {
-		genesis.KesBalanceMap = append(genesis.KesBalanceMap, val)
-		return false, nil
-	}); err != nil {
-		return nil, err
-	}
-
-	// Export trade history
-	if err := k.TradeHistory.Walk(ctx, nil, func(_ string, val types.Trade) (stop bool, err error) {
-		genesis.TradeHistory = append(genesis.TradeHistory, val)
-		return false, nil
-	}); err != nil {
-		return nil, err
-	}
 
 	return genesis, nil
 }

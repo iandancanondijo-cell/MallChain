@@ -1,6 +1,5 @@
 const mongoose = require('mongoose');
 const Schema = mongoose.Schema;
-const { isSafeExternalUrl, looksLikeLocalProofRef } = require('../utils/linkPolicy');
 
 const TaskSubmissionSchema = new Schema({
   // Core fields
@@ -9,19 +8,7 @@ const TaskSubmissionSchema = new Schema({
   title: { type: String, default: '' },
   task_type: { type: String, default: '' },
   description: { type: String, default: '' },
-  // Either an uploaded screenshot ref or an http(s) URL — the same two shapes
-  // utils/linkPolicy.js defines, because reviewers render this as an <a href>
-  // and a `javascript:` / `data:` URI there executes in the reviewer's
-  // session. A plain http(s)-only rule here would reject every screenshot
-  // proof, which POST /api/mines/upload exists to produce.
-  proof_url: {
-    type: String,
-    default: '',
-    validate: {
-      validator: (v) => !v || looksLikeLocalProofRef(v) || isSafeExternalUrl(v),
-      message: 'proof_url must be an uploaded screenshot ref or an http(s) URL',
-    },
-  },
+  proof_url: { type: String, default: '' },
 
   // Status: pending_assignment | assigned | voting | approved | rejected
   status: { type: String, default: 'manual_review', index: true },
@@ -48,20 +35,12 @@ const TaskSubmissionSchema = new Schema({
   reward_amount: { type: Number, default: 0 },
   reward_currency: { type: String, default: 'MLPTS' },
 
-  // Admin decision evidence (mirrors the KYC pattern — see kyc.js
-  // `reviewedScreenshotRef`). When an admin approves or rejects a
-  // submission they must attach a screenshot proving what they reviewed;
-  // the filename is `${adminId}-${ts}-name.png` and lives in
-  // PROOFS_UPLOAD_DIR. The prefix is what the adminPanel routes use to
-  // confirm the file belongs to the same admin making the call.
-  reviewedScreenshotRef: { type: String },
-  reviewedBy: { type: Schema.Types.Mixed },
-
   // Timestamps
   created_at: { type: Date, default: Date.now },
   completed_at: { type: Date },
   rejection_note: { type: String },
 }, {
+  strict: false, // Allow additional dynamic fields
   timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' }
 });
 

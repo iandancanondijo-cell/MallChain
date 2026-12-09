@@ -13,13 +13,8 @@ const { validateRequest } = require('../utils/validationSchemas');
 const schemas = require('../utils/validationSchemas');
 const idempotency = require('../middleware/idempotency');
 const { config } = require('../config');
-const { checkWalletWithdrawalAge, describeWalletAgeBlock } = require('../services/walletAgeService');
 const { recordWithdrawLiquidityActivity } = require('../services/liquidityActivityService');
-const { emitWithdrawalRequested, userIdForAddress } = require('../services/activityEvents');
 const { requireAdmin } = require('../middleware/adminAuth');
-const optionalAuth = require('../middleware/optionalAuth');
-const { ownsRecord, redactIdentity } = require('../utils/recordOwnership');
-const { appendAuditEvent } = require('../services/auditChainService');
 
 function autoPayoutEnabled() {
   return config.payment.safaricom.autoPayoutEnabled;
@@ -54,7 +49,7 @@ function withdrawalSummary(withdrawal) {
     amountKes: withdrawal.amountKes,
     currency: withdrawal.currency,
     walletAddress: withdrawal.walletAddress,
-    phone: WithdrawalRequest.decryptPhone(withdrawal).phone,
+    phone: withdrawal.phone,
     settlementMode: withdrawal.settlementMode || 'review',
     saleId: withdrawal.saleId || null,
     sellTxHash: withdrawal.sellTxHash || null,
@@ -108,22 +103,6 @@ router.post('/mpesa', requireAdmin, idempotency({ required: true }), validateReq
     const { walletAddress, phone, amountMlcns, amountKes, currency } = req.validatedBody;
     const withdrawalId = crypto.randomBytes(12).toString('hex');
 
-    // Wallet-age withdrawal rule, applied to the staff-filed path too. It is
-    // the same rule as POST /api/buy/sell and the settlement itself, so an
-    // admin cannot route around it by filing the request by hand; a payout
-    // for a wallet under the minimum simply isn't available through any
-    // caller. (A genuine exception is a human decision made outside this
-    // API, not a bug in it.)
-    const ageCheck = await checkWalletWithdrawalAge(walletAddress);
-    if (!ageCheck.ok) {
-      return res.status(403).json({
-        ok: false,
-        error: describeWalletAgeBlock(ageCheck),
-        code: ageCheck.code,
-        details: ageCheck,
-      });
-    }
-
     const withdrawal = await WithdrawalRequest.create({
       withdrawalId,
       walletAddress,
@@ -135,35 +114,12 @@ router.post('/mpesa', requireAdmin, idempotency({ required: true }), validateReq
       notes: 'Awaiting settlement review before fiat payout.',
       settlementMode: 'review',
     });
-    // Tamper-evident chain audit: this endpoint can trigger a REAL Safaricom
-    // B2C payout when auto-payout is on — privileged money-moving action.
-    // Phone is PII and deliberately excluded; the rest is hash-only anyway.
-    appendAuditEvent(
-      { id: String(req.user?._id || req.user?.id || 'admin'), role: String(req.user?.role || 'admin') },
-      'withdrawal_request_created',
-      `withdrawal:${withdrawalId}`,
-      { walletAddress, amountMlcns, amountKes, currency, autoPayoutEnabled: autoPayoutEnabled() }
-    );
     await recordWithdrawLiquidityActivity('withdraw_request_created', withdrawal, {
       status: 'pending',
       providerMode:
         config.payment.safaricom.consumerKey && config.payment.safaricom.consumerSecret ? 'live' : 'unconfigured',
       note: 'Manual withdrawal request created for fiat settlement review.',
     });
-
-    // The request was silent to the wallet holder (this route is staff-filed
-    // on the customer's behalf). Same convention as buy.js's /sell: resolve
-    // the holder from the wallet address and emit wallet.withdrawal_requested
-    // fire-and-forget — required fields amount, asset, destination_short,
-    // reference_id; a missing one makes dispatchEvent reject the event.
-    userIdForAddress(walletAddress)
-      .then((uid) => uid && emitWithdrawalRequested(uid, {
-        amount: Number(amountMlcns),
-        asset: 'MLCNS',
-        destination_short: 'Safaricom M-Pesa',
-        reference_id: withdrawalId,
-      }))
-      .catch(() => {});
 
     if (!autoPayoutEnabled()) {
       return res.status(202).json({
@@ -242,15 +198,14 @@ router.post('/mpesa', requireAdmin, idempotency({ required: true }), validateReq
   }
 });
 
-router.get('/status/:withdrawalId', optionalAuth, async (req, res) => {
+router.get('/status/:withdrawalId', async (req, res) => {
   try {
     const withdrawal = await WithdrawalRequest.findOne({ withdrawalId: req.params.withdrawalId });
     if (!withdrawal) return res.status(404).json({ error: 'withdrawal not found' });
 
     await syncWithdrawalStatus(withdrawal);
 
-    const summary = withdrawalSummary(withdrawal);
-    return res.json(ownsRecord(req.user, withdrawal) ? summary : redactIdentity(summary));
+    return res.json(withdrawalSummary(withdrawal));
   } catch (error) {
     logger.error('withdraw', 'withdraw status error', error);
     return res.status(500).json({ error: error.message || 'status failed' });

@@ -1,6 +1,6 @@
 const IORedis = require('ioredis')
 const crypto = require('crypto')
-const { redisTlsOptions, redisAuthOptions } = require('./redisTlsOptions')
+const { redisTlsOptions } = require('./redisTlsOptions')
 
 let redis = null
 function getRedisClient() {
@@ -13,7 +13,6 @@ function getRedisClient() {
       enableOfflineQueue: false,
       retryStrategy: null,
       connectTimeout: Number(process.env.REDIS_CONNECT_TIMEOUT_MS || 2000),
-      ...redisAuthOptions(),
       ...redisTlsOptions(),
     })
 

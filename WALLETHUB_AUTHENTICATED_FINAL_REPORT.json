@@ -1,0 +1,73 @@
+{
+  "timestamp": "2026-09-18T20:04:46.605146",
+  "steps": [
+    {
+      "step": "frontend_load",
+      "status": "PASS",
+      "url": "http://localhost:5173/#/landing"
+    },
+    {
+      "step": "discover_auth",
+      "status": "PASS"
+    },
+    {
+      "step": "quick_start",
+      "status": "CLICKED"
+    },
+    {
+      "step": "direct_navigation",
+      "status": "REDIRECTED_TO_AUTH"
+    },
+    {
+      "step": "page_inspection",
+      "status": "COMPLETE"
+    },
+    {
+      "step": "network_capture",
+      "status": "PASS"
+    },
+    {
+      "step": "ui_api_comparison",
+      "status": "COMPLETE"
+    },
+    {
+      "step": "landing_page_check",
+      "status": "IS_LANDING_PAGE"
+    }
+  ],
+  "findings": {
+    "auth_ui_elements": {
+      "button:Get Started": 2,
+      "button:Login": 2,
+      "link:Login": 1
+    },
+    "balance_displays": [
+      {
+        "selector": "[class*='stat-value']",
+        "value": "1,248.50 MLCNS"
+      },
+      {
+        "selector": "[class*='stat-value']",
+        "value": "3,600 MLPTS"
+      }
+    ],
+    "mock_values_present": true,
+    "backend_api_response": {
+      "address": "mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg",
+      "MALL": 0,
+      "MALL_LOCKED": 160000000,
+      "MALL_UNLOCK_TIME": 1926979200000,
+      "MLPTS": 50,
+      "USD_M": 0,
+      "KES": 0,
+      "EUR": 0,
+      "GBP": 0,
+      "lastUpdated": 1789751123301
+    },
+    "ui_api_match": "MATCH_FOUND",
+    "is_landing_page": true
+  },
+  "final_verdict": {
+    "verified": false
+  }
+}

@@ -29,11 +29,8 @@ import { MsgCreateValidator } from 'cosmjs-types/cosmos/staking/v1beta1/tx';
 import { PubKey as Ed25519PubKeyProto } from 'cosmjs-types/cosmos/crypto/ed25519/keys';
 import { api } from './api';
 import { chain } from './config';
-import { estimateGas } from './gasEstimation';
-import { broadcastWithRetry } from './broadcastWithRetry';
-import { waitForConfirmation } from './txConfirmation';
 
-const PLACEHOLDER_GAS_LIMIT = 0;
+const DEFAULT_GAS_LIMIT = 300000;
 const VALOPER_SUFFIX = 'valoper';
 
 export class ValidatorCreateTxError extends Error {}
@@ -55,9 +52,7 @@ export async function generateConsensusKeypair(): Promise<GeneratedConsensusKey>
 
 /** Derives the "…valoper1…" operator address from a regular "mall1…" account address — same key, different bech32 prefix. */
 export function toValoperAddress(accountAddress: string): string {
-  // Explicit limit: the installed @cosmjs/encoding forwards a default of
-  // Infinity to @scure/base, which rejects it with a RangeError.
-  const { data } = fromBech32(accountAddress, 1000);
+  const { data } = fromBech32(accountAddress, undefined);
   return toBech32(chain.addressPrefix + VALOPER_SUFFIX, data);
 }
 
@@ -113,29 +108,7 @@ export async function createValidatorSelfBond(opts: {
 
   const bodyBytes = registry.encodeTxBody({ messages: [msg], memo: '' });
   const pubkey = encodePubkey({ type: 'tendermint/PubKeySecp256k1', value: toBase64(account.pubkey) });
-
-  // Build unsigned tx with placeholder fee for simulation
-  const placeholderFee = calculateFee(PLACEHOLDER_GAS_LIMIT, GasPrice.fromString(chain.gasPrice));
-  const placeholderAuthInfoBytes = makeAuthInfoBytes(
-    [{ pubkey, sequence: BigInt(sequence) }],
-    placeholderFee.amount,
-    Number(placeholderFee.gas),
-    undefined,
-    undefined,
-    SignMode.SIGN_MODE_DIRECT
-  );
-
-  const placeholderTxRaw = TxRaw.encode({
-    bodyBytes,
-    authInfoBytes: placeholderAuthInfoBytes,
-    signatures: [new Uint8Array()],
-  }).finish();
-
-  // Estimate gas via backend simulation
-  const gasLimit = await estimateGas(toBase64(placeholderTxRaw));
-
-  // Rebuild with estimated gas
-  const fee = calculateFee(gasLimit, GasPrice.fromString(chain.gasPrice));
+  const fee = calculateFee(DEFAULT_GAS_LIMIT, GasPrice.fromString(chain.gasPrice));
   const authInfoBytes = makeAuthInfoBytes(
     [{ pubkey, sequence: BigInt(sequence) }],
     fee.amount,
@@ -156,12 +129,9 @@ export async function createValidatorSelfBond(opts: {
 
   const txBytes = toBase64(txRawBytes);
 
-  let data;
-  try {
-    data = await broadcastWithRetry('/api/staking/broadcast', { txBytes });
-  } catch (err) {
-    throw new ValidatorCreateTxError(err instanceof Error ? err.message : 'Transaction failed during broadcast');
+  const res = await api.post<{ success: boolean; txHash: string; error?: string }>('/api/staking/broadcast', { txBytes });
+  if (!res.ok || !res.data?.txHash) {
+    throw new ValidatorCreateTxError(res.error || res.data?.error || 'Transaction failed during broadcast');
   }
-  await waitForConfirmation(data.txHash);
-  return { txHash: data.txHash, validatorAddress };
+  return { txHash: res.data.txHash, validatorAddress };
 }

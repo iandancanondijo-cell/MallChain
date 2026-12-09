@@ -51,8 +51,9 @@ resource "aws_elasticache_parameter_group" "redis" {
 }
 
 resource "aws_elasticache_replication_group" "redis" {
-  replication_group_id       = "${var.cluster_name}-${var.environment}-redis"
-  description                = "${var.cluster_name} ${var.environment} Redis replication group"
+  replication_group_id = "${var.cluster_name}-${var.environment}-redis"
+  description          = "${var.cluster_name} ${var.environment} Redis replication group"
+
   engine                     = "redis"
   engine_version             = var.engine_version
   node_type                  = var.node_type

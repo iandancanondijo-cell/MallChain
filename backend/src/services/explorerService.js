@@ -41,23 +41,6 @@ function decodeHash(b64OrHex) {
 }
 
 /**
- * Normalize a validator address (20 bytes) to uppercase hex.
- *
- * The node is inconsistent about this field's encoding — REST/RPC block
- * responses send base64, the `NewBlock` event websocket sends hex — so the
- * explorer decodes explicitly instead of forwarding whichever form a given
- * endpoint happened to use. Without this the same validator appeared as two
- * different strings between a polled block row and a socket-pushed one.
- */
-function decodeAddress(b64OrHex) {
-  if (!b64OrHex) return '';
-  if (/^[0-9a-fA-F]{40}$/.test(b64OrHex)) return b64OrHex.toUpperCase();
-  const bytes = Buffer.from(b64OrHex, 'base64');
-  if (bytes.length === 20) return bytes.toString('hex').toUpperCase();
-  return String(b64OrHex);
-}
-
-/**
  * Normalize Cosmos REST block into explorer-friendly shape.
  * Canonical block time is header.time (BFT time for this height).
  */
@@ -76,7 +59,7 @@ function normalizeRestBlock(data) {
     hash: decodeHash(blockId?.hash),
     chainId: header.chain_id,
     blockTime: time,
-    proposer: decodeAddress(header.proposer_address),
+    proposer: header.proposer_address,
     txCount: txs.length,
     transactions: txs.map((tx, i) => ({
       index: i,
@@ -146,7 +129,7 @@ async function fetchBlockFromRpc(height) {
     hash: result.block_id?.hash || null,
     chainId: header.chain_id,
     blockTime: time,
-    proposer: decodeAddress(header.proposer_address),
+    proposer: header.proposer_address,
     txCount: txs.length,
     transactions: txs.map((tx, i) => ({
       index: i,
@@ -269,7 +252,7 @@ async function getLatest() {
   // Return in format expected by frontend BlockData interface
   return {
     height: Number(sync.latest_block_height || 0),
-    hash: decodeHash(sync.latest_block_hash) || '',
+    hash: sync.latest_block_hash || '',
     time: time.iso || new Date().toISOString(),
     timestamp: time.unix || Math.floor(Date.now() / 1000),
     numTxs: block?.txCount || 0,
@@ -280,56 +263,9 @@ async function getLatest() {
   };
 }
 
-/**
- * Fetch the most recent `limit` blocks by walking backward from the latest height.
- * Returns an array of BlockData-shaped objects (same shape as getLatest).
- */
-async function getRecentBlocks(limit = 20) {
-  limit = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 50);
-
-  // 1. Get latest height
-  const statusRes = await axios.get(`${RPC}/status`, { timeout: 8000 });
-  const latestHeight = Number(statusRes.data?.result?.sync_info?.latest_block_height || 0);
-  if (!latestHeight) throw new Error('unable to determine latest block height');
-
-  // 2. Build array of heights to fetch (latest → latest - limit + 1)
-  const heights = [];
-  for (let i = 0; i < limit; i++) {
-    const h = latestHeight - i;
-    if (h <= 0) break;
-    heights.push(h);
-  }
-
-  // 3. Fetch blocks in parallel (bounded concurrency)
-  const results = await Promise.allSettled(
-    heights.map(h => fetchBlockFromRest(String(h)).catch(() => fetchBlockFromRpc(String(h))))
-  );
-
-  // 4. Collect successful results in order
-  const blocks = [];
-  for (const r of results) {
-    if (r.status === 'fulfilled' && r.value) {
-      const b = r.value;
-      blocks.push({
-        height: b.height,
-        hash: b.hash || '',
-        time: b.blockTime?.iso || '',
-        timestamp: b.blockTime?.unix || 0,
-        numTxs: b.txCount || 0,
-        proposer: b.proposer || '',
-        gasUsed: 0,
-        gasWanted: 0,
-      });
-    }
-  }
-
-  return blocks;
-}
-
 module.exports = {
   getBlock,
   getTransaction,
   getLatest,
-  getRecentBlocks,
   formatTimes,
 };

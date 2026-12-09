@@ -3,7 +3,7 @@
  * v14 OS navigation: Home, Wallet, Marketplace, Staking, Governance,
  * Mines, Validators, Explorer, Ecosystem. Admin access isn't listed here —
  * admin credentials are routed straight to the dedicated admin shell
- * (#/admin) on login instead.
+ * (AdminSidebar.tsx) on login instead.
  *
  * Below 768px this becomes an off-canvas drawer (see styles/global.css's
  * .sidebar.open transform) instead of the old permanent icon-only rail,
@@ -14,11 +14,11 @@
 import { useState } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import {
-  Home, Bell, Wallet, Send, Download, Repeat, History, List,
+  Home, Activity, Bell, Wallet, Send, Download, Repeat, History, List,
   ShoppingBag, Layers, Scale, Vote, SlidersHorizontal, Compass, Megaphone,
   CheckCircle, DollarSign, Trophy, BarChart3, ShieldCheck, Lock, Shield,
   ClipboardEdit, User, Search, MessageCircle, Link as LinkIcon, FileCode,
-  Code, Briefcase, Settings as SettingsIcon, PieChart, GraduationCap, Sparkles, Server,
+  Code, Briefcase, Settings as SettingsIcon, PieChart, GraduationCap,
 } from 'lucide-react';
 import { store, type AppState } from '../store/store';
 import { useStoreVersion } from './ui';
@@ -43,6 +43,7 @@ const GROUPS: NavGroup[] = [
     title: 'Home',
     items: [
       { label: 'Dashboard', path: '/', icon: Home },
+      { label: 'Activity', path: '/activity', icon: Activity },
       { label: 'Notifications', path: '/notifications', icon: Bell },
     ],
   },
@@ -53,7 +54,6 @@ const GROUPS: NavGroup[] = [
       { label: 'Send', path: '/wallet/send', icon: Send },
       { label: 'Receive', path: '/wallet/receive', icon: Download },
       { label: 'Swap', path: '/wallet/swap', icon: Repeat },
-      { label: 'Mallpoints', path: '/wallet/points', icon: Sparkles },
       { label: 'History', path: '/wallet/history', icon: History },
       { label: 'Performance', path: '/wallet/performance', icon: BarChart3 },
       { label: 'Transactions', path: '/transactions', icon: List },
@@ -79,6 +79,7 @@ const GROUPS: NavGroup[] = [
     items: [
       { label: 'Command Center', path: '/mines', icon: SlidersHorizontal },
       { label: 'Discover', path: '/mines/discover', icon: Compass },
+      { label: 'My Campaigns', path: '/mines/my-campaigns', icon: Megaphone, badge: (s) => s.mines.participations.filter((p) => p.status === 'inprogress').length },
       { label: 'Participation', path: '/mines/participation', icon: CheckCircle },
       { label: 'Earnings', path: '/mines/earnings', icon: DollarSign },
       { label: 'Leaderboard', path: '/mines/leaderboard', icon: Trophy },
@@ -89,18 +90,9 @@ const GROUPS: NavGroup[] = [
     ],
   },
   {
-    title: 'Creator Space',
-    items: [
-      /* campaigns are managed on the Mines My Campaigns page (2-step wizard + escrowed budgets) — sole sidebar entry lives here in Creator Space */
-      { label: 'My Campaigns', path: '/mines/my-campaigns', icon: Megaphone },
-      { label: 'Purchase Mallpoints', path: '/mallpoints-purchase', icon: DollarSign },
-    ],
-  },
-  {
     title: 'Validators',
     items: [
       { label: 'Become a Validator', path: '/validators', icon: Shield },
-      { label: 'Run a Node', path: '/run-node', icon: Server },
       { label: 'Apply', path: '/validators/apply', icon: ClipboardEdit },
       { label: 'Leaderboard', path: '/validators/leaderboard', icon: Trophy },
       { label: 'My Application', path: '/validators/profile', icon: User },
@@ -122,7 +114,8 @@ const GROUPS: NavGroup[] = [
       { label: 'Smart Contracts', path: '/contracts', icon: FileCode },
       { label: 'Developer Hub', path: '/devhub', icon: Code },
       { label: 'Careers', path: '/careers', icon: Briefcase },
-      { label: 'Profile & Settings', path: '/settings', icon: SettingsIcon },
+      { label: 'Settings', path: '/settings', icon: SettingsIcon },
+      { label: 'Profile', path: '/profile', icon: User },
     ],
   },
 ];
@@ -136,9 +129,7 @@ export default function Sidebar({ path, mobileOpen, onClose }: { path: string; m
   return (
     <aside className={'sidebar' + (mobileOpen ? ' open' : '')}>
       <a href="#/" className="side-logo" onClick={() => onClose?.()}>
-        <span className="hex" aria-hidden="true">
-          <img src="/mallchain.svg" alt="Mallchain" width={28} height={28} />
-        </span>
+        <span className="hex" aria-hidden="true">M</span>
         <span className="txt">Mallchain</span>
       </a>
       <nav aria-label="Main navigation">

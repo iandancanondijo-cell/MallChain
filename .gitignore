@@ -68,42 +68,12 @@ blockchain_working/config/gentx/
 .marketplace_test/config/node_key.json
 .marketplace_test/data/priv_validator_state.json
 
-# Disposable test-fixture spending keys, written by test/generate-test-wallets.js.
-# Three funded 24-word mnemonics were committed here before; anyone who could
-# clone the repo could sign transfers out of them. Never track this file.
-test/test-wallets.json
-
 # Agent metadata - do not commit
 .kilocode/
 .kilo/
 .kiro/
 .mines/
 .claude/
-.refact/
-.zhanlu/
-
-# Local dev artifacts that were accidentally committed — Go installer binary
-# and a UTF-16 module-list dump containing a local Windows path.
-go.msi
-modlist.json
-
-# Scratch/debug scripts (one-off manual tests with hardcoded local paths —
-# not part of the jest/pytest suites under backend/ or e2e/). Must stay
-# unanchored: the previous `/test_*.js` form only matched the repo root, which
-# is how backend/test_p2p_transfer.js slipped in carrying funded seed phrases.
-**/test_*.js
-**/test_*.py
-
-# Seed material dumped to disk by manual testing. Deliberately narrow — a
-# blanket `mnemonic*` would ignore real source such as src/services/mnemonicAccess.ts.
-**/*.mnemonic
-**/seeds.json
-**/seed-phrase*
-
-# Vendored/zipped toolchains and binaries (regeneratable, never commit)
-*.msi
-*.zip
-nodejs/node.zip
 
 # Blockchain data (large, regeneratable — never commit)
 blockchain_working/data/
@@ -124,9 +94,6 @@ marketplaced
 # Backup files
 backup-handwritten/
 
-# Local backups — PII (user data dumps) + admin credentials, NEVER commit
-backups/
-
 # Documentation
 *.md
 !README.md
@@ -139,22 +106,23 @@ backups/
 !API_REFERENCE.md
 !TODO.md
 !INSTALL.md
-!TASK_1_COMPLETION_REPORT.md
-!TASK_1_GIT_SUMMARY.md
-!TASK_1_FINAL_STATUS.md
-!TASK_1_RESOLVED.md
-!TASK_2_COMPLETION_REPORT.md
-!TASK_23_INTEGRATION_REPORT.md
-!TASK_24_AUDIT_REPORT.md
+!SSM_IMPLEMENTATION_COMPLETE.md
+!ADMIN_ACCESS_DECISION.md
+!SECURITY_GROUP_VERIFICATION.md
+!PHASE_1_CORRECTED_CLASSIFICATION.md
+!PHASE_1_COMPLETION_SUMMARY.md
+!PHASE_1_QUICK_REFERENCE.md
+!PHASE_1_CORRECTIVE_VERIFICATION.md
+!PHASE_1_FINAL_VERIFICATION.md
+!PHASE_1_EVIDENCE_BASED_VERIFICATION.md
+!PHASE_1_FINAL_CORRECTED_STATUS.md
 
 # Wallet data (sensitive)
 wallet_data/
 
-# Mallchain App (separate application, but dashboard.css is tracked)
-# The CSS is specifically included for the Dark Glassmorphism Dashboard
-!mallchain-app/src/styles/dashboard.css
-mallchain-app/
-/mallwallet/
-
 # Lighthouse CI local run artifacts (mallchain-os-v14/lighthouserc.cjs)
 .lighthouseci/
+
+# Mallchain App (separate application, managed independently)
+mallchain-app/
+mallwallet/

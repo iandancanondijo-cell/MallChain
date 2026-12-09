@@ -9,7 +9,6 @@ const mongoose = require('mongoose');
 const auth = require('../middleware/auth');
 const User = require('../models/user');
 const WalletTransaction = require('../models/WalletTransaction');
-const { syncMallPointAccount, requireWalletAddress } = require('../services/mallpointsService');
 
 /**
  * GET /api/referrals - Get user's referral stats
@@ -23,14 +22,7 @@ router.get('/', auth, async (req, res) => {
     }
 
     const referralData = {
-      // No fallback, and that is the whole point of this line. The expression
-      // used here — `MALL-${username}` computed on the fly — produced a string
-      // that looked exactly like a real code but was never in the database, so
-      // anyone who used it to sign up credited nobody and was told nothing. A
-      // code now exists only once a wallet has been connected
-      // (authController.activateReferralCode), and `code: null` says so.
-      code: user.referralCode || null,
-      walletConnected: !!user.walletAddress,
+      code: user.referralCode || `MALL-${user.username || user._id}`.toUpperCase().substring(0, 15),
       earned: user.referralEarnings || 0,
       count: user.referralCount || 0,
       claimed: user.referralClaimed || 0,
@@ -54,11 +46,9 @@ router.get('/code', auth, async (req, res) => {
       return res.status(404).json({ error: 'User not found' });
     }
 
-    // Same no-invented-code rule as GET / above: a code only exists once a
-    // wallet is connected. `code: null` is the honest answer, and the frontend
-    // renders the "connect a wallet to earn your code" state from it plus
-    // walletConnected.
-    res.json({ code: user.referralCode || null, walletConnected: !!user.walletAddress });
+    const code = user.referralCode || `MALL-${user.username || user._id}`.toUpperCase().substring(0, 15);
+    
+    res.json({ code });
   } catch (error) {
     logger.error('referrals', 'error fetching referral code', error);
     res.status(500).json({ error: 'Failed to fetch referral code' });
@@ -82,12 +72,9 @@ router.post('/claim', auth, async (req, res) => {
       return res.status(400).json({ error: 'No unclaimed rewards' });
     }
 
-    // GATE 61.1: Wallet-first enforcement — reject referral reward if no wallet linked
-    if (!user.walletAddress) {
-      return res.status(403).json({ error: 'Link a Mallchain wallet before claiming referral rewards' });
-    }
-
-    // Atomically mark claimed AND credit the spendable balance
+    // Atomically mark claimed AND credit the spendable balance — this used
+    // to only bump referralClaimed, so "claiming" reported success without
+    // ever crediting a spendable MLPTS balance.
     const session = await mongoose.startSession();
     try {
       await session.withTransaction(async () => {
@@ -100,14 +87,6 @@ router.post('/claim', auth, async (req, res) => {
           [{ user_id: user._id, type: 'credit', amount: unclaimed, currency: 'MLPTS', description: 'Referral commission claimed' }],
           { session }
         );
-        // GATE 61: Synchronize referral reward to MallPointAccount for conversion
-        // user.walletAddress is ciphertext at rest (ENCRYPTED_FIELDS, no toJSON
-        // transform); MallPointAccount keys on the plaintext bech32 address, so
-        // decrypt before syncing or the credit never lands on-chain.
-        await syncMallPointAccount(User.decryptUserPii(user).walletAddress, unclaimed, session, {
-          userId: user._id,
-          flow: 'referral_claim',
-        });
       });
     } finally {
       session.endSession();

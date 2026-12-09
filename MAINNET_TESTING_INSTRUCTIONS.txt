@@ -1,0 +1,138 @@
+═══════════════════════════════════════════════════════════════════════════════
+MALLCHAIN MAINNET CONNECTION — READY FOR BROWSER TESTING
+═══════════════════════════════════════════════════════════════════════════════
+
+STATUS: DEV SERVER RUNNING, AWAITING BROWSER VERIFICATION
+
+═══════════════════════════════════════════════════════════════════════════════
+WHAT'S BEEN DONE
+═══════════════════════════════════════════════════════════════════════════════
+
+✅ Dev server restarted (port 3000)
+✅ .env.local created with local node endpoints
+✅ Mallchain RPC verified responding (127.0.0.1:26657)
+✅ Mallchain REST verified responding (127.0.0.1:1317)
+✅ network configuration verified in code
+✅ Ready for browser testing
+
+═══════════════════════════════════════════════════════════════════════════════
+OPEN THE APP IN BROWSER
+═══════════════════════════════════════════════════════════════════════════════
+
+1. Open: http://localhost:3000
+2. Wait for app to load completely
+3. You should see the network selector in the UI
+
+═══════════════════════════════════════════════════════════════════════════════
+TEST THE MAINNET CONNECTION
+═══════════════════════════════════════════════════════════════════════════════
+
+1. Open Developer Tools: F12
+2. Go to Console tab (to see errors)
+3. In the app UI, click network selector
+4. Select "Mainnet"
+5. Watch for:
+   - Any red error messages in Console
+   - Connection status messages
+   - Network activity
+
+═══════════════════════════════════════════════════════════════════════════════
+VERIFY THE CONNECTION IN NETWORK TAB
+═══════════════════════════════════════════════════════════════════════════════
+
+1. Press F12
+2. Go to Network tab
+3. Switch to Mainnet in the app (if not already selected)
+4. Look for requests to:
+   - http://127.0.0.1:26657 (should see one or more requests)
+   - http://127.0.0.1:1317 (might see requests)
+5. Each should show:
+   - Status: 200 OK
+   - Response: JSON data from Mallchain
+
+═══════════════════════════════════════════════════════════════════════════════
+WHAT SUCCESS LOOKS LIKE
+═══════════════════════════════════════════════════════════════════════════════
+
+✅ No errors in Console
+✅ Requests to 127.0.0.1 endpoints in Network tab (status 200)
+✅ App displays:
+   - Network name: "Mallchain Mainnet"
+   - Chain ID: mallchain-1
+   - Network status: "Connected" or "Synced"
+   - Current block height (e.g., 31434+)
+✅ Can switch between networks (Simulator, Local, Mainnet)
+
+═══════════════════════════════════════════════════════════════════════════════
+WHAT TO REPORT IF IT DOESN'T WORK
+═══════════════════════════════════════════════════════════════════════════════
+
+1. Any error messages from Browser Console (F12 → Console tab)
+2. What requests appear in Network tab (F12 → Network)
+3. What endpoints they're trying to reach (should be 127.0.0.1)
+4. Whether requests show 200 OK or errors
+5. Whether app displays any network status
+
+═══════════════════════════════════════════════════════════════════════════════
+IMPORTANT NOTES
+═══════════════════════════════════════════════════════════════════════════════
+
+Environment Variables:
+- Vite loads .env.local at startup
+- Variables are injected into the browser app
+- Dev server was restarted to pick up .env.local
+
+Configuration:
+- Mainnet now points to: http://127.0.0.1:26657 (local node)
+- Local also points to: http://127.0.0.1:26657 (same node)
+- Both intentionally use your running node for local testing
+
+Node Status:
+- Chain ID: mallchain-1 ✓
+- RPC responding: Yes ✓
+- REST responding: Yes ✓
+- Block height: 31434+ (and incrementing) ✓
+
+═══════════════════════════════════════════════════════════════════════════════
+QUICK TROUBLESHOOTING
+═══════════════════════════════════════════════════════════════════════════════
+
+If you see requests to "https://rpc.mallchain.network":
+  → Dev server didn't pick up .env.local
+  → Stop dev server (Ctrl+C)
+  → Delete browser cache or open in private/incognito window
+  → Run: npm run dev
+  → Refresh browser
+
+If you see CORS errors:
+  → This shouldn't happen on localhost
+  → Check Mallchain node configuration
+  → Verify RPC is bound to 0.0.0.0 (accessible locally)
+
+If you see connection refused:
+  → Mallchain node might not be running
+  → In another terminal: curl http://127.0.0.1:26657/status
+  → Start Mallchain if not running
+
+═══════════════════════════════════════════════════════════════════════════════
+FILES REFERENCE
+═══════════════════════════════════════════════════════════════════════════════
+
+Documentation:
+- MAINNET_CONNECTION_RUNTIME_VERIFICATION.md (detailed status)
+- MALLCHAIN_APP_NETWORK_CONNECTION_DIAGNOSTIC.md (root cause analysis)
+
+Configuration:
+- .env.local (environment variables for Mainnet/Local endpoints)
+- src/config/networks.ts (network configuration in code)
+
+Running:
+- Dev server on http://localhost:3000
+- Mallchain RPC on http://127.0.0.1:26657
+- Mallchain REST on http://127.0.0.1:1317
+
+═══════════════════════════════════════════════════════════════════════════════
+READY TO TEST!
+═══════════════════════════════════════════════════════════════════════════════
+
+Open http://localhost:3000 and test the Mainnet connection.

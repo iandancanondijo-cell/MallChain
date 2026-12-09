@@ -1,0 +1,83 @@
+{
+  "timestamp": "2026-09-18T20:00:41.674905",
+  "verification_steps": [
+    {
+      "step": "landing_mock_data",
+      "status": "PASS",
+      "expected": true
+    },
+    {
+      "step": "backend_api",
+      "status": "PASS",
+      "endpoint": "/api/wallet/:address"
+    },
+    {
+      "step": "blockchain_rest",
+      "status": "PASS",
+      "amount_mlc": 160000000000000,
+      "amount_display": 160000000.0
+    },
+    {
+      "step": "backend_blockchain_match",
+      "status": "PASS",
+      "note": "All balance locked (correct behavior)"
+    },
+    {
+      "step": "wallet_dom_inspection",
+      "status": "FOUND_REAL_DATA",
+      "balances": [
+        {
+          "pattern": "stat-value",
+          "value": "3,600 MLPTS"
+        }
+      ]
+    }
+  ],
+  "findings": {
+    "landing_page_mock": {
+      "status": "EXPECTED",
+      "values_found": [
+        "1,248.50 MLCNS",
+        "3,600 MLPTS"
+      ]
+    },
+    "backend_api": {
+      "status": "PASS",
+      "endpoint": "http://localhost:4000/api/wallet/mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg",
+      "response": {
+        "address": "mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg",
+        "MALL": 0,
+        "MALL_LOCKED": 160000000,
+        "MALL_UNLOCK_TIME": 1926979200000,
+        "MLPTS": 50,
+        "USD_M": 0,
+        "KES": 0,
+        "EUR": 0,
+        "GBP": 0,
+        "lastUpdated": 1789750846433
+      }
+    },
+    "blockchain_rest": {
+      "status": "PASS",
+      "denom": "mlc",
+      "amount_base_units": 160000000000000,
+      "amount_display": 160000000.0
+    },
+    "balance_status": {
+      "available": 0,
+      "locked": 160000000,
+      "total": 160000000,
+      "locked_until_unix_ms": 1926979200000,
+      "all_funds_locked": true
+    },
+    "dom_balances": [
+      {
+        "pattern": "stat-value",
+        "value": "3,600 MLPTS"
+      }
+    ]
+  },
+  "final_status": {
+    "overall": "PASS"
+  }
+}

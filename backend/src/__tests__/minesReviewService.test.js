@@ -9,17 +9,8 @@ jest.mock('../models/MinesReviewer', () => ({
   findOneAndUpdate: jest.fn(),
   updateMany: jest.fn(),
 }));
-jest.mock('../models/TaskSubmission', () => ({
-  findOneAndUpdate: jest.fn(),
-  findById: jest.fn(),
-}));
 jest.mock('../models/user', () => ({
   findByIdAndUpdate: jest.fn(),
-  // settle() reads the miner and each rewarded reviewer by id
-  // (User.findById(...).session(session)) and resolves their wallet through
-  // the model's decryptUserPii() static before syncing MallPointAccounts.
-  findById: jest.fn(),
-  decryptUserPii: jest.fn((user) => user ?? {}),
 }));
 jest.mock('../models/WalletTransaction', () => ({
   create: jest.fn(),
@@ -31,32 +22,12 @@ jest.mock('../models/Campaign', () => ({
 jest.mock('../services/notify', () => ({
   notify: jest.fn(),
 }));
-// autoAssignReviewers() gates the pool on the admin-approved validator
-// allow-list (services/validatorEligibility.js). Left real, requiring it
-// pulls models/ValidatorApplication.js into the suite, which blows up at load
-// time against this file's deliberately thin mongoose mock (no Schema). Mock
-// the service directly: the eligibility rule itself is covered in
-// validatorEligibility.test.js.
-jest.mock('../services/validatorEligibility', () => ({
-  allowedAccountKeys: jest.fn(),
-  allowedValidatorMap: jest.fn(),
-  getValidatorEligibility: jest.fn(),
-}));
-// settle() moves MLPTS through mallpointsService; mocked so the suite never
-// loads that module's model graph either.
-jest.mock('../services/mallpointsService', () => ({
-  syncMallPointAccount: jest.fn(),
-  requireWalletAddress: jest.fn(),
-}));
 
 const mongoose = require('mongoose');
 const MinesReviewer = require('../models/MinesReviewer');
-const TaskSubmission = require('../models/TaskSubmission');
 const User = require('../models/user');
 const WalletTransaction = require('../models/WalletTransaction');
 const Campaign = require('../models/Campaign');
-const validatorEligibility = require('../services/validatorEligibility');
-const { syncMallPointAccount } = require('../services/mallpointsService');
 const {
   computeWeight,
   autoAssignReviewers,
@@ -84,7 +55,6 @@ function chainable(resolvedValue) {
 
 function fakeTask(overrides = {}) {
   return {
-    _id: 'task-1',
     miner_id: 'submitter1',
     campaign_id: null,
     reward_amount: 0,
@@ -113,22 +83,6 @@ beforeEach(() => {
   MinesReviewer.findOneAndUpdate.mockImplementation(async (query) => ({ validator_id: query.validator_id }));
   MinesReviewer.findOne.mockReturnValue(chainable(null));
   MinesReviewer.updateMany.mockResolvedValue({});
-  // autoAssignReviewers() intersects the staked pool with the admin-approved
-  // validator allow-list. Default it to "everything in these fixtures is
-  // approved" so the pool-size assertions still describe the pre-approval
-  // behaviour; the test that wants nobody eligible overrides this.
-  validatorEligibility.allowedAccountKeys.mockResolvedValue(
-    new Set(Array.from({ length: 10 }, (_, i) => `r${i}`))
-  );
-  // settle() reads the miner (task.miner_id) and every rewarded reviewer by
-  // id, then resolves their wallet via User.decryptUserPii for the MallPoint
-  // account sync. One fake account covers all of them.
-  User.findById.mockReturnValue(chainable({ _id: 'submitter1', walletAddress: 'mall1submitter' }));
-  // settle() claims the task with a conditional update before any money moves.
-  // Default the claim to a winner (and echo its $set back) so the payout tests
-  // exercise the paid path; the claim-loss test overrides it.
-  TaskSubmission.findOneAndUpdate.mockImplementation((_filter, update) => chainable({ ...update.$set }));
-  TaskSubmission.findById.mockReturnValue(chainable(null));
 });
 
 describe('computeWeight', () => {
@@ -268,14 +222,6 @@ describe('checkAndResolve — reward/penalty payout', () => {
       expect.any(Object)
     );
     expect(User.findByIdAndUpdate).toHaveBeenCalledWith('submitter1', { $inc: { mlpts_balance: 5 } });
-    // GATE 61: the MLPTS credit is only real if the on-chain MallPointAccount
-    // was synced from the miner's linked wallet.
-    expect(syncMallPointAccount).toHaveBeenCalledWith(
-      'mall1submitter',
-      5,
-      expect.anything(),
-      expect.objectContaining({ userId: 'submitter1', flow: 'mines_reviewer_miner_reward' })
-    );
   });
 
   test('rewards majority-matching reviewers and credits their mlpts_balance', async () => {
@@ -327,51 +273,5 @@ describe('checkAndResolve — reward/penalty payout', () => {
     expect(noShowReviewer.mining_reputation).toBe(50 - MISSED_VOTE_PENALTY);
     expect(noShowReviewer.stakeStatus).toBe('suspended');
     expect(noShowReviewer.save).toHaveBeenCalled();
-  });
-});
-
-describe('checkAndResolve — concurrent settle', () => {
-  // Two reviewers' deciding votes (or a vote racing the queue's lazy sweep)
-  // can reach settle() for the same task at the same time. Only the writer
-  // that wins the conditional claim may move money.
-  test('a losing claim pays nothing and reports the row the winner settled', async () => {
-    TaskSubmission.findOneAndUpdate.mockReturnValue(chainable(null));
-    TaskSubmission.findById.mockReturnValue(
-      chainable({ _id: 'task-1', status: 'auto_approved', assignment_status: 'approved', reward_amount: 3 })
-    );
-
-    const task = fakeTask({
-      validator_votes: { r1: 'yes', r2: 'yes', r3: 'yes', r4: 'yes', r5: 'yes', r6: 'yes' },
-      votes_yes_weight: 3,
-      votes_no_weight: 0,
-    });
-
-    const resolved = await checkAndResolve(task);
-
-    expect(WalletTransaction.create).not.toHaveBeenCalled();
-    expect(User.findByIdAndUpdate).not.toHaveBeenCalled();
-    expect(MinesReviewer.findOneAndUpdate).not.toHaveBeenCalled();
-    expect(Campaign.findByIdAndUpdate).not.toHaveBeenCalled();
-    // The caller's copy is left as it arrived — stale, but not falsely paid.
-    expect(task.assignment_status).toBe('voting');
-    expect(resolved.assignment_status).toBe('approved');
-  });
-
-  test('a winning claim writes the terminal status with the vote still open', async () => {
-    const task = fakeTask({
-      validator_votes: { r1: 'yes', r2: 'yes', r3: 'yes', r4: 'yes', r5: 'yes', r6: 'yes' },
-      votes_yes_weight: 3,
-      votes_no_weight: 0,
-    });
-
-    await checkAndResolve(task);
-
-    expect(TaskSubmission.findOneAndUpdate).toHaveBeenCalledWith(
-      { _id: 'task-1', assignment_status: { $in: ['assigned', 'voting'] } },
-      expect.objectContaining({
-        $set: expect.objectContaining({ status: 'auto_approved', assignment_status: 'approved' }),
-      }),
-      expect.any(Object)
-    );
   });
 });

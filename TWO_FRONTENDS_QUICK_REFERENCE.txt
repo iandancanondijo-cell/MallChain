@@ -1,0 +1,260 @@
+═══════════════════════════════════════════════════════════════════════════════
+MALLCHAIN PROJECT — TWO FRONTENDS QUICK REFERENCE
+═══════════════════════════════════════════════════════════════════════════════
+
+TWO COMPLETELY INDEPENDENT FRONTEND APPLICATIONS:
+
+═══════════════════════════════════════════════════════════════════════════════
+FRONTEND 1: MALLCHAIN APP
+═══════════════════════════════════════════════════════════════════════════════
+
+Directory:
+  /home/elle_bryson/Documents/MarketplaceBlockchain-Mallchain/mallchain-app
+
+Package Name:
+  react-example
+
+Port & Access:
+  http://localhost:3000
+  Command: vite --port=3000 --host=0.0.0.0
+
+Start Command:
+  cd mallchain-app && npm run dev
+
+Package.json:
+  - name: react-example
+  - react: 19.0.1
+  - vite: 6.2.3
+
+Purpose:
+  Direct blockchain wallet, transactions, explorer, staking, dApp portal
+
+Framework:
+  React 19 + TypeScript + Vite 6.2
+
+Blockchain Connection:
+  DIRECT to Mallchain RPC/REST (NO backend required)
+  - RPC: http://127.0.0.1:26657
+  - REST: http://127.0.0.1:1317
+  - Chain ID: mallchain-1
+
+Wallet System:
+  Client-side (browser)
+  - BIP-39 mnemonic
+  - secp256k1 signing
+  - Password-encrypted keystore
+  - No authentication (local only)
+
+Environment File:
+  .env.local (created for local testing)
+  Variables: VITE_MALLCHAIN_MAINNET_RPC_URL, VITE_MALLCHAIN_LOCAL_RPC_URL, etc.
+
+Backend Needed:
+  ❌ NO
+
+Backend Communication:
+  ❌ NONE (direct to blockchain only)
+
+Current Status:
+  ✅ Running on port 3000
+  ✅ .env.local configured
+  ⏳ Mainnet connection test pending
+
+═══════════════════════════════════════════════════════════════════════════════
+FRONTEND 2: MALLCHAIN MISSION CONTROL V14
+═══════════════════════════════════════════════════════════════════════════════
+
+Directory:
+  /home/elle_bryson/Documents/MarketplaceBlockchain-Mallchain/mallchain-os-v14
+
+Package Name:
+  mallchain-os-v14
+
+Port & Access:
+  http://localhost:5173
+  Config: server.port = 5173, server.host = true
+
+Start Command:
+  cd mallchain-os-v14 && npm run dev
+
+Package.json:
+  - name: mallchain-os-v14
+  - react: 18.3.1
+  - vite: 7.3.6
+
+Purpose:
+  Production-grade centralized dashboard with backend API
+
+Framework:
+  React 18 + TypeScript + Vite 7.3
+
+Blockchain Connection:
+  INDIRECT through backend API (requires backend)
+  - Backend URL: VITE_API_BASE_URL (e.g., http://localhost:4000)
+  - Communication: REST API + WebSocket (Socket.IO)
+  - Authentication: Session + Google OAuth
+
+Wallet System:
+  Backend-managed
+  - Session-based authentication
+  - Backend handles key management
+  - Client-side signing with server coordination
+  - No direct key storage in browser
+
+Environment File:
+  .env (in project root)
+  Variables: VITE_API_BASE_URL, VITE_NETWORK, VITE_CHAIN_ID, VITE_SESSION_TTL
+
+Backend Needed:
+  ✅ YES (mandatory for operation)
+
+Backend Communication:
+  ✅ REST API + WebSocket
+  - All blockchain queries through backend
+  - All transaction signing through backend
+  - Real-time updates via Socket.IO
+
+Current Status:
+  ❓ Not running (backend service not started?)
+  ❓ VITE_API_BASE_URL not verified
+
+═══════════════════════════════════════════════════════════════════════════════
+COMPARISON
+═══════════════════════════════════════════════════════════════════════════════
+
+Feature              │ Mallchain App (3000)     │ Mission Control v14 (5173)
+─────────────────────┼──────────────────────────┼─────────────────────────
+Backend Required     │ ❌ NO                     │ ✅ YES (mandatory)
+Wallet System        │ Browser-based            │ Backend-managed
+Blockchain Access    │ Direct to RPC/REST       │ Through backend API
+Authentication       │ None (local)             │ Session + OAuth
+Real-Time Updates    │ Polling                  │ WebSocket (Socket.IO)
+Target Users         │ Power users, developers  │ General users
+Maintenance Mode     │ ❌ No                     │ ✅ Yes
+Multi-Tab Sync       │ ❌ No                     │ ✅ Yes (via backend)
+Router Type          │ Custom page routing      │ Hash-based (#/)
+React Version        │ 19.0.1                   │ 18.3.1
+Vite Version         │ 6.2.3                    │ 7.3.6
+
+═══════════════════════════════════════════════════════════════════════════════
+COMMUNICATION BETWEEN FRONTENDS
+═══════════════════════════════════════════════════════════════════════════════
+
+Do they communicate with each other?
+  ❌ NO
+
+Can they both connect to Mallchain?
+  ✅ YES (independently)
+
+Are they integrated?
+  ❌ NO
+
+Do they share backend?
+  ❌ NO
+
+Do they share wallet data?
+  ❌ NO
+
+Do they share state?
+  ❌ NO
+
+═══════════════════════════════════════════════════════════════════════════════
+ENVIRONMENT VARIABLES
+═══════════════════════════════════════════════════════════════════════════════
+
+Mallchain App (.env.local):
+  VITE_MALLCHAIN_MAINNET_RPC_URL="http://127.0.0.1:26657"
+  VITE_MALLCHAIN_MAINNET_REST_URL="http://127.0.0.1:1317"
+  VITE_MALLCHAIN_LOCAL_RPC_URL="http://127.0.0.1:26657"
+  VITE_MALLCHAIN_LOCAL_REST_URL="http://127.0.0.1:1317"
+
+Mission Control v14 (.env):
+  VITE_API_BASE_URL=http://localhost:4000              (required)
+  VITE_NETWORK=testnet
+  VITE_CHAIN_ID=mallchain-1
+  VITE_CHAIN_PREFIX=mall
+  VITE_GAS_PRICE=0.01stake
+  VITE_SESSION_TTL=120
+
+═══════════════════════════════════════════════════════════════════════════════
+ROUTING & PAGES
+═══════════════════════════════════════════════════════════════════════════════
+
+Mallchain App pages (custom routing):
+  /dashboard - Account balance
+  /send - Transfer MLCNS
+  /receive - Address & QR
+  /transactions - History
+  /explorer - Block explorer
+  /validators - Staking
+  /contracts - Smart contracts
+  /dapp-portal - dApp connection
+  /settings - Configuration
+  /tests - Test runner
+
+Mission Control v14 pages (hash routing):
+  #/dashboard - Main dashboard
+  #/explorer - Block explorer
+  #/wallet - Wallet management
+  #/transactions - Transaction history
+  (+ many more features)
+
+═══════════════════════════════════════════════════════════════════════════════
+SHARED COMPONENTS
+═══════════════════════════════════════════════════════════════════════════════
+
+Package Library:
+  /packages/shared-ui/
+  - Type: NPM component library
+  - Status: Shared UI components (not standalone app)
+  - Port: None (library only)
+
+Potentially Used By:
+  - Mallchain App (unconfirmed)
+  - Mission Control v14 (unconfirmed)
+
+═══════════════════════════════════════════════════════════════════════════════
+BLOCKCHAIN NODE CONNECTIVITY
+═══════════════════════════════════════════════════════════════════════════════
+
+Mallchain Node (same for both if used):
+  RPC:  http://127.0.0.1:26657
+  REST: http://127.0.0.1:1317
+  Chain ID: mallchain-1
+
+Mallchain App:
+  Queries RPC/REST directly
+  Status: ✅ Ready (.env.local configured)
+
+Mission Control v14:
+  Queries through backend API
+  Backend URL: Configured via VITE_API_BASE_URL
+  Status: ❓ Depends on backend setup
+
+═══════════════════════════════════════════════════════════════════════════════
+DEPENDENCY TREES
+═══════════════════════════════════════════════════════════════════════════════
+
+Mallchain App Dependencies:
+  React 19 → Vite 6 → Mallchain RPC/REST
+  No backend
+
+Mission Control v14 Dependencies:
+  React 18 → Vite 7 → Backend API (http://localhost:4000)
+                   └→ Backend connects to Mallchain
+
+═══════════════════════════════════════════════════════════════════════════════
+SUMMARY
+═══════════════════════════════════════════════════════════════════════════════
+
+✅ Two completely independent frontend applications
+✅ Different architectures, purposes, and requirements
+✅ Different wallet systems (browser vs backend)
+✅ Different blockchain connections (direct vs API)
+✅ No shared backend
+✅ No inter-app communication
+✅ Can run simultaneously on different ports (3000 vs 5173)
+
+If someone says "the frontend", they must specify which one:
+  - Mallchain App (port 3000) — Direct blockchain wallet
+  - Mission Control v14 (port 5173) — Backend-driven dashboard

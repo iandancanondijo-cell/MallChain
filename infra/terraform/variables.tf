@@ -1,126 +1,124 @@
-# Terraform Variables
+variable "aws_region" {
+  type    = string
+  default = "us-east-1"
+}
 
 variable "environment" {
   type        = string
-  default     = "production"
-  description = "Environment name"
+  description = "e.g. staging, production"
 }
 
-variable "namespace" {
+variable "vpc_cidr" {
+  type    = string
+  default = "10.0.0.0/16"
+}
+
+variable "cluster_name" {
+  type    = string
+  default = "mallchain"
+}
+
+# EC2 Instance Configuration
+variable "backend_instance_type" {
   type        = string
-  default     = "mallchain"
-  description = "Kubernetes namespace"
+  description = "Backend EC2 instance type"
+  default     = "t3.xlarge"
 }
 
-variable "app_version" {
+variable "validator_instance_type" {
   type        = string
-  description = "Application version/tag to deploy"
+  description = "Validator EC2 instance type"
+  default     = "t3.2xlarge"
 }
 
-variable "image_registry" {
+variable "rpc_proxy_instance_type" {
   type        = string
-  description = "Docker image registry URL"
+  description = "RPC proxy EC2 instance type"
+  default     = "t3.large"
 }
 
-variable "k8s_cluster_endpoint" {
+variable "backend_enabled" {
+  type        = bool
+  description = "Enable backend EC2 instance"
+  default     = true
+}
+
+variable "validator_enabled" {
+  type        = bool
+  description = "Enable validator EC2 instance"
+  default     = true
+}
+
+variable "rpc_proxy_enabled" {
+  type        = bool
+  description = "Enable RPC proxy EC2 instance"
+  default     = true
+}
+
+# Domain Configuration
+variable "domain_name" {
   type        = string
-  description = "Kubernetes API endpoint"
-  sensitive   = true
+  description = "Primary domain name (e.g., mallchain.network)"
+  default     = "mallchain.network"
 }
 
-variable "k8s_cluster_ca" {
-  type        = string
-  description = "Kubernetes cluster CA certificate (base64)"
-  sensitive   = true
+variable "create_dns_records" {
+  type        = bool
+  description = "Create Route53 DNS records (requires hosted zone to exist in AWS account)"
+  default     = false
 }
 
-variable "k8s_auth_token" {
-  type        = string
-  description = "Kubernetes authentication token"
-  sensitive   = true
-}
-
-variable "jwt_secret" {
-  type        = string
-  description = "JWT signing secret"
-  sensitive   = true
-}
-
-variable "session_secret" {
-  type        = string
-  description = "Session cookie secret"
-  sensitive   = true
-}
-
-variable "admin_api_key" {
-  type        = string
-  description = "Admin API key"
-  sensitive   = true
-}
-
-variable "mongodb_url" {
-  type        = string
-  description = "MongoDB connection URL"
-  sensitive   = true
-}
-
-variable "redis_url" {
-  type        = string
-  description = "Redis connection URL"
-  sensitive   = true
-}
-
-variable "request_signing_key" {
-  type        = string
-  description = "Request signing key for HMAC"
-  sensitive   = true
-}
-
-variable "backend_replicas" {
+# Networking
+variable "backend_subnet_index" {
   type        = number
+  description = "Subnet index for backend (0-2)"
+  default     = 0
+}
+
+variable "validator_subnet_index" {
+  type        = number
+  description = "Subnet index for validator (0-2)"
+  default     = 1
+}
+
+variable "rpc_proxy_subnet_index" {
+  type        = number
+  description = "Subnet index for RPC proxy (0-2)"
   default     = 2
-  description = "Number of backend replicas"
 }
 
-variable "backend_max_replicas" {
+# EBS Configuration
+variable "validator_data_volume_size_gb" {
   type        = number
+  description = "Validator persistent storage size in GB"
+  default     = 500
+}
+
+variable "validator_prevent_destroy" {
+  type        = bool
+  description = "Prevent accidental destruction of validator"
+  default     = true
+}
+
+# RPC Configuration
+variable "rpc_rate_limit_requests_per_second" {
+  type        = number
+  description = "Rate limit in requests per second per IP for RPC"
   default     = 10
-  description = "Maximum backend replicas for HPA"
 }
 
-variable "log_level" {
-  type        = string
-  default     = "info"
-  description = "Application log level (debug, info, warn, error)"
+# Legacy EKS variables (kept for backward compatibility, will be disabled)
+variable "eks_node_instance_types" {
+  type    = list(string)
+  default = ["t3.large"]
 }
 
-variable "enable_monitoring" {
-  type        = bool
-  default     = true
-  description = "Enable Prometheus monitoring"
+variable "eks_min_nodes" {
+  type    = number
+  default = 2
 }
 
-variable "enable_tracing" {
-  type        = bool
-  default     = true
-  description = "Enable Jaeger tracing"
-}
-
-variable "enable_logging" {
-  type        = bool
-  default     = true
-  description = "Enable ELK stack logging"
-}
-
-# No default on purpose. The EKS API endpoint used to be created with
-# public access and the module's own 0.0.0.0/0 default, which meant the
-# Kubernetes control plane of every environment was reachable — and, paired
-# with the aws-auth ConfigMap, attackable — from anywhere on the internet.
-# Supplying this is now part of `terraform plan`, so a cluster cannot be
-# stood up wide open by omission. Use your VPN or office range, e.g.
-# ["203.0.113.10/32"]; for a cluster nobody applies to interactively, use
-# private access only (see eks.tf) and set this to [].
-variable "admin_cidr_blocks" {
-  type        = list(string)
-  description = "CIDR ranges allowed to reach the EKS public API endpoint. Set to [] with cluster_endpoint_public_access = false for private-only clusters."
+variable "eks_max_nodes" {
+  type    = number
+  default = 6
 }

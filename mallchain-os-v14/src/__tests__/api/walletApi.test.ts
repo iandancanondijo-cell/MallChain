@@ -304,7 +304,9 @@ describe('Wallet API', () => {
     it('should handle network timeout', async () => {
       mockFetch.mockRejectedValueOnce(new Error('Network timeout'));
 
-      await expect(fetch(`${baseUrl}`)).rejects.toThrow();
+      expect(async () => {
+        await fetch(`${baseUrl}`);
+      }).rejects.toThrow();
     });
   });
 

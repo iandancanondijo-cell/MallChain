@@ -73,7 +73,7 @@ export function useTransactionData(options: UseTransactionDataOptions) {
 
   const retryCountRef = useRef(0);
   const maxRetriesRef = useRef(3);
-  const retryTimeoutRef = useRef<NodeJS.Timeout | undefined>(undefined);
+  const retryTimeoutRef = useRef<NodeJS.Timeout>();
 
   /**
    * Calculate exponential backoff delay
@@ -154,7 +154,7 @@ export function useTransactionData(options: UseTransactionDataOptions) {
    * Handle real-time transaction updates from Socket.IO
    * Task 13.11-13.12: Auto-update on new tx events
    */
-  const handleTransactionUpdate = useCallback((data: { address?: string }) => {
+  const handleTransactionUpdate = useCallback((data: any) => {
     // If it's for this wallet, reload the list
     if (data.address === walletAddress && page === 1) {
       fetchTransactions(0);

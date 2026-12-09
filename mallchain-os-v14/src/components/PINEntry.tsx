@@ -12,7 +12,7 @@
  * - Accessibility compliant
  */
 
-import { useEffect, useRef } from 'react';
+import React, { useEffect, useRef } from 'react';
 import '../styles/pin-entry.css';
 
 interface PINEntryProps {
@@ -39,7 +39,7 @@ export function PINEntry({
   autoTimeoutMs = 30000,
 }: PINEntryProps) {
   const inputRef = useRef<HTMLInputElement>(null);
-  const timeoutRef = useRef<NodeJS.Timeout | undefined>(undefined);
+  const timeoutRef = useRef<NodeJS.Timeout>();
 
   // Task 10.4: Timeout auto-clear (30 sec default)
   useEffect(() => {

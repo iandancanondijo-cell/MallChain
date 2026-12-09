@@ -1,53 +1,21 @@
 jest.mock('../models/Notification', () => ({
   create: jest.fn(),
-  findByIdAndUpdate: jest.fn(),
-}));
-jest.mock('../models/user', () => ({
-  findById: jest.fn(),
-}));
-jest.mock('../models/notificationPreferences', () => ({
-  findOne: jest.fn(),
 }));
 jest.mock('../models/UserSettings', () => ({
   findOne: jest.fn(),
 }));
-jest.mock('../services/notificationCatalogue', () => ({
-  templateByEvent: new Map(),
-  templates: [],
-  templateById: new Map(),
-}));
-jest.mock('../utils/fieldEncryption', () => ({
-  decryptField: (v) => v,
-}));
-jest.mock('../utils/logger', () => ({
-  info: jest.fn(),
-  warn: jest.fn(),
-  error: jest.fn(),
-}));
-jest.mock('../services/brevoService', () => ({
+jest.mock('../services/emailService', () => ({
   sendEmail: jest.fn(),
-  sendSMS: jest.fn(),
-  sendWhatsApp: jest.fn(),
-  complianceFooter: jest.fn(() => '<footer/>'),
+}));
+jest.mock('../services/smsService', () => ({
+  sendSms: jest.fn(),
 }));
 
 const Notification = require('../models/Notification');
-const NotificationPreferences = require('../models/notificationPreferences');
 const UserSettings = require('../models/UserSettings');
-const { sendEmail } = require('../services/brevoService');
-const { sendSMS } = require('../services/brevoService');
+const { sendEmail } = require('../services/emailService');
+const { sendSms } = require('../services/smsService');
 const { notify, notifyUser } = require('../services/notify');
-
-// services/notificationPolicy.js reads the per-user switches as
-//   UserSettings.findOne({ userId }).select('notifications contactInfo').lean()
-// so the mock has to be chainable through select(). A bare { lean } looked
-// fine while the policy read settings directly, but with select() in the
-// chain it threw inside getUserSettings, which fail-opens to null — i.e.
-// every preference test below silently ran on defaults (email on, SMS off),
-// so the "explicitly disabled" cases could never fail for the right reason.
-function settingsQuery(doc) {
-  return { select: jest.fn().mockReturnThis(), lean: jest.fn().mockResolvedValue(doc) };
-}
 
 describe('notify()', () => {
   beforeEach(() => {
@@ -56,21 +24,21 @@ describe('notify()', () => {
   });
 
   test('persists the notification and pushes it to the user\'s socket room when global.io exists', async () => {
-    const doc = { _id: 'n1', type: 'system', title: 'Approved', message: 'nice', data: undefined, read: false, createdAt: new Date() };
+    const doc = { _id: 'n1', kind: 'mines', title: 'Approved', body: 'nice', read: false, createdAt: new Date() };
     Notification.create.mockResolvedValue(doc);
     const emit = jest.fn();
     global.io = { to: jest.fn(() => ({ emit })) };
 
     const result = await notify('user1', { kind: 'mines', title: 'Approved', body: 'nice' });
 
-    expect(Notification.create).toHaveBeenCalledWith({ userId: 'user1', type: 'system', title: 'Approved', message: 'nice', data: undefined });
+    expect(Notification.create).toHaveBeenCalledWith({ userId: 'user1', kind: 'mines', title: 'Approved', body: 'nice' });
     expect(global.io.to).toHaveBeenCalledWith('user:user1');
-    expect(emit).toHaveBeenCalledWith('notification', expect.objectContaining({ _id: 'n1', title: 'Approved', message: 'nice' }));
+    expect(emit).toHaveBeenCalledWith('notification', expect.objectContaining({ _id: 'n1', title: 'Approved' }));
     expect(result).toBe(doc);
   });
 
   test('still persists when global.io is unset (no socket server in this process)', async () => {
-    const doc = { _id: 'n1', type: 'system', title: 'X', message: '', data: undefined, read: false, createdAt: new Date() };
+    const doc = { _id: 'n1', title: 'X' };
     Notification.create.mockResolvedValue(doc);
 
     const result = await notify('user1', { title: 'X' });
@@ -95,32 +63,29 @@ describe('notifyUser()', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     delete global.io;
-    Notification.create.mockResolvedValue({ _id: 'n1', type: 'system', title: 'Badge earned', message: 'nice', data: undefined, read: false, createdAt: new Date() });
-    NotificationPreferences.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue(null) });
+    Notification.create.mockResolvedValue({ _id: 'n1', title: 'Badge earned' });
   });
 
   test('always writes the in-app notification regardless of preferences', async () => {
-    UserSettings.findOne.mockReturnValue(settingsQuery(null));
+    UserSettings.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue(null) });
 
     await notifyUser({ _id: 'user1', email: 'a@b.com' }, { title: 'Badge earned', body: 'nice' });
 
-    expect(Notification.create).toHaveBeenCalledWith({ userId: 'user1', type: 'system', title: 'Badge earned', message: 'nice', data: undefined });
+    expect(Notification.create).toHaveBeenCalledWith({ userId: 'user1', kind: 'system', title: 'Badge earned', body: 'nice' });
   });
 
   test('sends email when badgeAlerts is enabled (or unset, defaulting on) and the user has an email', async () => {
-    UserSettings.findOne.mockReturnValue(settingsQuery(null));
+    UserSettings.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue(null) });
 
     await notifyUser({ _id: 'user1', email: 'a@b.com' }, { title: 'Badge earned', body: 'nice' });
 
-    expect(sendEmail).toHaveBeenCalledWith(
-      'a@b.com',
-      '[Mallchain] Badge earned',
-      expect.stringContaining('Badge earned'),
-    );
+    expect(sendEmail).toHaveBeenCalledWith('a@b.com', 'Badge earned', 'nice');
   });
 
   test('does not send email when the user has explicitly disabled badgeAlerts for email', async () => {
-    UserSettings.findOne.mockReturnValue(settingsQuery({ notifications: { email: { badgeAlerts: false } } }));
+    UserSettings.findOne.mockReturnValue({
+      lean: jest.fn().mockResolvedValue({ notifications: { email: { badgeAlerts: false } } }),
+    });
 
     await notifyUser({ _id: 'user1', email: 'a@b.com' }, { title: 'Badge earned', body: 'nice' });
 
@@ -128,14 +93,16 @@ describe('notifyUser()', () => {
   });
 
   test('sends SMS only when explicitly enabled (defaults off, unlike email)', async () => {
-    UserSettings.findOne.mockReturnValue(settingsQuery(null));
+    UserSettings.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue(null) });
 
     await notifyUser({ _id: 'user1', phone: '254700000000' }, { title: 'Badge earned', body: 'nice' });
-    expect(sendSMS).not.toHaveBeenCalled();
+    expect(sendSms).not.toHaveBeenCalled();
 
-    UserSettings.findOne.mockReturnValue(settingsQuery({ notifications: { sms: { badgeAlerts: true } } }));
+    UserSettings.findOne.mockReturnValue({
+      lean: jest.fn().mockResolvedValue({ notifications: { sms: { badgeAlerts: true } } }),
+    });
     await notifyUser({ _id: 'user1', phone: '254700000000' }, { title: 'Badge earned', body: 'nice' });
-    expect(sendSMS).toHaveBeenCalledWith('254700000000', 'Mallchain: Badge earned — nice');
+    expect(sendSms).toHaveBeenCalledWith('254700000000', 'Badge earned — nice');
   });
 
   test('never throws even if UserSettings lookup fails', async () => {

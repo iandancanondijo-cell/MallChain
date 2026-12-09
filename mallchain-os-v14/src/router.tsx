@@ -18,16 +18,11 @@ const AddressBook = lazy(() => import('./pages/AddressBook'));
 const SecuritySettings = lazy(() => import('./pages/SecuritySettings'));
 const TransactionHistory = lazy(() => import('./pages/TransactionHistory'));
 const BlockchainExplorer = lazy(() => import('./pages/BlockchainExplorer'));
-const MallpointsPurchase = lazy(() => import('./pages/MallpointsPurchase'));
-const Dmca = lazy(() => import('./pages/Dmca'));
 
 /* feature modules — each maps to a v14 view */
-const Dashboard = lazy(() => import('./features/dashboard/Dashboard'));
-import AuthPage from './features/auth/AuthPage';
-const EnhancedRegistrationFlow = lazy(() => import('./features/auth/EnhancedRegistrationFlow'));
-const KycSession = lazy(() => import('./features/kyc/KycSession'));
+import Dashboard from './features/dashboard/Dashboard';
+import AuthFlow from './features/auth/AuthFlow';
 const WalletHub = lazy(() => import('./features/wallet/WalletHub'));
-const WalletFlow = lazy(() => import('./features/wallet/WalletFlow'));
 const WalletSend = lazy(() => import('./features/wallet/WalletSend'));
 const WalletReceive = lazy(() => import('./features/wallet/WalletReceive'));
 const WalletSwap = lazy(() => import('./features/wallet/WalletSwap'));
@@ -55,20 +50,22 @@ const ValidatorsLeaderboard = lazy(() => import('./features/validators/Validator
 const ValidatorsProfile = lazy(() => import('./features/validators/ValidatorsProfile'));
 const Messaging = lazy(() => import('./features/messaging/Messaging'));
 const Referrals = lazy(() => import('./features/referrals/Referrals'));
-const Admin = lazy(() => import('./features/admin/advanced/AdminApp'));
+const Admin = lazy(() => import('./features/admin/Admin'));
 const Settings = lazy(() => import('./features/settings/Settings'));
+const Profile = lazy(() => import('./features/profile/Profile'));
 const Contracts = lazy(() => import('./features/contracts/Contracts'));
 const DevHub = lazy(() => import('./features/devhub/DevHub'));
-const RunANode = lazy(() => import('./features/node/RunANode'));
 const Economy = lazy(() => import('./features/economy/Economy'));
 const Edu = lazy(() => import('./features/edu/Edu'));
 const SearchResults = lazy(() => import('./features/search/SearchResults'));
 
 /* misc views — named exports from one shared module, so each gets its own .then() to pick the right export */
-const Careers = lazy(() => import('./features/careers/Careers'));
+const Careers = lazy(() => import('./features/misc/MiscViews').then(m => ({ default: m.Careers })));
 const Learning = lazy(() => import('./features/misc/MiscViews').then(m => ({ default: m.Learning })));
+const SocialTasks = lazy(() => import('./features/misc/MiscViews').then(m => ({ default: m.SocialTasks })));
 const NotificationsView = lazy(() => import('./features/misc/MiscViews').then(m => ({ default: m.NotificationsView })));
-const Help = lazy(() => import('./features/help/HelpCenter'));
+const AnalyticsView = lazy(() => import('./features/misc/MiscViews').then(m => ({ default: m.AnalyticsView })));
+const Help = lazy(() => import('./features/misc/MiscViews').then(m => ({ default: m.Help })));
 
 /* routes: specific-before-generic */
 export interface RouteDef {
@@ -81,13 +78,9 @@ export interface RouteDef {
 export const ROUTES: RouteDef[] = [
   { path: '/landing', title: 'Welcome', render: (n) => <Landing navigate={n} /> },
   { path: '/', title: 'Dashboard', render: (n) => <Dashboard navigate={n} /> },
-  /* auth - unified new auth page */
-  { path: '/auth', title: 'Sign in', render: (n) => <AuthPage /> },
-  { path: '/login', title: 'Sign in', render: (n) => <AuthPage /> },
-  /* new enhanced signup flow (gradual rollout) */
-  { path: '/signup-v2', title: 'Create Account', render: (n) => <EnhancedRegistrationFlow navigate={n} /> },
-  /* identity verification wizard (opened by the KYC gate) */
-  { path: '/kyc', title: 'Identity Verification', render: (n) => <KycSession navigate={n} /> },
+  /* auth - redirect to landing if already authenticated */
+  { path: '/auth', title: 'Sign in', render: (n) => <AuthFlow navigate={n} /> },
+  { path: '/login', title: 'Sign in', render: (n) => <AuthFlow navigate={n} /> },
   /* wallet */
   { path: '/wallet/settings', title: 'Wallet Settings', render: () => <WalletSettings /> },
   { path: '/wallet/address-book', title: 'Address Book', render: () => <AddressBook /> },
@@ -97,11 +90,10 @@ export const ROUTES: RouteDef[] = [
   { path: '/wallet/receive', title: 'Receive', render: () => <WalletReceive /> },
   { path: '/wallet/swap', title: 'Swap', render: () => <WalletSwap /> },
   { path: '/wallet/history', title: 'Wallet History', render: () => <WalletHistory /> },
-  { path: '/wallet/buy', title: 'Buy Mallcoin', render: (n) => <WalletBuy navigate={n} /> },
+  { path: '/wallet/buy', title: 'Buy Mallcoin', render: () => <WalletBuy /> },
   { path: '/wallet/withdraw', title: 'Withdraw', render: () => <WalletWithdraw /> },
-  { path: '/wallet/points', title: 'Mallpoints', render: (n) => <WalletPoints navigate={n} /> },
+  { path: '/wallet/points', title: 'Mallpoints', render: () => <WalletPoints /> },
   { path: '/wallet/performance', title: 'Performance', render: () => <Performance /> },
-  { path: '/wallet/connect', title: 'Connect Wallet', render: (n) => <WalletFlow navigate={n} onBack={() => n('/wallet')} /> },
   { path: '/wallet', title: 'Wallet', render: (n) => <WalletHub navigate={n} /> },
   /* marketplace / staking / governance */
   { path: '/marketplace', title: 'Marketplace', render: (n) => <Marketplace navigate={n} /> },
@@ -119,8 +111,6 @@ export const ROUTES: RouteDef[] = [
   { path: '/mines/validator-queue', title: 'Proof Reviewer Queue', render: () => <MinesValidatorQueue /> },
   { path: '/mines/reviewer/stake', title: 'Reviewer Stake', render: () => <MinesReviewerStake /> },
   { path: '/mines', title: 'Mines', render: (n) => <MinesHome navigate={n} /> },
-  /* creator space (spend MLPTS) — campaigns are managed on the Mines My Campaigns page (/mines/my-campaigns); purchase is the only dedicated route */
-  { path: '/mallpoints-purchase', title: 'Purchase Mallpoints', render: (n) => <MallpointsPurchase navigate={n} /> },
   /* validators — real Cosmos x/staking validators (see /mines/validator-queue for Proof Reviewers) */
   { path: '/validators/leaderboard', title: 'Validators Leaderboard', render: () => <ValidatorsLeaderboard /> },
   { path: '/validators/apply', title: 'Become a Validator', render: (n) => <ValidatorsApply navigate={n} /> },
@@ -133,64 +123,36 @@ export const ROUTES: RouteDef[] = [
   { path: '/messaging', title: 'Messaging', render: () => <Messaging /> },
   { path: '/referrals', title: 'Referrals', render: () => <Referrals /> },
   { path: '/admin', title: 'Admin', render: () => <Admin /> },
-  { path: '/settings', title: 'Profile & Settings', render: () => <Settings /> },
+  { path: '/settings', title: 'Settings', render: () => <Settings /> },
+  { path: '/profile', title: 'Profile', render: () => <Profile /> },
   { path: '/contracts', title: 'Smart Contracts', render: () => <Contracts /> },
   { path: '/devhub', title: 'Developer Hub', render: () => <DevHub /> },
-  { path: '/run-node', title: 'Run a Node', render: (n) => <RunANode navigate={n} /> },
   { path: '/careers', title: 'Careers', render: () => <Careers /> },
   { path: '/learning', title: 'Learning', render: () => <Learning /> },
+  { path: '/social-tasks', title: 'Social Tasks', render: () => <SocialTasks /> },
   { path: '/notifications', title: 'Notifications', render: () => <NotificationsView /> },
+  { path: '/analytics', title: 'Analytics', render: () => <AnalyticsView /> },
   { path: '/help', title: 'Help Center', render: () => <Help /> },
   { path: '/search', title: 'Search', render: (n) => <SearchResults navigate={n} /> },
-  { path: '/dmca', title: 'DMCA Policy', render: () => <Dmca /> },
+  { path: '/activity', title: 'Dashboard', render: (n) => <Dashboard navigate={n} /> },
 ];
 
 /** Routes only 'admin'/'superadmin' may reach — checked as an exact-or-prefix match, same as the public-route check below. */
 const ADMIN_ROUTES = ['/admin'];
 
-/**
- * The anonymous surface of the product — everything else requires a session.
- *
- * Exported because the guard in App.tsx needs the identical list. It used to
- * keep its own inline copy of four paths, so a route opened here (/dmca,
- * /run-node, and now /explorer) still bounced to /landing: App's effect
- * rewrites the hash before matchRoute is ever consulted, which made the router
- * table look authoritative while a second, narrower list decided. One source of
- * truth, and `src/router.test.ts` pins the contents.
- */
-export const PUBLIC_ROUTE_PATHS = [
-  '/landing',
-  '/auth',
-  '/login',
-  '/dmca',
-  '/wallet',
-  '/wallet/connect',
-  '/run-node',
-  // Read-only chain data; every endpoint it calls answers anonymously. The
-  // landing page links here and tells visitors blocks stay verifiable
-  // on-chain, so an auth wall on this route broke that promise. /marketplace
-  // and /devhub are deliberately NOT opened — that's a product decision.
-  '/explorer',
-];
-
-/** Exact-or-prefix match, so /explorer/329000 and /auth?mode=login count. */
-export function isPublicRoute(path: string): boolean {
-  const clean = (path || '').split('?')[0];
-  return PUBLIC_ROUTE_PATHS.some((p) => clean === p || clean.startsWith(p + '/'));
-}
-
 export function matchRoute(path: string, isAuthenticated: boolean = true, role: string = 'user'): RouteDef {
   const clean = path.split('?')[0];
 
-  // Public routes that don't require authentication — see PUBLIC_ROUTE_PATHS.
+  // PHASE 0 FIX: Public routes that don't require authentication
+  const publicRoutes = ['/landing', '/auth'];
   const isAdmin = role === 'admin' || role === 'superadmin';
 
   const denyIfAdminOnly = (routePath: string): RouteDef | null => {
     const isAdminRoute = ADMIN_ROUTES.some((r) => routePath === r || routePath.startsWith(r + '/'));
-    // Block authenticated non-admin users from admin routes — they go to dashboard instead.
-    // Unauthenticated users are already redirected to /auth by the isPublicRoute
-    // check below.
-    if (isAdminRoute && isAuthenticated && !isAdmin) {
+    // This is the real authorization boundary — a non-admin must never mount
+    // Admin.tsx at all, not just see it render an "access denied" message
+    // inside the normal page content (which is all the previous check did).
+    if (isAdminRoute && !isAdmin) {
       return { path: '/', title: 'Dashboard', render: (n) => <Dashboard navigate={n} /> };
     }
     return null;
@@ -198,9 +160,9 @@ export function matchRoute(path: string, isAuthenticated: boolean = true, role: 
 
   const exact = ROUTES.find((r) => r.path === clean);
   if (exact) {
-    // If route requires auth but user not authenticated, return login page
-    if (!isAuthenticated && !isPublicRoute(clean)) {
-      return { path: '/auth', title: 'Sign in', render: (n) => <AuthPage /> };
+    // If route requires auth but user not authenticated, return landing page
+    if (!isAuthenticated && !publicRoutes.includes(clean)) {
+      return { path: '/landing', title: 'Welcome', render: (n) => <Landing navigate={n} /> };
     }
     return denyIfAdminOnly(clean) || exact;
   }
@@ -209,15 +171,15 @@ export function matchRoute(path: string, isAuthenticated: boolean = true, role: 
   const byPrefix = [...ROUTES].sort((a, b) => b.path.length - a.path.length).find((r) => r.path !== '/' && clean.startsWith(r.path + '/'));
   if (byPrefix) {
     // Check auth for prefix routes too
-    if (!isAuthenticated && !isPublicRoute(byPrefix.path)) {
-      return { path: '/auth', title: 'Sign in', render: (n) => <AuthPage /> };
+    if (!isAuthenticated && !publicRoutes.includes(byPrefix.path)) {
+      return { path: '/landing', title: 'Welcome', render: (n) => <Landing navigate={n} /> };
     }
     return denyIfAdminOnly(byPrefix.path) || byPrefix;
   }
 
-  // Default: if unauthenticated, go to login; otherwise dashboard
+  // Default: if unauthenticated, go to landing; otherwise dashboard
   if (!isAuthenticated) {
-    return { path: '/auth', title: 'Sign in', render: (n) => <AuthPage /> };
+    return { path: '/landing', title: 'Welcome', render: (n) => <Landing navigate={n} /> };
   }
   return { path: '/', title: 'Dashboard', render: (n) => <Dashboard navigate={n} /> };
 }

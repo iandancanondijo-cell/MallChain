@@ -1,20 +1,5 @@
-/**
- * @deprecated — RETIRED, NOT STARTED ANYMORE (index.js no longer requires
- * this file). This worker retried the operator's on-chain MsgAddLiquidity
- * for the Mallpoints convert flow, but that add can never succeed: the
- * operator account was never funded and MLCNS is an internal x/mlcoin
- * ledger token the x/dex bank-coin module cannot hold (see the long-form
- * notes in routes/mallpoints.js and services/reconciliationService.js).
- * The convert flow now settles liquidity directly in the Mongo ledger
- * ('mallpoints_convert' rows) and nothing enqueues to the
- * 'convert-liquidity-dlq' BullMQ queue anymore (no callers of
- * enqueueConvertLiquidityFailure remain). The file is kept only so the
- * historical `convert_dead_letters` Mongo collection can be inspected
- * against the original handler logic; delete it once the backlog is
- * triaged.
- */
 const { Worker } = require('bullmq')
-const { getBullMQConnection } = require('../queue/redis')
+const getRedisConnection = require('../queue/redis')
 const mongoose = require('mongoose')
 const { addLiquidityToPool } = require('../../controllers/liquidityController')
 const { recordLiquidityActivity } = require('../../services/liquidityActivityService')
@@ -25,8 +10,8 @@ const DLQ_COLLECTION = 'convert_dead_letters'
 const worker = new Worker(
   'convert-liquidity-dlq',
   async job => {
-    const { address, mlcoins, kesValue, poolId, firstFailedAt } = job.data
-    const attemptNumber = job.attemptsMade + 1  // use BullMQ's internal counter, not stale job data
+    const { address, mlcoins, kesValue, poolId, firstFailedAt, previousAttempts } = job.data
+    const attemptNumber = Number(previousAttempts || 0) + 1
 
     let liquidityResult = null
     try {
@@ -65,13 +50,8 @@ const worker = new Worker(
     }
   },
   {
-    connection: getBullMQConnection(),
+    connection: getRedisConnection(),
     concurrency: 2,
-    settings: {
-      lockDuration: 120000,     // 2 min — long enough for signAndBroadcast to complete
-      stalledInterval: 30000,
-      maxStalledCount: 0,       // stalled jobs fail immediately instead of re-queuing
-    },
   },
 )
 

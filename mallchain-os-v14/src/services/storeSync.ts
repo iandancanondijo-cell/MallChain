@@ -20,14 +20,14 @@
  * into memory and notifies subscribers WITHOUT re-persisting (the snapshot is
  * already on disk — re-persisting would just be a redundant write).
  *
- * Merge semantics: whole-document last-write-wins, with one exception — a
- * snapshot that claims a different signed-in account than this tab's verified
- * identity is dropped rather than applied (see `claimsAnotherAccount`). Every
- * `storage` event's `newValue` is already a complete, internally-consistent
- * snapshot as of the other tab's most recent commit (`store.commit()` persists
- * the entire AppState on every mutation; there is no field-level diffing
- * anywhere in this app), so nothing is gained by building conflict resolution
- * for a single-user wallet app.
+ * Merge semantics: whole-document last-write-wins. `store.commit()` always
+ * persists the entire AppState on every mutation (no field-level diffing
+ * exists anywhere in this app), so every `storage` event's `newValue` is
+ * already a complete, internally-consistent snapshot as of the other tab's
+ * most recent commit — the same last-write-wins behavior every slice already
+ * implicitly has today (two tabs mutating the same slice already have the
+ * second commit win). Not worth building conflict resolution for a
+ * single-user wallet app.
  *
  * Implementation details:
  * - Listens to 'storage' event to detect changes in other tabs/windows
@@ -53,6 +53,8 @@ export class StoreSync {
     if (this.isInitialized) {
       return;
     }
+
+    console.log('[StoreSync] Initializing cross-tab store synchronization');
 
     // Read session marker from localStorage on app startup
     this.syncAuthStateFromSession();
@@ -87,34 +89,24 @@ export class StoreSync {
    */
   private syncAuthStateFromSession = (): void => {
     try {
-      // Session policy (2026-11): 30 minutes of use → hard logout → 15-minute
-      // sign-in cooldown. The old silent auto-renew (refreshSession() fired
-      // from here whenever <10 minutes remained) defeated that policy by
-      // sliding the session forever, so it is REMOVED — the manual
-      // authService.refreshSession() remains available for explicit use.
-      //
-      // This tick does NOT arm the client-side cooldown any more. It used to
-      // write a 15-minute `login_cooldown_until` the moment the marker passed
-      // its expiry while the store still believed it was authed, but the
-      // backend only puts an account in cooldown when a request actually
-      // arrives on the expired token (see
-      // backend/src/middleware/sessionCooldown.js). A tab that was closed over
-      // the expiry, or a background tab whose polling is paused, reaches this
-      // line with no server-side lockout at all — and AuthPage replaces the
-      // sign-in form with a countdown whenever that marker exists, so the
-      // guess turned into a 15-minute lockout the user was not under, with no
-      // way to sign in. The mirror is now written only from the server's own
-      // answers: the 401 `session_expired` (errorHandler.ts) and the 423 on an
-      // early sign-in (authApi.ts).
       const isAuth = authService.isAuthenticated();
 
       if (isAuth) {
         if (!store.state.user.authed) {
+          console.log('[StoreSync] Session found and valid, updating auth state');
           store.state.user.authed = true;
           store.commit();
         }
+        // Proactively renew before the session actually expires, rather
+        // than waiting for a 401 mid-action to force a full re-login.
+        // authService.refreshSession() dedupes concurrent calls, so it's
+        // safe to just ask on every 3s tick while inside this window.
+        if (authService.isSessionExpiringSoon(600)) {
+          authService.refreshSession();
+        }
       } else {
         if (store.state.user.authed) {
+          console.log('[StoreSync] Session missing or invalid, clearing auth state');
           store.state.user.authed = false;
           store.commit();
         }
@@ -135,6 +127,7 @@ export class StoreSync {
   private syncStoreFromOsKey = (newValue: string | null): void => {
     if (newValue == null) {
       // Another tab called store.reset() — mirror that locally.
+      console.log('[StoreSync] OS_KEY cleared in another tab, resetting local store');
       store.reset();
       return;
     }
@@ -142,35 +135,13 @@ export class StoreSync {
     try {
       const parsed = JSON.parse(newValue) as AppState;
       if (parsed && parsed.version === 14) {
-        if (this.claimsAnotherAccount(parsed)) {
-          console.warn('[StoreSync] Ignored a snapshot from another tab that is signed in as a different account.');
-          return;
-        }
+        console.log('[StoreSync] OS_KEY changed in another tab, applying snapshot');
         store.applyExternalState(parsed);
       }
     } catch (error) {
       console.warn('[StoreSync] Ignoring corrupted OS_KEY snapshot from another tab:', (error as Error).message);
     }
   };
-
-  /**
-   * A snapshot only describes the same session when it agrees about who is
-   * signed in. Any same-origin tab can write OS_KEY — an older published
-   * bundle under /downloads/node/, or a second account signed in side by side —
-   * and last-write-wins on the whole document would paste that session's
-   * identity, wallet and balances over a tab whose identity the server just
-   * confirmed. A signed-out snapshot (no id, not authed) is still allowed
-   * through: that is what another tab's logout looks like, and the session
-   * marker carries the expiry regardless.
-   */
-  private claimsAnotherAccount(snapshot: AppState): boolean {
-    const local = store.state.user;
-    if (!local.authed || !local.id) return false;
-    const incoming = snapshot.user;
-    if (!incoming) return false;
-    if (incoming.id === local.id) return false;
-    return !!incoming.authed || !!incoming.id;
-  }
 
   /**
    * Handle external localStorage changes (e.g., from another tab).
@@ -183,6 +154,7 @@ export class StoreSync {
     // localStorage.clear() fires a single event with key === null — treat it as
     // both a token clear and an OS_KEY clear.
     if (event.key === null) {
+      console.log('[StoreSync] localStorage.clear() detected, resetting local store');
       store.reset();
       return;
     }
@@ -193,6 +165,7 @@ export class StoreSync {
     }
 
     if (event.key === SESSION_KEY) {
+      console.log('[StoreSync] Session marker changed in external window/tab, syncing auth state');
       this.syncAuthStateFromSession();
     }
   };
@@ -212,6 +185,8 @@ export class StoreSync {
     this.syncIntervalId = window.setInterval(() => {
       this.syncAuthStateFromSession();
     }, SYNC_INTERVAL_MS);
+
+    console.log(`[StoreSync] Periodic sync started (every ${SYNC_INTERVAL_MS}ms)`);
   }
 
   /**
@@ -221,6 +196,7 @@ export class StoreSync {
     if (this.syncIntervalId !== null) {
       window.clearInterval(this.syncIntervalId);
       this.syncIntervalId = null;
+      console.log('[StoreSync] Periodic sync stopped');
     }
   }
 

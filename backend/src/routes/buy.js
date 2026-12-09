@@ -4,6 +4,7 @@ const express = require('express');
 const router = express.Router();
 const MallcoinPurchase = require('../models/MallcoinPurchase');
 const MallcoinSale = require('../models/MallcoinSale');
+const { addLiquidityToPool } = require('../controllers/liquidityController');
 const { validate, schemas } = require('../middleware/validation');
 const axios = require('axios');
 const crypto = require('crypto');
@@ -17,44 +18,30 @@ const LiquidityReconciliation = require('../models/LiquidityReconciliation');
 const WithdrawalRequest = require('../models/WithdrawalRequest');
 const { getMarketPrice } = require('../services/mallcoinService');
 const { createBlockchainBreaker, createPaymentBackoff } = require('../utils/circuitBreaker');
-const { processMpesaCallback, describeFailure } = require('../services/mpesaCallbackService');
+const { processMpesaCallback } = require('../services/mpesaCallbackService');
 const { enqueueFailedCallback } = require('../mallwallet/queue/paymentCallbackQueue');
 const { getBuyGateStatus, requireDirectBuyUnlocked } = require('../services/buyGateService');
 const { checkSellLiquidity } = require('../services/sellGateService');
 const User = require('../models/user');
-const { blindIndex } = require('../utils/fieldEncryption');
 const WithdrawalAmlReview = require('../models/WithdrawalAmlReview');
 const { checkMinimumWithdrawal } = require('../services/withdrawalMinimumService');
 const { checkWeeklyWithdrawalLimit, WEEKLY_WITHDRAWAL_LIMIT } = require('../services/withdrawalRateLimitService');
 const { requireApprovedAmlReview, checkAndFlagStructuring, AML_WITHDRAWAL_THRESHOLD_KES } = require('../services/withdrawalAmlGateService');
-const { checkWalletWithdrawalAge, describeWalletAgeBlock } = require('../services/walletAgeService');
 const { holdForLiquidity } = require('../services/withdrawalLiquidityQueueService');
 const { executeSellSettlement } = require('../services/sellExecutionService');
 const verifyWebhookToken = require('../middleware/verifyWebhookToken');
-const requireAuth = require('../middleware/requireAuth');
 const { limiters } = require('../middleware/rateLimiter');
 const idempotency = require('../middleware/idempotency');
-const optionalAuth = require('../middleware/optionalAuth');
-const { ownsRecord, redactIdentity } = require('../utils/recordOwnership');
 const {
   recordBuyLiquidityActivity,
   recordWithdrawLiquidityActivity,
 } = require('../services/liquidityActivityService');
-const {
-  emitMlcnsPurchaseInitiated,
-  emitMlcnsPurchaseSuccessful,
-  emitMlcnsPurchaseFailed,
-  emitWithdrawalRequested,
-  userIdForAddress,
-} = require('../services/activityEvents');
-const { isPoolCapReached, getPoolCapStatus } = require('../services/liquidityPoolCapService');
 
 const {
   apiBaseUrl: SAFARICOM_API,
   consumerKey: SAFARICOM_KEY,
   consumerSecret: SAFARICOM_SECRET,
   businessShortCode: BUSINESS_SHORT_CODE,
-  tillNumber: MERCHANT_TILL,
   passkey: PASSKEY,
   stkCallbackUrl: CALLBACK_URL,
 } = config.payment.safaricom;
@@ -62,19 +49,15 @@ const {
 const safaricomBreaker = createBlockchainBreaker();
 const paymentBackoff = createPaymentBackoff();
 
+const makePaymentId = () => {
+  // Generate cryptographically random payment ID to prevent enumeration attacks
+  const randomBytes = crypto.randomBytes(16);
+  const randomHex = randomBytes.toString('hex').toUpperCase();
+  return `PAY${randomHex}`;
+};
+
 function isStkConfigured() {
   return Boolean(SAFARICOM_KEY && SAFARICOM_SECRET && PASSKEY && BUSINESS_SHORT_CODE);
-}
-
-/**
- * Email the holder of a wallet address about a wallet activity (fire-and-forget).
- * A notification failure — or a wallet with no linked account — must never
- * affect the payment flow that already succeeded.
- */
-function notifyHolder(walletAddress, emit, data) {
-  userIdForAddress(walletAddress)
-    .then((uid) => uid && emit(uid, data))
-    .catch(() => {});
 }
 
 function isPayoutConfigured() {
@@ -113,10 +96,10 @@ function buildStkBody(purchase, phone, amount, description) {
     BusinessShortCode: BUSINESS_SHORT_CODE,
     Password: password,
     Timestamp: timestamp,
-    TransactionType: 'CustomerBuyGoodsOnline',
+    TransactionType: 'CustomerPayBillOnline',
     Amount: Number(amount),
     PartyA: phone,
-    PartyB: MERCHANT_TILL,
+    PartyB: BUSINESS_SHORT_CODE,
     PhoneNumber: phone,
     CallBackURL: CALLBACK_URL,
     AccountReference: purchase.mpesaRef || purchase.quoteId,
@@ -165,10 +148,7 @@ async function initiateMpesaRequest(purchase, phone, amount, description) {
       throw err;
     }
 
-    // STK push Amount must be the fiat (KES) amount, not the MLCNS amount.
-    // The `amount` parameter here is MLCNS (from the frontend), but Safaricom
-    // charges in KES. Use purchase.fiatAmount which was set during /reserve.
-    const stkBody = buildStkBody(purchase, phone, purchase.fiatAmount, description);
+    const stkBody = buildStkBody(purchase, phone, amount, description);
     const stkRes = await paymentBackoff.execute(async () => {
       try {
         return await axios.post(
@@ -186,31 +166,8 @@ async function initiateMpesaRequest(purchase, phone, amount, description) {
     }, 'stkpush');
 
     const resp = stkRes.data || {};
-    // Daraja answers HTTP 200 even when it refuses to deliver the push
-    // (ResponseCode '1' plus an errorCode like 40400 / ER0017). Treating any
-    // 200 as success left the UI polling a quote that would never be paid for.
-    const responseCode = String(resp.ResponseCode ?? resp.responseCode ?? '');
     const checkoutId = resp.CheckoutRequestID || resp.checkoutRequestID || '';
-    if (responseCode !== '0' || !checkoutId) {
-      // Raw Daraja text ("Invalid Access Laptop MSISDN", "SDK Certifacte
-      // Unauthorised") reads to a buyer like a mistake they made, so put it
-      // through the same translator the async callback uses and keep the
-      // original only as the trailing Safaricom note.
-      const message = describeFailure(resp.ErrorMessage || resp.ResultDesc || '');
-      purchase.reason = message;
-      await purchase.save();
-      notifyHolder(purchase.walletAddress, emitMlcnsPurchaseFailed, {
-        user_safe_reason: message,
-        payment_status: 'not delivered',
-      });
-      const err = new Error(message);
-      err.status = 400;
-      err.expose = true;
-      err.darajaCode = responseCode || undefined;
-      throw err;
-    }
-
-    const paymentId = checkoutId;
+    const paymentId = checkoutId || makePaymentId();
 
     addPaymentIdToPurchase(purchase, paymentId);
     purchase.status = 'payment_initiated';
@@ -222,12 +179,6 @@ async function initiateMpesaRequest(purchase, phone, amount, description) {
       providerMode: 'live',
       note: 'Safaricom STK push initiated for buy flow.',
       metadata: { safaricomResponse: resp },
-    });
-    notifyHolder(purchase.walletAddress, emitMlcnsPurchaseInitiated, {
-      mlcns_amount: purchase.amount,
-      payment_amount: purchase.fiatAmount,
-      payment_currency: purchase.currency || 'KES',
-      purchase_status: 'awaiting PIN on your phone',
     });
 
     return { ok: true, paymentId, status: 'payment_initiated', raw: resp, providerMode: 'live' };
@@ -252,7 +203,7 @@ function paymentSummary(purchase) {
     quoteId: purchase.quoteId,
     paymentId: purchase.paymentId || purchase.paymentIds?.[purchase.paymentIds.length - 1] || null,
     walletAddress: purchase.walletAddress,
-    phone: MallcoinPurchase.decryptPhone(purchase).phone,
+    phone: purchase.phone,
     amountMlcns: purchase.amount,
     amountKes: purchase.fiatAmount,
     currency: purchase.currency || 'KES',
@@ -320,7 +271,7 @@ async function saleSummary(sale) {
     saleId: sale.saleId,
     sellerAddress: sale.sellerAddress,
     amountMlcns: sale.amount,
-    phone: MallcoinSale.decryptPhone(sale).phone || null,
+    phone: sale.phone || null,
     status: sale.status,
     overallStatus:
       payout?.payoutStatus === 'succeeded'
@@ -346,11 +297,7 @@ async function saleSummary(sale) {
 
 router.get('/config', async (_req, res) => {
   const keys = config.payment.envPlacement || [];
-  const [gate, price, capStatus] = await Promise.all([
-    getBuyGateStatus(),
-    getMarketPrice(),
-    getPoolCapStatus(),
-  ]);
+  const [gate, price] = await Promise.all([getBuyGateStatus(), getMarketPrice()]);
   return res.json({
     ok: true,
     provider: 'safaricom_mpesa',
@@ -379,36 +326,35 @@ router.get('/config', async (_req, res) => {
       thresholdKes: gate.thresholdKes,
       reserveKes: gate.reserveKes,
     },
-    liquidityPool: {
-      capReached: capStatus.reached,
-      currentKes: capStatus.currentKes,
-      capKes: capStatus.capKes,
-      remainingKes: capStatus.remainingKes,
-      utilizationPercent: capStatus.utilizationPercent,
-    },
   });
 });
 
-// The MLCN/KES pool is the credited-purchase ledger itself (see
-// liquidityController.fetchLedgerPoolReserves): a buy that reaches status
-// 'credited' has already added its real KES + MLCNS pair to the pool, so
-// there is no separate on-chain step. The previous x/dex MsgAddLiquidity
-// could never carry the real pair — MLCNS is an internal x/mlcoin ledger
-// token and the KES-side bank denom was never minted — and the operator
-// account was never funded, so it failed on every single purchase.
-async function applyLiquidityAfterCredit(purchase, mlcnsAmount) {
+async function applyLiquidityAfterCredit(purchase, creditAddress, mlcnsAmount) {
   const fiatAmount = Number(purchase.fiatAmount || 0);
   if (fiatAmount <= 0) return null;
 
+  const liquidityResult = await addLiquidityToPool({
+    poolId: 2,
+    amount0: mlcnsAmount,
+    amount1: fiatAmount,
+    userAddress: creditAddress,
+  });
+
   purchase.liquidityAdded = true;
+  purchase.lpTokens = Number(liquidityResult.lpTokens) || 0;
   purchase.liquidityPoolId = 2;
   await recordBuyLiquidityActivity('liquidity_added', purchase, {
     status: 'success',
     poolId: 2,
-    note: 'Liquidity tracked via the credited-purchase ledger after fiat buy settlement.',
-    metadata: { mlcnsAmount, fiatAmount },
+    lpTokens: Number(liquidityResult.lpTokens) || 0,
+    liquidityTxHash: liquidityResult.txHash,
+    note: 'Liquidity was added to the linked pool after fiat buy settlement.',
+    metadata: {
+      shareOfPool: liquidityResult.shareOfPool,
+      userPosition: liquidityResult.userPosition,
+    },
   });
-  return { success: true, ledgerTracked: true };
+  return liquidityResult;
 }
 
 async function handleReservedCredit({ quoteId, walletAddress, creditMlcns }) {
@@ -478,7 +424,7 @@ async function handleReservedCredit({ quoteId, walletAddress, creditMlcns }) {
 
   let liquidityResult = null;
   try {
-    liquidityResult = await applyLiquidityAfterCredit(purchase, mlcnsAmount);
+    liquidityResult = await applyLiquidityAfterCredit(purchase, creditAddress, mlcnsAmount);
   } catch (liqErr) {
     logger.warn('buy', 'liquidity pool add failed', { error: liqErr.message || String(liqErr) });
     purchase.liquidityAdded = false;
@@ -493,15 +439,6 @@ async function handleReservedCredit({ quoteId, walletAddress, creditMlcns }) {
   }
 
   await purchase.save();
-
-  notifyHolder(creditAddress, emitMlcnsPurchaseSuccessful, {
-    mlcns_amount: mlcnsAmount,
-    payment_amount: purchase.fiatAmount,
-    payment_currency: purchase.currency || 'KES',
-    purchase_reference: result.transfer?.txHash || purchase.mpesaRef,
-    mlcns_balance: result.balance?.availableDisplay,
-  });
-
   return { ok: true, success: true, txHash: result.transfer?.txHash, balance: result.balance, liquidity: liquidityResult };
 }
 
@@ -510,33 +447,9 @@ async function handleReservedCredit({ quoteId, walletAddress, creditMlcns }) {
 // A client retry (timeout, double-tap) previously meant a second
 // MallcoinPurchase record reserved for the same intent — same failure
 // mode withdraw.js's /mpesa already guards against with an Idempotency-Key.
-router.post('/reserve', limiters.financial, requireAuth(), idempotency({ required: true }), requireDirectBuyUnlocked(), validate(schemas.buyReserve), async (req, res) => {
+router.post('/reserve', limiters.financial, idempotency({ required: true }), requireDirectBuyUnlocked(), validate(schemas.buyReserve), async (req, res) => {
   try {
-    // Check if liquidity pool cap has been reached
-    const capReached = await isPoolCapReached();
-    if (capReached) {
-      const capStatus = await getPoolCapStatus();
-      return res.status(403).json({
-        error: 'Direct Mallcoin purchases are temporarily unavailable. The liquidity pool has reached its capacity limit. You can still acquire Mallcoins by converting from Mallpoints.',
-        code: 'liquidity_pool_cap_reached',
-        details: {
-          currentKes: capStatus.currentKes,
-          capKes: capStatus.capKes,
-          utilizationPercent: capStatus.utilizationPercent,
-          message: 'Pool is at capacity. Please convert Mallpoints to Mallcoins instead.',
-        },
-      });
-    }
-
     const { amount, fiat, currency, walletAddress, phone } = req.validatedBody;
-
-    // Wallet-first (Gate 61.1): credit only lands when the address maps to a
-    // User — a quote for an unlinked address means real M-Pesa money paid
-    // into a wallet nobody can ever see.
-    const owner = await User.findOne({ walletAddress_blind: blindIndex(walletAddress) }).select('_id').lean();
-    if (!owner || String(owner._id) !== String(req.user._id)) {
-      return res.status(403).json({ error: 'wallet address is not linked to your account' });
-    }
 
     const quoteId = crypto.randomBytes(12).toString('hex');
     const mpesaRef = 'MLCNS' + Date.now();
@@ -576,8 +489,8 @@ router.post('/reserve', limiters.financial, requireAuth(), idempotency({ require
       quote: paymentSummary(purchase),
     });
   } catch (e) {
-    logger.error('buy', { route: req.originalUrl, error: e.message || String(e) });
-    res.status(500).json({ error: 'internal error' });
+    logger.error('buy', 'buy reserve error', e);
+    res.status(500).json({ error: e.message });
   }
 });
 
@@ -602,20 +515,15 @@ router.post('/mpesa', limiters.financial, idempotency({ required: true }), requi
       currency: purchase.currency,
     });
   } catch (e) {
-    logger.error('buy', { route: req.originalUrl, error: e.message || String(e) });
-    if (e.expose) return res.status(400).json({ error: e.message, darajaCode: e.darajaCode });
-    if (e.status === 503) return res.status(503).json({ error: e.message });
-    if (e.response && e.response.status < 500) {
-      return res.status(400).json({ error: e.response.data?.errorMessage || 'Safaricom rejected the payment request' });
-    }
-    res.status(500).json({ error: 'internal error' });
+    logger.error('buy', 'M-Pesa initiate error', e);
+    res.status(500).json({ error: e.message });
   }
 });
 
 // Check payment status
-router.get('/status/:paymentId', optionalAuth, async (req, res) => {
+router.get('/status/:paymentId', async (req, res) => {
   try {
-    const { error, value } = schemas.buyStatusParam.validate(req.params);
+    const { error, value } = schemas.buyStatusParamSchema.validate(req.params);
     if (error) {
       return res.status(400).json({ error: error.details?.[0]?.message || 'Invalid payment id' });
     }
@@ -627,11 +535,10 @@ router.get('/status/:paymentId', optionalAuth, async (req, res) => {
       ]
     });
     if (!purchase) return res.json({ status: 'unknown', providerMode: getProviderMode() });
-    const summary = paymentSummary(purchase);
-    return res.json(ownsRecord(req.user, purchase) ? summary : redactIdentity(summary));
+    return res.json(paymentSummary(purchase));
   } catch (e) {
-    logger.error('buy', { route: req.originalUrl, error: e.message || String(e) });
-    res.json({ status: 'error', reason: 'internal error', providerMode: getProviderMode() });
+    logger.error('buy', 'status check error', e);
+    res.json({ status: 'error', reason: e.message, providerMode: getProviderMode() });
   }
 });
 
@@ -670,9 +577,9 @@ router.post('/credit', limiters.financial, validate(schemas.buyCredit), async (r
     const response = await handleReservedCredit({ quoteId, walletAddress, creditMlcns });
     return res.json(response);
   } catch (e) {
-    logger.error('buy', { route: req.originalUrl, error: e.message || String(e) });
+    logger.error('buy', 'credit error', e);
     const status = e.status || 500;
-    res.status(status).json({ error: status === 400 ? 'invalid request' : 'internal error' });
+    res.status(status).json({ error: e.message });
   }
 });
 
@@ -721,10 +628,7 @@ router.get('/sell/preview', async (req, res) => {
     const amlCheck = sellerAddress
       ? await requireApprovedAmlReview(sellerAddress, estimatedKes)
       : { ok: true, required: false, thresholdKes: AML_WITHDRAWAL_THRESHOLD_KES, reviewId: null, reviewStatus: 'none' };
-    const walletLinked = sellerAddress ? Boolean(await User.findOne({ walletAddress_blind: blindIndex(sellerAddress) }).select('_id').lean()) : false;
-    // Wallet-age rule (services/walletAgeService.js) — reported here so the
-    // withdrawal screen can name the unlock date instead of failing on submit.
-    const walletAgeCheck = await checkWalletWithdrawalAge(sellerAddress);
+    const walletLinked = sellerAddress ? Boolean(await User.findOne({ walletAddress: sellerAddress }).select('_id').lean()) : false;
     const liquidityCheck = await checkSellLiquidity(estimatedKes);
 
     const burnPercentage = 30; // default applied burn rate — see burnCalculator.js, actual split confirmed at settlement time
@@ -749,16 +653,6 @@ router.get('/sell/preview', async (req, res) => {
         walletLinked,
         reviewStatus: amlCheck.reviewStatus,
       },
-      walletAge: {
-        ok: walletAgeCheck.ok,
-        code: walletAgeCheck.code,
-        minimumDays: walletAgeCheck.minimumDays,
-        ageDays: walletAgeCheck.ageDays,
-        reference: walletAgeCheck.reference,
-        referenceAt: walletAgeCheck.referenceAt,
-        unlockAt: walletAgeCheck.unlockAt,
-        walletLinked: walletAgeCheck.walletLinked,
-      },
       liquidity: {
         ok: liquidityCheck.ok,
         reserveKes: liquidityCheck.reserveKes,
@@ -772,8 +666,8 @@ router.get('/sell/preview', async (req, res) => {
       liquidityError: liquidityCheck.ok ? null : liquidityCheck.error,
     });
   } catch (e) {
-    logger.error('buy', { route: req.originalUrl, error: e.message || String(e) });
-    return res.status(500).json({ error: 'internal error' });
+    logger.error('buy', 'sell preview error', e);
+    return res.status(500).json({ error: e.message || 'preview failed' });
   }
 });
 
@@ -808,20 +702,6 @@ router.post('/sell', limiters.financial, validate(schemas.sell), async (req, res
         error: `Minimum withdrawal is ${minimumCheck.minimumKes} KES-equivalent — this amount is short by ${minimumCheck.shortfallKes} KES.`,
         code: 'below_minimum_withdrawal',
         details: minimumCheck,
-      });
-    }
-
-    // Wallet-age withdrawal rule (product owner, 2026-11-11): a wallet cannot
-    // cash out until it has been attached to the platform for
-    // WITHDRAWAL_MIN_WALLET_AGE_DAYS (29 by default) — regardless of balance.
-    // Checked before the weekly counter and before anything is written, so a
-    // refused cash-out neither burns a slot nor leaves a phantom request.
-    const walletAgeCheck = await checkWalletWithdrawalAge(sellerAddress);
-    if (!walletAgeCheck.ok) {
-      return res.status(403).json({
-        error: describeWalletAgeBlock(walletAgeCheck),
-        code: walletAgeCheck.code,
-        details: walletAgeCheck,
       });
     }
 
@@ -881,13 +761,6 @@ router.post('/sell', limiters.financial, validate(schemas.sell), async (req, res
       note: 'Wallet cash-out registered for pool-linked fiat settlement tracking.',
     });
 
-    notifyHolder(sellerAddress, emitWithdrawalRequested, {
-      amount: Number(amount),
-      asset: 'MLCNS',
-      destination_short: 'Safaricom M-Pesa',
-      reference_id: withdrawalId,
-    });
-
     if (amlCheck.reviewId) {
       // Single-use: this approved review is now spent on this withdrawal
       // and can't cover a later, separate attempt.
@@ -911,8 +784,8 @@ router.post('/sell', limiters.financial, validate(schemas.sell), async (req, res
     });
     return res.status(result.status).json(result.body);
   } catch (e) {
-    logger.error('buy', { route: req.originalUrl, error: e.message || String(e) });
-    return res.status(500).json({ error: 'internal error' });
+    logger.error('buy', 'sell error', e);
+    return res.status(500).json({ error: e.message });
   }
 });
 
@@ -935,19 +808,6 @@ router.post('/sell/:saleId/resign', limiters.financial, async (req, res) => {
       return res.status(409).json({ error: `This withdrawal isn't awaiting a re-sign (current status: ${withdrawal.status})` });
     }
 
-    // Same wallet-age rule as POST /sell — a held withdrawal must not be able
-    // to re-enter the queue by presenting a fresh signature, otherwise the
-    // 29-day clock would be a one-time submission check instead of a real
-    // block on the cash-out.
-    const resignAgeCheck = await checkWalletWithdrawalAge(withdrawal.walletAddress || sale.sellerAddress);
-    if (!resignAgeCheck.ok) {
-      return res.status(403).json({
-        error: `This wallet can't be re-queued for cash-out yet${resignAgeCheck.ageDays == null ? '' : ` (${resignAgeCheck.ageDays} of ${resignAgeCheck.minimumDays} days)`}.`,
-        code: resignAgeCheck.code,
-        details: resignAgeCheck,
-      });
-    }
-
     sale.status = 'queued_liquidity';
     sale.pendingTxBytes = txBytes; // encrypted on save via MallcoinSale's pre-save hook
     sale.pendingTxBytesSetAt = new Date();
@@ -967,12 +827,12 @@ router.post('/sell/:saleId/resign', limiters.financial, async (req, res) => {
 
     return res.json({ ok: true, saleId: sale.saleId, withdrawalId: withdrawal.withdrawalId, status: withdrawal.status });
   } catch (e) {
-    logger.error('buy', { route: req.originalUrl, error: e.message || String(e) });
-    return res.status(500).json({ error: 'internal error' });
+    logger.error('buy', 'sell resign error', e);
+    return res.status(500).json({ error: e.message || 'resign failed' });
   }
 });
 
-router.get('/sell/status/:saleId', optionalAuth, async (req, res) => {
+router.get('/sell/status/:saleId', async (req, res) => {
   try {
     const { error, value } = schemas.sellStatusParam.validate(req.params);
     if (error) {
@@ -983,11 +843,10 @@ router.get('/sell/status/:saleId', optionalAuth, async (req, res) => {
     if (!sale) {
       return res.status(404).json({ error: 'sale not found' });
     }
-    const summary = await saleSummary(sale);
-    return res.json(ownsRecord(req.user, sale) ? summary : redactIdentity(summary));
+    return res.json(await saleSummary(sale));
   } catch (e) {
-    logger.error('buy', { route: req.originalUrl, error: e.message || String(e) });
-    return res.status(500).json({ error: 'internal error' });
+    logger.error('buy', 'sell status error', e);
+    return res.status(500).json({ error: e.message || 'cash-out status failed' });
   }
 });
 

@@ -16,11 +16,7 @@ import { useState, useCallback, useMemo, useEffect } from 'react';
 import { store } from '../store/store';
 import { useStoreVersion, fmtNum, StatusChip, toast } from '../components/ui';
 import { useTransactionData } from '../hooks/useTransactionData';
-import { useTxTypes } from '../hooks/useTxTypes';
-import { txIcon, txTimeText, txTitle } from '../utils/txPresentation';
-import { LoadingState } from '../components/LoadingState';
 import { TransactionDetailModal } from '../features/wallet/TransactionDetailModal';
-import { AddressIdentity } from '../components/WalletIdentity';
 import { type Transaction } from '../services/walletApi';
 import '../styles/transaction-history.css';
 
@@ -41,7 +37,6 @@ interface FilterState {
 export default function TransactionHistory() {
   useStoreVersion();
   const st = store.state;
-  const txTypes = useTxTypes();
 
   // Task 14.2: Sortable columns state
   const [sortColumn, setSortColumn] = useState<SortColumn>(null);
@@ -164,8 +159,8 @@ export default function TransactionHistory() {
     if (!sortColumn) return filteredByDate;
 
     const sorted = [...filteredByDate].sort((a, b) => {
-      let aVal: string | number = '';
-      let bVal: string | number = '';
+      let aVal: any;
+      let bVal: any;
 
       if (sortColumn === 'amount') {
         aVal = a.amount;
@@ -190,34 +185,23 @@ export default function TransactionHistory() {
 
   /**
    * Task 14.6: Export transactions as CSV
-   *
-   * `type` is the direction and `tx_type` the published category — a stake and
-   * a transfer are both 'send' on the first axis alone. An unknown timestamp
-   * exports as blank rather than 1970-01-01, which a spreadsheet would accept
-   * as a real date.
    */
   const exportCsv = useCallback(() => {
-    const cell = (value: string | number | undefined | null) => {
-      const text = String(value ?? '').replace(/,/g, ' ');
-      return /"/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
-    };
-    const rows = [['id', 'type', 'tx_type', 'amount', 'asset', 'status', 'from', 'to', 'fee', 'note', 'timestamp', 'block'].join(',')];
+    const rows = [['id', 'type', 'amount', 'asset', 'status', 'from', 'to', 'fee', 'note', 'timestamp'].join(',')];
     sortedTransactions.forEach((t) =>
       rows.push(
         [
           t.id,
           t.type,
-          t.txType,
           t.amount,
           t.asset,
           t.status,
           t.from || '',
           t.to || '',
           t.fee || '',
-          t.note || '',
-          t.ts > 0 ? new Date(t.ts).toISOString() : '',
-          t.blockNumber ?? '',
-        ].map(cell).join(',')
+          (t.note || '').replace(/,/g, ' '),
+          new Date(t.ts).toISOString(),
+        ].join(',')
       )
     );
     const blob = new Blob([rows.join('\n')], { type: 'text/csv' });
@@ -241,19 +225,40 @@ export default function TransactionHistory() {
 
   /**
    * Task 14.5: Get block explorer URL
-   * Uses the backend explorer proxy to look up tx details.
    */
   const getBlockExplorerUrl = (txHash: string | undefined) => {
     if (!txHash) return null;
-    return `#/explorer?tx=${txHash}`;
+    return `https://explorer.mallchain.io/tx/${txHash}`;
   };
+
+  /**
+   * Loading skeleton component
+   */
+  const TransactionSkeleton = () => (
+    <div className="tx-row" style={{ opacity: 0.5 }}>
+      <span style={{ fontSize: 15 }}>⋯</span>
+      <div className="tx-info">
+        <div style={{ backgroundColor: 'var(--bg-2)', height: '16px', borderRadius: '4px', width: '200px' }} />
+        <div
+          style={{
+            backgroundColor: 'var(--bg-2)',
+            height: '12px',
+            borderRadius: '4px',
+            width: '150px',
+            marginTop: '8px',
+          }}
+        />
+      </div>
+      <div style={{ backgroundColor: 'var(--bg-2)', height: '20px', borderRadius: '4px', width: '80px' }} />
+    </div>
+  );
 
   return (
     <div className="page-transaction-history">
       {/* Task 14.1: Page header with title and subtitle */}
       <div className="view-head">
         <div>
-          <h1 className="text-gradient">Transaction History</h1>
+          <h1>Transaction History</h1>
           <span className="sub">
             {sortedTransactions.length} of {total} transactions
             {searchQuery && ` (searching: "${searchQuery}")`}
@@ -293,11 +298,6 @@ export default function TransactionHistory() {
       {/* Task 14.3: Advanced filtering */}
       <div className="filter-section">
         <div className="filter-row">
-          {/* The options are the server's own category table (GET
-              /api/tx/types), not a list kept here: this select used to offer
-              'claim' and 'escrow' that /api/tx/history could never return, and
-              now that the endpoint validates `type`, an invented value would be
-              a 400 rather than an empty page. */}
           <select
             className="input"
             value={filters.type}
@@ -305,27 +305,18 @@ export default function TransactionHistory() {
               setFilters({ ...filters, type: e.target.value });
               setPage(1);
             }}
-            title={txTypes.error || 'Filter by transaction type'}
+            title="Filter by transaction type"
           >
             <option value="">All types</option>
-            <optgroup label="Direction">
-              {txTypes.directions.map((direction) => (
-                <option key={direction} value={direction}>
-                  {direction === 'send' ? 'Sent by this wallet' : 'Received by this wallet'}
-                </option>
-              ))}
-            </optgroup>
-            {txTypes.types.length > 0 && (
-              <optgroup label="Category">
-                {txTypes.types
-                  .filter((entry) => !txTypes.directions.includes(entry.value))
-                  .map((entry) => (
-                    <option key={entry.value} value={entry.value} title={entry.description}>
-                      {entry.label}
-                    </option>
-                  ))}
-              </optgroup>
-            )}
+            <option value="send">Send</option>
+            <option value="receive">Receive</option>
+            <option value="swap">Swap</option>
+            <option value="stake">Stake</option>
+            <option value="unstake">Unstake</option>
+            <option value="reward">Reward</option>
+            <option value="penalty">Penalty</option>
+            <option value="claim">Claim</option>
+            <option value="escrow">Escrow</option>
           </select>
 
           <select
@@ -382,7 +373,7 @@ export default function TransactionHistory() {
           <div className="filter-indicator">
             <span className="badge">Filters active: {
               [
-                filters.type && `type=${txTypes.types.find((entry) => entry.value === filters.type)?.label ?? filters.type}`,
+                filters.type && `type=${filters.type}`,
                 filters.status && `status=${filters.status}`,
                 filters.dateFrom && `from=${filters.dateFrom}`,
                 filters.dateTo && `to=${filters.dateTo}`,
@@ -393,9 +384,13 @@ export default function TransactionHistory() {
       </div>
 
       {/* Transaction list card */}
-      <div className="card transaction-list-card card-glow bg-gradient-card">
+      <div className="card transaction-list-card">
         {loading && sortedTransactions.length === 0 ? (
-          <LoadingState fill />
+          <>
+            {[1, 2, 3, 4, 5].map((i) => (
+              <TransactionSkeleton key={i} />
+            ))}
+          </>
         ) : sortedTransactions.length === 0 ? (
           <div className="empty" style={{ color: 'var(--txt-3)', padding: 26, textAlign: 'center' }}>
             {searchQuery ? 'No transactions match your search.' : 'No transactions found. Send or receive MALL to get started.'}
@@ -434,8 +429,6 @@ export default function TransactionHistory() {
             {sortedTransactions.map((t) => {
               const blockExplorerUrl = getBlockExplorerUrl(t.hash);
               const shortHash = formatHashForDisplay(t.hash);
-              // The other side of this transfer, whichever end the record names.
-              const party = t.type === 'receive' ? t.from : (t.to || t.from);
 
               return (
                 <div
@@ -444,22 +437,18 @@ export default function TransactionHistory() {
                   onClick={() => setSelectedTxId(t.id)}
                   style={{ cursor: 'pointer' }}
                 >
-                  {/* Transaction type icon — the category the server
-                      published, not a fragment match done here. */}
-                  <span className="tx-icon" title={t.txTypeLabel}>{txIcon(t)}</span>
+                  {/* Transaction type icon */}
+                  <span className="tx-icon" title={t.type}>
+                    {t.type === 'send' ? '➤' : t.type === 'receive' ? '⬇' : t.type === 'swap' ? '⇄' : t.type === 'stake' || t.type === 'unstake' ? '📌' : t.type === 'reward' ? '✦' : t.type === 'penalty' ? '⚠' : '📋'}
+                  </span>
 
                   {/* Transaction info */}
                   <div className="tx-info grow">
                     <div className="tx-title">
-                      {txTitle(t)} · {fmtNum(t.amount)} {t.asset}
+                      {t.type.charAt(0).toUpperCase() + t.type.slice(1)} · {fmtNum(t.amount)} {t.asset}
                     </div>
                     <div className="tx-detail mono">
-                      {t.note
-                        ? t.note
-                        : party
-                          ? <AddressIdentity address={party} label={t.type === 'receive' ? 'From' : 'To'} size={18} />
-                          : (shortHash || '')}
-                      {' · '}{txTimeText(t.ts)}
+                      {t.note || t.to || t.from || shortHash || ''} · {new Date(t.ts).toLocaleString()}
                     </div>
                   </div>
 
@@ -468,10 +457,9 @@ export default function TransactionHistory() {
                     {fmtNum(t.amount)} {t.asset}
                   </div>
 
-                  {/* Date column — a blank rather than 01/01/1970 when the
-                      node gave no readable timestamp (ts === 0). */}
+                  {/* Date column */}
                   <div className="tx-date">
-                    {t.ts > 0 ? new Date(t.ts).toLocaleDateString() : '—'}
+                    {new Date(t.ts).toLocaleDateString()}
                   </div>
 
                   {/* Status chip */}
@@ -534,7 +522,6 @@ export default function TransactionHistory() {
         transactionId={selectedTxId || ''}
         isOpen={selectedTxId !== null}
         onClose={() => setSelectedTxId(null)}
-        address={st.wallet.address}
       />
     </div>
   );

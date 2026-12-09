@@ -1,27 +1,18 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { store } from '../../store/store';
-import { useStoreVersion, toast, fmtMoney, fmtUnitPrice } from '../../components/ui';
+import { useStoreVersion, toast } from '../../components/ui';
 import { sendMallcoinTransfer, MallcoinTxError } from '../../services/mallcoinTx';
-import { receiveApi, ReceiveAmountMismatchError, type ReceiveIntentView } from '../../services/receiveApi';
-import { RateLimitError, markPinChallengeLocked } from '../../services/api';
 import { isValidMallAddress } from '../../services/wallet';
 import { faucetApi } from '../../services/faucetApi';
 import { requestMnemonic } from '../../services/mnemonicAccess';
-import { authService } from '../../services/auth';
 import { useWizard } from '../../hooks/useWizard';
 import { useWalletData } from '../../hooks/useWalletData';
-import { useLivePrice } from '../../hooks/useLivePrice';
-import { useCurrencyConverter } from '../../services/currency';
-import { AddressIdentity } from '../../components/WalletIdentity';
 import { loadAddressBook } from '../../services/addressBookStore';
-import {
-  ArrowUpRight, Send, CheckCircle2, AlertTriangle, Shield,
-  ArrowRight, User, Hash, Coins, Zap, ChevronRight, ExternalLink
-} from 'lucide-react';
 
 const SEND_STEPS = ['recipient', 'review', 'authorize', 'broadcast'] as const;
 type SendStep = typeof SEND_STEPS[number];
 
+/** Recipient/amount/fee draft — non-sensitive, worth resuming even across a full browser restart. */
 type SendData = {
   addr: string;
   amount: string;
@@ -29,26 +20,17 @@ type SendData = {
 };
 const INITIAL_SEND_DATA: SendData = { addr: '', amount: '', fee: 0.05 };
 
-const STEP_META = [
-  { key: 'recipient', label: 'Recipient', icon: User },
-  { key: 'review', label: 'Review', icon: Hash },
-  { key: 'authorize', label: 'Sign', icon: Shield },
-  { key: 'broadcast', label: 'Sent', icon: CheckCircle2 },
-] as const;
-
-/** Send MALL — full flow with glassmorphism step wizard. */
+/** Send MALL — full flow: address validation → amount + fee → review → sign → broadcast. */
 export default function WalletSend() {
   useStoreVersion();
   const st = store.state;
   useWalletData(st.wallet.address || null);
 
-  // Live MLCNS market price (KES midpoint from the on-chain oracle, the one
-  // canonical source via useLivePrice) converted into the user's display
-  // currency — the Send page shows the real-world value of what's being sent.
-  const price = useLivePrice();
-  const midKes = price.midKes;
-  const toDisplay = useCurrencyConverter(st.prefs.currency);
-
+  // Draft (recipient/amount/fee) persists via the durable tier — losing a
+  // partially-filled send to an accidental reload is bad UX and there's no
+  // secret in it. The mnemonic-word authorize answer below is never put in
+  // this wizard's data — it's read straight from the DOM at submit time and
+  // must never be persisted.
   const wizard = useWizard<SendStep, SendData>({
     key: 'walletSend',
     tier: 'durable',
@@ -66,270 +48,59 @@ export default function WalletSend() {
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   const [txHash, setTxHash] = useState('');
+
   const [gasError, setGasError] = useState(false);
-  // Confirmation truth for the Sent step: what waitForConfirmation actually
-  // resolved with (block height / timestamp), or that the broadcast settled
-  // but confirmation timed out (confirmed: false — honest "still pending"
-  // copy, never a failure).
-  const [confirmation, setConfirmation] = useState<{
-    confirmed: boolean;
-    height?: string;
-    timestamp?: string;
-  } | null>(null);
-  // Backend 429 (financialLimiter/readLimiter): epoch ms until which the send
-  // is throttled. While it runs the Authorize button is disabled with a live
-  // countdown and the PIN modal must NOT open or accept input — retrying
-  // would re-prompt the PIN and burn attempt budgets for a request that
-  // cannot succeed.
-  const [rateLimitedUntil, setRateLimitedUntil] = useState(0);
-  const [rateLimitRemaining, setRateLimitRemaining] = useState(0);
-
-  useEffect(() => {
-    if (rateLimitedUntil <= Date.now()) {
-      setRateLimitRemaining(0);
-      return;
-    }
-    const tick = () => {
-      const remaining = Math.max(0, Math.ceil((rateLimitedUntil - Date.now()) / 1000));
-      setRateLimitRemaining(remaining);
-      if (remaining === 0) {
-        setRateLimitedUntil(0);
-        markPinChallengeLocked(0, '');
-      }
-    };
-    tick();
-    const id = window.setInterval(tick, 1000);
-    return () => window.clearInterval(id);
-  }, [rateLimitedUntil]);
-
-  const rateLimitClock = (seconds: number) =>
-    `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
-  // Sign-step link handling: since the multi-wallet update, the account↔
-  // wallet link is NOT a hard gate — the backend authorizes any broadcast
-  // whose txBytes are signed by the sender's own key. Linking stays as a
-  // best-effort so the dashboard/badge surfaces keep tracking this wallet;
-  // linkRetriedRef caps the automatic link-and-retry after a 403 at exactly
-  // ONE attempt.
-  const linkRetriedRef = useRef(false);
 
   const validAddr = isValidMallAddress(addr);
   const max = st.balances.MALL;
+  // Read once per mount rather than on every render — this page doesn't
+  // need to react to address-book edits happening in another tab mid-flow.
   const addressBook = useMemo(() => loadAddressBook(), []);
-
-  // Live value of what's being inserted (amount + network fee), same
-  // KES-oracle → display-currency path as the Wallet asset cards. Null
-  // until the price/rate loads — the UI shows "…" rather than a guess.
-  const amtNum = parseFloat(amount);
-  const totalMlcns = Number.isFinite(amtNum) && amtNum > 0 ? amtNum + fee : 0;
-  const totalKes = midKes !== null && totalMlcns > 0 ? totalMlcns * midKes : null;
-  const totalDisplay = toDisplay(totalKes, 'KES');
-  // Rate calculation: the canonical live KES midpoint converted into the
-  // user's display currency, so every MALL figure on this page has its
-  // real-world counterpart visible (1 MALL = X, amount = Y, total = Z).
-  const rateDisplay = midKes !== null ? toDisplay(midKes, 'KES') : null;
-  const amountDisplay = midKes !== null && Number.isFinite(amtNum) && amtNum > 0
-    ? toDisplay(amtNum * midKes, 'KES')
-    : null;
-  const feeDisplay = midKes !== null ? toDisplay(fee * midKes, 'KES') : null;
-  // The value box is ALWAYS rendered, so it must be able to explain WHY a fiat
-  // figure is absent. Three different things can be missing and each reads
-  // differently to the user: the price feed is still loading, the price feed
-  // failed (midKes stays null forever — useLivePrice sets error, not a value),
-  // or the price is known but the KES→display-currency FX rate has not arrived
-  // yet (only possible when the display currency is not KES).
-  const priceState: 'ready' | 'loading' | 'unavailable' =
-    midKes !== null ? 'ready' : price.loading ? 'loading' : 'unavailable';
-  const fxPending = midKes !== null && st.prefs.currency !== 'KES' && rateDisplay === null;
-
-  const stepIdx = SEND_STEPS.indexOf(step);
-
-  // Deep links from Receive QR codes / session links:
-  // #/wallet/send?to=mall1…&amount=X opens the live network and pre-fills
-  // this form. The URL always wins over whatever the persisted wizard held.
-  useEffect(() => {
-    const h = window.location.hash;
-    const linkTo = h.match(/[?&]to=(mall1[a-z0-9]{38,58})/)?.[1];
-    const linkAmt = h.match(/[?&]amount=([0-9]+(?:\.[0-9]+)?)/)?.[1];
-    if (!linkTo && !linkAmt) return;
-    const patch: Partial<SendData> = {};
-    if (linkTo) patch.addr = linkTo;
-    if (linkAmt && parseFloat(linkAmt) > 0) patch.amount = linkAmt;
-    if (Object.keys(patch).length) wizard.setData(patch);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Receiver-stated amount: when the recipient activated receive with a
-  // specific figure, the backend will REJECT any other amount (failing the
-  // session for both sides). Surface that contract before the sender commits.
-  const [recipientIntent, setRecipientIntent] = useState<ReceiveIntentView | null>(null);
-  useEffect(() => {
-    if (!validAddr) { setRecipientIntent(null); return; }
-    let cancelled = false;
-    receiveApi.getActive(addr.trim().toLowerCase())
-      .then((r) => { if (!cancelled) setRecipientIntent(r.ok ? (r.data?.active ?? null) : null); })
-      .catch(() => { if (!cancelled) setRecipientIntent(null); });
-    return () => { cancelled = true; };
-  }, [addr, validAddr]);
-  const intentKes = recipientIntent && midKes !== null ? recipientIntent.amountMlcns * midKes : null;
-  const intentDisplay = intentKes !== null ? toDisplay(intentKes, 'KES') : null;
-  const amountMatchesIntent = !recipientIntent
-    || Math.abs((Number.isFinite(amtNum) ? amtNum : -1) - recipientIntent.amountMlcns) < 1e-9;
 
   const review = () => {
     setErr('');
     const amt = parseFloat(amount);
-    if (!validAddr) { setErr('Invalid address — expected a mall1… bech32 address.'); return; }
+    if (!validAddr) { setErr('Invalid address — not a valid Mallchain (mall1…) address.'); return; }
     if (!amt || amt <= 0) { setErr('Enter a valid amount.'); return; }
     if (amt + fee > max) { setErr(`Insufficient balance — you have ${max.toFixed(2)} MALL.`); return; }
     wizard.next();
   };
 
-  /** True for the backend's requireWalletOwnership 403 (send.js `wallet_not_linked`). */
-  const isWalletNotLinkedError = (e: unknown): boolean =>
-    e instanceof MallcoinTxError &&
-    (e.code === 'wallet_not_linked' || /wallet_not_linked|not linked/i.test(e.message));
-
-  /** Signs + broadcasts + records the transfer. Throws on failure; caller handles it. */
-  const broadcast = async (mnemonic: string) => {
-    const result = await sendMallcoinTransfer({
-      mnemonic,
-      fromAddress: st.wallet.address,
-      toAddress: addr,
-      amountMlcns: parseFloat(amount),
-    });
-    store.applyTx({
-      type: 'send', amount: parseFloat(amount), asset: 'MALL', kind: 'debit', to: addr, fee,
-      note: `Sent ${amount} MALL to ${addr.slice(0, 10)}…`,
-      notifTitle: `Sent ${amount} MALL`, notifKind: 'transaction', notifCategory: 'transactions',
-      activityText: `Sent ${amount} MALL to ${addr.slice(0, 10)}…`,
-    });
-    setTxHash(result.txHash);
-    setConfirmation({ confirmed: result.confirmed !== false, height: result.height, timestamp: result.timestamp });
-    // A send that got this far proves the limiter window has passed — clear any
-    // stale rate-limit state so the next authorize isn't gated.
-    setRateLimitedUntil(0);
-    setRateLimitRemaining(0);
-    markPinChallengeLocked(0, '');
-    setBusy(false);
-    toast(
-      result.confirmed === false
-        ? 'Broadcast succeeded — confirmation still pending'
-        : result.height
-          ? `Confirmed on-chain at height ${result.height}`
-          : 'Transaction confirmed on-chain'
-    );
-    wizard.next();
-  };
-
   const authorize = async () => {
-    if (!st.wallet.address) {
-      toast('No wallet connected yet — open Connect wallet to import or create one first', false);
+    if (!st.wallet.pinEncryptedMnemonic || !st.wallet.address) {
+      toast('No wallet loaded — import or create a wallet first', false);
       return;
     }
-    // NOTE: deliberately NOT gated on pinEncryptedMnemonic anymore. When the
-    // account is signed in but this device holds no wallet keys (post-logout
-    // store.reset(), or a second device — /me seeds the address only), the
-    // CipherChallenge host detects the missing ciphertext and shows an
-    // actionable "no wallet keys on this device → connect wallet" card,
-    // instead of the old vague "no wallet connected" toast that made
-    // connected users think the send itself failed.
-    // Hard gate: while the backend rate limit runs, the cipher wall must
-    // not even open — no re-prompting, no burned unlock attempts on requests
-    // that cannot succeed.
-    if (rateLimitedUntil > Date.now()) return;
+
     const mnemonic = await requestMnemonic();
     if (!mnemonic) return;
 
     setBusy(true);
     setErr('');
     setGasError(false);
-    linkRetriedRef.current = false;
-
-    const address = st.wallet.address;
-
-    // Multi-wallet: the backend now authorizes any broadcast whose txBytes
-    // are signed by the sender's own key, so the account↔wallet link is
-    // best-effort, never a gate. If this wallet isn't the account's linked
-    // one, complete the link quietly (reusing the PIN-decrypted mnemonic —
-    // no second prompt) so dashboards/badges keep tracking it; any failure
-    // there just logs and the send proceeds regardless.
-    if (!st.wallet.linkedOnServer) {
-      const me = await authService.getServerWalletLink();
-      if (me.ok && me.address === address) {
-        store.state.wallet.linkedOnServer = true;
-        store.commit();
-      } else {
-        const link = await authService.linkWallet(address, { mnemonic });
-        if (!link.ok && link.reason !== 'pin_cancelled') {
-          // Refusing the link does not stop this send — the broadcast is
-          // authorized by the signature, and an account that held this wallet
-          // before the verification rule keeps spending from it. What it does
-          // mean is the account never records the address, so say which of the
-          // two it was rather than logging one line for both.
-          console.info('[WalletSend] best-effort link skipped:',
-            link.reason === 'kyc_verification_required'
-              ? 'the account has no verified identity, and wallets only link to verified accounts'
-              : link.reason);
-        }
-      }
-    }
-
     try {
-      await broadcast(mnemonic);
+      const result = await sendMallcoinTransfer({
+        mnemonic,
+        fromAddress: st.wallet.address,
+        toAddress: addr,
+        amountMlcns: parseFloat(amount),
+      });
+      store.applyTx({
+        type: 'send', amount: parseFloat(amount), asset: 'MALL', kind: 'debit', to: addr, fee,
+        note: `Sent ${amount} MALL to ${addr.slice(0, 10)}…`,
+        notifTitle: `Sent ${amount} MALL`, notifKind: 'tx',
+        activityText: `Sent ${amount} MALL to ${addr.slice(0, 10)}…`,
+      });
+      setTxHash(result.txHash);
+      setBusy(false);
+      toast('Transaction broadcast — pending confirmation');
+      wizard.next();
     } catch (e) {
-      if (e instanceof RateLimitError) {
-        // 429 (broadcast limiter or persistent status-limiter 429s): show the
-        // exact cool-down window and gate the PIN UI — this is NOT a failure
-        // and must not render like one.
-        setBusy(false);
-        const until = Date.now() + e.retryAfterSeconds * 1000;
-        setRateLimitedUntil(until);
-        markPinChallengeLocked(until, e.message);
-        return;
-      }
-      if (e instanceof ReceiveAmountMismatchError) {
-        // The receiver had stated an exact amount and this send deviated —
-        // both the sender's send and the receiver's session are now failed
-        // server-side. Say exactly that, with the figure to match next time.
-        setBusy(false);
-        const message = e.message;
-        setErr(message);
-        toast(message, false);
-        wizard.goTo('recipient');
-        return;
-      }
+      setBusy(false);
       if (e instanceof MallcoinTxError && e.code === 'NO_ON_CHAIN_HISTORY') {
-        setBusy(false);
         setGasError(true);
         return;
       }
-      if (isWalletNotLinkedError(e)) {
-        // The best-effort link passed but the server still says unlinked
-        // (e.g. the /me read raced a link rotation). Exactly ONE explicit
-        // link-and-retry; if that still fails, surface it as a plain error —
-        // with signed-tx authorization the link is a bookkeeping nicety, not
-        // a spending gate, so there's no separate "link required" state.
-        if (!linkRetriedRef.current) {
-          linkRetriedRef.current = true;
-          store.state.wallet.linkedOnServer = false;
-          store.commit();
-          const link = await authService.linkWallet(address, { mnemonic });
-          if (link.ok) {
-            try {
-              await broadcast(mnemonic);
-              return;
-            } catch {
-              // retry's broadcast failed again — fall through to the message
-            }
-          }
-        }
-        setBusy(false);
-        const message = "Couldn't complete this send — the network didn't accept your wallet's signature for this address. Double-check you're sending from the wallet that holds the funds.";
-        setErr(message);
-        toast(message, false);
-        return;
-      }
-      setBusy(false);
       const message = e instanceof MallcoinTxError || e instanceof Error ? e.message : 'Failed to send';
       setErr(message);
       toast(message, false);
@@ -352,69 +123,18 @@ export default function WalletSend() {
 
   if (step === 'broadcast') {
     const amt = parseFloat(amount);
-    const confirmed = !!confirmation?.confirmed;
-    const height = confirmation?.height;
-    const heroTitle = confirmed
-      ? height
-        ? `Sent — confirmed on-chain at height ${height}`
-        : 'Sent — confirmed on-chain'
-      : 'Sent — broadcast to network';
     return (
-      <div className="wo-page">
-        <div className="wo-hero">
-          <div className="wo-hero-icon" style={{ background: 'rgba(34, 197, 94, 0.12)' }}>
-            <CheckCircle2 size={24} style={{ color: 'var(--green)' }} />
-          </div>
-          <div className="wo-hero-body">
-            <h1 className="wo-hero-title text-gradient">{heroTitle}</h1>
-            <div className="wo-hero-sub">
-              {confirmed
-                ? height
-                  ? `Block ${height}${confirmation?.timestamp ? ` · ${confirmation.timestamp}` : ''}`
-                  : 'Your transfer is included in a block'
-                : 'Confirmation is still pending — the last block has not sealed yet'}
+      <div className="view-head">
+        <h1>Transaction broadcast</h1>
+        <div className="card" style={{ maxWidth: 540, width: '100%', marginTop: 10 }}>
+          <div style={{ textAlign: 'center', padding: 18 }}>
+            <div style={{ fontSize: 42 }}>✅</div>
+            <h2 style={{ margin: '8px 0' }}>Sent {amt} MALL</h2>
+            <div className="muted mono" style={{ fontSize: 12 }}>tx {txHash}</div>
+            <div className="row" style={{ justifyContent: 'center', marginTop: 16 }}>
+              <button className="btn btn-ghost" onClick={() => { wizard.reset(); navigate('/explorer'); }}>View in Explorer</button>
+              <button className="btn btn-primary" onClick={() => { wizard.reset(); navigate('/wallet'); }}>Back to Wallet</button>
             </div>
-          </div>
-        </div>
-
-        <div className="wo-card wo-card--success">
-          <div className="wo-status">
-            <div className="wo-status-icon wo-status-icon--success">
-              <CheckCircle2 size={28} />
-            </div>
-            <div className="wo-status-title">Sent {amt} MALL</div>
-            {confirmed ? (
-              <div className="wo-status-text">
-                {height
-                  ? `Your transaction was included in block ${height} and is confirmed on-chain.`
-                  : 'Your transaction is confirmed on-chain.'}
-              </div>
-            ) : (
-              <div className="wo-info wo-info--tip" role="status" style={{ maxWidth: 460 }}>
-                <AlertTriangle size={14} className="wo-info-icon" />
-                <span>
-                  Broadcast succeeded — confirmation still pending; funds may already have
-                  arrived. Check Transactions.
-                </span>
-              </div>
-            )}
-            {txHash && (
-              <div className="wo-hash" style={{ maxWidth: 360 }}>
-                {txHash}
-              </div>
-            )}
-          </div>
-          <div className="wo-actions" style={{ marginTop: 16 }}>
-            <button className="btn btn-ghost" onClick={() => { wizard.reset(); navigate(txHash ? `/explorer?tx=${txHash}` : '/explorer'); }}>
-              <ExternalLink size={13} style={{ marginRight: 6 }} />
-              {txHash ? `View tx ${txHash.slice(0, 10)}… in Explorer` : 'Explorer'}
-            </button>
-            <button className="btn btn-ghost" onClick={() => { wizard.reset(); navigate('/transactions'); }}>
-              Transactions
-            </button>
-            <button className="btn btn-primary" onClick={() => { wizard.reset(); navigate('/wallet'); }}>
-              Back to Wallet
-            </button>
           </div>
         </div>
       </div>
@@ -422,51 +142,13 @@ export default function WalletSend() {
   }
 
   return (
-    <div className="wo-page">
-      {/* Hero */}
-      <div className="wo-hero">
-        <div className="wo-hero-icon" style={{ background: 'rgba(74, 222, 128, 0.12)' }}>
-          <ArrowUpRight size={24} style={{ color: 'var(--green-2)' }} />
-        </div>
-        <div className="wo-hero-body">
-          <h1 className="wo-hero-title text-gradient">Send MALL</h1>
-          <div className="wo-hero-sub">Transfer Mallcoins to any bech32 address</div>
-        </div>
-      </div>
-
-      {/* Step Indicator */}
-      <div className="wo-steps">
-        {STEP_META.map((s, i) => {
-          const isActive = i === stepIdx;
-          const isDone = i < stepIdx;
-          const cls = isDone ? 'done' : isActive ? 'active' : '';
-          return (
-            <div key={s.key} style={{ display: 'contents' }}>
-              <div className={`wo-step ${cls}`}>
-                <div className="wo-step-dot">
-                  {isDone ? <CheckCircle2 size={13} /> : <s.icon size={13} />}
-                </div>
-                <span>{s.label}</span>
-              </div>
-              {i < STEP_META.length - 1 && (
-                <div className={`wo-step-line ${isDone ? 'done' : ''}`} />
-              )}
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Step Content */}
-      <div className="wo-card card-glow bg-gradient-card">
+    <div>
+      <div className="view-head"><h1>Send MALL</h1><span className="sub">Transfer Mallcoins to any address</span></div>
+      <div className="card" style={{ maxWidth: 560 }}>
         {step === 'recipient' && (
           <>
             <div className="field">
-              <label htmlFor="send-recipient">
-                <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <User size={13} style={{ color: 'var(--txt-3)' }} />
-                  Recipient address
-                </span>
-              </label>
+              <label htmlFor="send-recipient">Recipient address</label>
               <input
                 id="send-recipient"
                 className={'input mono' + (addr && !validAddr ? ' err' : '')}
@@ -489,112 +171,17 @@ export default function WalletSend() {
                 </datalist>
               )}
               <div id="send-recipient-hint">
-                {addr && !validAddr && (
-                  <div className="hint" style={{ color: 'var(--red-2)', display: 'flex', alignItems: 'center', gap: 4 }} role="alert">
-                    <AlertTriangle size={11} /> Invalid address format
-                  </div>
-                )}
-                {validAddr && (
-                  <div className="hint" style={{ color: 'var(--green-2)', display: 'flex', alignItems: 'center', gap: 4 }}>
-                    <CheckCircle2 size={11} /> Valid address
-                  </div>
-                )}
+                {addr && !validAddr && <div className="hint" style={{ color: 'var(--red-2)' }} role="alert">⚠ Invalid address format — expected mall1… bech32 address.</div>}
+                {validAddr && <div className="hint" style={{ color: 'var(--green-2)' }}>✓ Valid address</div>}
               </div>
             </div>
-
             <div className="field">
-              <label htmlFor="send-amount">
-                <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <Coins size={13} style={{ color: 'var(--txt-3)' }} />
-                  Amount (MALL)
-                </span>
-                <span className="tiny muted" style={{ float: 'right', fontWeight: 400 }}>
-                  Balance: {max.toFixed(2)}
-                </span>
-              </label>
-              <input
-                id="send-amount"
-                className="input"
-                type="number"
-                inputMode="decimal"
-                min={0}
-                step="any"
-                placeholder="0.00"
-                value={amount}
-                onChange={(e) => setAmount(e.target.value)}
-              />
-              <button
-                className="btn btn-ghost btn-sm mt"
-                onClick={() => setAmount(String(Math.max(0, max - fee)))}
-                style={{ alignSelf: 'flex-start' }}
-              >
-                <Zap size={11} style={{ marginRight: 4 }} /> Max
-              </button>
-              <div className="wo-value-box" data-state={priceState}>
-                <div className="wo-value-top">
-                  <div className="wo-value-figure">
-                    {amountDisplay !== null
-                      ? fmtMoney(amountDisplay, st.prefs.currency)
-                      : <span className="wo-value-dash">—</span>}
-                  </div>
-                  <div className="wo-value-caption">
-                    {Number.isFinite(amtNum) && amtNum > 0
-                      ? <>real-world value of <b>{amtNum} MALL</b> at the live price</>
-                      : 'The fiat value of what you type appears here'}
-                  </div>
-                </div>
-                <div className="wo-value-lines">
-                  <div className="wo-value-line">
-                    <span>Live rate</span>
-                    <b>{rateDisplay !== null ? `1 MALL ≈ ${fmtUnitPrice(rateDisplay, st.prefs.currency)}` : 'not loaded'}</b>
-                  </div>
-                  <div className="wo-value-line">
-                    <span>Network fee</span>
-                    <b>
-                      {fee.toFixed(2)} MALL
-                      {feeDisplay !== null && <> ≈ {fmtUnitPrice(feeDisplay, st.prefs.currency)}</>}
-                    </b>
-                  </div>
-                  <div className="wo-value-line wo-value-line--total">
-                    <span>Total incl. fee</span>
-                    <b>
-                      {totalMlcns > 0 ? totalMlcns.toFixed(2) : '0.00'} MALL
-                      {totalDisplay !== null && <> ≈ {fmtMoney(totalDisplay, st.prefs.currency)}</>}
-                    </b>
-                  </div>
-                </div>
-                <div className="wo-value-state" role="status">
-                  {priceState === 'ready' && !fxPending && (
-                    <>Midpoint of the on-chain buy/sell prices · refreshed every 30&nbsp;s.</>
-                  )}
-                  {priceState === 'ready' && fxPending && (
-                    <>Live price loaded · waiting on the KES → {st.prefs.currency} exchange rate to show fiat.</>
-                  )}
-                  {priceState === 'loading' && (
-                    <>Loading the live MALL price from the on-chain market feed…</>
-                  )}
-                  {priceState === 'unavailable' && (
-                    <>
-                      <AlertTriangle size={11} style={{ marginRight: 4, verticalAlign: -1 }} />
-                      Live price unavailable — the market feed could not be read, so no fiat figure is
-                      guessed. Token amounts stay exact; the page re-reads the feed every 30&nbsp;s and
-                      fills these figures as soon as it answers.
-                    </>
-                  )}
-                </div>
-              </div>
+              <label htmlFor="send-amount">Amount (MALL) — balance {max.toFixed(2)}</label>
+              <input id="send-amount" className="input" type="number" inputMode="decimal" min={0} step="any" placeholder="0.00" value={amount} onChange={(e) => setAmount(e.target.value)} />
+              <button className="btn btn-ghost btn-sm mt" onClick={() => setAmount(String(Math.max(0, max - fee)))}>Max</button>
             </div>
-
             <div className="field">
-              <label htmlFor="send-fee">
-                <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <Zap size={13} style={{ color: 'var(--txt-3)' }} />
-                  Network fee
-                </span>
-                <span className="tiny muted" style={{ float: 'right', fontWeight: 400 }}>
-                  {fee.toFixed(2)} MALL
-                </span>
-              </label>
+              <label htmlFor="send-fee">Network fee — {fee.toFixed(2)} MALL</label>
               <input
                 id="send-fee"
                 type="range"
@@ -604,197 +191,53 @@ export default function WalletSend() {
                 value={fee}
                 aria-valuetext={`${fee.toFixed(2)} MALL`}
                 onChange={(e) => setFee(parseFloat(e.target.value))}
-                style={{ width: '100%', accentColor: 'var(--section-accent)' }}
+                style={{ width: '100%', accentColor: 'var(--gold)' }}
               />
             </div>
-
-            {recipientIntent && (
-              <div
-                className={amountMatchesIntent ? 'wo-info wo-info--tip' : 'wo-info wo-info--error'}
-                style={{ marginBottom: 12 }}
-                role="status"
-              >
-                <Shield size={14} className="wo-info-icon" />
-                <span>
-                  <b>Receiver stated an exact amount:</b> {recipientIntent.amountMlcns} MALL
-                  {intentDisplay !== null && <> (≈ {fmtMoney(intentDisplay, st.prefs.currency)} at live rate)</>}
-                  {recipientIntent.note ? ` — "${recipientIntent.note}"` : ''}.
-                  {amountMatchesIntent
-                    ? ' Your amount matches — this send will be accepted.'
-                    : ' Sending any other amount will FAIL for both parties — tap "Use exact amount" to match.'}
-                </span>
-                {!amountMatchesIntent && (
-                  <button
-                    className="btn btn-ghost btn-sm"
-                    style={{ marginLeft: 8 }}
-                    onClick={() => setAmount(String(recipientIntent.amountMlcns))}
-                  >
-                    Use exact amount
-                  </button>
-                )}
-              </div>
-            )}
-
-            {err && (
-              <div className="wo-info wo-info--error" style={{ marginBottom: 12 }}>
-                <AlertTriangle size={14} className="wo-info-icon" />
-                <span>{err}</span>
-              </div>
-            )}
-
-            <div className="wo-actions">
-              <button className="btn btn-primary btn-block" onClick={review}>
-                Review transaction <ChevronRight size={14} style={{ marginLeft: 4 }} />
-              </button>
+            <div className="modal-actions">
+              <button className="btn btn-primary btn-block" onClick={review}>Review transaction →</button>
             </div>
           </>
         )}
-
         {step === 'review' && (
           <>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 16 }}>
-              <Hash size={16} style={{ color: 'var(--section-accent)' }} />
-              <h2 style={{ fontSize: 16, fontWeight: 700 }}>Transaction Summary</h2>
-            </div>
-
-            <div className="wo-summary">
-              <div className="wo-summary-row">
-                <span className="wo-summary-label">
-                  <User size={13} /> To
-                </span>
-                <span className="wo-summary-value mono" style={{ fontSize: 12 }}>
-                  {/* Who is about to be paid, when their account is public —
-                      the last chance to notice it is the wrong person. */}
-                  <AddressIdentity address={addr} label="To" size={18} />
-                </span>
-              </div>
-              <div className="wo-summary-row">
-                <span className="wo-summary-label">
-                  <Send size={13} /> Amount
-                </span>
-                <span className="wo-summary-value">{amount} MALL{amountDisplay !== null && (
-                    <span className="muted" style={{ fontWeight: 400, marginLeft: 8 }}>
-                      ≈ {fmtMoney(amountDisplay, st.prefs.currency)}
-                    </span>
-                  )}</span>
-              </div>
-              <div className="wo-summary-row">
-                <span className="wo-summary-label">
-                  <Zap size={13} /> Network fee
-                </span>
-                <span className="wo-summary-value">{fee.toFixed(2)} MALL</span>
-              </div>
-              <div className="wo-summary-row total">
-                <span className="wo-summary-label">Total</span>
-                <span className="wo-summary-value">
-                  {(parseFloat(amount) + fee).toFixed(2)} MALL
-                  {totalDisplay !== null && (
-                    <span className="muted" style={{ fontWeight: 400, marginLeft: 8 }}>
-                      ≈ {fmtMoney(totalDisplay, st.prefs.currency)}
-                    </span>
-                  )}
-                </span>
-              </div>
-              {midKes !== null && (
-                <div className="wo-summary-row">
-                  <span className="wo-summary-label">
-                    <Coins size={13} /> Live rate applied
-                  </span>
-                  <span className="wo-summary-value">
-                    1 MALL ≈ {fmtUnitPrice(rateDisplay!, st.prefs.currency)}
-                  </span>
-                </div>
-              )}
-              {midKes === null && (
-                <div className="wo-summary-row">
-                  <span className="wo-summary-label">
-                    <Coins size={13} /> Fiat value
-                  </span>
-                  <span className="wo-summary-value muted" style={{ fontWeight: 400 }}>
-                    {priceState === 'loading'
-                      ? 'price still loading — token amounts only'
-                      : 'live price unavailable — token amounts only'}
-                  </span>
-                </div>
-              )}
-              {recipientIntent && (
-                <div className="wo-summary-row" style={amountMatchesIntent ? undefined : { background: 'rgba(193, 88, 77, 0.12)', borderRadius: 8 }}>
-                  <span className="wo-summary-label">
-                    <Shield size={13} /> Receiver stated
-                  </span>
-                  <span className="wo-summary-value">
-                    {recipientIntent.amountMlcns} MALL
-                    <span className="muted" style={{ fontWeight: 400, marginLeft: 8 }}>
-                      {amountMatchesIntent
-                        ? '· amount matches ✓'
-                        : `· YOU ENTERED ${amtNum} — this send will be REJECTED and the receiver's session will fail`}
-                    </span>
-                  </span>
-                </div>
-              )}
-            </div>
-
-            <div className="wo-actions" style={{ marginTop: 16 }}>
-              <button className="btn btn-ghost" onClick={() => wizard.back()}>
-                Back
-              </button>
-              <button className="btn btn-primary" onClick={() => wizard.next()}>
-                Continue to sign <ArrowRight size={14} style={{ marginLeft: 4 }} />
-              </button>
+            <div className="sec-title"><h2>Review</h2></div>
+            <table className="tbl">
+              <tbody>
+                <tr><td className="muted">Recipient</td><td className="mono" style={{ fontSize: 12 }}>{addr.slice(0, 10)}…{addr.slice(-6)}</td></tr>
+                <tr><td className="muted">Amount</td><td><b>{amount} MALL</b></td></tr>
+                <tr><td className="muted">Fee</td><td>{fee.toFixed(2)} MALL</td></tr>
+                <tr><td className="muted">Total</td><td><b className="gold">{(parseFloat(amount) + fee).toFixed(2)} MALL</b></td></tr>
+              </tbody>
+            </table>
+            <div className="modal-actions">
+              <button className="btn btn-ghost" onClick={() => wizard.back()}>← Back</button>
+              <button className="btn btn-primary" onClick={() => wizard.next()}>Continue to authorize →</button>
             </div>
           </>
         )}
-
         {step === 'authorize' && (
           <>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 16 }}>
-              <Shield size={16} style={{ color: 'var(--section-accent)' }} />
-              <h2 style={{ fontSize: 16, fontWeight: 700 }}>Authorize Transaction</h2>
+            <div className="sec-title"><h2>Authorize transaction</h2><span className="sub">sign with your wallet PIN</span></div>
+            <div className="card" style={{ background: 'var(--bg-2)', textAlign: 'center', padding: 16 }}>
+              <div className="muted" style={{ fontSize: 12 }}>You'll be asked for your PIN to unlock your recovery phrase and sign this transaction.</div>
             </div>
-
-            <div className="wo-info wo-info--tip" style={{ marginBottom: 16 }}>
-              <Shield size={14} className="wo-info-icon" />
-              <span>Tap your cipher glyphs on the wall and confirm — the instant your cipher verifies, this transaction is signed and broadcast, no further steps.</span>
-            </div>
-
-            {rateLimitRemaining > 0 && (
-              <div className="wo-info wo-info--error" style={{ marginBottom: 12 }} role="alert">
-                <AlertTriangle size={14} className="wo-info-icon" />
-                <span>Too many sends — try again in {rateLimitClock(rateLimitRemaining)}</span>
-              </div>
-            )}
-
-            {busy && (
-              <div className="wo-info wo-info--tip" style={{ marginBottom: 12 }} role="status">
-                <Zap size={14} className="wo-info-icon" />
-                <span>Broadcast — validating in next block (~5s)</span>
-              </div>
-            )}
-
-            {err && (
-              <div className="wo-info wo-info--error" style={{ marginBottom: 12 }}>
-                <AlertTriangle size={14} className="wo-info-icon" />
-                <span>{err}</span>
-              </div>
-            )}
-
+            {err && <div role="alert" style={{ color: 'var(--red-2)', fontSize: 12.5, marginTop: 8 }}>⚠ {err}</div>}
             {gasError && (
-              <div className="wo-card wo-card--warning" style={{ marginBottom: 12, padding: 14 }}>
-                <div style={{ fontSize: 13, color: 'var(--txt-2)', marginBottom: 10 }}>
-                  Your wallet needs network fee tokens before it can send — separate from your MALL balance and only needed once.
+              <div className="card" style={{ background: 'var(--bg-2)', borderColor: 'var(--gold)', marginTop: 10, padding: 14 }}>
+                <div style={{ fontSize: 13, color: 'var(--txt-2)' }}>
+                  Your wallet needs a small amount of network fee tokens before it can send — this is
+                  separate from your MALL balance and only needed once.
                 </div>
-                <button className="btn btn-primary btn-sm" disabled={gettingGas} onClick={getGas}>
-                  {gettingGas && <span className="wo-spinner" style={{ width: 14, height: 14, marginRight: 6, display: 'inline-block' }} />}
-                  <Zap size={12} style={{ marginRight: 4 }} /> Get fee tokens
+                <button className="btn btn-primary btn-sm mt" disabled={gettingGas} onClick={getGas}>
+                  {gettingGas && <span className="spin" />} Get network fee tokens
                 </button>
               </div>
             )}
-
-            <div className="wo-actions">
-              <button className="btn btn-ghost" onClick={() => wizard.back()}>Back</button>
-              <button className="btn btn-primary" disabled={busy || rateLimitRemaining > 0} onClick={authorize}>
-                {busy && <span className="wo-spinner" style={{ width: 14, height: 14, marginRight: 6, display: 'inline-block' }} />}
-                <Shield size={14} style={{ marginRight: 6 }} /> Authorize & broadcast
+            <div className="modal-actions">
+              <button className="btn btn-ghost" onClick={() => wizard.back()}>← Back</button>
+              <button className="btn btn-primary" disabled={busy} onClick={authorize}>
+                {busy && <span className="spin" />} Authorize & broadcast
               </button>
             </div>
           </>

@@ -1,6 +1,5 @@
 const request = require('supertest');
 const express = require('express');
-const { blindIndex } = require('../utils/fieldEncryption');
 
 jest.mock('../models/user', () => ({
   findOne: jest.fn(),
@@ -26,7 +25,7 @@ process.env.SESSION_TTL_MIN = '120';
 const User = require('../models/user');
 const authController = require('../controllers/authController');
 
-describe('POST /api/auth/register — user payload + referral attribution', () => {
+describe('POST /api/auth/register — user payload + referral bonus', () => {
   let app;
 
   beforeAll(() => {
@@ -39,14 +38,6 @@ describe('POST /api/auth/register — user payload + referral attribution', () =
   beforeEach(() => {
     jest.clearAllMocks();
   });
-
-  // login() looks the account up as User.findOne({ email_blind }).select('+password')
-  // — password is a select:false path, so the query has to stay chainable in
-  // the mock. Register's duplicate check is a plain awaited findOne with no
-  // projection, which is why those tests can keep using mockResolvedValue.
-  function userQuery(doc) {
-    return { select: jest.fn().mockResolvedValue(doc) };
-  }
 
   function fakeCreatedUser(overrides = {}) {
     return {
@@ -77,16 +68,11 @@ describe('POST /api/auth/register — user payload + referral attribution', () =
     const setCookie = res.headers['set-cookie'] || [];
     expect(setCookie.some((c) => c.startsWith('auth_token=signed.jwt.token'))).toBe(true);
     expect(res.body.user).toMatchObject({ email: 'new@x.com', role: 'user', banned: false, kycLevel: 1 });
-    // Signup deliberately does NOT mint a code. A referral code is earned by
-    // connecting a wallet (authController.activateReferralCode, called from
-    // linkWallet) — before that there is no address for a commission to be
-    // claimed against, so an issued code would be a promise the product cannot
-    // keep. The link tests that do pay live in linkWallet.test.js.
-    expect(created.referralCode).toBeUndefined();
+    expect(created.referralCode).toMatch(/^MALL-/);
     expect(created.save).toHaveBeenCalled();
   });
 
-  test('a valid referralCode at signup is recorded, but nobody is paid until the referee connects a wallet', async () => {
+  test('credits the referrer when a valid referralCode is supplied at signup', async () => {
     const referrer = { _id: 'referrer1', referralCode: 'MALL-REF1' };
     User.findOne
       .mockResolvedValueOnce(null) // existing-email check
@@ -97,14 +83,15 @@ describe('POST /api/auth/register — user payload + referral attribution', () =
 
     await request(app).post('/api/auth/register').send({ email: 'new@x.com', password: 'pw123456', referralCode: 'mall-ref1' });
 
-    // Attribution runs *after* User.create() (recordReferralAttribution needs
-    // the new document to write onto), so referredBy is set by mutating the
-    // created user and calling .save() — not passed as a User.create() argument.
+    // assignReferralCode() looks up the referrer *after* User.create() (it
+    // needs the new user's own _id to build referralCode), so referredBy is
+    // set by mutating the created user and calling .save() — not passed as
+    // a User.create() argument.
     expect(created.referredBy).toBe('referrer1');
     expect(created.save).toHaveBeenCalled();
-    // ...and the credit itself moved to the wallet-link path, so signup pays
-    // no one. The link tests that do pay live in linkWallet.test.js.
-    expect(User.findByIdAndUpdate).not.toHaveBeenCalled();
+    expect(User.findByIdAndUpdate).toHaveBeenCalledWith('referrer1', {
+      $inc: { referralCount: 1, referralEarnings: 10 },
+    });
   });
 
   test('signup with an unknown referralCode still succeeds, without crediting anyone', async () => {
@@ -120,10 +107,10 @@ describe('POST /api/auth/register — user payload + referral attribution', () =
   });
 
   test('login returns banned:true for a banned account', async () => {
-    User.findOne.mockReturnValue(userQuery({
+    User.findOne.mockResolvedValue({
       _id: 'u1', email: 'banned@x.com', password: 'hashed', banned: true, kycLevel: 1, role: 'user',
       save: jest.fn().mockResolvedValue(undefined),
-    }));
+    });
 
     const res = await request(app).post('/api/auth/login').send({ email: 'banned@x.com', password: 'pw123456' });
 
@@ -139,22 +126,19 @@ describe('POST /api/auth/register — user payload + referral attribution', () =
     const res = await request(app).post('/api/auth/register').send({ email: 'Foo@Example.com', password: 'pw123456' });
 
     expect(res.status).toBe(200);
-    // email is encrypted at rest, so the duplicate check can only be made
-    // against the deterministic blind index — but the value being indexed is
-    // the LOWERCASED address, which is the behaviour under test here.
-    expect(User.findOne).toHaveBeenCalledWith({ email_blind: blindIndex('foo@example.com') });
+    expect(User.findOne).toHaveBeenCalledWith({ email: 'foo@example.com' });
     expect(User.create).toHaveBeenCalledWith(expect.objectContaining({ email: 'foo@example.com' }));
   });
 
   test('login looks up a mixed-case email address in lowercase', async () => {
-    User.findOne.mockReturnValue(userQuery({
+    User.findOne.mockResolvedValue({
       _id: 'u2', email: 'foo@example.com', password: 'hashed', banned: false, kycLevel: 1, role: 'user',
       save: jest.fn().mockResolvedValue(undefined),
-    }));
+    });
 
     const res = await request(app).post('/api/auth/login').send({ email: 'FOO@EXAMPLE.COM', password: 'pw123456' });
 
     expect(res.status).toBe(200);
-    expect(User.findOne).toHaveBeenCalledWith({ email_blind: blindIndex('foo@example.com') });
+    expect(User.findOne).toHaveBeenCalledWith({ email: 'foo@example.com' });
   });
 });

@@ -18,24 +18,17 @@ metadata:
     nginx.ingress.kubernetes.io/limit-rps: '50'
 spec:
   tls:
-    - hosts: ['mallchain.network', 'www.mallchain.network', 'api.mallchain.network']
+    - hosts: ['app.example.com', 'api.example.com'] # replace with real domains
       secretName: mallchain-tls
   rules:
-    - host: mallchain.network
+    - host: app.example.com
       http:
         paths:
           - path: /
             pathType: Prefix
             backend:
               service: { name: frontend, port: { number: 8080 } }
-    - host: www.mallchain.network
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service: { name: frontend, port: { number: 8080 } }
-    - host: api.mallchain.network
+    - host: api.example.com
       http:
         paths:
           - path: /

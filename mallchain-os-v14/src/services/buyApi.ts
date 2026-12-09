@@ -39,21 +39,6 @@ export interface SellPreview {
     reviewStatus: 'none' | 'pending' | 'approved' | 'rejected';
   };
   liquidity: { ok: boolean; reserveKes: number | null; error: string | null; wouldQueue: boolean };
-  /**
-   * The 29-day wallet-age cash-out rule, decided server-side
-   * (backend/src/services/walletAgeService.js) from the moment this address
-   * was first linked to an account. Balance plays no part in it.
-   */
-  walletAge: {
-    ok: boolean;
-    code: 'wallet_age_not_met' | 'wallet_not_linked' | 'wallet_age_unverifiable' | null;
-    minimumDays: number;
-    ageDays: number | null;
-    reference: 'walletLinkedAt' | 'accountCreatedAt' | null;
-    referenceAt: string | null;
-    unlockAt: string | null;
-    walletLinked: boolean;
-  };
   /** @deprecated use liquidity.ok — kept for one release since this was read directly before the `liquidity` object existed. */
   liquidityOk: boolean;
   /** @deprecated use liquidity.error */
@@ -79,8 +64,7 @@ export interface SellResult {
 
 export interface SellStatus {
   saleId: string;
-  // null unless the caller's session owns the sale — see PaymentStatus above.
-  sellerAddress: string | null;
+  sellerAddress: string;
   amountMlcns: number;
   phone: string | null;
   status: string;
@@ -111,16 +95,6 @@ export interface BuyQuote {
   txHash: string | null;
   providerMode: string;
 }
-
-/**
- * GET /status/{paymentId} is an address-keyed relay route: it answers without a
- * session, and only returns walletAddress/phone to a caller whose linked wallet
- * or phone matches the record. Everything else comes back null.
- */
-export type PaymentStatus = Omit<BuyQuote, 'walletAddress' | 'phone'> & {
-  walletAddress: string | null;
-  phone: string | null;
-};
 
 export interface ReserveResult {
   ok: boolean;
@@ -180,8 +154,8 @@ class BuyApi {
     return api.post<MpesaInitiateResult>('/api/buy/mpesa', params, { 'Idempotency-Key': crypto.randomUUID() });
   }
 
-  async getStatus(paymentId: string): Promise<ApiResult<PaymentStatus>> {
-    return api.get<PaymentStatus>(`/api/buy/status/${paymentId}`);
+  async getStatus(paymentId: string): Promise<ApiResult<BuyQuote>> {
+    return api.get<BuyQuote>(`/api/buy/status/${paymentId}`);
   }
 
   /** Credit MLCNS on-chain once the reserved quote's payment is confirmed. */

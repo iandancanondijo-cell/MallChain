@@ -1,11 +1,11 @@
 const { Queue } = require('bullmq')
-const { getBullMQConnection } = require('./redis')
+const getRedisConnection = require('./redis')
 
 let transactionQueue = null
 
 function getTransactionQueue() {
   if (!transactionQueue) {
-    const connection = getBullMQConnection()
+    const connection = getRedisConnection()
     transactionQueue = new Queue('transactions', {
       connection,
       defaultJobOptions: {

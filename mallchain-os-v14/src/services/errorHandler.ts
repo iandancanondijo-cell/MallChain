@@ -10,7 +10,7 @@
 
 import { toast } from '../components/ui';
 import type { ApiResult } from './api';
-import { authService, DEFAULT_COOLDOWN_MINUTES } from './auth';
+import { authService } from './auth';
 
 /**
  * Error context describing what operation failed
@@ -19,15 +19,6 @@ export interface ErrorContext {
   action: string;  // e.g., "loading wallet data", "sending transaction"
   endpoint?: string;  // e.g., "/api/wallet/balances"
   originalError?: Error;  // Original error for logging
-  /**
-   * Set by the 401 call sites when the server's body said
-   * `{error:'session_expired'}` — i.e. requireAuth just armed this account's
-   * 15-minute sign-in cooldown in order to produce that response. Only then is
-   * the client allowed to mirror the lockout; see handle401Error.
-   */
-  sessionExpired?: boolean;
-  /** `cooldownMinutes` from the same response, so the countdown matches the server instead of a local default. */
-  cooldownMinutes?: number;
 }
 
 /**
@@ -163,42 +154,12 @@ export function handle401Error(context: ErrorContext, onRedirect?: () => void): 
 
   console.warn(`[Unauthorized] ${action}`, { endpoint });
 
-  // The admin panel has its own separate auth system — a 401 from the main
-  // app's API while on an admin route just means the user isn't logged into
-  // the main app, which is expected. Don't clear the session or redirect.
-  const currentHash = (window.location.hash.replace(/^#\/?/, '/') || '/').split('?')[0];
-  if (currentHash === '/admin' || currentHash.startsWith('/admin/')) {
-    return;
-  }
-
-  // Session policy (2026-11): the backend answers 401 {error:'session_expired',
-  // cooldownMinutes} when the 30-minute session lapses, and arming this
-  // account's 15-minute sign-in cooldown is exactly what produces that response
-  // (backend/src/middleware/sessionCooldown.js's handleExpiredToken). api.ts
-  // reads the 401 body and passes it through on ErrorContext, so the client
-  // mirror is written on the server's word instead of a local guess about
-  // whether a lockout happened — and the user lands on /auth, where the
-  // countdown renders.
-  //
-  // Any other 401 (revoked or banned token, bad signature, an endpoint that
-  // simply refuses) deliberately does NOT arm a countdown: there is no cooldown
-  // to wait out in that case, and showing one would block a sign-in that the
-  // server would accept.
-  const endedByPolicy = context.sessionExpired === true;
-  if (endedByPolicy) {
-    const reported = context.cooldownMinutes;
-    const minutes = typeof reported === 'number' && reported >= 1 && reported <= 480
-      ? reported
-      : DEFAULT_COOLDOWN_MINUTES;
-    authService.setCooldownUntil(Date.now() + minutes * 60_000);
-  }
-
   // Clear the local session marker immediately, synchronously — a 401 means
   // the session is already invalid, so the UI must not keep assuming it's
   // authenticated while we wait for the toast to display.
   authService.clearSession();
 
-  toast(endedByPolicy ? 'Your session ended. Sign in again after the security cooldown.' : 'Your session has expired. Redirecting to login...', false);
+  toast('Your session has expired. Redirecting to login...', false);
 
   // Give time for the toast to display, then finish logging out: reset the
   // store (so no stale balances/wallet/etc. linger past the forced logout)
@@ -208,14 +169,7 @@ export function handle401Error(context: ErrorContext, onRedirect?: () => void): 
   // presumably dead) cookie server-side. `onRedirect` is an optional extra
   // hook for callers that need to react to the logout (e.g. tests).
   setTimeout(() => {
-    if (endedByPolicy) {
-      // logout(navigate) is always invoked with '/landing' — ignore it and
-      // send a policy-locked session straight to the sign-in page, where
-      // the cooldown countdown renders.
-      authService.logout(() => { window.location.hash = '/auth'; });
-    } else {
-      authService.logout();
-    }
+    authService.logout();
     onRedirect?.();
   }, 1000);
 }

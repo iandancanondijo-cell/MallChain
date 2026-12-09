@@ -1,106 +1,60 @@
 import { useEffect, useState } from 'react';
 import { store } from '../../store/store';
-import { useStoreVersion, fmtNum, fmtMoney, toast } from '../../components/ui';
+import { useStoreVersion, fmtNum, fmtMoney } from '../../components/ui';
 import { useWalletData } from '../../hooks/useWalletData';
-import { useLivePrice } from '../../hooks/useLivePrice';
-import { useCurrencyConverter, type FiatUnit } from '../../services/currency';
-import { authService } from '../../services/auth';
-import { LoadingState } from '../../components/LoadingState';
-import { useWalletGate, reportLinkFailure, linkAttemptGuard } from './walletGate';
-import WalletGateNotice from './WalletGateNotice';
-import { AccountPicture, AddressIdentity } from '../../components/WalletIdentity';
-import { networkLabel, useNetworkSnapshot } from '../../hooks/useNetworkIdentity';
-import {
-  ArrowUpRight, ArrowDownLeft, CreditCard, Building2, Sparkles,
-  Repeat, Clock, BarChart3, Wallet, Copy, ExternalLink, Settings, Lock, Banknote
-} from 'lucide-react';
+import { priceApi } from '../../services/priceApi';
+import { useFxRate, toDisplayCurrency } from '../../services/currency';
 
 /**
- * Wallet — portfolio overview with glassmorphism asset cards,
- * quick-action tiles, and recent activity. Leverages [data-section="wallet"]
- * emerald accent from global.css.
+ * SECTION 15: Remove Mock Data & Migration
+ * Task 15.5-15.6: WalletHub empty state and connect wallet button
+ * 
+ * - Shows "Connect Wallet" button when no wallet is connected
+ * - Displays empty balance cards with "—" when no data
+ * - Shows "Unable to load wallet" fallback when API fails
+ * - Retry functionality on errors
+ * - Real wallet integration when API is available
  */
 export default function WalletHub({ navigate }: { navigate: (p: string) => void }) {
   useStoreVersion();
   const st = store.state;
   const cur = st.prefs.currency;
-  const toDisplay = useCurrencyConverter(cur);
+  const fxRate = useFxRate(cur);
+  const disp = (usd: number | null) => (usd === null ? null : toDisplayCurrency(usd, cur, fxRate));
   const walletAddress = st.wallet.address;
   const walletCreatedAt = st.wallet.createdAt;
 
+  // Fetch real wallet data from API
   const { balance, loading, error, retry } = useWalletData(walletAddress);
-  // Same shared snapshot the top bar reads, so the wallet's own "Network" row
-  // cannot disagree with the chip next to the user's name.
-  const netSnap = useNetworkSnapshot();
-  // Verified identity comes before a wallet: this is the second door a signed-in
-  // person can try to attach an address through, and it must not offer what the
-  // server will refuse.
-  const { gate, refresh: refreshGate } = useWalletGate();
 
-  // Wallet age is a server fact, not a browser fact. `st.wallet.createdAt`
-  // only exists for wallets created in this tab, which is why this row read
-  // "Unknown" for every linked wallet. The backend stamps
-  // `User.walletLinkedAt` when an address is linked
-  // (authController.linkWallet) and counts the cash-out waiting period from
-  // it, so the number shown here is the same one that decides withdrawals —
-  // not a local value a tab could move backwards.
-  const [serverWalletSince, setServerWalletSince] = useState<{ at: number; reference: 'walletLinkedAt' | 'accountCreatedAt' } | null>(null);
-
-  useEffect(() => {
-    if (!walletAddress) {
-      setServerWalletSince(null);
-      return;
-    }
-    let cancelled = false;
-    authService.getServerWalletLink().then((res) => {
-      // Only trust the clock when the server is talking about *this* address —
-      // a multi-wallet account must not borrow another wallet's age.
-      if (cancelled || !res.ok || !res.address || res.address !== walletAddress) return;
-      const fromLink = res.linkedAt ? Date.parse(res.linkedAt) : NaN;
-      if (!Number.isNaN(fromLink)) {
-        setServerWalletSince({ at: fromLink, reference: 'walletLinkedAt' });
-        return;
-      }
-      const fromAccount = res.accountCreatedAt ? Date.parse(res.accountCreatedAt) : NaN;
-      if (!Number.isNaN(fromAccount)) setServerWalletSince({ at: fromAccount, reference: 'accountCreatedAt' });
-    });
-    return () => { cancelled = true; };
-  }, [walletAddress]);
-
+  // Calculate wallet age
   const getWalletAge = () => {
-    const since = serverWalletSince?.at ?? walletCreatedAt;
-    if (!since) return 'Unknown';
+    if (!walletCreatedAt) return 'Unknown';
     const now = Date.now();
-    const diff = now - since;
+    const diff = now - walletCreatedAt;
     const days = Math.floor(diff / (1000 * 60 * 60 * 24));
     if (days === 0) return 'Today';
-    if (days === 1) return '1 day';
-    if (days < 30) return `${days} days`;
-    if (days < 365) return `${Math.floor(days / 30)}mo`;
-    return `${Math.floor(days / 365)}y`;
+    if (days === 1) return '1 day ago';
+    if (days < 30) return `${days} days ago`;
+    if (days < 365) return `${Math.floor(days / 30)} months ago`;
+    return `${Math.floor(days / 365)} year${Math.floor(days / 365) > 1 ? 's' : ''} ago`;
   };
 
-  const { midKes, pointPriceKes } = useLivePrice();
+  // Real MALL price from the chain-polled market endpoint (services/priceApi.ts).
+  // MLPTS has no real price source anywhere in the backend — shown as native
+  // amount only, not a fabricated conversion. USD_M is a USD-pegged
+  // stablecoin (1:1 by design, not a fetched/fake rate).
+  const [mallPrice, setMallPrice] = useState<number | null>(null);
+  useEffect(() => {
+    priceApi.getMallPrice().then((res) => {
+      if (res.ok && res.data) setMallPrice(res.data.mid);
+    });
+  }, []);
 
+  // SECTION 15.3: Check if wallet is connected
   const isWalletConnected = walletAddress && walletAddress.length > 0;
 
-  // Honest link status: st.wallet.address only proves this device holds a
-  // wallet; "Connected" means the backend confirmed (or just completed) the
-  // account↔address link that /api/send/* requires.
-  const [linkingWallet, setLinkingWallet] = useState(false);
-  const linkWalletNow = async () => {
-    if (!walletAddress || linkingWallet) return;
-    // Restore mode allows exactly one address — the account's own. The button
-    // is rendered from the same verdict, so this is only the race guard.
-    const refused = linkAttemptGuard(gate, walletAddress);
-    if (refused) { toast(refused, false); return; }
-    setLinkingWallet(true);
-    const res = await authService.linkWallet(walletAddress);
-    setLinkingWallet(false);
-    if (res.ok) toast('Wallet linked to your account');
-    else reportLinkFailure(res.reason);
-  };
-
+  // Use real balance if available, fallback to store
   const realBalance = balance || {
     address: walletAddress,
     MALL: st.balances.MALL,
@@ -111,303 +65,180 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
   const mallLocked = balance?.MALL_LOCKED ?? 0;
   const mallUnlockTime = balance?.MALL_UNLOCK_TIME ?? null;
 
-  interface Asset { sym: string; name: string; val: number; fiat: number | null; fiatFrom: FiatUnit; gradient: string; accentColor: string; iconBg: string; note: string | null }
-
-  const assets: Asset[] = [
+  const assets = [
     {
       sym: 'MALL',
       name: 'Mallcoin',
       val: realBalance.MALL,
-      fiat: midKes !== null ? realBalance.MALL * midKes : null,
-      fiatFrom: 'KES',
-      gradient: 'linear-gradient(135deg, rgba(243, 186, 47, 0.15), rgba(243, 186, 47, 0.05))',
-      accentColor: 'var(--gold)',
-      iconBg: 'rgba(243, 186, 47, 0.12)',
+      usd: mallPrice !== null ? realBalance.MALL * mallPrice : null,
+      color: 'var(--gold)',
       note: mallLocked > 0
-        ? `${fmtNum(mallLocked)} locked${mallUnlockTime ? ` until ${new Date(mallUnlockTime).toLocaleDateString()}` : ''}`
+        ? `🔒 ${fmtNum(mallLocked)} more locked${mallUnlockTime ? ` until ${new Date(mallUnlockTime).toLocaleDateString()}` : ''}`
         : null,
     },
-    {
-      sym: 'MLPTS',
-      name: 'Mallpoints',
-      val: realBalance.MLPTS,
-      fiat: pointPriceKes !== null ? realBalance.MLPTS * pointPriceKes : null,
-      fiatFrom: 'KES',
-      gradient: 'linear-gradient(135deg, rgba(34, 211, 238, 0.12), rgba(34, 211, 238, 0.04))',
-      accentColor: 'var(--cyan)',
-      iconBg: 'rgba(34, 211, 238, 0.12)',
-      note: null,
-    },
-    {
-      sym: 'USD-M',
-      name: 'USD Stable',
-      val: realBalance.USD_M,
-      fiat: realBalance.USD_M,
-      fiatFrom: 'USD',
-      gradient: 'linear-gradient(135deg, rgba(34, 197, 94, 0.12), rgba(34, 197, 94, 0.04))',
-      accentColor: 'var(--green-2)',
-      iconBg: 'rgba(34, 197, 94, 0.12)',
-      note: null,
-    },
+    { sym: 'MLPTS', name: 'Mallpoints', val: realBalance.MLPTS, usd: null, color: 'var(--cyan)' },
+    { sym: 'USD-M', name: 'USD stablecoin', val: realBalance.USD_M, usd: realBalance.USD_M, color: 'var(--green)' },
   ];
-
-  const totalDisplay = (() => {
-    let sum = 0;
-    let pending = false;
-    for (const a of assets) {
-      const dv = toDisplay(a.fiat, a.fiatFrom);
-      if (a.fiat === null) continue;
-      if (dv === null) { pending = true; continue; }
-      sum += dv;
-    }
-    return pending ? '…' : fmtMoney(sum, cur);
-  })();
 
   const actions = [
-    { label: 'Send', icon: ArrowUpRight, p: '/wallet/send', color: 'var(--green-2)' },
-    { label: 'Receive', icon: ArrowDownLeft, p: '/wallet/receive', color: 'var(--cyan)' },
-    { label: 'Buy', icon: CreditCard, p: '/wallet/buy', color: 'var(--gold)' },
-    { label: 'Withdraw', icon: Building2, p: '/wallet/withdraw', color: 'var(--purple)' },
-    { label: 'Swap', icon: Repeat, p: '/wallet/swap', color: 'var(--emerald)' },
-    { label: 'Points', icon: Sparkles, p: '/wallet/points', color: 'var(--cyan)' },
-    { label: 'History', icon: Clock, p: '/wallet/history', color: 'var(--txt-2)' },
-    { label: 'Performance', icon: BarChart3, p: '/wallet/performance', color: 'var(--green-2)' },
+    { label: 'Send MALL', icon: '➤', p: '/wallet/send' },
+    { label: 'Receive MALL', icon: '⬇', p: '/wallet/receive' },
+    { label: 'Buy MALL', icon: '💳', p: '/wallet/buy' },
+    { label: 'Withdraw', icon: '🏧', p: '/wallet/withdraw' },
+    { label: 'Mallpoints', icon: '✦', p: '/wallet/points' },
+    { label: 'Swap MALL', icon: '⇄', p: '/wallet/swap' },
+    { label: 'History', icon: '▤', p: '/wallet/history' },
   ];
 
-  const copyAddress = async () => {
-    if (!walletAddress) return;
-    try {
-      await navigator.clipboard.writeText(walletAddress);
-    } catch {
-      const ta = document.createElement('textarea');
-      ta.value = walletAddress;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      ta.remove();
-    }
-  };
+  // SECTION 15.5: Empty state skeleton loader
+  const BalanceSkeleton = () => (
+    <div className="card" style={{ opacity: 0.6 }} aria-busy="true" aria-label="Loading balance">
+      <div className="card-label">Loading balance...</div>
+      <div className="card-value" style={{ backgroundColor: 'var(--bg-2)', height: '32px', borderRadius: '4px' }} />
+      <div className="card-sub" style={{ backgroundColor: 'var(--bg-2)', height: '16px', borderRadius: '4px', marginTop: '8px' }} />
+    </div>
+  );
 
   return (
     <div>
-      {/* ── hero ── */}
-      <div className="wallet-hero">
-        <div className="wallet-hero-left">
-          <div className="wallet-hero-head">
-            <h1 className="text-gradient">Wallet</h1>
-            {isWalletConnected && (
-              <button className="wallet-addr-chip" onClick={copyAddress} title="Copy address">
-                {/* This wallet is registered to this account, so the account's
-                    own picture belongs beside its address. */}
-                <AccountPicture avatarUrl={st.user.avatarUrl} name={st.user.name} initial={st.user.avatarInitial} size={18} />
-                <span className="mono">{walletAddress.slice(0, 8)}...{walletAddress.slice(-4)}</span>
-                <Copy size={11} />
-              </button>
-            )}
-            {isWalletConnected && (
-              <button className="wallet-settings-btn" onClick={() => navigate('/wallet/settings')} title="Wallet settings">
-                <Settings size={14} />
-              </button>
-            )}
-          </div>
-
-          <div className="wallet-hero-balance">
-            <span className="wallet-hero-label">Total balance</span>
-            <span className="wallet-hero-num">{loading ? '...' : totalDisplay}</span>
-            <span className="wallet-hero-meta">
-              {isWalletConnected ? (
-                <>
-                  <span className="chip" style={{ fontSize: 10 }}>
-                    <Clock size={10} style={{ marginRight: 3 }} />{getWalletAge()} old
-                  </span>
-                  <span className="chip gold" style={{ fontSize: 10 }}>{cur}</span>
-                  {st.wallet.linkedOnServer
-                    ? <span className="chip green" style={{ fontSize: 10 }}>Connected</span>
-                    : gate.state === 'checking'
-                      ? <span className="chip" style={{ fontSize: 10, color: 'var(--txt-3)' }}>Checking verification…</span>
-                      : !gate.allowed
-                        ? (
-                          <a className="chip" style={{ fontSize: 10, color: 'var(--gold)' }} href="#/kyc" title="A wallet is attached to an account only after its identity is verified">
-                            Verification needed
-                          </a>
-                        )
-                        : (
-                          <button className="chip" style={{ fontSize: 10, color: 'var(--gold)' }} onClick={linkWalletNow} disabled={linkingWallet} title="Confirm your cipher to link this wallet to your account">
-                            {linkingWallet ? 'Linking…' : 'Link wallet'}
-                          </button>
-                        )}
-                  {balance && <span className="chip green" style={{ fontSize: 10 }}>Live</span>}
-                </>
-              ) : (
-                <span style={{ color: 'var(--txt-3)', fontSize: 11 }}>No wallet connected</span>
-              )}
-            </span>
-          </div>
-        </div>
-
-        <div className="wallet-hero-right">
-          {!isWalletConnected && (
-            <div className="wallet-connect-card">
-              <Wallet size={18} style={{ color: 'var(--cyan)' }} />
-              <div>
-                <div style={{ fontWeight: 700, fontSize: 13 }}>Connect your wallet</div>
-                <div style={{ fontSize: 11.5, color: 'var(--txt-3)', marginTop: 2 }}>View balances and transact on Mallchain</div>
-              </div>
-              {gate.allowed ? (
-                <button className="btn btn-primary btn-sm" onClick={() => navigate('/wallet/connect')}>Connect</button>
-              ) : gate.state === 'checking' ? (
-                <span className="chip" style={{ fontSize: 11, color: 'var(--txt-3)' }}>Checking…</span>
-              ) : (
-                <a className="btn btn-primary btn-sm" href="#/kyc" title="A wallet is attached to an account only after its identity is verified">Verify first</a>
-              )}
-            </div>
-          )}
-          {isWalletConnected && (
-            <div className="wallet-quick-send">
-              <button className="btn btn-primary" onClick={() => navigate('/wallet/send')} style={{ flex: 1 }}>
-                <ArrowUpRight size={14} /> Send MALL
-              </button>
-              <button className="btn btn-ghost" onClick={() => navigate('/wallet/receive')} style={{ flex: 1 }}>
-                <ArrowDownLeft size={14} /> Receive
-              </button>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* One sentence explaining the disabled wallet actions above. */}
-      {gate.blocked && !st.wallet.linkedOnServer && (
-        <WalletGateNotice gate={gate} onRetry={refreshGate} />
-      )}
-
-      {/* ── error ── */}
-      {error && (
-        <div className="wallet-error-card">
-          <div>Unable to load wallet: {error}</div>
-          <button className="link-btn" onClick={() => retry && retry()}>Retry</button>
-        </div>
-      )}
-
-      {/* ── asset cards ── */}
-      <div className="wallet-assets-grid stagger">
-        {loading ? (
-          <LoadingState fill style={{ gridColumn: '1 / -1' }} />
-        ) : (
-          assets.map((a) => (
-            <div key={a.sym} className="wallet-asset-card card-hover" style={{ background: a.gradient }}>
-              <div className="wallet-asset-icon" style={{ background: a.iconBg, color: a.accentColor }}>
-                {a.sym === 'MALL' && <span style={{ fontWeight: 900, fontSize: 13 }}>M</span>}
-                {a.sym === 'MLPTS' && <Sparkles size={15} />}
-                {a.sym === 'USD-M' && (cur === 'USD'
-                  ? <span style={{ fontWeight: 900, fontSize: 12 }}>$</span>
-                  : <Banknote size={15} />)}
-              </div>
-              <div className="wallet-asset-body">
-                <div className="card-label">{a.name}</div>
-                <div className="card-value" style={{ color: a.accentColor }}>{fmtNum(a.val)} <span className="unit">{a.sym}</span></div>
-                <div className="card-sub">
-                  {a.fiat !== null ? (() => { const dv = toDisplay(a.fiat, a.fiatFrom); return dv !== null ? `~ ${fmtMoney(dv, cur)}` : '…'; })() : 'no market price'}
-                </div>
-                {a.note && <div className="card-sub" style={{ color: 'var(--txt-3)', marginTop: 2 }}>{a.note}</div>}
-              </div>
-            </div>
-          ))
+      <div className="view-head">
+        <h1>Wallet</h1>
+        <span className="sub mono" style={{ fontSize: 11.5 }}>
+          {isWalletConnected ? walletAddress : '🔗 No wallet connected'}
+        </span>
+        {isWalletConnected && (
+          <span className="chip" style={{ fontSize: '10px', opacity: 0.7 }}>
+            🕐 {getWalletAge()}
+          </span>
+        )}
+        <span className="chip gold">{cur}</span>
+        {balance && <span className="chip" style={{ fontSize: '10px', opacity: 0.7 }}>✓ Real-time</span>}
+        {isWalletConnected && (
+          <button
+            className="btn btn-ghost"
+            onClick={() => navigate('/wallet/settings')}
+            style={{ fontSize: '12px', padding: '4px 8px' }}
+          >
+            ⚙️ Settings
+          </button>
         )}
       </div>
 
-      {/* ── action grid ── */}
-      <div className="wallet-actions-section">
+      {/* SECTION 15.5: Empty state - No wallet connected */}
+      {!isWalletConnected && (
+        <div className="card" style={{ backgroundColor: 'var(--bg-2)', borderLeft: '4px solid var(--cyan)', padding: '20px', marginBottom: '16px' }}>
+          <h3 style={{ margin: '0 0 12px 0', fontSize: '14px' }}>🔗 No Wallet Connected</h3>
+          <p style={{ margin: '0 0 16px 0', color: 'var(--txt-3)', fontSize: '13px' }}>
+            Connect your wallet to view balances and transact on Mallchain.
+          </p>
+          <button
+            className="btn btn-primary"
+            onClick={() => navigate('/wallet/connect')}
+            style={{ display: 'inline-block' }}
+          >
+            🔗 Connect Wallet
+          </button>
+        </div>
+      )}
+
+      {/* SECTION 15.9-15.10: Error state with retry */}
+      {error && (
+        <div className="card" style={{ backgroundColor: 'var(--red-dark)', borderColor: 'var(--red)', padding: '16px', marginBottom: '16px' }}>
+          <div style={{ color: 'var(--red)', fontSize: '13px' }}>
+            <div style={{ marginBottom: '8px' }}>⚠ Unable to load wallet: {error}</div>
+            <button
+              onClick={() => retry && retry()}
+              style={{ cursor: 'pointer', color: 'var(--cyan)', textDecoration: 'underline', background: 'none', border: 'none', padding: 0 }}
+            >
+              [Retry]
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* SECTION 15.5: Balance cards - show with data or empty state */}
+      <div className="stat-grid">
+        {loading ? (
+          <>
+            <BalanceSkeleton />
+            {[1, 2, 3].map((i) => <BalanceSkeleton key={i} />)}
+          </>
+        ) : !isWalletConnected ? (
+          // SECTION 15.5: Empty state - no wallet connected
+          <>
+            <div className="card">
+              <div className="card-label">Total balance</div>
+              <div className="card-value">—</div>
+              <div className="card-sub">connect wallet to view</div>
+            </div>
+            {assets.map((a) => (
+              <div key={a.sym} className="card">
+                <div className="card-label">{a.name} ({a.sym})</div>
+                <div className="card-value" style={{ color: a.color }}>—</div>
+                <div className="card-sub">—</div>
+              </div>
+            ))}
+          </>
+        ) : (
+          // Show actual data when wallet is connected or demo mode is on
+          <>
+            <div className="card">
+              <div className="card-label">Total balance</div>
+              <div className="card-value">{(() => { const t = disp(assets.reduce((a, x) => a + (x.usd ?? 0), 0)); return t === null ? '…' : fmtMoney(t, cur); })()}</div>
+              <div className="card-sub">across {assets.length} assets{assets.some((a) => a.usd === null) ? ' · MLPTS value unavailable' : ''}</div>
+            </div>
+            {assets.map((a) => (
+              <div key={a.sym} className="card">
+                <div className="card-label">{a.name} ({a.sym})</div>
+                <div className="card-value" style={{ color: a.color }}>{fmtNum(a.val)}</div>
+                <div className="card-sub">{a.usd !== null ? (disp(a.usd) !== null ? `≈ ${fmtMoney(disp(a.usd)!, cur)}` : '…') : 'value unavailable'}</div>
+                {a.note && <div className="card-sub" style={{ color: 'var(--txt-3)' }}>{a.note}</div>}
+              </div>
+            ))}
+          </>
+        )}
+      </div>
+
+      {/* SECTION 15.6: Actions section */}
+      <div className="card mb">
         <div className="sec-title"><h2>Actions</h2></div>
-        <div className="wallet-action-grid stagger">
-          {actions.map((a) => {
-            const isLocked = !isWalletConnected && a.p !== '/wallet/history';
-            return (
-              <button
-                key={a.label}
-                className={`wallet-action-tile${isLocked ? ' wallet-action-tile--locked' : ''}`}
-                onClick={() => navigate(a.p)}
-                disabled={isLocked}
-                title={isLocked ? 'Connect your wallet to use this feature' : a.label}
-              >
-                <div className="wallet-action-icon" style={{ color: a.color }}>
-                  <a.icon size={18} />
-                </div>
-                <span>{a.label}</span>
-                {isLocked && <Lock size={10} className="wallet-action-lock" />}
-              </button>
-            );
-          })}
+        <div className="row">
+          {isWalletConnected ? (
+            <>
+              {actions.map((a) => (
+                <button key={a.label} className="btn btn-ghost" onClick={() => navigate(a.p)}>
+                  <span style={{ fontSize: 15 }}>{a.icon}</span> {a.label}
+                </button>
+              ))}
+              <button className="btn btn-ghost gold" onClick={() => navigate('/marketplace')}>🛍 Marketplace</button>
+            </>
+          ) : (
+            <div style={{ color: 'var(--txt-3)', fontSize: '13px', padding: '12px' }}>
+              Connect your wallet to enable wallet actions.
+            </div>
+          )}
         </div>
       </div>
 
-      {/* ── recent activity + address ── */}
-      <div className="grid-2" style={{ marginTop: 14 }}>
-        <div className="card card-glow bg-gradient-card">
-          <div className="sec-title">
-            <h2>Recent transactions</h2>
-            <button className="sec-link-btn" onClick={() => navigate('/wallet/history')}>View all</button>
+      {/* SECTION 15.7: Assets section with empty state */}
+      <div className="card">
+        <div className="sec-title"><h2>Assets</h2></div>
+        {!isWalletConnected ? (
+          <div className="empty" style={{ color: 'var(--txt-3)', padding: 24, textAlign: 'center' }}>
+            <div style={{ fontSize: '24px', marginBottom: '8px' }}>📋</div>
+            <div>No wallet connected</div>
+            <div style={{ fontSize: '12px', marginTop: '4px', opacity: 0.7 }}>Connect a wallet to view your assets</div>
           </div>
-          {st.txs.length === 0 ? (
-            <div className="wallet-empty-inline">
-              <Clock size={20} style={{ opacity: 0.3 }} />
-              <p>No transactions yet</p>
-              <span>Send or receive MALL to get started</span>
-            </div>
-          ) : (
-            st.txs.slice(0, 5).map((t) => (
-              <div key={t.id} className="list-row">
-                <div className="wallet-tx-dot" style={{
-                  background: t.type === 'send' ? 'var(--red-2)' : t.type === 'receive' ? 'var(--green-2)' : 'var(--cyan)',
-                }} />
-                <div className="grow">
-                  <div className="t">{t.type.charAt(0).toUpperCase() + t.type.slice(1)} {fmtNum(t.amount)} {t.asset}</div>
-                  <div className="m">{t.note || <AddressIdentity address={t.type === 'receive' ? t.from : (t.to || t.from)} label={t.type === 'receive' ? 'From' : 'To'} size={18} />}</div>
-                </div>
-                <span className="chip" style={{ fontSize: 10 }}>{t.status}</span>
-              </div>
-            ))
-          )}
-        </div>
-
-        <div className="card card-glow bg-gradient-card">
-          <div className="sec-title"><h2>Wallet details</h2></div>
-          {!isWalletConnected ? (
-            <div className="wallet-empty-inline">
-              <Wallet size={20} style={{ opacity: 0.3 }} />
-              <p>No wallet connected</p>
-            </div>
-          ) : (
-            <div className="wallet-details-list">
-              <div className="wallet-detail-row">
-                <span className="wallet-detail-label">Address</span>
-                <span className="mono" style={{ fontSize: 11.5, color: 'var(--txt-2)', wordBreak: 'break-all' }}>{walletAddress}</span>
-              </div>
-              <div className="wallet-detail-row">
-                <span className="wallet-detail-label">Network</span>
-                <span>{networkLabel(netSnap)}</span>
-              </div>
-              <div className="wallet-detail-row">
-                <span className="wallet-detail-label">Wallet age</span>
-                <span>{getWalletAge()}</span>
-              </div>
-              <div className="wallet-detail-row">
-                <span className="wallet-detail-label">Display currency</span>
-                <span>{cur}</span>
-              </div>
-              <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-                <button className="btn btn-ghost btn-sm" onClick={() => navigate('/wallet/settings')}>
-                  <Settings size={12} /> Settings
-                </button>
-                <button className="btn btn-ghost btn-sm" onClick={() => navigate('/explorer')}>
-                  <ExternalLink size={12} /> Explorer
-                </button>
-                <button className="btn btn-ghost btn-sm" onClick={() => navigate('/security')}>
-                  Security
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
+        ) : (
+          <table className="tbl">
+            <thead><tr><th>Asset</th><th className="num">Balance</th><th className="num">Value ({cur})</th></tr></thead>
+            <tbody>
+              {assets.map((a) => (
+                <tr key={a.sym}><td><b>{a.sym}</b> <span className="muted">· {a.name}</span></td><td className="num">{fmtNum(a.val)}</td><td className="num">{a.usd !== null ? (disp(a.usd) !== null ? fmtMoney(disp(a.usd)!, cur) : '…') : '—'}</td></tr>
+              ))}
+            </tbody>
+          </table>
+        )}
       </div>
     </div>
   );

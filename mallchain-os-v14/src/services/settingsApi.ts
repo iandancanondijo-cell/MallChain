@@ -5,42 +5,19 @@ import { type ApiResult } from './api';
 export interface UserSettingsData {
   prefs: { accent: string; currency: string; lang: string; theme: string };
   notifications: {
-    email: { transactions: boolean; campaigns: boolean; governance: boolean; marketing: boolean; security: boolean; badgeAlerts: boolean };
-    push: { transactions: boolean; campaigns: boolean; governance: boolean; marketing: boolean; security: boolean; badgeAlerts: boolean };
-    sms: { transactions: boolean; campaigns: boolean; governance: boolean; marketing: boolean; security: boolean; badgeAlerts: boolean };
-    whatsapp: { transactions: boolean; campaigns: boolean; governance: boolean; marketing: boolean; security: boolean; badgeAlerts: boolean };
+    email: { transactions: boolean; campaigns: boolean; governance: boolean; marketing: boolean; security: boolean };
+    push: { transactions: boolean; campaigns: boolean; governance: boolean; marketing: boolean; security: boolean };
     frequency: string;
-  };
-  contactInfo: {
-    phoneNumber: string | null;
-    phoneVerified: boolean;
-    phoneVerifiedAt: string | null;
-    whatsappOptIn: boolean;
-    whatsappOptInAt: string | null;
-    emailVerified: boolean;
-    emailVerifiedAt: string | null;
   };
   security: {
     twoFactorEnabled: boolean;
-    // null = the account has no preference and the deployment's
-    // SESSION_TTL_MIN decides. backend/src/utils/sessionPolicy.js.
-    sessionTimeout: number | null;
+    sessionTimeout: number;
     loginNotifications: boolean;
     deviceManagement: boolean;
     trustedDevices: string[];
   };
   privacy: { profileVisibility: string; showActivity: boolean; showBalance: boolean; allowMessages: boolean; dataSharing: boolean };
   display: { compactMode: boolean; showBalances: boolean; defaultView: string; itemsPerPage: number };
-}
-
-export interface ContactInfo {
-  phoneNumber: string | null;
-  phoneVerified: boolean;
-  phoneVerifiedAt: string | null;
-  whatsappOptIn: boolean;
-  whatsappOptInAt: string | null;
-  emailVerified: boolean;
-  emailVerifiedAt: string | null;
 }
 
 interface Envelope<T> { ok: boolean; data?: T; error?: string; }
@@ -56,20 +33,7 @@ class SettingsApi {
     return unwrap(api.get('/api/settings'));
   }
 
-  /**
-   * `PUT /api/settings` merges per section — routes/settings.js Object.assigns
-   * each of prefs / notifications / security / privacy / display onto the stored
-   * document — and answers with the whole saved document. So a caller may send
-   * one key inside one section instead of re-sending a section it never touched,
-   * and a patch that omits a section leaves that section alone.
-   */
-  async update(patch: {
-    prefs?: Partial<UserSettingsData['prefs']>;
-    notifications?: Partial<UserSettingsData['notifications']>;
-    security?: Partial<UserSettingsData['security']>;
-    privacy?: Partial<UserSettingsData['privacy']>;
-    display?: Partial<UserSettingsData['display']>;
-  }): Promise<ApiResult<UserSettingsData>> {
+  async update(patch: Partial<UserSettingsData>): Promise<ApiResult<UserSettingsData>> {
     return unwrap(api.put('/api/settings', patch));
   }
 
@@ -93,52 +57,6 @@ class SettingsApi {
 
   async changePassword(currentPassword: string, newPassword: string): Promise<ApiResult<{ changed: boolean }>> {
     return unwrap(api.post('/api/settings/security/change-password', { currentPassword, newPassword }));
-  }
-
-  // ── Contact info & notification channels ──
-
-  async getContact(): Promise<ApiResult<ContactInfo>> {
-    return unwrap(api.get('/api/settings/contact'));
-  }
-
-  async updateContact(patch: { phoneNumber?: string | null; whatsappOptIn?: boolean }): Promise<ApiResult<ContactInfo>> {
-    return unwrap(api.put('/api/settings/contact', patch));
-  }
-
-  /**
-   * Asks the SMS provider to deliver a 6-digit code to the saved number.
-   * The digits never come back in this response — an earlier "dev mode" build
-   * returned them, which made phone verification a formality for anyone with
-   * the Network tab open. 503 means the provider refused; no code exists then.
-   */
-  async sendPhoneOtp(): Promise<ApiResult<{ sent: boolean; expiresAt: string; message: string }>> {
-    return unwrap(api.post('/api/settings/contact/phone/send-otp', {}));
-  }
-
-  async verifyPhone(otp: string): Promise<ApiResult<{ verified: boolean; phoneNumber: string }>> {
-    return unwrap(api.post('/api/settings/contact/phone/verify', { otp }));
-  }
-
-  async optInWhatsApp(): Promise<ApiResult<{ whatsappOptIn: boolean }>> {
-    return unwrap(api.post('/api/settings/contact/whatsapp/opt-in', {}));
-  }
-
-  async optOutWhatsApp(): Promise<ApiResult<{ whatsappOptIn: boolean }>> {
-    return unwrap(api.post('/api/settings/contact/whatsapp/opt-out', {}));
-  }
-
-  // ── Social accounts ──
-
-  async getSocialAccounts(): Promise<ApiResult<Array<{ platform: string; handle?: string; connected: boolean; url?: string; lastConnected?: string }>>> {
-    return unwrap(api.get('/api/settings/social'));
-  }
-
-  async updateSocialAccount(platform: string, handle: string): Promise<ApiResult<{ platform: string; handle: string; connected: boolean }>> {
-    return unwrap(api.post(`/api/settings/social/${platform}`, { handle }));
-  }
-
-  async removeSocialAccount(platform: string): Promise<ApiResult<{ removed: boolean }>> {
-    return unwrap(api.delete(`/api/settings/social/${platform}`));
   }
 }
 

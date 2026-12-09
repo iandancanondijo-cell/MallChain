@@ -1,0 +1,57 @@
+{
+  "timestamp": "2026-09-18T19:59:18.048902",
+  "results": {},
+  "errors": [],
+  "network_requests": [
+    {
+      "url": "/api/wallet/mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg",
+      "method": "GET",
+      "status": 200,
+      "response": {
+        "address": "mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg",
+        "MALL": 0,
+        "MALL_LOCKED": 160000000,
+        "MALL_UNLOCK_TIME": 1926979200000,
+        "MLPTS": 50,
+        "USD_M": 0,
+        "KES": 0,
+        "EUR": 0,
+        "GBP": 0,
+        "lastUpdated": 1789750765151
+      }
+    }
+  ],
+  "ui_values": {
+    "balances": [
+      {
+        "selector": "[class*='stat-value']",
+        "value": "1,248.50 MLCNS"
+      },
+      {
+        "selector": "[class*='stat-value']",
+        "value": "3,600 MLPTS"
+      },
+      {
+        "selector": "h2, h3, span[class*='value']",
+        "value": "1,248.50 MLCNS"
+      },
+      {
+        "selector": "h2, h3, span[class*='value']",
+        "value": "3,600 MLPTS"
+      }
+    ]
+  },
+  "blockchain_values": {
+    "address": "mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg",
+    "amount_base_units": 160000000000000,
+    "amount_display": 160000000.0,
+    "denom": "mlc"
+  },
+  "verification_status": {
+    "landing_mock_data": "EXPECTED",
+    "wallet_api": "PASS",
+    "wallethub_real_data_fetch": "PASS",
+    "backend_blockchain_match": "FAIL",
+    "wallethub_rendered_real_balance": "PASS"
+  }
+}

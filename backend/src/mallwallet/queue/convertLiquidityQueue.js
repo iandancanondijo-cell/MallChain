@@ -1,16 +1,16 @@
 const { Queue } = require('bullmq')
-const { getBullMQConnection } = require('./redis')
+const getRedisConnection = require('./redis')
 
 let convertLiquidityQueue = null
 
 function getConvertLiquidityQueue() {
   if (!convertLiquidityQueue) {
-    const connection = getBullMQConnection()
+    const connection = getRedisConnection()
     convertLiquidityQueue = new Queue('convert-liquidity-dlq', {
       connection,
       defaultJobOptions: {
         removeOnComplete: true,
-        removeOnFail: true,   // was false — failed jobs accumulated in Redis and re-cycled on stall
+        removeOnFail: false,
         attempts: 3,
         backoff: {
           type: 'exponential',

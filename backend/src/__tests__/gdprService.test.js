@@ -18,7 +18,7 @@ function mockModel(overrides = {}) {
 jest.mock('../models/user', () => mockModel());
 jest.mock('../models/kyc', () => mockModel());
 jest.mock('../models/UserSettings', () => mockModel());
-jest.mock('../models/devhubApiKey', () => mockModel());
+jest.mock('../models/ApiKey', () => mockModel());
 jest.mock('../models/Contract', () => mockModel());
 jest.mock('../models/Notification', () => mockModel());
 jest.mock('../models/ValidatorApplication', () => mockModel());
@@ -45,11 +45,10 @@ const B2CPayout = require('../models/B2CPayout');
 const LiquidityPoolActivity = require('../models/LiquidityPoolActivity');
 const Notification = require('../models/Notification');
 const UserSettings = require('../models/UserSettings');
-const ApiKey = require('../models/devhubApiKey');
+const ApiKey = require('../models/ApiKey');
 const Contract = require('../models/Contract');
 const AuditLog = require('../models/AuditLog');
 
-const { blindIndex } = require('../utils/fieldEncryption');
 const { exportUserData, eraseUserData } = require('../services/gdprService');
 
 function buildUser(overrides = {}) {
@@ -126,15 +125,7 @@ describe('gdprService.eraseUserData', () => {
     const user = buildUser();
     await eraseUserData(user);
 
-    // BadgePurchase / MallcoinPurchase / WithdrawalRequest / LiquidityPoolActivity /
-    // MallcoinSale all encrypt `phone` at rest and carry a phone_blind column,
-    // so the erasure can only find a user's rows through the blind index —
-    // matching the plaintext column would erase nothing. B2CPayout is the
-    // exception (sellerPhone is stored in plain text, no blind index), which is
-    // why its filter below still carries the decrypted number.
-    const expectedFilter = {
-      $or: [{ walletAddress: 'mall1realaddress' }, { phone_blind: blindIndex('+254700000000') }],
-    };
+    const expectedFilter = { $or: [{ walletAddress: 'mall1realaddress' }, { phone: '+254700000000' }] };
     expect(BadgePurchase.updateMany).toHaveBeenCalledWith(expectedFilter, { $set: { phone: '[erased]' } });
     expect(MallcoinPurchase.updateMany).toHaveBeenCalledWith(expectedFilter, { $set: { phone: '[erased]' } });
     expect(WithdrawalRequest.updateMany).toHaveBeenCalledWith(expectedFilter, { $set: { phone: '[erased]' } });

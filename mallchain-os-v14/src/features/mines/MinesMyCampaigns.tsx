@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useStoreVersion, fmtNum, StatusChip, toast } from '../../components/ui';
 import { minesApi, type MinesCampaign, type MinesProfile, type RewardRatesTable } from '../../services/minesApi';
-import { blockedLinkTitle, pointsAtSpecificContent, resolveContentLink, specificContentWarning } from '../../services/proofLink';
-import { PlatformIcon, PlatformBadge, PLATFORM_BRAND, PLATFORM_ORDER } from './platformIcons';
+import { PlatformIcon, PlatformBadge, PLATFORM_BRAND } from './platformIcons';
 
 /**
  * My Campaigns — bring a content link + description, pick a platform/
@@ -54,7 +53,7 @@ export default function MinesMyCampaigns() {
   return (
     <div>
       <div className="view-head">
-        <h1 className="text-gradient">My Campaigns</h1>
+        <h1>My Campaigns</h1>
         <span className="sub">Bring a content link, set your budget, and let the network circulate it</span>
       </div>
 
@@ -76,33 +75,26 @@ export default function MinesMyCampaigns() {
         </div>
       )}
 
-      {(campaigns || []).map((c) => {
-        const link = resolveContentLink(c.content_link);
-        return (
-          <div key={c._id} className="card card-glow bg-gradient-card mb">
-            <div className="row" style={{ alignItems: 'center', gap: 8 }}>
-              {c.platform && <PlatformIcon platform={c.platform} />}
-              <div className="grow"><b>{c.title}</b> <StatusChip status={c.status} /></div>
-              <span className="chip">{fmtNum(c.rate_per_task)} MLPTS/task · budget {fmtNum(c.budget_remaining)}</span>
-            </div>
-            {c.description && <div className="tiny mt" style={{ color: 'var(--txt-2)' }}>{c.description}</div>}
-            {c.directive && <div className="tiny mt" style={{ color: 'var(--txt-3)' }}>Directive: {c.directive}</div>}
-            {link.kind === 'external' ? (
-              <div className="tiny mt">
-                <a className="mc-link-open" href={link.href} target="_blank" rel="noopener noreferrer nofollow">🔗 Published task link · {link.label} <span aria-hidden>↗</span></a>
-              </div>
-            ) : c.content_link ? (
-              <div className="tiny mt mc-link-row--blocked" title={blockedLinkTitle(link)}>🔗 {link.display} — participants cannot open it</div>
-            ) : (
-              <div className="tiny mt" style={{ color: 'var(--txt-3)' }}>No task link was published with this campaign.</div>
-            )}
-            <div className="tiny mt">{c.completions_count} completions so far</div>
+      {(campaigns || []).map((c) => (
+        <div key={c._id} className="card mb">
+          <div className="row" style={{ alignItems: 'center', gap: 8 }}>
+            {c.platform && <PlatformIcon platform={c.platform} />}
+            <div className="grow"><b>{c.title}</b> <StatusChip status={c.status} /></div>
+            <span className="chip">{fmtNum(c.rate_per_task)} MLPTS/task · budget {fmtNum(c.budget_remaining)}</span>
           </div>
-        );
-      })}
+          {c.description && <div className="tiny mt" style={{ color: 'var(--txt-2)' }}>{c.description}</div>}
+          {c.directive && <div className="tiny mt" style={{ color: 'var(--txt-3)' }}>Directive: {c.directive}</div>}
+          <div className="tiny mt">{c.completions_count} completions so far</div>
+        </div>
+      ))}
     </div>
   );
 }
+
+const PLATFORM_ORDER = [
+  'tiktok', 'instagram', 'youtube', 'whatsapp', 'telegram', 'facebook', 'threads', 'x',
+  'snapchat', 'reddit', 'discord', 'linkedin', 'pinterest', 'twitch', 'spotify', 'medium',
+];
 
 function CreateCampaignWizard({
   rates,
@@ -113,13 +105,13 @@ function CreateCampaignWizard({
   balance: number;
   onCreated: () => void;
 }) {
-  const platformKeys = PLATFORM_ORDER.filter((k: string) => rates.platforms[k] && PLATFORM_BRAND[k]);
+  const platformKeys = PLATFORM_ORDER.filter((k) => rates.platforms[k] && PLATFORM_BRAND[k]);
   const [platform, setPlatform] = useState<string | null>(null);
 
   // Step 1: platform picker.
   if (!platform) {
     return (
-      <div className="card card-glow bg-gradient-card mb">
+      <div className="card mb">
         <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: 0.3, color: 'var(--txt-3)', textTransform: 'uppercase', marginBottom: 12 }}>Step 1 · Choose a platform</div>
         <div
           style={{
@@ -128,7 +120,7 @@ function CreateCampaignWizard({
             gap: 12,
           }}
         >
-          {platformKeys.map((k: string) => (
+          {platformKeys.map((k) => (
             <button
               key={k}
               type="button"
@@ -211,41 +203,6 @@ function CampaignDetailsStep({
       toast('Add a content link', false);
       return;
     }
-    
-    // The scheme is checked here with the same allowlist the backend enforces
-    // on POST /campaigns (see utils/linkPolicy.js) — `new URL()` alone also
-    // accepts javascript:, data: and file:, and this address becomes the href
-    // every participant's task panel opens.
-    if (resolveContentLink(contentLink).kind !== 'external') {
-      toast('Content link must be a full http(s) address, e.g. https://x.com/…', false);
-      return;
-    }
-    // POST /campaigns/create also refuses an app home: the link is handed out
-    // once per participant as the whole task, so it has to name one piece of
-    // content. Catching it here saves the creator a failed publish.
-    if (!pointsAtSpecificContent(contentLink)) {
-      toast(specificContentWarning(contentLink) || 'Link the specific post, video or profile to open.', false);
-      return;
-    }
-
-    // Validate directive (if provided) is specific and not vague
-    if (directive.trim()) {
-      if (directive.length < 20) {
-        toast('Task directive must be at least 20 characters - be specific', false);
-        return;
-      }
-      if (directive.length > 500) {
-        toast('Task directive must be under 500 characters', false);
-        return;
-      }
-      const vaguePhrases = ['engage', 'do something', 'interact', 'participate', 'like'];
-      const hasVaguePhrases = vaguePhrases.some(phrase => directive.toLowerCase().includes(phrase) && directive.toLowerCase().indexOf(phrase) === 0);
-      if (hasVaguePhrases) {
-        toast(`Task directive too vague - be specific (e.g., "Like the video" not just "like content")`, false);
-        return;
-      }
-    }
-
     if (budgetNum <= 0) {
       toast('Enter a Mallpoints budget', false);
       return;
@@ -277,7 +234,7 @@ function CampaignDetailsStep({
 
   return (
     <div className="grid-2 mb">
-      <div className="card card-glow bg-gradient-card">
+      <div className="card">
         <div className="row" style={{ alignItems: 'center', gap: 10, marginBottom: 16 }}>
           <PlatformBadge platform={platform} size={36} />
           <div className="grow">
@@ -304,16 +261,9 @@ function CampaignDetailsStep({
             className="input"
             value={contentLink}
             onChange={(e) => setContentLink(e.target.value)}
-            placeholder="https://… the exact post, video or profile"
+            placeholder="https://…"
             disabled={busy}
           />
-          <div className="hint">
-            Participants get this address once each — the moment they open it, an attempt is spent. Publish the exact post, reel or
-            video, not the {platform} home page, or there is nothing for reviewers to check their screenshot against.
-          </div>
-          {specificContentWarning(contentLink) && (
-            <div className="hint" style={{ color: 'var(--red-2)' }}>⚠ {specificContentWarning(contentLink)}</div>
-          )}
         </div>
 
         <div className="field">
@@ -352,7 +302,7 @@ function CampaignDetailsStep({
       </div>
 
       <div>
-        <div className="card card-glow bg-gradient-card mb">
+        <div className="card mb">
           <div className="sec-title"><h2>Outcome</h2></div>
           <div style={{ fontSize: 22, fontWeight: 800 }}>
             <span className="gold">{fmtNum(previewRate)}</span> <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--txt-3)' }}>MLPTS / completion</span>
@@ -388,7 +338,7 @@ function CampaignDetailsStep({
           )}
         </div>
 
-        <div className="card card-glow bg-gradient-card">
+        <div className="card">
           <div className="sec-title"><h2>What participants will see</h2></div>
           <div className="row" style={{ alignItems: 'center', gap: 8, marginBottom: 8 }}>
             <PlatformBadge platform={platform} size={28} />
@@ -399,14 +349,6 @@ function CampaignDetailsStep({
           {directive.trim() && <div className="tiny mt" style={{ color: 'var(--txt-3)' }}>Directive: {directive.trim()}</div>}
           {contentLink.trim() && (
             <div className="tiny mt" style={{ color: 'var(--cyan)', wordBreak: 'break-all' }}>{contentLink.trim()}</div>
-          )}
-          {contentLink.trim() && resolveContentLink(contentLink).kind !== 'external' && (
-            <div className="tiny mt" style={{ color: 'var(--red-2)' }}>⚠ Participants need a full http(s) address before this can launch.</div>
-          )}
-          {resolveContentLink(contentLink).kind === 'external' && !specificContentWarning(contentLink) && (
-            <div className="tiny mt" style={{ color: 'var(--txt-3)' }}>
-              This opens once per participant. They then upload a screenshot, and {fmtNum(previewRate)} MLPTS move only if reviewers approve it.
-            </div>
           )}
         </div>
       </div>

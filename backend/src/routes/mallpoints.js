@@ -1,24 +1,26 @@
 const express = require('express')
 const router = express.Router()
-const mongoose = require('mongoose')
 const MallPointAccount = require('../models/MallPointAccount')
-const User = require('../models/user')
 const { createLimiter } = require('../middleware/rateLimiter')
 const { getChainUserPoints, getConversionWindow, mergePoints, buildConversionStatus } = require('../services/mallpointsService')
 const { getUserBadgeInfo } = require('../services/badgeService')
 const { creditMlcns } = require('../services/faucetService')
 const {
+  getChainParams,
   getMlptsPerMlcnsScale,
+  mlptsPerMlcnsToNumber,
 } = require('../services/mallcoinService')
-const { getMallpointPriceKes, getMallpointPeg, DEFAULT_MALLPOINT_PRICE_KES } = require('../services/economyConstants')
-const { getDynamicConversionRate } = require('../services/conversionRateOracle')
-const { blindIndex } = require('../utils/fieldEncryption')
+const { addLiquidityToPool } = require('../controllers/liquidityController')
 const { recordLiquidityActivity } = require('../services/liquidityActivityService')
-const { appendAuditEvent } = require('../services/auditChainService')
-const { emitMlptsConversionCompleted } = require('../services/activityEvents')
 const { verifyConvertSignature } = require('../mallwallet/security/verifyAdr036')
 const { config } = require('../config')
 const logger = require('../utils/logger')
+// C2: Dead-letter outbox for liquidity-add failures after a successful
+// creditMlcns. Because the credit step already moved real value (treasury
+// minted coins into the user's wallet), we CANNOT roll points back —
+// instead the liquidity failure is retried via BullMQ 3× exponential, then
+// persisted to Mongo convert_dead_letters for operator remediation.
+const { enqueueConvertLiquidityFailure } = require('../mallwallet/queue/convertLiquidityQueue')
 
 // How long a signed convert request stays valid. Short enough that a
 // leaked/logged signature is useless shortly after, long enough to survive
@@ -26,70 +28,10 @@ const logger = require('../utils/logger')
 const CONVERT_SIGNATURE_MAX_AGE_MS = 10 * 60 * 1000
 const ADR036_CONSUMED_TTL_SECONDS = 60 * 60
 
-const pointPrice = () => getMallpointPriceKes()
-
-// GET /api/mallpoints/price — the Mallpoints rate on its own.
-//
-// Why this exists: until now the only public way to ask "what is a Mallpoint
-// worth" was `GET /api/economy/state`, which answers with the whole tokenomics
-// payload — emission schedule, phase table, wallet balances and the market
-// spread — for one number. The landing page, the purchase screen, the Mines
-// leaderboard and the dashboard all did exactly that, and because
-// `/api/economy/state` is one of the heaviest routes in the backend (two chain
-// queries plus the oracle) every one of them was spending the anonymous
-// per-IP request budget on the largest response we serve. This route answers
-// the same question from the same single source of truth, for a fraction of
-// the work: one environment read and one cached oracle value.
-//
-// The KES peg never depends on the chain, so it is always present. The
-// MLPTS->MLCNS ratio does (it is derived from the live MLCNS market price), so
-// `conversion` is null when the oracle cannot answer rather than carrying a
-// stale or invented figure -- see services/conversionRateOracle.js for what
-// the numbers mean, and note that `proposedRate` is the value that settles on
-// chain (clamped to the on-chain bounds), not a display approximation.
-//
-// Registered before `/:address` so a GET of this path is not read as a wallet
-// address.
-router.get('/price', async (req, res) => {
-  try {
-    const peg = getMallpointPeg()
-
-    let conversion = null
-    try {
-      const oracle = await getDynamicConversionRate()
-      conversion = {
-        // MLCNS minted per MLPTS, exactly as the convert flow computes it.
-        valueRatio: oracle.proposedRate / oracle.rateScale,
-        human: `1 MP ≈ ${(oracle.proposedRate / oracle.rateScale).toFixed(2)} MLCNS`,
-        proposedRate: oracle.proposedRate,
-        rateScale: oracle.rateScale,
-        minRate: oracle.minRate,
-        maxRate: oracle.maxRate,
-        clamped: oracle.clamped,
-        mlcnsMidPriceKes: oracle.mlcnsMidPriceKes,
-        mlptsPriceKes: oracle.mlptsPriceKes,
-        source: oracle.source,
-      }
-    } catch (e) {
-      logger.warn('mallpoints', 'conversion oracle unavailable; publishing the peg only', { error: e?.message })
-    }
-
-    return res.json({
-      success: true,
-      currency: 'KES',
-      // 1 MLPTS = `pointPriceKes` KES. `pegSource` says whether a deployment
-      // set that value or is running on the built-in default.
-      pointPriceKes: peg.kes,
-      pegSource: peg.source,
-      defaultPointPriceKes: DEFAULT_MALLPOINT_PRICE_KES,
-      conversion,
-      asOf: new Date().toISOString(),
-    })
-  } catch (e) {
-    logger.error('mallpoints', { route: req.originalUrl, error: e.message || String(e) });
-    return res.status(500).json({ success: false, error: 'internal error' })
-  }
-})
+const pointPrice = () =>
+  (typeof process.env.MALLPOINT_PRICE_KES !== 'undefined' && !isNaN(Number(process.env.MALLPOINT_PRICE_KES)))
+    ? Number(process.env.MALLPOINT_PRICE_KES)
+    : 2
 
 // GET /api/mallpoints/:address — chain + database Mallpoints
 router.get('/:address', async (req, res) => {
@@ -122,8 +64,8 @@ router.get('/:address', async (req, res) => {
       convertiblePoints: Math.floor(acc?.balance || 0),
     })
   } catch (e) {
-    logger.error('mallpoints', { route: req.originalUrl, error: e.message || String(e) });
-    res.status(500).json({ error: 'internal error' })
+    logger.error('mallpoints', 'mallpoints get error', e)
+    res.status(500).json({ error: String(e) })
   }
 })
 
@@ -160,18 +102,45 @@ router.post('/sync', async (req, res) => {
       convertiblePoints: Math.floor(dbBalance || 0),
     })
   } catch (e) {
-    logger.error('mallpoints', { route: req.originalUrl, error: e.message || String(e) });
-    res.status(500).json({ error: 'internal error' })
+    logger.error('mallpoints', 'mallpoints sync error', e)
+    res.status(500).json({ error: String(e) })
   }
 })
 
-// POST /api/mallpoints/award - DISABLED
-// Mallpoints must now be purchased via M-Pesa. See /api/mallpoints/purchase
-router.post('/award', (req, res) => {
-  return res.status(410).json({
-    error: 'Mallpoints award endpoint has been disabled. Mallpoints must be purchased via M-Pesa.',
-    purchaseEndpoint: '/api/mallpoints/purchase'
-  })
+// POST /api/mallpoints/award - award initial mallpoints when wallet is created
+// Awards points equivalent to a fiat target (default 34.99 KES) using a configurable
+// point price (default 2 KES per Mallpoint). You can override with env vars:
+// MALLPOINT_AWARD_FIAT and MALLPOINT_PRICE_KES
+//
+// The award amount is always server-computed from these env vars — it is NOT
+// taken from the request body. Accepting a caller-supplied `amount` here let
+// anyone mint themselves arbitrary Mallpoints for free (no payment check),
+// which then convert 1:1 into real minted Mallcoin once a conversion window
+// is open. This is a one-time signup bonus, not a purchase; buying Mallpoints
+// with real money must go through a payment-confirmed flow instead.
+router.post('/award', createLimiter({ windowMs: 60*1000, max: 20 }), async (req, res) => {
+  try {
+    const { address } = req.body || {}
+    if (!address) return res.status(400).json({ error: 'missing address' })
+
+    const existing = await MallPointAccount.findOne({ address })
+    if (existing) return res.json({ ok: true, message: 'already awarded', balance: existing.balance })
+
+    // Determine fiat target and point price
+    const targetFiat = (typeof process.env.MALLPOINT_AWARD_FIAT !== 'undefined' && !isNaN(Number(process.env.MALLPOINT_AWARD_FIAT))) ? Number(process.env.MALLPOINT_AWARD_FIAT) : 34.99
+    const pointPrice = (typeof process.env.MALLPOINT_PRICE_KES !== 'undefined' && !isNaN(Number(process.env.MALLPOINT_PRICE_KES))) ? Number(process.env.MALLPOINT_PRICE_KES) : 2
+
+    const awardPoints = targetFiat / (pointPrice || 1)
+
+    // Normalize to sensible precision (6 decimals) and store
+    const award = Math.round(awardPoints * 1_000_000) / 1_000_000
+
+    const acc = await MallPointAccount.create({ address, balance: award })
+    return res.json({ ok: true, awardedPoints: award, awardedFiat: (award * pointPrice), pointPrice, balance: acc.balance })
+  } catch (e) {
+    logger.error('mallpoints', 'mallpoints award error', e)
+    res.status(500).json({ error: String(e) })
+  }
 })
 
 // POST /api/mallpoints/convert - convert mallpoints to mallcoins using the same
@@ -200,18 +169,15 @@ router.post('/convert', async (req, res) => {
     }
     const sigKey = `adr036_consumed:convert:${Buffer.from(String(signature || '').slice(0, 128)).toString('base64')}`
     if (process.env.TEST_MODE !== 'true') {
-      let rds;
       try {
         const getRedis = require('../mallwallet/queue/redis')
-        rds = getRedis()
+        const rds = getRedis()
         const already = await rds.set(sigKey, '1', 'EX', ADR036_CONSUMED_TTL_SECONDS, 'NX')
         if (already === null) {
           return res.status(401).json({ error: 'signature already used — please sign a fresh message' })
         }
       } catch (_) {
         /* Redis unavailable — allow through; the signed-timestamp window + on-chain sequence replay protect the user */
-      } finally {
-        if (rds) rds.quit().catch(() => {});
       }
     }
     const ownsAddress = verifyConvertSignature({
@@ -245,140 +211,141 @@ router.post('/convert', async (req, res) => {
       })
     }
 
-    // Dynamic fiat-pegged conversion rate via the backend oracle.
-    // The oracle fetches the live MLCNS/KES market price from the chain and
-    // combines it with the configured MLPTS/KES price to compute:
-    //   proposed_rate = (mlptsPriceKes / mlcnsMidPriceKes) * 1_000_000
-    // This rate is clamped to the on-chain [min_conversion_rate, max_conversion_rate]
-    // bounds so the Msg always passes on-chain validation. The same formula
-    // is used on-chain (safeMulDiv in msg_server_convert_to_mallcoin.go) so
-    // backend preview == on-chain settlement.
-    const oracle = await getDynamicConversionRate()
+    // C4 / single source of truth for the Mallpoints → Mallcoin conversion
+    // ratio. This used to fetch the live MLCNS/KES mid-price and then
+    // silently ignore it (hardcoded 1:1 conversion), which made the
+    // settle amount drift by 15-40% away from governance intent. The
+    // value now comes from the on-chain x/mlcoin Params.MlptsPerMlcns
+    // governance param (6-decimal fixed-point), same source used on
+    // the MsgConvertToMallcoin keeper side so client preview == on-chain
+    // settlement. KES-value is also still preserved for liquidity pool
+    // accounting (addLiquidityToPool needs a fiat side).
+    const chainParams = await getChainParams()
+    const mlptsPerMlcnsFloat = mlptsPerMlcnsToNumber(chainParams.mlpts_per_mlcns)
     const ratioScale = getMlptsPerMlcnsScale()
 
-    const pointsToConvert = Math.floor(acc.balance)
+    const pointsToConvert = Math.floor(acc.balance) // integer points; if decimals were used, floor to integer
     if (pointsToConvert <= 0) return res.status(400).json({ error: 'insufficient points' })
 
-    // Dynamic rate math: mlcnsAmount = (pointsAmount * proposedRate) / RATE_SCALE
-    const mlcoinsRaw = (pointsToConvert * oracle.proposedRate) / ratioScale
-    const mlcoins6 = Math.round(mlcoinsRaw * ratioScale) / ratioScale
+    // C4 CHAIN-AUTHORITATIVE math, matching the Go keeper formula exactly:
+    //   mlcnsAmount = (pointsAmount * ratioFixed) / scale
+    // This is the same safeMulDiv formula run by
+    // x/mallpoints/keeper/msg_server_convert_to_mallcoin.go so the REST
+    // preview and the on-chain Msg result converge for the same input.
+    const mlcoinsRaw = (pointsToConvert * Number(chainParams.mlpts_per_mlcns || 0)) / ratioScale
+    const mlcoins6 = Math.round(mlcoinsRaw * ratioScale) / ratioScale  // 6-decimal precision
     const mlcoins = mlcoins6
-    const kesValue = pointsToConvert * oracle.mlptsPriceKes
+    const kesValue = pointsToConvert * pointPrice()
 
     const previousLastConversionAt = acc.lastConversionAt
 
-    // Atomic debit from both MallPointAccount (canonical on-chain balance)
-    // and User.mlpts_balance (used by mines/creatorSpace/referrals).
-    // Both updates must succeed atomically to prevent balance divergence.
-    const session = await mongoose.startSession()
-    let updated
-    let convertedUserId = null
-    try {
-      await session.withTransaction(async () => {
-        // Debit MallPointAccount
-        updated = await MallPointAccount.findOneAndUpdate(
-          { address, balance: { $gte: pointsToConvert } },
-          { $inc: { balance: -pointsToConvert }, $set: { lastConversionAt: new Date() } },
-          { new: true, session }
-        )
-        if (!updated) {
-          throw new Error('insufficient balance (concurrent conversion?)')
-        }
-
-        // Debit User.mlpts_balance
-        const user = await User.findOne({ walletAddress_blind: blindIndex(address) }).session(session)
-        if (user) {
-          convertedUserId = user._id.toString()
-          await User.updateOne(
-            { _id: user._id, mlpts_balance: { $gte: pointsToConvert } },
-            { $inc: { mlpts_balance: -pointsToConvert } },
-            { session }
-          )
-        }
-      })
-    } catch (txErr) {
-      await session.endSession()
-      if (txErr.message.includes('insufficient balance')) {
-        return res.status(400).json({ error: 'insufficient balance (concurrent conversion?)' })
-      }
-      throw txErr
-    }
-    await session.endSession()
+    acc.balance = acc.balance - pointsToConvert
+    acc.lastConversionAt = new Date()
+    await acc.save()
 
     try {
       const credit = await creditMlcns(address, mlcoins)
 
-      // The MLCN/KES pool is the credited-purchase ledger (see
-      // liquidityController.fetchLedgerPoolReserves) — and a conversion mints
-      // MLCNS against points that carry no new fiat, so it correctly does not
-      // move the pool reserves at all. The previous operator-signed
-      // MsgAddLiquidity could never succeed (unfunded operator account;
-      // MLCNS is an internal x/mlcoin ledger token the bank-coin dex can't
-      // hold) and only ever fed the convert-liquidity DLQ.
-      await recordLiquidityActivity({
-        flow: 'mallpoints_convert',
-        stage: 'liquidity_settled',
-        status: 'success',
-        poolId: 2,
-        walletAddress: address,
-        amountMlcns: mlcoins,
-        fiatAmount: kesValue,
-        creditTxHash: credit?.transfer?.txHash,
-        note: 'Conversion settled; no pool-reserve change since no new fiat entered (ledger-based pool).',
-      }).catch(() => {})
-      const liquidityResult = { ledgerTracked: true }
-
-      // Email the holder about the completed conversion (fire-and-forget).
-      if (convertedUserId) {
-        emitMlptsConversionCompleted(convertedUserId, {
-          input_amount: pointsToConvert,
-          output_amount: mlcoins,
-          rate: `${(mlcoins / pointsToConvert).toFixed(2)} MLCNS per MLPTS`,
-          conversion_reference: credit?.transfer?.txHash || 'pending',
+      // All Mallpoints mined on the platform eventually convert to MLCNS —
+      // once fiat buying permanently locks (see buyGateService.js), this
+      // becomes the primary way new MLCNS enters circulation, so it needs
+      // to feed the same MLCN/KES pool fiat buys do (mirrors buy.js's
+      // applyLiquidityAfterCredit).
+      //
+      // C2 atomicity: MLCNS credit is an atomic operator-signed mint that
+      // can't be undone without a treasury double-spend (a hard breach
+      // class we already protect via the rollback guard below — L316-330
+      // restores points only if credit FAILS; if it succeeded, points
+      // stay consumed). Liquidity-add however is non-atomic REST → DB →
+      // pool-accounting multi-hop, so partial failures are common.
+      // Strategy here:
+      //   1. If addLiquidityToPool throws → enqueueConvertLiquidityFailure
+      //      to BullMQ convert-liquidity-dlq (3× exponential backoff)
+      //   2. Worker retries; on 3rd failure → write Mongo
+      //      convert_dead_letters for operator remediation
+      //   3. User-visible HTTP response still reports success with a
+      //      liquidity: {queued: true, reason} field so the UI can flag
+      //      "convert settled, liquidity will follow".
+      let liquidityResult = null
+      try {
+        liquidityResult = await addLiquidityToPool({
+          poolId: 2,
+          amount0: mlcoins,
+          amount1: kesValue,
+          userAddress: address,
+        })
+        await recordLiquidityActivity({
+          flow: 'mallpoints_convert',
+          stage: 'liquidity_added',
+          status: 'success',
+          poolId: 2,
+          walletAddress: address,
+          amountMlcns: mlcoins,
+          fiatAmount: kesValue,
+          lpTokens: liquidityResult?.lpTokens,
+          note: 'Liquidity added to pool after a Mallpoints->MLCNS conversion.',
+        })
+      } catch (liqErr) {
+        const firstFailedAt = new Date().toISOString()
+        logger.warn('mallpoints', 'conversion liquidity add failed — enqueued to convert-liquidity-dlq', {
+          error: liqErr.message,
+          address,
+          mlcoins,
+          kesValue,
+        })
+        await recordLiquidityActivity({
+          flow: 'mallpoints_convert',
+          stage: 'liquidity_add_enqueued_dlq',
+          status: 'failed',
+          poolId: 2,
+          walletAddress: address,
+          amountMlcns: mlcoins,
+          fiatAmount: kesValue,
+          reason: liqErr.message,
         }).catch(() => {})
-      }
 
-      // Tamper-evident ledger: a conversion moves real value (points ->
-      // minted MLCNS), so its settlement is chain-audited with the wallet
-      // as actor (no req.user here — the ADR-036 signature proves ownership
-      // of `address`, which is exactly the identity worth recording).
-      appendAuditEvent(
-        { id: String(address), role: 'wallet-holder' },
-        'mallpoints_conversion_settled',
-        `wallet:${address}`,
-        {
-          userId: convertedUserId ? String(convertedUserId) : null,
-          convertedPoints: pointsToConvert,
-          mallcoins: mlcoins,
-          creditTxHash: credit?.transfer?.txHash || null,
+        // C2b: enqueue for 3× exponential retry, dead-letter to Mongo on exhaustion.
+        await enqueueConvertLiquidityFailure({
+          address,
+          mlcoins,
+          kesValue,
+          poolId: 2,
+          firstFailedAt,
+          previousAttempts: 0,
+          originalError: String(liqErr?.message || liqErr),
+        })
+
+        // Mark queued so the caller can distinguish live-added vs queued.
+        liquidityResult = {
+          queued: true,
+          queue: 'convert-liquidity-dlq',
+          retryAttempts: 3,
+          reason: liqErr.message,
+          firstFailedAt,
         }
-      )
+      }
 
       return res.json({
         ok: true,
         convertedPoints: pointsToConvert,
         mallcoins: mlcoins,
+        // C4 metadata: include the authoritative ratio so callers can audit
+        // exactly which governance value was used for this conversion.
         ratio: {
-          source: oracle.source,
-          proposed_rate: oracle.proposedRate,
-          min_rate: oracle.minRate,
-          max_rate: oracle.maxRate,
-          rate_scale: oracle.rateScale,
-          clamped: oracle.clamped,
-          mlpts_price_kes: oracle.mlptsPriceKes,
-          mlcns_mid_price_kes: oracle.mlcnsMidPriceKes,
+          source: chainParams.source,
+          mlpts_per_mlcns_fixed: chainParams.mlpts_per_mlcns,
+          mlpts_per_mlcns: mlptsPerMlcnsFloat,
+          scale: ratioScale,
+          point_price_kes: pointPrice(),
           kes_value_of_points: kesValue,
         },
         liquidity: liquidityResult,
         credit,
       })
     } catch (creditErr) {
-      // Atomic rollback — restore the debited points. Uses $inc to avoid
-      // racing with any other concurrent operation on this account.
-      await MallPointAccount.findOneAndUpdate(
-        { address },
-        { $inc: { balance: pointsToConvert }, $set: { lastConversionAt: previousLastConversionAt } }
-      )
+      acc.balance = acc.balance + pointsToConvert
+      acc.lastConversionAt = previousLastConversionAt
+      await acc.save()
       logger.warn('mallpoints', 'MLCNS credit failed; points restored', { error: creditErr.message })
       return res.status(502).json({
         error: 'Points conversion credited on ledger failed',
@@ -387,8 +354,8 @@ router.post('/convert', async (req, res) => {
     }
 
   } catch (e) {
-    logger.error('mallpoints', { route: req.originalUrl, error: e.message || String(e) });
-    res.status(500).json({ error: 'internal error' })
+    logger.error('mallpoints', 'mallpoints convert error', e)
+    res.status(500).json({ error: String(e) })
   }
 })
 

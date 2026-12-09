@@ -7,23 +7,15 @@
 
 import { useState, useEffect } from 'react';
 import { walletApi, type Transaction } from '../../services/walletApi';
-import { fmtNum, StatusChip } from '../../components/ui';
-import { AddressIdentity } from '../../components/WalletIdentity';
+import { fmtNum, fmtMoney, StatusChip } from '../../components/ui';
 
 interface TransactionDetailModalProps {
   transactionId: string;
   isOpen: boolean;
   onClose: () => void;
-  /**
-   * The wallet this row was read from. A chain transfer is a send for its
-   * sender and a receive for its recipient, and only the address says which —
-   * without it the detail would default to the sender's point of view and
-   * show an incoming payment as though this account had paid it.
-   */
-  address?: string;
 }
 
-export function TransactionDetailModal({ transactionId, isOpen, onClose, address }: TransactionDetailModalProps) {
+export function TransactionDetailModal({ transactionId, isOpen, onClose }: TransactionDetailModalProps) {
   const [transaction, setTransaction] = useState<Transaction | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -35,7 +27,7 @@ export function TransactionDetailModal({ transactionId, isOpen, onClose, address
       setLoading(true);
       setError(null);
 
-      const result = await walletApi.getTransactionDetail(transactionId, address);
+      const result = await walletApi.getTransactionDetail(transactionId);
       if (result.ok && result.data) {
         setTransaction(result.data);
       } else {
@@ -45,7 +37,7 @@ export function TransactionDetailModal({ transactionId, isOpen, onClose, address
     };
 
     fetchDetail();
-  }, [transactionId, isOpen, address]);
+  }, [transactionId, isOpen]);
 
   if (!isOpen) return null;
 
@@ -86,19 +78,7 @@ export function TransactionDetailModal({ transactionId, isOpen, onClose, address
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '24px', paddingBottom: '16px', borderBottom: '1px solid var(--bg-2)' }}>
                 <div>
                   <div style={{ fontSize: '12px', opacity: 0.7, textTransform: 'uppercase', letterSpacing: '0.5px' }}>Type</div>
-                  {/* The category the server published, with the direction under
-                      it: a stake the wallet signed reads "Staked / sent by this
-                      wallet", which is two different facts the old single word
-                      could not carry. */}
-                  <div style={{ fontSize: '18px', fontWeight: 'bold', marginTop: '4px' }}>{transaction.txTypeLabel}</div>
-                  <div style={{ fontSize: '12px', opacity: 0.7, marginTop: '2px' }}>
-                    {transaction.type === 'receive' ? 'received by this wallet' : 'sent by this wallet'}
-                  </div>
-                  {transaction.msgType && (
-                    <div style={{ fontFamily: 'monospace', fontSize: '11px', opacity: 0.55, marginTop: '4px' }} title="On-chain message type">
-                      {transaction.msgType}
-                    </div>
-                  )}
+                  <div style={{ fontSize: '18px', fontWeight: 'bold', textTransform: 'capitalize', marginTop: '4px' }}>{transaction.type}</div>
                 </div>
                 <StatusChip status={transaction.status} />
               </div>
@@ -128,12 +108,10 @@ export function TransactionDetailModal({ transactionId, isOpen, onClose, address
                 </div>
               </div>
 
-              {/* Transaction hash, only when it is a different string from the
-                  id above: for a chain row they are the same value, and
-                  printing it twice reads as two identifiers. */}
-              {transaction.hash && transaction.hash !== transaction.id && (
+              {/* Block Hash (if available) */}
+              {transaction.hash && (
                 <div style={{ marginBottom: '16px', paddingBottom: '16px', borderBottom: '1px solid var(--bg-2)' }}>
-                  <div style={{ fontSize: '12px', opacity: 0.7, textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: '8px' }}>Transaction Hash</div>
+                  <div style={{ fontSize: '12px', opacity: 0.7, textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: '8px' }}>Block Hash</div>
                   <div
                     style={{
                       fontFamily: 'monospace',
@@ -153,13 +131,6 @@ export function TransactionDetailModal({ transactionId, isOpen, onClose, address
               {transaction.from && (
                 <div style={{ marginBottom: '16px', paddingBottom: '16px', borderBottom: '1px solid var(--bg-2)' }}>
                   <div style={{ fontSize: '12px', opacity: 0.7, textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: '8px' }}>From</div>
-                  {/* Whose wallet this is, when the account behind the address
-                      has a picture and has not hidden its profile. The address
-                      itself stays below in full — this adds the face, it does
-                      not replace the thing you would copy. */}
-                  <div style={{ marginBottom: '8px' }}>
-                    <AddressIdentity address={transaction.from} label="From" size={22} showAddress={false} />
-                  </div>
                   <div
                     style={{
                       fontFamily: 'monospace',
@@ -179,9 +150,6 @@ export function TransactionDetailModal({ transactionId, isOpen, onClose, address
               {transaction.to && (
                 <div style={{ marginBottom: '16px', paddingBottom: '16px', borderBottom: '1px solid var(--bg-2)' }}>
                   <div style={{ fontSize: '12px', opacity: 0.7, textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: '8px' }}>To</div>
-                  <div style={{ marginBottom: '8px' }}>
-                    <AddressIdentity address={transaction.to} label="To" size={22} showAddress={false} />
-                  </div>
                   <div
                     style={{
                       fontFamily: 'monospace',
@@ -223,24 +191,10 @@ export function TransactionDetailModal({ transactionId, isOpen, onClose, address
                 </div>
               )}
 
-              {/* Gas used (chain transactions only — a queued record has no
-                  gas figure until the chain answers for it) */}
-              {transaction.gasUsed !== undefined && (
-                <div style={{ marginBottom: '16px', paddingBottom: '16px', borderBottom: '1px solid var(--bg-2)' }}>
-                  <div style={{ fontSize: '12px', opacity: 0.7, textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: '8px' }}>Gas Used</div>
-                  <div style={{ fontSize: '16px', fontWeight: 'bold', fontFamily: 'monospace' }}>{transaction.gasUsed.toLocaleString()}</div>
-                </div>
-              )}
-
               {/* Timestamp */}
               <div style={{ marginBottom: '24px', paddingBottom: '16px' }}>
                 <div style={{ fontSize: '12px', opacity: 0.7, textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: '8px' }}>Timestamp</div>
-                {/* 0 is what the backend publishes for "the node gave no
-                    readable time". new Date(0) would render 1 January 1970 —
-                    a wrong answer that looks like a real one. */}
-                <div style={{ fontSize: '14px' }}>
-                  {transaction.ts > 0 ? new Date(transaction.ts).toLocaleString() : 'Not reported by the node'}
-                </div>
+                <div style={{ fontSize: '14px' }}>{new Date(transaction.ts).toLocaleString()}</div>
               </div>
 
               {/* Close Button */}

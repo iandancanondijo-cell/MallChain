@@ -1,168 +1,169 @@
-import { useCallback, useMemo } from 'react';
-import { toast, useStoreVersion } from '../../components/ui';
-import { COLUMN_LABEL, type NotificationMatrixColumn } from '../../services/notificationPreferencesApi';
-import { SessionManager } from './components/SessionManager';
-import { LoginActivityComponent } from './components/LoginActivity';
-import { EmailManagement } from './components/EmailManagement';
-import { NotificationsPanel } from './components/NotificationsPanel';
-import { APIKeyManager } from './components/APIKeyManager';
-import { SocialAccounts } from './components/SocialAccounts';
-import { useSettingsData, type SettingsPatch } from './hooks/useSettingsData';
-import { Step } from './sections/Shell';
-import { SettingsNav, type StepState } from './sections/SettingsNav';
-import { STEPS } from './sections/order';
-import { ProfileCard } from './sections/ProfileCard';
-import { StatusCard } from './sections/StatusCard';
-import { IdentityCard } from './sections/IdentityCard';
-import { ContactCard } from './sections/ContactCard';
-import { SecurityCard } from './sections/SecurityCard';
-import { PrivacyCard } from './sections/PrivacyCard';
-import { PreferencesCard } from './sections/PreferencesCard';
-import { DeviceCard } from './sections/DeviceCard';
-import '../../styles/profile-settings.css';
+import { useCallback, useEffect, useState } from 'react';
+import { store } from '../../store/store';
+import { useStoreVersion, toast } from '../../components/ui';
+import { config } from '../../services/config';
+import { COMMON_CURRENCIES } from '../../services/locale';
+import { useSupportedCurrencies } from '../../services/currency';
+import { settingsApi, type UserSettingsData } from '../../services/settingsApi';
 
-/**
- * Profile & Settings.
- *
- * Rebuilt from one 1134-line file whose cards sat in two columns in whatever
- * order they had been written. Same data and same rules — every control answers
- * to the server and shows what got stored rather than what was clicked — but the
- * arrangement is now explicit: fourteen numbered steps in one deliberate order
- * (sections/order.ts), all reading from the same four loads
- * (hooks/useSettingsData.ts), and a step whose data did not arrive says so
- * instead of rendering a dash that looks like an answer.
- */
-
-const SECURITY_PAGE = 'security';
-
+/** Settings — real per-user preferences/notifications/security/privacy (backend/src/routes/settings.js). */
 export default function Settings() {
   useStoreVersion();
-  const data = useSettingsData();
+  const st = store.state;
+  const [settings, setSettings] = useState<UserSettingsData | null>(null);
+  const [loading, setLoading] = useState(false);
+  const allCurrencies = useSupportedCurrencies();
 
-  const openSecurityPage = useCallback(() => {
-    window.location.hash = SECURITY_PAGE;
+  const load = useCallback(async () => {
+    setLoading(true);
+    const res = await settingsApi.get();
+    if (res.ok && res.data) {
+      setSettings(res.data);
+      // Mirror into the local store so the rest of the app (currency
+      // formatting, accent color, etc.) stays reactive without a refactor.
+      st.prefs.accent = res.data.prefs.accent as never;
+      // No backend value yet means the user hasn't explicitly chosen a
+      // currency — keep the browser-locale-detected default (store.ts)
+      // rather than overwriting it with an arbitrary server default.
+      if (res.data.prefs.currency) st.prefs.currency = res.data.prefs.currency as never;
+      st.prefs.lang = res.data.prefs.lang as never;
+      store.commit();
+    }
+    setLoading(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // The notification grid is its own panel, but the write — and the rollback if
-  // the server refuses it — stays here, so there is one writer per document.
-  const onCellChange = useCallback(async (column: NotificationMatrixColumn, category: string, value: boolean) => {
-    const current = data.settings;
-    if (!current) {
-      toast('Your settings are still loading — try again in a second.', false);
-      return;
-    }
-    const cells = { ...current.notifications[column], [category]: value };
-    const notifications = { ...current.notifications, [column]: cells };
-    const res = await data.save({ notifications }, `${COLUMN_LABEL[column]} alert`);
-    toast(res.message, res.ok);
-  }, [data]);
+  useEffect(() => {
+    load();
+  }, [load]);
 
-  // The rail doubles as the page's health indicator: amber on every step whose
-  // data could not be read, so a blind spot is visible from the top of the page.
-  const navStates = useMemo<Record<string, StepState>>(() => {
-    const out: Record<string, StepState> = {};
-    for (const step of STEPS) {
-      if (step.needs !== 'none' && !data.has(step.needs)) out[step.id] = 'unread';
-    }
-    return out;
-  }, [data]);
+  const applyAccent = async (a: string) => {
+    const map: Record<string, string> = { gold: '#f3ba2f', cyan: '#22d3ee', purple: '#a78bfa', emerald: '#34d399' };
+    document.documentElement.style.setProperty('--accent', map[a]);
+    st.prefs.accent = a as never;
+    store.commit();
+    await settingsApi.update({ prefs: { ...settings?.prefs, accent: a } as UserSettingsData['prefs'] });
+    toast('Accent → ' + a);
+  };
+
+  const setCurrency = async (c: string) => {
+    st.prefs.currency = c as never;
+    store.commit();
+    await settingsApi.update({ prefs: { ...settings?.prefs, currency: c } as UserSettingsData['prefs'] });
+    toast('Currency → ' + c);
+  };
+
+  const setLang = async (l: string) => {
+    st.prefs.lang = l as never;
+    store.commit();
+    await settingsApi.update({ prefs: { ...settings?.prefs, lang: l } as UserSettingsData['prefs'] });
+    toast('Language → ' + l);
+  };
+
+  const toggleNotif = async (channel: 'email' | 'push', key: string, value: boolean) => {
+    if (!settings) return;
+    const updated = { ...settings, notifications: { ...settings.notifications, [channel]: { ...settings.notifications[channel], [key]: value } } };
+    setSettings(updated);
+    await settingsApi.update({ notifications: updated.notifications });
+  };
+
+  const togglePrivacy = async (key: keyof UserSettingsData['privacy'], value: boolean | string) => {
+    if (!settings) return;
+    const updated = { ...settings, privacy: { ...settings.privacy, [key]: value } };
+    setSettings(updated);
+    await settingsApi.update({ privacy: updated.privacy });
+  };
 
   return (
     <div>
-      <div className="view-head">
-        <h1 className="text-gradient">Profile &amp; Settings</h1>
-        <span className="sub">
-          {data.loadedOnce
-            ? 'your account, how we reach you, what keeps it safe, and what this device remembers'
-            : 'reading your account…'}
-        </span>
+      <div className="view-head"><h1>Settings</h1><span className="sub">real per-account preferences</span></div>
+
+      <div className="card mb">
+        <div className="sec-title"><h2>Theme accent</h2></div>
+        <div className="row">
+          {['gold', 'cyan', 'purple', 'emerald'].map((a) => (
+            <button key={a} className={'btn ' + (st.prefs.accent === a ? 'btn-primary' : 'btn-ghost')} onClick={() => applyAccent(a)}>{a}</button>
+          ))}
+        </div>
       </div>
 
-      {/* What did not load, in words, with one retry for all of it. A step that
-          could not be read reports itself instead of showing defaults. */}
-      {data.gaps.length > 0 && (
-        <div className="card mb card-glow" role="alert" style={{ borderColor: 'rgba(245, 158, 11, 0.45)' }}>
-          <div className="sec-title">
-            <h2>Some of this page could not be read</h2>
-            <button
-              className="btn btn-ghost btn-sm"
-              style={{ marginLeft: 'auto' }}
-              onClick={() => void data.reload()}
-              disabled={data.loading}
-            >
-              {data.loading ? 'Retrying…' : 'Try again'}
-            </button>
-          </div>
-          <ul className="tiny" style={{ margin: 0, paddingLeft: 18, lineHeight: 1.7 }}>
-            {data.gaps.map((g) => <li key={g.id}>{g.sentence}</li>)}
-          </ul>
-          <div className="tiny" style={{ marginTop: 8, color: 'var(--txt-3)' }}>
-            The steps marked in amber on the list are the ones affected. Nothing here is filled in from an assumption.
-          </div>
+      <div className="card mb">
+        <div className="sec-title"><h2>Currency</h2></div>
+        <div className="row" style={{ flexWrap: 'wrap' }}>
+          {COMMON_CURRENCIES.map((c) => (
+            <button key={c} className={'btn ' + (st.prefs.currency === c ? 'btn-primary' : 'btn-ghost')} onClick={() => setCurrency(c)}>{c}</button>
+          ))}
         </div>
+        {allCurrencies.length > 0 && (
+          <select
+            className="input mt"
+            style={{ maxWidth: 260 }}
+            value={COMMON_CURRENCIES.includes(st.prefs.currency) ? '' : st.prefs.currency}
+            onChange={(e) => { if (e.target.value) setCurrency(e.target.value); }}
+          >
+            <option value="">More currencies…</option>
+            {allCurrencies.map((c) => (
+              <option key={c} value={c}>{c}</option>
+            ))}
+          </select>
+        )}
+      </div>
+
+      <div className="card mb">
+        <div className="sec-title"><h2>Language</h2></div>
+        <div className="row">
+          {['EN', 'FR', 'ES', 'SW'].map((l) => (
+            <button key={l} className={'btn ' + (st.prefs.lang === l ? 'btn-primary' : 'btn-ghost')} onClick={() => setLang(l)}>{l}</button>
+          ))}
+        </div>
+      </div>
+
+      {!loading && settings && (
+        <>
+          <div className="card mb">
+            <div className="sec-title"><h2>Notifications</h2></div>
+            {(['transactions', 'campaigns', 'governance', 'security'] as const).map((key) => (
+              <div key={key} className="flag-row">
+                <div className="desc"><div className="t">{key}</div></div>
+                <label className="switch"><input type="checkbox" aria-label={`Email notifications for ${key}`} checked={settings.notifications.email[key]} onChange={(e) => toggleNotif('email', key, e.target.checked)} /><span className="track" /><span className="knob" /></label>
+                <span className="tiny">email</span>
+                <label className="switch"><input type="checkbox" aria-label={`Push notifications for ${key}`} checked={settings.notifications.push[key]} onChange={(e) => toggleNotif('push', key, e.target.checked)} /><span className="track" /><span className="knob" /></label>
+                <span className="tiny">push</span>
+              </div>
+            ))}
+          </div>
+
+          <div className="card mb">
+            <div className="sec-title"><h2>Privacy</h2></div>
+            <div className="flag-row">
+              <div className="desc"><div className="t">Show my balance to others</div></div>
+              <label className="switch"><input type="checkbox" aria-label="Show my balance to others" checked={settings.privacy.showBalance} onChange={(e) => togglePrivacy('showBalance', e.target.checked)} /><span className="track" /><span className="knob" /></label>
+            </div>
+            <div className="flag-row">
+              <div className="desc"><div className="t">Show my activity</div></div>
+              <label className="switch"><input type="checkbox" aria-label="Show my activity" checked={settings.privacy.showActivity} onChange={(e) => togglePrivacy('showActivity', e.target.checked)} /><span className="track" /><span className="knob" /></label>
+            </div>
+            <div className="flag-row">
+              <div className="desc"><div className="t">Allow direct messages</div></div>
+              <label className="switch"><input type="checkbox" aria-label="Allow direct messages" checked={settings.privacy.allowMessages} onChange={(e) => togglePrivacy('allowMessages', e.target.checked)} /><span className="track" /><span className="knob" /></label>
+            </div>
+          </div>
+        </>
       )}
 
-      <div className="ps-page">
-        <SettingsNav states={navStates} />
+      <div className="card mb">
+        <div className="sec-title"><h2>Network</h2></div>
+        <div className="flag-row">
+          <div className="desc"><div className="t">Network</div></div>
+          <span className="chip gold">{config.network}</span>
+        </div>
+      </div>
 
-        <div className="ps-body">
-          <Step index={1} id="ps-profile" label="Profile">
-            <ProfileCard data={data} />
-          </Step>
-
-          <Step index={2} id="ps-status" label="Verification status">
-            <StatusCard data={data} onOpenSecurityPage={openSecurityPage} />
-          </Step>
-
-          <Step index={3} id="ps-identity" label="Identity details">
-            <IdentityCard data={data} />
-          </Step>
-
-          <Step index={4} id="ps-contact" label="Contact number">
-            <ContactCard data={data} />
-          </Step>
-
-          <Step index={5} id="ps-email" label="Email address">
-            <EmailManagement />
-          </Step>
-
-          <Step index={6} id="ps-notifications" label="Notifications">
-            <NotificationsPanel onCellChange={onCellChange} />
-          </Step>
-
-          <Step index={7} id="ps-security" label="Password and 2FA">
-            <SecurityCard data={data} onOpenSecurityPage={openSecurityPage} />
-          </Step>
-
-          <Step index={8} id="ps-sessions" label="Active sessions">
-            <SessionManager />
-          </Step>
-
-          <Step index={9} id="ps-logins" label="Sign-in history">
-            <LoginActivityComponent />
-          </Step>
-
-          <Step index={10} id="ps-privacy" label="Privacy">
-            <PrivacyCard data={data} />
-          </Step>
-
-          <Step index={11} id="ps-appearance" label="Appearance and language">
-            <PreferencesCard data={data} />
-          </Step>
-
-          <Step index={12} id="ps-social" label="Connected accounts">
-            <div className="card card-glow bg-gradient-card ps-card">
-              <SocialAccounts onUpdate={() => void data.reload()} />
-            </div>
-          </Step>
-
-          <Step index={13} id="ps-apikeys" label="API keys">
-            <APIKeyManager />
-          </Step>
-
-          <Step index={14} id="ps-device" label="This device">
-            <DeviceCard data={data} onOpenSecurityPage={openSecurityPage} />
-          </Step>
+      <div className="card">
+        <div className="sec-title"><h2>Storage</h2></div>
+        <div className="flag-row">
+          <div className="desc"><div className="t">Local store</div><div className="m">key <span className="mono">mallchain_os_v1_v14</span> in localStorage</div></div>
+          <button className="btn btn-danger" onClick={() => { if (window.confirm('Reset all local data?')) { localStorage.removeItem('mallchain_os_v1_v14'); window.location.reload(); } }}>Reset all data</button>
         </div>
       </div>
     </div>

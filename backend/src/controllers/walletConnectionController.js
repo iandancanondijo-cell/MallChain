@@ -1,6 +1,6 @@
 const axios = require('axios');
 const bip39 = require('bip39');
-const { bech32 } = require('bech32');
+const bech32 = require('bech32');
 const { DirectSecp256k1HdWallet } = require('@cosmjs/proto-signing');
 
 const CHAIN_REST = (process.env.CHAIN_REST_URL || process.env.VITE_CHAIN_REST || 'http://localhost:1317').replace(/\/$/, '');
@@ -122,7 +122,7 @@ async function connectWallet(req, res) {
       let umal = 0; // microMAL
 
       balances.forEach(bal => {
-        if (bal.denom === 'mlcoin') {
+        if (bal.denom === 'umlcn' || bal.denom === 'mlcn') {
           mallcoins = parseInt(bal.amount) / 1000000; // Convert from microunits
         }
         if (bal.denom === 'umal' || bal.denom === 'mal') {
@@ -241,7 +241,7 @@ async function getWalletBalance(req, res) {
     let umal = 0;
 
     balances.forEach(bal => {
-      if (bal.denom === 'mlcoin') {
+      if (bal.denom === 'umlcn' || bal.denom === 'mlcn') {
         mallcoins = parseInt(bal.amount) / 1000000;
       }
       if (bal.denom === 'umal' || bal.denom === 'mal') {

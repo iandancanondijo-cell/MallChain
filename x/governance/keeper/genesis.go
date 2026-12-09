@@ -2,7 +2,6 @@ package keeper
 
 import (
 	"context"
-	"errors"
 
 	"cosmossdk.io/collections"
 	"marketplace/x/governance/types"
@@ -59,12 +58,9 @@ func (k Keeper) ExportGenesis(ctx context.Context) (*types.GenesisState, error) 
 		return nil, err
 	}
 
-	// Get params — a chain that predates this module has none stored, and
-	// export must still succeed rather than panic the whole `export` command.
+	// Get params
 	params, err := k.GetParams(ctx)
-	if errors.Is(err, collections.ErrNotFound) {
-		params = types.DefaultParams()
-	} else if err != nil {
+	if err != nil {
 		return nil, err
 	}
 

@@ -1,49 +1,14 @@
 /* eslint-env node */
 /* global require, module */
 const mongoose = require('mongoose');
-const { encryptField, decryptField, blindIndex } = require('../utils/fieldEncryption');
-
-// Phone numbers are PII — encrypted at rest like KYC fields. A blind index
-// supports exact-match queries (GDPR erasure looks up by phone).
-const ENCRYPTED_FIELDS = ['phone'];
 
 const LiquidityPoolActivitySchema = new mongoose.Schema(
   {
-    // Every value movement in the economy lands here as one or more rows.
-    //
-    // RESERVE SEMANTICS (important): only flows that genuinely move
-    // fiat-backed liquidity into/out of the pool participate in reserve
-    // accounting — 'buy' adds reserves, 'withdraw' subtracts, and
-    // 'reconciliation'/'mallpoints_convert' settle existing bookkeeping.
-    // The pool reserves themselves are the credited-MallcoinPurchase ledger
-    // aggregation (see liquidityController.fetchLedgerPoolReserves), so
-    // reserve math never reads this table — but the affectsReserves flag
-    // below documents which rows correspond to real pool in/out movements
-    // versus purely informational audit rows ('mallpoints_purchase',
-    // 'reward', 'transfer', 'faucet', 'refund'): MLPTS accruals, P2P MLCNS
-    // transfers, faucet grants and refund records make value visible in the
-    // ledger without claiming a reserve change.
     flow: {
       type: String,
-      enum: [
-        'buy',
-        'withdraw',
-        'reconciliation',
-        'mallpoints_convert',
-        'mallpoints_purchase',
-        'reward',
-        'transfer',
-        'faucet',
-        'refund',
-      ],
+      enum: ['buy', 'withdraw', 'reconciliation', 'mallpoints_convert'],
       required: true,
     },
-    // True when the row represents a genuine fiat-backed in/out of pool
-    // liquidity (buy / withdraw / reconciliation settlements). False for
-    // informational rows (reward, transfer, faucet, refund,
-    // mallpoints_purchase) so they can never be mistaken for reserve moves.
-    affectsReserves: { type: Boolean, default: false },
-    userId: { type: String },
     stage: { type: String, required: true },
     status: {
       type: String,
@@ -58,7 +23,6 @@ const LiquidityPoolActivitySchema = new mongoose.Schema(
     payoutRef: { type: String },
     walletAddress: { type: String },
     phone: { type: String },
-    phone_blind: { type: String },
     currency: { type: String, default: 'KES' },
     amountMlcns: { type: Number, default: 0 },
     fiatAmount: { type: Number, default: 0 },
@@ -83,7 +47,7 @@ const LiquidityPoolActivitySchema = new mongoose.Schema(
 LiquidityPoolActivitySchema.index({ flow: 1, createdAt: -1 });
 LiquidityPoolActivitySchema.index({ status: 1, createdAt: -1 });
 LiquidityPoolActivitySchema.index({ walletAddress: 1, createdAt: -1 });
-LiquidityPoolActivitySchema.index({ phone_blind: 1, createdAt: -1 });
+LiquidityPoolActivitySchema.index({ phone: 1, createdAt: -1 });
 LiquidityPoolActivitySchema.index({ quoteId: 1, createdAt: -1 });
 LiquidityPoolActivitySchema.index({ saleId: 1, createdAt: -1 });
 LiquidityPoolActivitySchema.index({ withdrawalId: 1, createdAt: -1 });
@@ -96,31 +60,4 @@ LiquidityPoolActivitySchema.index({ burnTxHash: 1 });
 LiquidityPoolActivitySchema.index({ flow: 1, status: 1 });
 LiquidityPoolActivitySchema.index({ recordedAt: -1 });
 
-// Synchronous, zero-argument pre-hook — Mongoose 9's Kareem middleware runner
-// only recognizes this style as promise-returning-or-synchronous. Encrypts
-// phone on save and populates the blind index for exact-match queries.
-LiquidityPoolActivitySchema.pre('save', function encryptPhoneOnSave() {
-  if (this.isModified('phone') && this.phone != null) {
-    // Blind index over the PLAINTEXT phone, before encryption — GDPR erasure
-    // matches phone_blind against blindIndex(plaintext).
-    this.phone_blind = blindIndex(this.phone);
-    this.phone = encryptField(this.phone);
-  }
-});
-
-/**
- * Decrypts phone on a plain object or hydrated document. Every route that
- * reads this field for display must pass its result through this before
- * sending it anywhere.
- */
-function decryptLiquidityPoolActivityPhone(activity) {
-  if (!activity) return activity;
-  const plain = typeof activity.toObject === 'function' ? activity.toObject() : { ...activity };
-  if (plain.phone != null) plain.phone = decryptField(plain.phone);
-  return plain;
-}
-
-const LiquidityPoolActivityModel = mongoose.model('LiquidityPoolActivity', LiquidityPoolActivitySchema);
-LiquidityPoolActivityModel.decryptPhone = decryptLiquidityPoolActivityPhone;
-
-module.exports = LiquidityPoolActivityModel;
+module.exports = mongoose.model('LiquidityPoolActivity', LiquidityPoolActivitySchema);

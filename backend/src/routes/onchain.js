@@ -2,7 +2,6 @@ const express = require('express');
 const router = express.Router();
 const logger = require('../utils/logger')
 const axios = require('axios');
-const requireAuth = require('../middleware/requireAuth');
 
 const CHAIN_RPC = process.env.CHAIN_RPC || 'http://localhost:26657';
 const CHAIN_REST = process.env.CHAIN_REST || 'http://localhost:1317';
@@ -35,7 +34,7 @@ router.get('/market/price', async (req, res) => {
       source: 'blockchain'
     });
   } catch (e) {
-    logger.error('onchain', { route: req.originalUrl, error: e.message || String(e) });
+    logger.error('onchain', 'market price error', e);
     // Fallback prices
     return res.json({
       success: true,
@@ -47,7 +46,7 @@ router.get('/market/price', async (req, res) => {
         total_sell_volume: 0
       },
       source: 'fallback',
-      error: 'internal error'
+      error: e.message
     });
   }
 });
@@ -73,12 +72,12 @@ router.get('/trades/:address', async (req, res) => {
       address
     });
   } catch (e) {
-    logger.error('onchain', { route: req.originalUrl, error: e.message || String(e) });
+    logger.error('onchain', 'trade history error', e);
     return res.json({
       success: true,
       trades: [],
       address: req.params.address,
-      error: 'internal error'
+      error: e.message
     });
   }
 });
@@ -100,7 +99,7 @@ router.get('/wallet/:address/balance', async (req, res) => {
 
     let mlcBalance = 0;
     const balances = data.balances || [];
-    const mlcBalObj = balances.find(b => b.denom === 'mlcoin');
+    const mlcBalObj = balances.find(b => b.denom === 'mlc');
     if (mlcBalObj) {
       mlcBalance = Number(mlcBalObj.amount);
     }
@@ -109,18 +108,18 @@ router.get('/wallet/:address/balance', async (req, res) => {
       success: true,
       address,
       balance: mlcBalance,
-      denom: 'mlcoin',
+      denom: 'mlc',
       source: 'blockchain'
     });
   } catch (e) {
-    logger.error('onchain', { route: req.originalUrl, error: e.message || String(e) });
+    logger.error('onchain', 'wallet balance error', e);
     return res.json({
       success: true,
       address: req.params.address,
       balance: 0,
-      denom: 'mlcoin',
+      denom: 'mlc',
       source: 'fallback',
-      error: 'internal error'
+      error: e.message
     });
   }
 });
@@ -130,7 +129,7 @@ router.get('/wallet/:address/balance', async (req, res) => {
  * Broadcast a signed transaction to the chain
  * Body: { tx: base64_encoded_signed_transaction }
  */
-router.post('/broadcast', requireAuth(), async (req, res) => {
+router.post('/broadcast', async (req, res) => {
   try {
     const { tx } = req.body;
     if (!tx) {
@@ -157,10 +156,10 @@ router.post('/broadcast', requireAuth(), async (req, res) => {
       rawLog: data.tx_response?.raw_log
     });
   } catch (e) {
-    logger.error('onchain', { route: req.originalUrl, error: e.message || String(e) });
+    logger.error('onchain', 'broadcast error', e);
     return res.status(400).json({
       success: false,
-      error: 'invalid request',
+      error: e.message,
       details: e.response?.data
     });
   }
@@ -188,10 +187,10 @@ router.get('/tx/:txHash', async (req, res) => {
       status: data.tx_response?.code === 0 ? 'success' : 'failed'
     });
   } catch (e) {
-    logger.error('onchain', { route: req.originalUrl, error: e.message || String(e) });
+    logger.error('onchain', 'tx query error', e);
     return res.status(400).json({
       success: false,
-      error: 'invalid request'
+      error: e.message
     });
   }
 });

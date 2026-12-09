@@ -38,7 +38,7 @@ variable "node_type" {
 variable "engine_version" {
   type        = string
   description = "Redis engine version"
-  default     = "7"
+  default     = "7.0"
 }
 
 variable "num_cache_clusters" {

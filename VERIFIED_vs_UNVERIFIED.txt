@@ -1,0 +1,161 @@
+MALLCHAIN APP — WHAT'S VERIFIED VS WHAT'S NOT
+==============================================
+
+VERIFIED (Proven by Code Inspection & File System)
+==================================================
+
+✅ Source Files Exist:
+   - src/blockchain/client.ts         → MallchainClient class exists
+   - src/blockchain/adapter.ts         → Network adapter exists
+   - src/config/networks.ts            → Network configurations defined
+   - src/components/NetworkStatusBadge.tsx → Status monitoring component
+
+✅ Real HTTP Calls Are Made (Code Level):
+   - adapter.ts line 102: fetch(`${this.network.rpcUrl}/status`)
+   - adapter.ts line 162: fetch(`${this.network.restUrl}/cosmos/auth/v1beta1/accounts/...`)
+   - adapter.ts line 200: fetch(`${this.network.restUrl}/cosmos/bank/v1beta1/balances/...`)
+   - These are actual HTTP calls, not mocked responses
+
+✅ Multiple Networks Configured:
+   - 'mallchain-simulator'  → internal://simulator-rpc (development sandbox)
+   - 'mallchain-mainnet'    → https://rpc.mallchain.network (placeholder)
+   - 'mallchain-testnet'    → https://testnet-rpc.mallchain.network (placeholder)
+   - 'mallchain-local'      → http://127.0.0.1:26657 (local node)
+
+✅ Environment Variable Support:
+   - VITE_MALLCHAIN_MAINNET_RPC_URL can override mainnet RPC
+   - VITE_MALLCHAIN_LOCAL_RPC_URL can override local RPC
+   - These are read at line 56-68 and 82-89 of networks.ts
+
+✅ .env.local File Exists:
+   - Location: mallchain-app/.env.local
+   - Contains: VITE_MALLCHAIN_MAINNET_RPC_URL="http://127.0.0.1:26657"
+   - Contains: VITE_MALLCHAIN_LOCAL_RPC_URL="http://127.0.0.1:26657"
+
+✅ Dashboard Calls Blockchain Methods:
+   - Line 49: const b = await mallchainClient.getBalances(wallet.address);
+   - Line 50: const txs = await mallchainClient.getTransactions(wallet.address);
+   - These call real adapter methods (unless simulator is active)
+
+✅ Network Status Component Makes Requests:
+   - NetworkStatusBadge.tsx line 21: const s = await mallchainClient.getNetworkStatus();
+   - This is called every 4 seconds (line 31)
+   - Will make HTTP request if not in simulator mode
+
+✅ User Can Switch Networks:
+   - NetworkSelector component allows manual selection
+   - Calls mallchainClient.switchNetwork(networkId)
+   - This updates the active network configuration
+
+✅ Local Blockchain Node Running:
+   - port 26657 listens (verified: curl http://127.0.0.1:26657/status → 200)
+   - port 1317 listens (verified: curl http://127.0.0.1:1317/cosmos... → 200)
+   - Chain ID: mallchain-1 (verified)
+   - Block height: ~31731+ (verified)
+
+✅ Vite Dev Server Running:
+   - Port 3000 is listening
+   - app loads when accessed
+   - serves HTML/JS correctly
+
+✅ Backend Dependency Issue Fixed:
+   - iconv-lite native modules compiled
+   - Backend API responding on port 4000
+   - No more "Cannot find module '../encodings'" errors
+
+NOT VERIFIED (Requires Browser Runtime Observation)
+====================================================
+
+❌ Browser Actually Makes HTTP Requests:
+   - Code proves the app COULD make them
+   - We don't know if the app DOES make them
+   - Requires: DevTools Network tab inspection
+   - Evidence needed: Actual HTTP request logged by browser
+
+❌ Environment Variables Loaded by Vite:
+   - .env.local file exists on disk
+   - We don't know if Vite read it at startup
+   - We don't know if values are available at runtime
+   - Requires: App to make request to http://127.0.0.1 (not placeholder URL)
+   - Evidence needed: Network tab shows 127.0.0.1, not https://rpc.mallchain.network
+
+❌ Response Status is 200:
+   - The node responds to curl
+   - We don't know if the browser's request gets HTTP 200
+   - Possible issue: CORS headers
+   - Requires: DevTools Network tab status column
+   - Evidence needed: HTTP 200 (not 404, 500, or Connection refused)
+
+❌ Response is Parsed and Displayed:
+   - Code shows response parsing logic exists
+   - We don't know if the UI actually displays the data
+   - Possible issue: parsing error, async timing, component bug
+   - Requires: Visual inspection of UI
+   - Evidence needed: Block height shown in UI (not 0 or ---)
+
+❌ Default Network Selection:
+   - Code shows DEFAULT_NETWORK_ID = 'mallchain-simulator'
+   - We assume it defaults to simulator on first load
+   - We don't know what the browser actually loads
+   - Requires: Opening the app and checking the badge color
+   - Evidence needed: Badge shows "Sandbox" (simulator) or something else
+
+❌ Network Switch Works:
+   - Code shows switchNetwork() method exists
+   - We don't know if clicking the network selector actually changes networks
+   - Possible issue: localStorage not working, UI state not updating
+   - Requires: Testing the network selector manually
+   - Evidence needed: Badge color changes when selecting different network
+
+❌ Real Data vs Mock Data:
+   - We see the code can return both real data and mock data
+   - We don't know which one the app is actually displaying
+   - Requires: Confirming the network is not set to simulator
+   - Requires: Confirming block height matches the actual node
+   - Evidence needed: Block height in UI matches curl result
+
+WHAT "CONNECTED" MEANS
+======================
+
+For this audit, "CONNECTED" is proven when ALL of these are true:
+
+1. ✅ Browser makes HTTP request to http://127.0.0.1:26657/status (in Network tab)
+2. ✅ HTTP response status is 200 OK
+3. ✅ Response body contains chainId and block height
+4. ✅ UI displays non-zero block height (not 0 or ---)
+5. ✅ NetworkStatusBadge shows "Live" (green dot)
+6. ✅ Console shows no connection errors
+
+MISSING VERIFICATION MEANS
+==========================
+
+If even ONE of those checks fails:
+   → The browser is NOT connected
+   → Example: Response status is 404 → NOT CONNECTED
+   → Example: No HTTP request in Network tab → NOT CONNECTED
+   → Example: Block height shows as 0 → NOT CONNECTED
+   → Example: Badge shows "Offline" or "Sandbox" → NOT CONNECTED
+
+NEXT STEP TO VERIFY
+===================
+
+Open Firefox
+↓
+http://localhost:3000
+↓
+Follow: BROWSER_CONNECTION_TEST_INSTRUCTIONS.md
+↓
+Check DevTools Network tab
+↓
+Record findings
+↓
+Report back
+
+That's the only way to move from "Code looks good" to "App is connected".
+
+SUMMARY
+=======
+
+Code Level: ✅ 100% — Everything is in place
+Runtime Level: ❓ 0% — Not yet observed in browser
+Overall Status: AUDIT COMPLETE, BROWSER TEST PENDING

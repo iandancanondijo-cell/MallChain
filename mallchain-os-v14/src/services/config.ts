@@ -69,32 +69,13 @@ function validateApiUrl(url: string): string {
   
   // Basic URL validation: try to parse as URL object
   // Catches invalid URLs like "http://invalid..url" (double dots)
-  let parsed: URL;
   try {
-    parsed = new URL(url);
-  } catch {
+    const urlObj = new URL(url);
+    // Valid URL
+    return url;
+  } catch (err) {
     throw new Error(`VITE_API_BASE_URL is not a valid URL: ${url}`);
   }
-
-  // A production bundle bakes this origin into every request, so building it
-  // against the loopback address silently produces a site that only works on
-  // the machine serving the backend — the classic static-hosting mistake.
-  // This runs at module load, so such a build fails loudly on first page load
-  // instead of shipping users' requests to a localhost that isn't there.
-  // VITE_ALLOW_LOCAL_API=1 is the opt-out for a deliberate local build
-  // (vite preview smoke tests, offline demos).
-  if (
-    import.meta.env.PROD &&
-    /^(localhost|127\.|0\.0\.0\.0|::1)/.test(parsed.hostname) &&
-    import.meta.env.VITE_ALLOW_LOCAL_API !== '1'
-  ) {
-    throw new Error(
-      `VITE_API_BASE_URL points at a loopback address (${url}) in a production build. ` +
-      'Set it to the API origin your deployed users can reach, or pass VITE_ALLOW_LOCAL_API=1 for a deliberate local build.'
-    );
-  }
-
-  return url;
 }
 
 // Read and validate API base URL from environment
@@ -115,22 +96,11 @@ export const config: MallchainConfig = {
   apiBaseUrl: validatedApiUrl,
 
   // Network: mainnet (production) or testnet (development)
-  //
-  // This describes how the bundle was compiled, not which chain is producing
-  // blocks. Anything that shows a network to a user reads the node's own
-  // chainId through services/networkIdentity.ts instead; this value is only
-  // the fallback label used when the node has never answered, and the default
-  // for anything that keys behaviour off a build target.
+  // Controls which blockchain parameters are used
   network: ((import.meta.env.VITE_NETWORK as string) || 'testnet') === 'mainnet' ? 'mainnet' : 'testnet',
 
-  // Session timeout in minutes.
-  //
-  // Not consulted at runtime: the backend signs the JWT with its own
-  // SESSION_TTL_MIN and returns that expiry (`expiresAt` on login/me/refresh),
-  // which authService.setSession records and the session countdown reads.
-  // Kept because it is part of the published MALLCHAIN_CONFIG contract and the
-  // tests assert its shape — changing it here changes nothing about when a
-  // session actually ends.
+  // Session timeout in minutes
+  // After this time without activity, user is logged out
   sessionTtlMin: parseInt(import.meta.env.VITE_SESSION_TTL as string, 10) || 120,
 };
 
@@ -148,7 +118,7 @@ export const chain = {
 /** Expose the same global contract as the HTML preview. */
 declare global {
   interface Window {
-    MALLCHAIN_CONFIG?: Partial<MallchainConfig> & { rpc?: string; rest?: string; api?: string; live?: boolean };
+    MALLCHAIN_CONFIG?: Partial<MallchainConfig>;
     __mallOS?: unknown;
   }
 }

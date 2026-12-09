@@ -1,23 +1,34 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { store } from '../../store/store';
 import { useStoreVersion, toast } from '../../components/ui';
-import {
-  NOTIF_KINDS,
-  NOTIF_KIND_LABEL,
-  type NotifKind,
-} from '../../services/notificationsApi';
-import {
-  groupByDay,
-  timeAgo,
-  useNotificationFeed,
-  type FeedEntry,
-} from '../../services/notificationFeed';
+import { notificationsApi, type AppNotification } from '../../services/notificationsApi';
 
-/** Small utility views — Learning and the Notifications centre.
- *  Careers lives in features/careers now that it reads and writes real
- *  openings; the old Social Tasks and Network Analytics pages were removed
- *  rather than shipped, because their only content was a list of rewards no
- *  backend pays out and a stats panel no endpoint serves. */
+/** Small utility views — Careers, Learning, Social Tasks, Notifications,
+ *  Analytics, Help — mirroring v14's ecosystem group. */
+export const Careers = () => {
+  useStoreVersion();
+  const st = store.state;
+  return (
+    <div>
+      <div className="view-head"><h1>Careers</h1><span className="sub">join the Mallchain team</span></div>
+      <div className="stat-grid">
+        <div className="card"><div className="card-label">Open roles</div><div className="card-value">{st.careers.list.length}</div><div className="card-sub">remote-first</div></div>
+      </div>
+      <div className="card mb">
+        <div className="tiny">Applications aren't wired up yet — there's no backend to send them to. Reach out directly for now.</div>
+      </div>
+      {st.careers.list.map((c) => (
+        <div key={c.title} className="card mb">
+          <div className="row">
+            <div className="grow"><b>{c.title}</b><div className="tiny">{c.dept} · {c.loc}</div></div>
+            <button className="btn btn-ghost btn-sm" disabled title="Applications aren't available yet">Apply</button>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+};
+
 const LESSONS = [
   {
     t: 'What is Mallcoin (MALL)?',
@@ -25,7 +36,7 @@ const LESSONS = [
     body: [
       'MALL has a fixed total supply of 670,000,000 — nothing beyond that ever gets minted. New coins enter circulation on a fixed emission schedule, not on demand.',
       'Emission runs in 36-month phases. Phase 1 releases 3,000,000 MALL per month; every phase after that halves the previous rate (phase 2 = 1,500,000/month, phase 3 = 750,000/month, and so on). Nobody can speed this up — it\'s a fixed schedule, not a market decision.',
-      'MALL is also what you actually hold and spend day to day (buy/sell, send, stake). On-chain and in the API the same coin is recorded under the MLCNS denomination, so an explorer row or a developer document may call it MLCNS — it is the same token, one balance in the wallet.',
+      'A separate token, MLCNS, is what you actually hold and spend day to day (buy/sell, send, stake) — it\'s the liquid, tradable form backed by the MALL emission above.',
       'Transfers carry a small fee (currently 1% at time of writing). Half goes to active stakers, split proportionally to how much they\'ve staked; half goes to the treasury. This is what "staking rewards" actually are on this chain — a share of real transaction activity, not tokens created from nothing.',
     ],
   },
@@ -69,10 +80,9 @@ export const Learning = () => {
   const lessons = LESSONS.map((l, i) => ({ ...l, done: st.learning[i] }));
   return (
     <div>
-      <div className="view-head"><h1 className="text-gradient">Learning</h1><span className="sub">Mallchain Academy</span></div>
-      <div className="stagger">
+      <div className="view-head"><h1>Learning</h1><span className="sub">Mallchain Academy</span></div>
       {lessons.map((l, i) => (
-        <div key={l.t} className="card card-glow bg-gradient-card card-hover mb">
+        <div key={l.t} className="card mb">
           <div className="row" style={{ cursor: 'pointer' }} onClick={() => setExpanded(expanded === i ? null : i)}>
             <div className="grow"><b>{l.t}</b><div className="tiny">{l.d}</div></div>
             <span className="tiny muted" style={{ marginRight: 8 }}>{expanded === i ? '▲' : '▼'}</span>
@@ -92,271 +102,122 @@ export const Learning = () => {
           )}
         </div>
       ))}
+      <div className="tiny">Progress {lessons.filter((l) => l.done).length}/{lessons.length} lessons.</div>
+    </div>
+  );
+};
+
+export const SocialTasks = () => {
+  useStoreVersion();
+  const tasks = [
+    { t: 'Follow @mallchain on X', r: 25 },
+    { t: 'Join the Telegram community', r: 40 },
+    { t: 'Share your referral link', r: 30 },
+    { t: 'Verify your email + phone', r: 50 },
+  ];
+  return (
+    <div>
+      <div className="view-head"><h1>Social Tasks</h1><span className="sub">not available yet</span></div>
+      <div className="card mb">
+        <div className="tiny">Social task rewards aren't wired up yet — there's no real backend crediting MLPTS for these yet, so completing them here wouldn't actually pay out.</div>
       </div>
-      <div className="tiny">
-        Progress {lessons.filter((l) => l.done).length}/{lessons.length} lessons — marked on this device, not synced to your account.
+      {tasks.map((t) => (
+        <div key={t.t} className="card mb">
+          <div className="row">
+            <div className="grow"><b>{t.t}</b></div>
+            <span className="chip gold">+{t.r} MLPTS</span>
+            <button className="btn btn-ghost btn-sm" disabled title="Not available yet">Complete</button>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+};
+
+const KIND_ICONS: Record<string, string> = { mines: '⛏', validators: '🛡', system: '⚙', wallet: '💰', governance: '⚖' };
+
+export const NotificationsView = () => {
+  useStoreVersion();
+  const [filter, setFilter] = useState('all');
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+
+  const load = useCallback(async () => {
+    const res = await notificationsApi.list();
+    if (res.ok && res.data) setNotifications(res.data.notifications);
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const list = notifications.filter((n) => filter === 'all' || n.kind === filter);
+  const markAll = async () => {
+    await notificationsApi.markAllRead();
+    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+    toast('All notifications marked read');
+  };
+  const dismiss = async (id: string) => {
+    await notificationsApi.markRead(id);
+    setNotifications((prev) => prev.filter((n) => n._id !== id));
+  };
+
+  return (
+    <div>
+      <div className="view-head"><h1>Notifications</h1><span className="sub">{notifications.filter((n) => !n.read).length} unread</span><button className="btn btn-ghost btn-sm" style={{ marginLeft: 'auto' }} onClick={markAll}>Mark all read</button></div>
+      <div className="mc-subnav" style={{ marginBottom: 16 }}>
+        {['all', 'wallet', 'mines', 'validators', 'governance', 'system'].map((f) => (
+          <button key={f} className={filter === f ? 'on' : ''} onClick={() => setFilter(f)}>{f}</button>
+        ))}
+      </div>
+      {list.length === 0 && <div className="empty-state"><div className="es-ico">🔔</div><div className="es-t">No notifications</div><div className="es-m">Notifications from wallet, mines and validators appear here.</div></div>}
+      {list.map((n) => (
+        <div key={n._id} className={'card mb list-row' + (!n.read ? ' unread' : '')}>
+          <span style={{ fontSize: 16 }}>{KIND_ICONS[n.kind] || '🔔'}</span>
+          <div className="grow"><div className="t">{n.title}</div><div className="m">{n.body || new Date(n.createdAt).toLocaleString()}</div></div>
+          <button className="btn btn-ghost btn-sm" onClick={() => dismiss(n._id)}>✕</button>
+        </div>
+      ))}
+    </div>
+  );
+};
+
+export const AnalyticsView = () => {
+  useStoreVersion();
+  return (
+    <div>
+      <div className="view-head"><h1>Network Analytics</h1><span className="sub">not available yet</span></div>
+      <div className="card">
+        <div style={{ textAlign: 'center', padding: 32 }}>
+          <div style={{ fontSize: 40 }}>📊</div>
+          <h2 style={{ margin: '8px 0' }}>Network analytics isn't available yet</h2>
+          <p className="muted">There's no backend endpoint serving real network-wide stats yet — check the Explorer for live chain data in the meantime.</p>
+        </div>
       </div>
     </div>
   );
 };
 
-const KIND_ICONS: Record<NotifKind, string> = {
-  transaction: '↔',
-  security: '🛡',
-  governance: '⚖',
-  campaign: '📣',
-  badge: '🏅',
-  marketing: '📣',
-  system: '⚙',
-};
-
-/** Only primitives get rendered out of a notification's `data` payload — the
- *  backend stores it as Mixed, so a nested object or array would otherwise
- *  show up as "[object Object]" or crash on React's child rules. */
-function dataFields(data: unknown): Array<[string, string]> {
-  if (!data || typeof data !== 'object') return [];
-  return Object.entries(data as Record<string, unknown>)
-    .filter(([, v]) => v === null || ['string', 'number', 'boolean'].includes(typeof v))
-    .slice(0, 6)
-    .map(([k, v]) => [fieldLabel(k), v === null ? '—' : String(v)]);
-}
-
-/** Keys arrive as whatever the producer called them (`txHash`, `proof_url`,
- *  `ip`) — a detail list that reads like a database dump is not finished. */
-const FIELD_ABBREVIATIONS: Record<string, string> = {
-  ip: 'IP', id: 'ID', url: 'URL', tx: 'Transaction', kyc: 'KYC', api: 'API',
-  usd: 'USD', kes: 'KES', pin: 'Cipher', otp: 'OTP', ref: 'Reference',
-};
-
-function fieldLabel(key: string): string {
-  const words = key
-    .replace(/[_-]+/g, ' ')
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .trim()
-    .split(' ');
-  return words
-    .map((word) => FIELD_ABBREVIATIONS[word.toLowerCase()] ?? word[0].toUpperCase() + word.slice(1))
-    .join(' ');
-}
-
-export const NotificationsView = () => {
+export const Help = () => {
   useStoreVersion();
   const st = store.state;
-  const [kindFilter, setKindFilter] = useState<'all' | NotifKind>('all');
-  const [readFilter, setReadFilter] = useState<'all' | 'unread'>('all');
-  const [query, setQuery] = useState('');
-
-  // TopBar owns the background refresh; this page reads the same store, so a
-  // row marked read here is already read in the bell when the panel next opens.
-  const { state: feedState, entries, unread, hasMore, feed } =
-    useNotificationFeed(st.user.authed ? st.user.id : null, { pollMs: 0 });
-
-  const counts = useMemo(() => {
-    const out: Record<string, number> = {};
-    for (const entry of entries) out[entry.kind] = (out[entry.kind] || 0) + 1;
-    return out;
-  }, [entries]);
-
-  const needle = query.trim().toLowerCase();
-  const shown = entries.filter((e) =>
-    (kindFilter === 'all' || e.kind === kindFilter)
-    && (readFilter === 'all' || !e.read)
-    && (!needle || `${e.title} ${e.body}`.toLowerCase().includes(needle)),
-  );
-  const sections = groupByDay(shown);
-
-  const markAll = async () => {
-    if (await feed.markAllRead()) toast('All notifications marked read');
-    else toast(feedState.error || 'Could not mark your notifications as read', false);
-  };
-  const dismiss = async (entry: FeedEntry) => {
-    if (await feed.dismiss(entry.key)) return;
-    toast(feedState.error || 'Could not dismiss that notification', false);
-  };
-  const openEntry = async (entry: FeedEntry) => {
-    if (entry.read) return;
-    if (entry.source === 'device') {
-      feed.markDeviceRead(entry.key);
-      return;
-    }
-    if (await feed.markRead(entry.key)) return;
-    toast(feedState.error || 'Could not mark that notification as read', false);
-  };
-
-  const filtersActive = kindFilter !== 'all' || readFilter !== 'all' || !!needle;
-  const clearFilters = () => { setQuery(''); setKindFilter('all'); setReadFilter('all'); };
-  // Filters did work, there is simply nothing to show. The empty state below
-  // offers the way out, so the toolbar must not offer the same button twice.
-  const nothingMatches = !feedState.loading && entries.length > 0 && shown.length === 0;
-
-  // A fragment list ("are type Security, matching “badge”") is only grammatical
-  // for one filter at a time. Naming the active filters after a colon reads
-  // correctly for every combination.
-  const activeFilters = [
-    kindFilter !== 'all' ? NOTIF_KIND_LABEL[kindFilter].toLowerCase() : '',
-    readFilter === 'unread' ? 'unread only' : '',
-    needle ? `“${query.trim()}”` : '',
-  ].filter(Boolean);
-
+  const faqs = [
+    { q: 'How do I earn Mallpoints?', a: 'Complete campaign tasks as a Campaign Participant, or validate submissions as a Proof Validator.' },
+    { q: 'What is the validator stake?', a: '500 MALL locked while validating — 25% slashable at strike tier 4.' },
+    { q: 'How does escrow work?', a: 'Funds lock in the Escrow contract at checkout and release when delivery is confirmed.' },
+    { q: 'How do I appeal a rejection?', a: 'Every rejection is appealable once — resubmit from your My Tasks page.' },
+    { q: 'What is my recovery phrase, and who should I share it with?', a: 'It\'s the master key to your wallet — anyone with it can move your funds. We never ask for it, by email, chat, or support ticket. Set a PIN in Security Settings so it\'s encrypted at rest instead of stored in plain text.' },
+    { q: 'Why do I need to complete KYC?', a: 'Some actions (larger buys/cash-outs) require identity verification for regulatory compliance. Submit your ID under Settings → Verification; most reviews complete within 1-2 business days.' },
+    { q: 'How does buying/cashing out with M-Pesa work?', a: 'Buying: reserve a quote, then complete the STK push prompt on your phone — MLCNS credits once Safaricom confirms payment. Cashing out: your MLCNS is burned on-chain first, then a KES payout is sent to your phone; large amounts may be held for manual review before payout.' },
+    { q: 'Can I export or delete my account data?', a: 'Yes — under Security Settings, you can download a full export of everything linked to your account, or request permanent erasure. Erasure anonymizes your account and personal details immediately; some financial records are retained in redacted form as required for fraud/compliance record-keeping.' },
+    { q: 'Why is a feature showing "temporarily paused"?', a: 'That means maintenance mode is active for that specific feature — usually a brief, deliberate pause during an incident or upstream provider issue, not something wrong with your account. Check back shortly.' },
+    { q: 'My account shows as frozen — what does that mean?', a: 'An admin has restricted your account, usually pending a fraud/policy review. Most actions are blocked while frozen. Contact support if you believe this is a mistake.' },
+  ];
   return (
     <div>
-      <div className="view-head">
-        <h1 className="text-gradient">Notifications</h1>
-        <span className="sub">{unread > 0 ? `${unread} unread` : 'All caught up'}</span>
-        <span className="nc-head-actions">
-          {unread > 0 && (
-            <button className="btn btn-ghost btn-sm" onClick={() => void markAll()}>Mark all read</button>
-          )}
-          <a className="btn btn-ghost btn-sm" href="#/settings">Notification settings</a>
-        </span>
-      </div>
-
-      {feedState.error && (
-        <div className="card card-glow nc-error mb" role="alert">
-          <span>{feedState.error}</span>
-          <button className="btn btn-ghost btn-sm" onClick={() => void feed.refresh()}>Try again</button>
-        </div>
-      )}
-
-      <div className="mc-subnav" style={{ marginBottom: 10 }}>
-        {(['all', 'unread'] as const).map((f) => (
-          <button key={f} className={readFilter === f ? 'on' : ''} onClick={() => setReadFilter(f)}>
-            {f === 'all' ? `All${feedState.total ? ` (${feedState.total})` : ''}` : `Unread${unread ? ` (${unread})` : ''}`}
-          </button>
-        ))}
-      </div>
-
-      {/* One chip per value the server's `type` enum can actually hold. The
-          tabs this page used before — wallet, mines, validators — matched
-          nothing in that enum, so three of the six were permanently empty. */}
-      <div className="nc-chips">
-        <button className={kindFilter === 'all' ? 'on' : ''} onClick={() => setKindFilter('all')}>All types</button>
-        {NOTIF_KINDS.map((k) => (
-          <button key={k} className={kindFilter === k ? 'on' : ''} onClick={() => setKindFilter(k)}>
-            {KIND_ICONS[k]} {NOTIF_KIND_LABEL[k]}{counts[k] ? ` ${counts[k]}` : ''}
-          </button>
-        ))}
-      </div>
-
-      <div className="nc-search">
-        <input
-          type="search"
-          aria-label="Search your notifications"
-          placeholder="Search your notifications…"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
-        {filtersActive && !nothingMatches && (
-          <button className="btn btn-ghost btn-sm" onClick={clearFilters}>Clear filters</button>
-        )}
-      </div>
-
-      {feedState.loading && entries.length === 0 && (
-        <div className="nc-skel" aria-hidden="true">
-          {[0, 1, 2, 3].map((i) => <div key={i} className="nc-skel-row"><span className="sk-ico" /><span className="sk-line" /><span className="sk-line short" /></div>)}
-        </div>
-      )}
-
-      {!feedState.loading && entries.length === 0 && (
-        <div className="empty-state">
-          <div className="es-ico">🔔</div>
-          <div className="es-t">Nothing here yet</div>
-          <div className="es-m">
-            {feedState.owner
-              ? 'Wallet, marketplace, governance and security events land here as they happen. Everything you see is the server’s copy for this account, so it is the same on any device you sign in from.'
-              : 'Notifications belong to your account — sign in to see them.'}
-          </div>
-        </div>
-      )}
-
-      {nothingMatches && (
-        <div className="empty-state">
-          <div className="es-ico">🔍</div>
-          <div className="es-t">No notifications match</div>
-          <div className="es-m">
-            {`None of your ${entries.length} loaded notifications match${activeFilters.length ? `: ${activeFilters.join(', ')}` : ' the current filters'}.`}
-            {hasMore && ' Older notifications are still waiting below — load them and search again.'}
-          </div>
-          <button className="btn btn-ghost btn-sm" onClick={clearFilters}>Clear filters</button>
-        </div>
-      )}
-
-      {sections.map((section) => (
-        <section key={section.label} className="nc-day">
-          <div className="nc-day-head">{section.label}</div>
-          <div className="stagger">
-            {section.entries.map((entry) => {
-              const fields = dataFields(entry.data);
-              return (
-                <article
-                  key={entry.key}
-                  role="button"
-                  tabIndex={0}
-                  className={'card card-glow bg-gradient-card card-hover mb list-row nc-item' + (entry.read ? '' : ' unread')}
-                  onClick={() => void openEntry(entry)}
-                  onKeyDown={(e) => {
-                    if (e.key !== 'Enter' && e.key !== ' ') return;
-                    e.preventDefault();
-                    void openEntry(entry);
-                  }}
-                >
-                  <span className="nc-ico" aria-hidden="true">{KIND_ICONS[entry.kind]}</span>
-                  <div className="grow">
-                    <div className="t">{entry.title}</div>
-                    {entry.body && <div className="m">{entry.body}</div>}
-                    <div className="nc-meta">
-                      <span className="chip">{NOTIF_KIND_LABEL[entry.kind]}</span>
-                      <span className="tiny nc-time" title={new Date(entry.createdAt).toLocaleString()}>{timeAgo(entry.createdAt)}</span>
-                      {entry.source === 'device' && (
-                        <span className={'chip ' + (entry.sync === 'unsynced' ? 'red' : 'gold')}>
-                          {entry.sync === 'unsynced' ? 'This device only' : 'Saving…'}
-                        </span>
-                      )}
-                      {entry.source === 'device' && entry.sync === 'unsynced' && entry.reason && (
-                        <span className="tiny nc-reason">Not saved to your account — {entry.reason}.</span>
-                      )}
-                    </div>
-                    {fields.length > 0 && (
-                      <details className="nc-data" onClick={(e) => e.stopPropagation()}>
-                        <summary>Details</summary>
-                        <dl>
-                          {fields.map(([k, v]) => (
-                            <div key={k}><dt>{k}</dt><dd>{v}</dd></div>
-                          ))}
-                        </dl>
-                      </details>
-                    )}
-                  </div>
-                  {!entry.read && <span className="nc-dot" aria-label="Unread" />}
-                  <button
-                    className="btn btn-ghost btn-sm"
-                    aria-label="Dismiss"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void dismiss(entry);
-                    }}
-                  >
-                    ✕
-                  </button>
-                </article>
-              );
-            })}
-          </div>
-        </section>
+      <div className="view-head"><h1>Help Center</h1><span className="sub">answers & support</span></div>
+      {faqs.map((f) => (
+        <div key={f.q} className="card mb"><b style={{ fontSize: 13.5 }}>{f.q}</b><div className="tiny mt" style={{ lineHeight: 1.6 }}>{f.a}</div></div>
       ))}
-
-      {(hasMore || feedState.loadingMore) && (
-        <div className="nc-foot">
-          <span className="tiny">{feedState.loadedCount} of {feedState.total} loaded</span>
-          <button className="btn btn-ghost btn-sm" disabled={feedState.loadingMore} onClick={() => void feed.loadMore()}>
-            {feedState.loadingMore ? 'Loading…' : 'Load older'}
-          </button>
-        </div>
-      )}
-
-      <div className="tiny nc-note">
-        Dismissing archives a notification on your account — it disappears from every device and stops counting towards your unread total. Filters and search apply to the notifications loaded here; older ones arrive as you load them.
-      </div>
     </div>
   );
 };

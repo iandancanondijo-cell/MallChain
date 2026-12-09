@@ -26,7 +26,6 @@
 
 const Joi = require('joi');
 const sanitizeHtml = require('sanitize-html');
-const { normalizePhone } = require('../utils/phone');
 
 function emailOptions() {
   if (process.env.TEST_MODE === 'true') {
@@ -44,24 +43,6 @@ function emailOptions() {
 // sanitize-html needs no DOM, is pure-JS, and produces identical output to
 // the working jsdom+DOMPurify combination for every case tested.
 const SANITIZE_HTML_OPTS = { allowedTags: [], allowedAttributes: {} };
-
-// Optional phone, captured at signup when offered. This field existed on the
-// October snapshot side of the 2026-11-11 history merge and was dropped along
-// with it: with stripUnknown:true an undeclared `phone` is silently deleted,
-// so every registration lost the number and the SMS/WhatsApp channels had
-// nowhere to send (utils/phone.js itself survived with no non-test caller).
-const phoneField = Joi.string()
-  .trim()
-  .max(20)
-  .custom((value, helpers) => {
-    const normalized = normalizePhone(value);
-    if (!normalized) return helpers.error('phone.invalid');
-    return normalized;
-  })
-  .optional()
-  .messages({
-    'phone.invalid': 'Invalid phone number — use international format, e.g. +254712345678',
-  });
 
 /**
  * Task 8.6: Auth validation schemas
@@ -95,19 +76,6 @@ const authSchemas = {
         'string.min': 'Password must be at least 8 characters',
         'string.pattern.base': 'Password must contain uppercase, lowercase, and numbers',
       }),
-    // Referral code carried in from a shared invite link. Without this field in
-    // the schema stripUnknown:true silently deletes it and no referrer is ever
-    // credited. What it does at signup is *attribution* only
-    // (authController.recordReferralAttribution); the code itself and the
-    // commission are a wallet-link event — authController.activateReferralCode.
-    // allow('') because the signup form always sends the field — an optional
-    // referral left blank arrives as "" and Joi's default string.empty rule
-    // rejected the WHOLE register request with "referral code is not allowed
-    // to be empty" (confirmed live 2026-11-02; blocked every no-referral
-    // signup). The controller's `if (referralCodeInput)` guard already treats
-    // '' as "no referral", so an empty value is harmless downstream.
-    referralCode: Joi.string().trim().allow('').max(64).optional(),
-    phone: phoneField,
   }),
   
   // Registration with username
@@ -134,7 +102,6 @@ const authSchemas = {
         'string.pattern.base': 'Password must contain uppercase, lowercase, and numbers',
       }),
     referralCode: Joi.string().trim().optional(),
-    phone: phoneField,
   }),
 
   // Login with email
@@ -298,43 +265,29 @@ const marketSchemas = {
  * If validation succeeds, stores validated/sanitized body in req.validatedBody
  */
 function validateInput(schema, options = {}) {
-  // Joi schemas with `.external()` rules must be validated with
-  // validateAsync (it returns a Promise that the rule's async work can run
-  // inside); passing such a schema to `validate()` throws
-  // "Schema with external rules must use validateAsync()" and turns the
-  // request into a generic 500. Always go through validateAsync so the
-  // sync-only and async-rule paths share one code path.
-  const validate = (body) =>
-    schema.validateAsync(body, {
+  return (req, res, next) => {
+    const { error, value } = schema.validate(req.body, {
       abortEarly: false,     // Report all errors, not just first one
       stripUnknown: true,    // Remove unexpected fields (security)
       convert: true,         // Type coercion (e.g., "123" → 123)
       ...options,
     });
 
-  return async (req, res, next) => {
-    let value;
-    try {
-      value = await validate(req.body);
-    } catch (err) {
-      // Joi validateAsync rejects with the same `error` object validate()
-      // would have produced; normalise it back into the documented 400
-      // response shape so callers don't see a difference between sync and
-      // async rule failures.
-      const joiError = err && err.isJoi ? err : null;
-      if (joiError) {
-        const details = joiError.details.map((detail) => ({
-          field: detail.path.join('.'),
-          message: detail.message,
-        }));
-        return res.status(400).json({
-          ok: false,
-          error: 'validation_failed',
-          code: 400,
-          details,
-        });
-      }
-      return next(err);
+    if (error) {
+      // Format validation errors for client response
+      const details = error.details.map((detail) => ({
+        field: detail.path.join('.'),
+        message: detail.message,
+      }));
+
+      // Return 400 Bad Request with detailed validation errors
+      // Helps frontend show field-specific error messages
+      return res.status(400).json({
+        ok: false,
+        error: 'validation_failed',
+        code: 400,
+        details,
+      });
     }
 
     // Store validated and sanitized body for route handler

@@ -7,8 +7,6 @@ const { executeSellSettlement } = require('./sellExecutionService');
 const { recordWithdrawLiquidityActivity } = require('./liquidityActivityService');
 const { notifyUser } = require('./notify');
 const logger = require('../utils/logger');
-const { blindIndex } = require('../utils/fieldEncryption');
-const { checkWalletWithdrawalAge } = require('./walletAgeService');
 
 /**
  * Notifies the withdrawer of a state change. Falls back to a direct SMS
@@ -18,15 +16,14 @@ const { checkWalletWithdrawalAge } = require('./walletAgeService');
  */
 async function notifyWithdrawalStateChange(withdrawal, { title, body }) {
   try {
-    const user = await User.findOne({ walletAddress_blind: blindIndex(withdrawal.walletAddress) });
+    const user = await User.findOne({ walletAddress: withdrawal.walletAddress });
     if (user) {
       await notifyUser(user, { kind: 'system', title, body, category: 'withdrawals' });
       return;
     }
-    const decryptedPhone = WithdrawalRequest.decryptPhone(withdrawal).phone;
-    if (decryptedPhone) {
-      const { sendSMS } = require('./brevoService');
-      await sendSMS(decryptedPhone, `${title} — ${body}`).catch(() => {});
+    if (withdrawal.phone) {
+      const { sendSms } = require('./smsService');
+      await sendSms(withdrawal.phone, `${title} — ${body}`).catch(() => {});
     }
   } catch (err) {
     logger.warn('withdrawalLiquidityQueueService: notification failed (non-blocking)', { error: err.message });
@@ -83,23 +80,6 @@ async function releaseQueuedWithdrawal(withdrawal) {
   }
 
   const txBytes = MallcoinSale.decryptPendingTxBytes(sale);
-
-  // Wallet-age rule, checked before anything is cleared or written: a
-  // withdrawal for a wallet under the minimum simply stays queued, exactly as
-  // it was, and a later scan settles it once the wallet qualifies. Checking
-  // after `pendingTxBytes = null` would strand the held signature.
-  const ageCheck = await checkWalletWithdrawalAge(withdrawal.walletAddress);
-  if (!ageCheck.ok) {
-    logger.info('withdrawalLiquidityQueueService: held withdrawal skipped — wallet age not met', {
-      withdrawalId: withdrawal.withdrawalId,
-      walletAddress: withdrawal.walletAddress,
-      code: ageCheck.code,
-      ageDays: ageCheck.ageDays,
-      minimumDays: ageCheck.minimumDays,
-    });
-    return { ok: false, reason: ageCheck.code || 'wallet_age_not_met' };
-  }
-
   sale.pendingTxBytes = null;
   sale.pendingTxBytesSetAt = null;
 
@@ -108,7 +88,7 @@ async function releaseQueuedWithdrawal(withdrawal) {
     withdrawal,
     txBytes,
     amount: withdrawal.amountMlcns,
-    phone: WithdrawalRequest.decryptPhone(withdrawal).phone,
+    phone: withdrawal.phone,
     sellerAddress: withdrawal.walletAddress,
     saleId: withdrawal.saleId,
     withdrawalId: withdrawal.withdrawalId,

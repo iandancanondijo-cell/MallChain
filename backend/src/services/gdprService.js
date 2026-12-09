@@ -1,7 +1,7 @@
 const User = require('../models/user');
 const KYC = require('../models/kyc');
 const UserSettings = require('../models/UserSettings');
-const ApiKey = require('../models/devhubApiKey');
+const ApiKey = require('../models/ApiKey');
 const Contract = require('../models/Contract');
 const Notification = require('../models/Notification');
 const ValidatorApplication = require('../models/ValidatorApplication');
@@ -19,7 +19,6 @@ const LiquidityPoolActivity = require('../models/LiquidityPoolActivity');
 const LiquidityReconciliation = require('../models/LiquidityReconciliation');
 const AuditLog = require('../models/AuditLog');
 const logger = require('../utils/logger');
-const { blindIndex, decryptField } = require('../utils/fieldEncryption');
 
 const REDACTED = '[erased]';
 
@@ -40,18 +39,13 @@ const REDACTED = '[erased]';
  */
 async function gatherUserData(user) {
   const userId = user._id;
-  // walletAddress and phone are encrypted at rest — decrypt to plaintext
-  // before using them for cross-model queries (computing blindIndex on
-  // ciphertext would produce a hash that matches nothing).
-  const walletAddress = user.walletAddress ? decryptField(user.walletAddress) : null;
-  const phone = user.phone ? decryptField(user.phone) : null;
-  // Phone is now encrypted at rest — query by blind index instead
-  const phoneBlind = phone ? blindIndex(phone) : null;
+  const walletAddress = user.walletAddress;
+  const phone = user.phone;
 
-  const walletOrPhone = (walletField, phoneBlindField) => {
+  const walletOrPhone = (walletField, phoneField) => {
     const or = [];
     if (walletAddress) or.push({ [walletField]: walletAddress });
-    if (phoneBlind && phoneBlindField) or.push({ [phoneBlindField]: phoneBlind });
+    if (phone && phoneField) or.push({ [phoneField]: phone });
     return or.length ? { $or: or } : null;
   };
 
@@ -82,12 +76,12 @@ async function gatherUserData(user) {
   ]);
 
   const financial = {};
-  const bpQuery = walletOrPhone('walletAddress', 'phone_blind');
-  const mpQuery = walletOrPhone('walletAddress', 'phone_blind');
-  const msQuery = walletOrPhone('sellerAddress', 'phone_blind');
-  const wrQuery = walletOrPhone('walletAddress', 'phone_blind');
+  const bpQuery = walletOrPhone('walletAddress', 'phone');
+  const mpQuery = walletOrPhone('walletAddress', 'phone');
+  const msQuery = walletOrPhone('sellerAddress', 'phone');
+  const wrQuery = walletOrPhone('walletAddress', 'phone');
   const b2cQuery = walletOrPhone('sellerAddress', 'sellerPhone');
-  const lpaQuery = walletOrPhone('walletAddress', 'phone_blind');
+  const lpaQuery = walletOrPhone('walletAddress', 'phone');
   const lrQuery = walletAddress ? { walletAddress } : null;
 
   const [
@@ -154,10 +148,8 @@ async function exportUserData(user) {
  */
 async function eraseUserData(user) {
   const userId = user._id;
-  // walletAddress and phone are encrypted at rest — decrypt to plaintext
-  // before using them for cross-model queries in the erasure flow.
-  const walletAddress = user.walletAddress ? decryptField(user.walletAddress) : null;
-  const phone = user.phone ? decryptField(user.phone) : null;
+  const walletAddress = user.walletAddress;
+  const phone = user.phone;
   const erasedAt = new Date();
 
   await Promise.all([
@@ -190,40 +182,27 @@ async function eraseUserData(user) {
 
   await Message.updateMany({ senderId: userId }, { $set: { text: '[message deleted by user]' } });
 
-  // Phone is now encrypted at rest — query by blind index instead
-  const phoneBlind = phone ? blindIndex(phone) : null;
-
-  const phoneOrWalletFilter = (walletField, phoneBlindField) => {
+  const phoneOrWalletFilter = (walletField, phoneField) => {
     const or = [];
     if (walletAddress) or.push({ [walletField]: walletAddress });
-    if (phoneBlind && phoneBlindField) or.push({ [phoneBlindField]: phoneBlind });
+    if (phone && phoneField) or.push({ [phoneField]: phone });
     return or.length ? { $or: or } : null;
   };
 
   const redactPhoneOps = [];
-  // Same field names (walletAddress + phone_blind) across all four of these schemas.
-  const walletAddressPhoneFilter = phoneOrWalletFilter('walletAddress', 'phone_blind');
+  // Same field names (walletAddress + phone) across all four of these schemas.
+  const walletAddressPhoneFilter = phoneOrWalletFilter('walletAddress', 'phone');
   if (walletAddressPhoneFilter) {
     redactPhoneOps.push(BadgePurchase.updateMany(walletAddressPhoneFilter, { $set: { phone: REDACTED } }));
     redactPhoneOps.push(MallcoinPurchase.updateMany(walletAddressPhoneFilter, { $set: { phone: REDACTED } }));
     redactPhoneOps.push(WithdrawalRequest.updateMany(walletAddressPhoneFilter, { $set: { phone: REDACTED } }));
     redactPhoneOps.push(LiquidityPoolActivity.updateMany(walletAddressPhoneFilter, { $set: { phone: REDACTED } }));
   }
-  const sellerAddressPhoneFilter = phoneOrWalletFilter('sellerAddress', 'phone_blind');
+  const sellerAddressPhoneFilter = phoneOrWalletFilter('sellerAddress', 'phone');
   if (sellerAddressPhoneFilter) {
     redactPhoneOps.push(MallcoinSale.updateMany(sellerAddressPhoneFilter, { $set: { phone: REDACTED } }));
   }
-  // B2CPayout is the one financial model whose phone is NOT encrypted at
-  // rest: models/B2CPayout.js declares a plain `sellerPhone` string with no
-  // ENCRYPTED_FIELDS entry and no phone_blind column (its index is on
-  // sellerPhone itself). Routing it through phoneOrWalletFilter() compared a
-  // blind index against a plaintext column, so this branch matched nothing and
-  // a user's B2C payout phone numbers silently survived erasure. Match the
-  // decrypted phone directly instead.
-  const b2cOr = [];
-  if (walletAddress) b2cOr.push({ sellerAddress: walletAddress });
-  if (phone) b2cOr.push({ sellerPhone: phone });
-  const b2cFilter = b2cOr.length ? { $or: b2cOr } : null;
+  const b2cFilter = phoneOrWalletFilter('sellerAddress', 'sellerPhone');
   if (b2cFilter) {
     redactPhoneOps.push(B2CPayout.updateMany(b2cFilter, { $set: { sellerPhone: REDACTED } }));
   }

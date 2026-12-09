@@ -41,166 +41,74 @@
 
 import { io, Socket } from 'socket.io-client';
 import { config } from './config';
-import { normalizeNotification, type AppNotification } from './notificationWire';
 
 /**
  * Wallet data structure received from socket events
- *
- * Sent by backend when a movement involving this wallet settles, and once as a
- * primer when the socket joins the wallet's room
- * (backend/src/services/walletSync.js):
+ * 
+ * Sent by backend when wallet balance changes:
  * - address: Wallet address that was updated
- * - balances: MLCN balances in display units — 6-decimal MALL, not base units.
- *   `mlcns` is the full on-chain balance, `mlcnsLocked` the part not yet
- *   spendable, `mlcnsAvailable` the difference.
- * - timestamp: When the server read it, unix milliseconds. This is what a
- *   "updated Ns ago" label compares against; a primer can be up to the
- *   server's cache TTL old, which is why the age travels with the payload
- *   instead of the client assuming the number is current.
+ * - balances: Current token balances (e.g., { mallcoin: 1000, gold: 50 })
+ * - timestamp: When update occurred (for UI: "updated 2s ago")
  */
 export interface WalletData {
   address: string;
-  /**
-   * Named exactly as `toWalletData()` in backend/src/services/walletSync.js
-   * builds it — those three keys and nothing else. This used to be
-   * `Record<string, number>`, which let hooks/useWalletData.ts read
-   * `balances.MALL`/`MLPTS`/`USD_M` (keys no server has ever emitted), apply
-   * `|| 0` fallbacks and blank a live balance on every push while still
-   * typechecking. Consumers must still guard at runtime: TypeScript describes
-   * the contract, it cannot police bytes off a socket.
-   */
-  balances: {
-    mlcns: number;
-    mlcnsAvailable: number;
-    mlcnsLocked: number;
-  };
+  balances: Record<string, number>;
   timestamp: number;
-  denom?: string;
-  exists?: boolean;
 }
 
 /**
  * Block data structure received from socket events
- *
- * Sent by backend for each new blockchain block (services/blockBroadcaster.js,
- * which subscribes to the node's `tm.event = 'NewBlock'` feed):
+ * 
+ * Sent by backend for each new blockchain block:
  * - height: Block number in chain
- * - hash: Block hash, uppercase hex (the node sends base64; decoded server-side
- *   so it matches what /api/explorer/blocks returns)
- * - timestamp: Block time, ISO 8601 — note this is a *string*, while the
- *   explorer's own BlockData.timestamp is unix seconds
+ * - hash: Block hash (unique identifier)
+ * - timestamp: When block was mined
  * - txCount: Number of transactions in block (for UI stats)
- *
- * The optional fields exist so a new block can be painted from the event
- * alone. Before the broadcaster existed, clients received height/hash/time and
- * had to spend a REST round-trip per block for the tx count and proposer —
- * i.e. the "realtime" panel polled. They stay optional because a page can be
- * connected to a backend that predates the broadcaster.
  */
 export interface BlockData {
   height: number;
   hash: string;
   timestamp: string;
   txCount: number;
-  numTxs?: number;
-  proposer?: string;
-  unixTime?: number;
-  chainId?: string;
-  /** 'ws' when the node pushed it, 'rest' when the server's safety-net poll found it. */
-  source?: 'ws' | 'rest';
 }
 
 /**
- * Market event — one row of marketplace/economy activity.
- *
- * The primer (`market:feed`, an array of these) and the live stream
- * (`market:event`, a single one) carry the same shape. Emitted by
- * backend/src/services/marketActivityFeed.js from the ledger row a settlement
- * wrote and from the catalog document a seller created.
- *
- * A trade is a settled value movement; a listing is a product put up for sale.
- * Deliberately absent: who did it. The room is joined by anonymous sockets, so
- * a row carries amounts, a flow and a time — never a userId, wallet address or
- * fiat amount. `txHash` is on a trade because that movement is already public
- * in the explorer, which lets a viewer verify the row instead of trusting it.
- * 'sale' is not emitted: escrow settlements live on-chain with no local ledger
- * to read, and the feed publishes nothing it cannot substantiate.
- *
- * Note `timestamp` is an ISO string (server clock at record time), unlike
- * WalletData.timestamp which is unix milliseconds — each matches what its
- * emitter actually sends rather than the two being forced to agree on paper.
+ * Market event structure
+ * 
+ * Represents marketplace activity (trades, listings, sales):
+ * - type: 'trade' (user bought), 'listing' (item posted), 'sale' (completed sale)
+ * - timestamp: When event occurred
+ * - data: Event-specific data (varies by type)
  */
-export type MarketEvent =
-  | {
-      id: string;
-      type: 'trade';
-      flow: 'buy' | 'withdraw' | 'mallpoints_purchase' | 'mallpoints_convert' | string;
-      amountMlcns: number;
-      currency: string;
-      timestamp: string;
-      txHash: string | null;
-    }
-  | {
-      id: string;
-      type: 'listing';
-      title: string;
-      category: string;
-      /** Price in MAL, the native denom x/marketplace escrow holds — not MALL, not fiat. */
-      price: number;
-      currency: 'MAL';
-      timestamp: string;
-    };
+export interface MarketEvent {
+  type: 'trade' | 'listing' | 'sale';
+  timestamp: number;
+  data: unknown;
+}
 
 /**
  * Price data structure
- *
- * Sent when a subscriber joins `price:updates` and again whenever a price
- * actually moves (backend/src/services/priceEngine.js). The numbers are the
- * on-chain market params — the same buy/sell/mid the REST economy state
- * returns, which is why the field names match `economyApi.getState()` instead
- * of inventing a socket-only vocabulary.
- *
- * This replaces a stub that answered every subscription with
- * `{ mallcoin: { usd: 0, kes: 0 }, mlpts: { usd: 0, kes: 2 } }`, i.e. a
- * fabricated quote that had MALL at zero.
- *
- * Honest absence:
- * - `usd` is null when the FX provider is unreachable, rather than a dollar
- *   price derived from a stale constant.
- * - `volume24h` is null when the ledger read failed — not zero, which would
- *   claim nobody traded.
- * - `change24h` is null until the server has two samples inside the window,
- *   which for a freshly started backend means "unknown", not "flat".
- * - `source` distinguishes a chain read from the configured fallback, so a
- *   frozen-looking panel can be told apart from a quiet market.
+ * 
+ * Sent by backend periodically with market prices:
+ * - prices: Current token prices { mallcoin: 0.50, gold: 1.25 }
+ * - volumes: 24h trading volume { mallcoin: 50000, gold: 10000 }
+ * - changes: Percentage change in price { mallcoin: +5.2, gold: -1.3 }
  */
 export interface PriceData {
-  buyPriceKes: number;
-  sellPriceKes: number;
-  midPriceKes: number;
-  mlptsPriceKes: number;
-  usd: {
-    rate: number;
-    fxAsOf: string | null;
-    midPriceUsd: number | null;
-    mlptsPriceUsd: number | null;
-  } | null;
-  volume24h: { mlcns: number; kes: number; trades: number } | null;
-  change24h: number | null;
-  source: 'chain' | 'configured-default';
-  asOf: string;
+  prices: Record<string, number>;
+  volumes: Record<string, number>;
+  changes: Record<string, number>;
 }
 
-/**
- * A live-pushed notification, as this client exposes it.
- *
- * Aliased to the shape the REST list returns (see notificationWire.ts) so a
- * socket row and a fetched row are the same thing downstream. The server sends
- * `{type, message}`; normalizing here is what stops every real-time
- * notification from arriving with `kind`/`body` undefined, which is what the
- * bell panel used to do.
- */
-export type NotificationData = AppNotification;
+/** A live-pushed notification (see backend/src/services/notify.js). */
+export interface NotificationData {
+  _id: string;
+  kind: string;
+  title: string;
+  body: string;
+  read: boolean;
+  createdAt: string;
+}
 
 /** A live-pushed chat message (see backend/src/routes/messaging.js). */
 export interface MessageData {
@@ -209,30 +117,6 @@ export interface MessageData {
   senderId: string;
   text: string;
   ts: string;
-}
-
-/**
- * Which origin the websocket handshake should be opened against.
- *
- * The failure this exists for is deployment-shaped and invisible in
- * development: a bundle built with `VITE_API_BASE_URL=http://api.example.com`
- * and served from `https://app.example.com` asks for `ws://api.example.com`,
- * which every browser refuses from a secure page (mixed content) — so realtime
- * silently never connects while REST works fine, because `fetch` upgrades
- * `http:` to the page's scheme more forgivingly than Socket.IO does. Upgrading
- * the scheme here is the client half of the fix; the other half is the proxy
- * answering `wss://` on `/socket.io` (see docs/user-guides/10 and the
- * deployment notes in docs/).
- *
- * Left alone when the page itself is insecure: `http://localhost` is the normal
- * development case and must keep hitting the plain-HTTP backend.
- */
-export function resolveSocketOrigin(url?: string): string {
-  const pageOrigin = typeof window !== 'undefined' ? window.location.origin : '';
-  const chosen = url || config.apiBaseUrl || pageOrigin;
-  if (!chosen) return '';
-  if (typeof window === 'undefined' || window.location.protocol !== 'https:') return chosen;
-  return chosen.replace(/^http:\/\//i, 'https://');
 }
 
 /**
@@ -276,32 +160,25 @@ class SocketManager {
   private isConnecting = false;
 
   /**
-   * Task 5.2: Connect to backend Socket.IO server.
-   *
-   * Resolution order: explicit URL → configured API origin → the origin this
-   * page is served from. That last fallback is what makes realtime work
-   * locally: `VITE_API_BASE_URL` is deliberately unset during development (API
-   * calls ride Vite's same-origin `/api` proxy), and this call used to bail out
-   * instead — so the socket never connected at all and the header stayed
-   * "Disconnected" no matter what the backend was doing. Vite proxies
-   * `/socket.io` with `ws: true` for exactly this path.
-   *
-   * `options.forceNew` asks the client for a brand-new connection instead of
-   * one from its per-origin pool; see reauth() for why that matters.
+   * Task 5.2: Connect to backend Socket.IO server from config.apiBaseUrl
+   * Skip connection if no backend URL is configured at all.
    */
-  connect(url?: string, options?: { forceNew?: boolean }): void {
-    const socketUrl = resolveSocketOrigin(url);
-
-    if (!socketUrl) {
-      console.warn('[Socket] No API origin available — skipping Socket.IO connection');
+  connect(url?: string): void {
+    // If no URL provided, use config.apiBaseUrl
+    if (!url && !config.apiBaseUrl) {
+      console.warn('[Socket] No API base URL configured — skipping Socket.IO connection');
       return;
     }
+
+    const socketUrl = url || config.apiBaseUrl || 'http://localhost:4000';
     
     if (this.socket?.connected) {
+      console.log('[Socket] Already connected');
       return;
     }
 
     if (this.isConnecting) {
+      console.log('[Socket] Connection already in progress');
       return;
     }
 
@@ -320,11 +197,11 @@ class SocketManager {
         // `fetch(..., {credentials:'include'})` does, and the backend's
         // io.use() middleware reads it straight off that cookie.
         withCredentials: true,
-        ...(options?.forceNew ? { forceNew: true } : {}),
       });
 
       // Task 5.1: Socket lifecycle management - connection
       this.socket.on('connect', () => {
+        console.log('[Socket] Connected:', this.socket?.id);
         this.isConnecting = false;
         this.reconnectAttempt = 0;
         this.emit('system', { message: 'Connected to real-time updates' });
@@ -340,6 +217,7 @@ class SocketManager {
 
       // Task 5.1: Socket lifecycle management - disconnection
       this.socket.on('disconnect', (reason) => {
+        console.log('[Socket] Disconnected:', reason);
         this.emit('system', { message: 'Real-time updates unavailable', reason });
       });
 
@@ -365,79 +243,62 @@ class SocketManager {
 
     // Task 5.6: Wallet update events
     this.socket.on('wallet:update', (data: WalletData) => {
+      console.log('[Socket] Wallet update received:', data);
       this.emit('wallet:update', data);
     });
 
     // Task 5.6: Block events
     this.socket.on('block:new', (data: BlockData) => {
+      console.log('[Socket] New block:', data);
       this.emit('block:new', data);
     });
 
-    // Task 5.6: Market feed events — the backlog primer, sent on join.
+    // Task 5.6: Market feed events
     this.socket.on('market:feed', (events: MarketEvent[]) => {
+      console.log('[Socket] Market feed received:', events);
       this.emit('market:feed', events);
-    });
-
-    // One row that just happened, published by the backend as the ledger write
-    // or the catalog create lands. Kept a separate event from `market:feed` so
-    // a listener can tell a backlog page from live activity instead of having
-    // to diff arrays.
-    this.socket.on('market:event', (event: MarketEvent) => {
-      this.emit('market:event', event);
     });
 
     // Task 5.6: Price update events
     this.socket.on('price:current', (data: PriceData) => {
+      console.log('[Socket] Price update received:', data);
       this.emit('price:current', data);
     });
 
     // System events
     this.socket.on('system', (data: { message: string; timestamp?: number }) => {
+      console.log('[Socket] System message:', data.message);
       this.emit('system', data);
     });
 
-    // Live notification push (see backend/src/services/notificationEngine.js).
-    // The payload is the server's wire shape — `{type, message}` — not this
-    // client's `{kind, body}`, so it is normalized at the boundary.
-    this.socket.on('notification', (raw: unknown) => {
-      if (!raw || typeof raw !== 'object') return;
-      const notification = normalizeNotification(raw as Record<string, unknown>);
-      // A row with no id cannot be deduped against the REST page, marked read
-      // or archived, so passing it along would put an unactionable item in the
-      // feed. The next GET /api/notifications still shows it.
-      if (!notification._id) return;
-      this.emit('notification', notification);
+    // Live notification push (see backend services/notify.js)
+    this.socket.on('notification', (data: NotificationData) => {
+      console.log('[Socket] Notification received:', data);
+      this.emit('notification', data);
     });
 
     // Live chat message push (see backend routes/messaging.js)
     this.socket.on('message:new', (data: MessageData) => {
+      console.log('[Socket] Message received:', data);
       this.emit('message:new', data);
     });
   }
 
-  /**
-   * Room subscriptions follow "record intent, emit when connected": the room
-   * is always recorded in `subscriptions`, but the emit only fires when the
-   * socket is up. Components routinely call these right after connect(),
-   * while the handshake is still in flight — silently dropping the intent
-   * then meant the room was never joined AND resubscribeAll() replayed an
-   * empty set after every reconnect (observed live: "Re-subscribing to
-   * 0 rooms" with the blocks panel frozen for the whole session).
-   */
   /** Subscribe to live messages for a specific conversation. */
   subscribeConversation(conversationId: string): void {
-    if (!conversationId) return;
+    if (!this.socket?.connected || !conversationId) return;
     const room = `conversation:${conversationId}`;
     if (this.subscriptions.has(room)) return;
+    this.socket.emit('subscribe:conversation', conversationId);
     this.subscriptions.add(room);
-    if (this.socket?.connected) this.socket.emit('subscribe:conversation', conversationId);
   }
 
   unsubscribeConversation(conversationId: string): void {
-    if (!conversationId) return;
+    if (!this.socket?.connected || !conversationId) return;
     const room = `conversation:${conversationId}`;
-    if (!this.subscriptions.delete(room)) return;
-    if (this.socket?.connected) this.socket.emit('unsubscribe:conversation', conversationId);
+    if (!this.subscriptions.has(room)) return;
+    this.socket.emit('unsubscribe:conversation', conversationId);
+    this.subscriptions.delete(room);
   }
 
   /** Register a live-message listener. */
@@ -479,6 +340,11 @@ class SocketManager {
    * Emits 'subscribe:wallet' event and joins 'wallet:address' room
    */
   subscribeWallet(address: string): void {
+    if (!this.socket?.connected) {
+      console.warn('[Socket] Cannot subscribe - socket not connected');
+      return;
+    }
+
     if (!address) {
       console.error('[Socket] Cannot subscribe to wallet - no address provided');
       return;
@@ -486,28 +352,38 @@ class SocketManager {
 
     const room = `wallet:${address}`;
     if (this.subscriptions.has(room)) {
+      console.log('[Socket] Already subscribed to', room);
       return;
     }
 
+    console.log('[Socket] Subscribing to wallet:', address);
+    this.socket.emit('subscribe:wallet', address);
     this.subscriptions.add(room);
-    if (this.socket?.connected) this.socket.emit('subscribe:wallet', address);
   }
 
   /**
    * Task 5.4: Unsubscribe from wallet updates for a specific address
    */
   unsubscribeWallet(address: string): void {
+    if (!this.socket?.connected) {
+      console.warn('[Socket] Cannot unsubscribe - socket not connected');
+      return;
+    }
+
     if (!address) {
       console.error('[Socket] Cannot unsubscribe from wallet - no address provided');
       return;
     }
 
     const room = `wallet:${address}`;
-    if (!this.subscriptions.delete(room)) {
+    if (!this.subscriptions.has(room)) {
+      console.log('[Socket] Not subscribed to', room);
       return;
     }
 
-    if (this.socket?.connected) this.socket.emit('unsubscribe:wallet', address);
+    console.log('[Socket] Unsubscribing from wallet:', address);
+    this.socket.emit('unsubscribe:wallet', address);
+    this.subscriptions.delete(room);
   }
 
   /**
@@ -515,13 +391,20 @@ class SocketManager {
    * Emits 'subscribe:market' event and joins 'market:feed' room
    */
   subscribeMarket(): void {
-    const room = 'market:feed';
-    if (this.subscriptions.has(room)) {
+    if (!this.socket?.connected) {
+      console.warn('[Socket] Cannot subscribe - socket not connected');
       return;
     }
 
+    const room = 'market:feed';
+    if (this.subscriptions.has(room)) {
+      console.log('[Socket] Already subscribed to market feed');
+      return;
+    }
+
+    console.log('[Socket] Subscribing to market feed');
+    this.socket.emit('subscribe:market');
     this.subscriptions.add(room);
-    if (this.socket?.connected) this.socket.emit('subscribe:market');
   }
 
   /**
@@ -529,13 +412,20 @@ class SocketManager {
    * Emits 'subscribe:price' event and joins 'price:updates' room
    */
   subscribePrice(): void {
-    const room = 'price:updates';
-    if (this.subscriptions.has(room)) {
+    if (!this.socket?.connected) {
+      console.warn('[Socket] Cannot subscribe - socket not connected');
       return;
     }
 
+    const room = 'price:updates';
+    if (this.subscriptions.has(room)) {
+      console.log('[Socket] Already subscribed to price updates');
+      return;
+    }
+
+    console.log('[Socket] Subscribing to price updates');
+    this.socket.emit('subscribe:price');
     this.subscriptions.add(room);
-    if (this.socket?.connected) this.socket.emit('subscribe:price');
   }
 
   /**
@@ -543,13 +433,20 @@ class SocketManager {
    * Emits 'subscribe:blocks' event and joins 'blocks:live' room
    */
   subscribeBlocks(): void {
-    const room = 'blocks:live';
-    if (this.subscriptions.has(room)) {
+    if (!this.socket?.connected) {
+      console.warn('[Socket] Cannot subscribe - socket not connected');
       return;
     }
 
+    const room = 'blocks:live';
+    if (this.subscriptions.has(room)) {
+      console.log('[Socket] Already subscribed to live blocks');
+      return;
+    }
+
+    console.log('[Socket] Subscribing to live blocks');
+    this.socket.emit('subscribe:blocks');
     this.subscriptions.add(room);
-    if (this.socket?.connected) this.socket.emit('subscribe:blocks');
   }
 
   /**
@@ -557,6 +454,7 @@ class SocketManager {
    */
   private resubscribeAll(): void {
     const subscriptions = Array.from(this.subscriptions);
+    console.log('[Socket] Re-subscribing to', subscriptions.length, 'rooms');
 
     for (const room of subscriptions) {
       if (room.startsWith('wallet:')) {
@@ -614,15 +512,10 @@ class SocketManager {
   }
 
   /**
-   * Task 5.6: Register market feed listener (the backlog primer).
+   * Task 5.6: Register market feed listener
    */
   onMarketFeed(callback: (events: MarketEvent[]) => void): () => void {
     return this.on('market:feed', callback);
-  }
-
-  /** Register a listener for one row of live market activity. */
-  onMarketEvent(callback: (event: MarketEvent) => void): () => void {
-    return this.on('market:event', callback);
   }
 
   /**
@@ -653,6 +546,7 @@ class SocketManager {
    */
   disconnect(): void {
     if (this.socket) {
+      console.log('[Socket] Disconnecting');
       this.socket.disconnect();
       this.socket = null;
     }
@@ -664,36 +558,20 @@ class SocketManager {
 
   /**
    * Forces a fresh connection so the backend's io.use() JWT middleware picks
-   * up a session that didn't exist yet at the original connect() call — the
-   * common case of logging in without a page reload, where the socket already
-   * connected anonymously first. Deliberately doesn't go through disconnect()
-   * (which clears `subscriptions`) — the 'connect' handler's
+   * up a token that didn't exist yet at the original connect() call — the
+   * common case of logging in without a page reload, where the socket
+   * already connected anonymously first. Deliberately doesn't go through
+   * disconnect() (which clears `subscriptions`) — the 'connect' handler's
    * resubscribeAll()/pendingUserId replay needs that bookkeeping intact to
    * restore whatever rooms were joined before.
-   *
-   * The old connection is destroyed rather than merely disconnected, and the
-   * new one is opened with `forceNew`, because the client pools one Manager
-   * per origin and hands back that Manager's cached namespace socket: a plain
-   * `disconnect()` + `connect()` pair could return the same Socket riding the
-   * same pre-login handshake. Confirmed live — after signing in,
-   * `subscribe:wallet` still travelled on the connection opened before login,
-   * the backend rejected it as unauthenticated, and the wallet showed no live
-   * balance until the page was reloaded. A new handshake is the only moment
-   * the server can read the auth cookie (or stop reading it, on logout), which
-   * is also what drops the previous account's rooms on a shared device.
    */
   reauth(): void {
-    const previous = this.socket;
-    this.socket = null;
-    this.isConnecting = false;
-    if (previous) {
-      // Our own lifecycle handlers go first, so tearing this connection down
-      // doesn't surface as a spurious "Real-time updates unavailable".
-      previous.removeAllListeners?.();
-      previous.disconnect();
-      (previous as unknown as { client?: { destroy?: () => void } }).client?.destroy?.();
+    if (this.socket) {
+      this.socket.disconnect();
+      this.socket = null;
     }
-    this.connect(undefined, { forceNew: true });
+    this.isConnecting = false;
+    this.connect();
   }
 
   /**

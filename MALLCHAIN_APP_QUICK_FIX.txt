@@ -1,0 +1,119 @@
+═══════════════════════════════════════════════════════════════════════════════
+MALLCHAIN APP — QUICK FIX FOR MAINNET CONNECTION
+═══════════════════════════════════════════════════════════════════════════════
+
+PROBLEM:
+  App starts successfully but switching to Mainnet doesn't connect to Mallchain
+
+ROOT CAUSE:
+  Frontend is configured to use placeholder URLs (https://rpc.mallchain.network)
+  instead of your local node (http://127.0.0.1:26657)
+
+SOLUTION:
+  1. Create .env.local with local node URLs
+  2. Restart dev server (npm run dev)
+  3. Switch to Mainnet and test
+
+═══════════════════════════════════════════════════════════════════════════════
+STEP 1: CHECK IF .env.local EXISTS
+═══════════════════════════════════════════════════════════════════════════════
+
+cd /home/elle_bryson/Documents/MarketplaceBlockchain-Mallchain/mallchain-app
+
+# The file has already been created with correct configuration!
+# Just verify it exists:
+ls -la .env.local
+
+═══════════════════════════════════════════════════════════════════════════════
+STEP 2: VERIFY CONFIGURATION
+═══════════════════════════════════════════════════════════════════════════════
+
+cat .env.local
+
+# Should show:
+# VITE_MALLCHAIN_MAINNET_RPC_URL="http://127.0.0.1:26657"
+# VITE_MALLCHAIN_MAINNET_REST_URL="http://127.0.0.1:1317"
+# VITE_MALLCHAIN_MAINNET_CHAIN_ID="mallchain-1"
+# VITE_MALLCHAIN_LOCAL_RPC_URL="http://127.0.0.1:26657"
+# VITE_MALLCHAIN_LOCAL_REST_URL="http://127.0.0.1:1317"
+
+═══════════════════════════════════════════════════════════════════════════════
+STEP 3: STOP THE DEV SERVER
+═══════════════════════════════════════════════════════════════════════════════
+
+# If dev server is running, stop it:
+# Ctrl+C in the terminal where npm run dev is running
+
+═══════════════════════════════════════════════════════════════════════════════
+STEP 4: RESTART DEV SERVER
+═══════════════════════════════════════════════════════════════════════════════
+
+cd /home/elle_bryson/Documents/MarketplaceBlockchain-Mallchain/mallchain-app
+npm run dev
+
+# Wait for "Local: http://localhost:5173" to appear
+
+═══════════════════════════════════════════════════════════════════════════════
+STEP 5: TEST THE CONNECTION
+═══════════════════════════════════════════════════════════════════════════════
+
+1. Open browser: http://localhost:5173
+2. Wait for app to load
+3. Open Developer Console: F12 → Console tab
+4. Switch to Mainnet (click network selector)
+5. Watch Console for any errors
+6. Check Network tab (F12 → Network) for requests to:
+   - http://127.0.0.1:26657
+   - http://127.0.0.1:1317
+
+EXPECTED RESULT:
+  ✅ App connects to Mainnet
+  ✅ Displays network status (synced, latest block, validator info)
+  ✅ No connection errors in Console
+  ✅ Can switch between networks (Simulator, Local, Mainnet)
+
+═══════════════════════════════════════════════════════════════════════════════
+VERIFICATION
+═══════════════════════════════════════════════════════════════════════════════
+
+Your node is confirmed to be responding:
+
+✅ RPC Status:      http://127.0.0.1:26657/status
+   Network: mallchain-1
+   Block height: 31156
+   Sync: complete
+
+✅ REST Status:     http://127.0.0.1:1317/cosmos/base/tendermint/v1beta1/node_info
+   Block height: 31156
+   Node ID: bea149931373afe05ab9f725278e7b5d0466520c
+
+═══════════════════════════════════════════════════════════════════════════════
+WHAT WAS THE PROBLEM?
+═══════════════════════════════════════════════════════════════════════════════
+
+Before fix:
+  VITE_MALLCHAIN_MAINNET_RPC_URL = (env var not set)
+  Fallback = https://rpc.mallchain.network (placeholder, unreachable)
+
+After fix:
+  VITE_MALLCHAIN_MAINNET_RPC_URL = http://127.0.0.1:26657 (your local node)
+
+Now when you switch to Mainnet, the frontend will use your running local node!
+
+═══════════════════════════════════════════════════════════════════════════════
+NEED HELP?
+═══════════════════════════════════════════════════════════════════════════════
+
+If connection still doesn't work after restart:
+1. Check browser Console (F12) for error messages
+2. Check Network tab (F12 → Network) for failed requests
+3. Verify Mallchain is still running (curl http://127.0.0.1:26657/status)
+4. Try switching to "Local Node" network instead of Mainnet
+5. Report any error messages shown in the Console
+
+═══════════════════════════════════════════════════════════════════════════════
+DONE!
+═══════════════════════════════════════════════════════════════════════════════
+
+.env.local has been created with the correct configuration.
+Just restart your dev server and the app will connect to Mainnet.

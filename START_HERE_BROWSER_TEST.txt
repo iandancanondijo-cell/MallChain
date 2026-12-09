@@ -1,0 +1,125 @@
+===============================================================================
+MALLCHAIN APP — BROWSER CONNECTION TEST
+START HERE
+===============================================================================
+
+WHAT THIS IS
+============
+A definitive test to prove whether the Mallchain App browser frontend is
+actually connected to the local Mallchain blockchain node.
+
+Not "could be" — "actually is"
+
+WHAT YOU'LL DO
+==============
+1. Open a browser
+2. Look at the browser's Network tab (DevTools)
+3. See if the app makes HTTP requests to 127.0.0.1:26657
+4. Report what you find
+
+Time needed: ~5-10 minutes
+Code changes needed: NONE
+Setup needed: Already done
+
+CURRENT STATUS
+==============
+✅ Blockchain node running:    Block height ~31776
+✅ App dev server running:      Port 3000
+✅ All services operational:    No issues
+
+WHEN YOU'RE READY
+=================
+1. Open Firefox
+2. Go to: http://localhost:3000
+3. Press F12 to open DevTools
+4. Click the Network tab
+5. Look for this badge: "Sandbox" or "Live" or "Offline" in the top header
+6. Click that badge
+7. In the modal that opens, click "Refresh Node"
+8. Watch the Network tab for HTTP requests
+9. Record what you see
+
+WHAT TO LOOK FOR
+================
+
+SUCCESS (Green indicators):
+  ✅ HTTP request appears in Network tab to: http://127.0.0.1:26657/status
+  ✅ Status code is 200 (green)
+  ✅ Response contains "chainId": "mallchain-1"
+  ✅ Response contains "latest_block_height": 31776 (or higher)
+  ✅ UI badge changes from "Sandbox" (purple) to "Live" (green)
+  ✅ Block height displayed in badge
+
+FAILURE (Red indicators):
+  ❌ No HTTP request in Network tab
+  ❌ Status code is 404 or "Connection refused"
+  ❌ UI badge stays "Sandbox" or "Offline"
+  ❌ Block height shows 0 or ---
+  ❌ Console shows red error: "Failed to fetch"
+
+IMPORTANT NOTES
+===============
+• Do NOT make any code changes
+• Do NOT modify configuration
+• Just observe what the browser does
+• Pure observation, pure reporting
+
+FULL INSTRUCTIONS
+=================
+See file: BROWSER_CONNECTION_TEST_INSTRUCTIONS.md
+It has detailed step-by-step guidance.
+
+AFTER YOU COMPLETE THE TEST
+============================
+Report back with:
+1. Did you see HTTP request to 127.0.0.1:26657? YES or NO
+2. What was the HTTP status code?
+3. What block height appeared in the response?
+4. What color is the network badge now? (Green/Purple/Red)
+5. Any error messages? (paste if yes)
+
+CONCLUSION YOU'LL REACH
+=======================
+After the test, you'll be able to definitively say:
+
+"The browser IS making HTTP requests to the local node"
+OR
+"The browser is NOT making HTTP requests to the local node"
+
+That's all we need to know.
+
+NEXT STEPS AFTER TEST
+=====================
+
+If YES (Connected):
+  → Source code is working correctly
+  → Ready to test wallet integration
+  → Next: Add account and query balance
+
+If NO (Not Connected):
+  → Diagnose: Is .env.local being loaded?
+  → Diagnose: Is network selector working?
+  → Diagnose: Is there a CORS issue?
+  → Fix and retest
+
+RIGHT NOW, YOU NEED TO
+======================
+1. Open Firefox
+2. Go to http://localhost:3000
+3. Read: BROWSER_CONNECTION_TEST_INSTRUCTIONS.md
+4. Follow those steps
+5. Report findings
+
+Everything else is ready. This is just observation.
+
+Ready to start?
+
+→ Open Firefox
+→ Go to http://localhost:3000
+→ Open DevTools (F12)
+→ Go to Network tab
+→ Begin test
+
+===============================================================================
+The app is running. The node is running. Time to see if they're talking.
+===============================================================================

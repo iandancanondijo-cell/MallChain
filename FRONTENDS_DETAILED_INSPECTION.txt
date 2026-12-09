@@ -1,0 +1,505 @@
+═══════════════════════════════════════════════════════════════════════════════
+MALLCHAIN FRONTENDS — DETAILED INSPECTION REPORT
+═══════════════════════════════════════════════════════════════════════════════
+Date: 2026-09-17
+Status: Complete analysis, no files modified
+
+═══════════════════════════════════════════════════════════════════════════════
+EXECUTIVE SUMMARY
+═══════════════════════════════════════════════════════════════════════════════
+
+The Mallchain project contains TWO distinct, independent frontend applications:
+
+1. MALLCHAIN APP (Port 3000)
+   - Direct blockchain wallet and explorer
+   - Runs without backend
+   - Client-side key management
+   - Status: CURRENTLY RUNNING, configured for local testing
+
+2. MALLCHAIN MISSION CONTROL V14 (Port 5173)
+   - Centralized dashboard
+   - Requires backend API
+   - Backend-managed authentication
+   - Status: NOT RUNNING (backend required)
+
+They do NOT share:
+  • Backend service
+  • Wallet system
+  • Blockchain connection method
+  • Communication channels
+  • Authentication system
+
+═══════════════════════════════════════════════════════════════════════════════
+FRONTEND 1: MALLCHAIN APP
+═══════════════════════════════════════════════════════════════════════════════
+
+LOCATION:
+  /home/elle_bryson/Documents/MarketplaceBlockchain-Mallchain/mallchain-app
+
+PACKAGE IDENTIFICATION:
+  Name: react-example
+  Version: 0.0.0
+  Type: module (ES modules)
+  Privacy: private
+
+START COMMAND:
+  npm run dev
+
+PORT CONFIGURATION:
+  Port: 3000
+  Host: 0.0.0.0 (all interfaces)
+  URL: http://localhost:3000
+  Vite Command: vite --port=3000 --host=0.0.0.0
+
+BUILD COMMANDS:
+  dev:     npm run dev          → Start Vite dev server
+  build:   npm run build        → Compile to dist/
+  preview: npm run preview      → Preview dist/ locally
+  clean:   npm run clean        → Remove dist/ and server.js
+  lint:    npm run lint         → tsc --noEmit
+
+FRAMEWORK STACK:
+  React:        19.0.1
+  React-DOM:    19.0.1
+  TypeScript:   ~5.8.2
+  Vite:         6.2.3
+  Tailwind:     4.1.14 (via @tailwindcss/vite)
+
+CRYPTOGRAPHY DEPENDENCIES:
+  @noble/curves:  ^2.4.0    (secp256k1 signing)
+  @scure/bip32:   ^2.4.0    (BIP-32 key derivation)
+  @scure/bip39:   ^2.4.0    (BIP-39 mnemonic)
+  @scure/base:    ^2.4.0    (Base encoding/decoding)
+  cosmjs-types:   ^0.11.0   (Cosmos SDK types)
+
+UI DEPENDENCIES:
+  lucide-react:   ^0.546.0  (Icons)
+  motion:         ^12.23.24 (Animations)
+  qrcode:         ^1.5.4    (QR code generation)
+
+OTHER DEPENDENCIES:
+  express:        ^4.21.2   (Optional: for server-side rendering)
+  dotenv:         ^17.2.3   (Environment variables)
+
+PWA SUPPORT:
+  vite-plugin-pwa: ^1.3.0   (Progressive Web App)
+
+ENVIRONMENT FILES:
+  .env.example  - Example configuration (provided)
+  .env.local    - User configuration (created for testing)
+
+CURRENT ENVIRONMENT CONFIG (.env.local):
+  VITE_MALLCHAIN_MAINNET_RPC_URL="http://127.0.0.1:26657"
+  VITE_MALLCHAIN_MAINNET_REST_URL="http://127.0.0.1:1317"
+  VITE_MALLCHAIN_MAINNET_CHAIN_ID="mallchain-1"
+  VITE_MALLCHAIN_LOCAL_RPC_URL="http://127.0.0.1:26657"
+  VITE_MALLCHAIN_LOCAL_REST_URL="http://127.0.0.1:1317"
+  VITE_MALLCHAIN_LOCAL_CHAIN_ID="mallchain-1"
+
+BLOCKCHAIN CONNECTIVITY:
+  Type: DIRECT (no backend)
+  RPC Endpoint:  http://127.0.0.1:26657
+  REST Endpoint: http://127.0.0.1:1317
+  Chain ID: mallchain-1
+  Network Selector: Simulator / Local / Testnet / Mainnet
+
+WALLET SYSTEM:
+  Type: Client-side (browser-based)
+  Storage: Encrypted keystore (password-protected)
+  Key Generation: BIP-39 mnemonic (12 or 24 words)
+  Derivation: BIP-32 (with Cosmos SDK path)
+  Signing: secp256k1 ECDSA
+  Key Location: Browser memory (unencrypted) only when wallet is unlocked
+  Export: Supports mnemonic and private key export
+  Authentication: None (local wallet only)
+
+APPLICATION PAGES:
+  1. Dashboard       - Account balance, network status
+  2. Send           - Transfer MLCNS tokens
+  3. Receive        - Show address and QR code
+  4. Transactions   - Transaction history
+  5. Explorer       - Block explorer
+  6. Validators     - Staking interface
+  7. Contracts      - Smart contract interaction
+  8. dApp Portal    - dApp connection and approval
+  9. Settings       - Network and configuration
+  10. Test Runner   - Internal testing tools
+  11. Device Compat - Device compatibility check
+
+SOURCE CODE STRUCTURE:
+  src/
+  ├── blockchain/
+  │   ├── adapter.ts      - Network communication layer (RPC/REST queries)
+  │   ├── client.ts       - Main blockchain client (network management)
+  │   ├── proto.ts        - Protobuf transaction builders
+  │   └── simulator.ts    - Mock blockchain for offline testing
+  ├── wallet/
+  │   ├── MallchainWallet.ts  - Key management & encryption
+  │   └── MallchainSigner.ts  - Transaction signing
+  ├── config/
+  │   └── networks.ts     - Network configurations & fallbacks
+  ├── security/
+  │   ├── crypto.ts       - Cryptographic utilities
+  │   ├── validation.ts   - Amount validation
+  │   └── mnemonic.ts     - Mnemonic handling
+  ├── components/         - React UI components
+  ├── pages/             - Application pages
+  ├── hooks/             - React hooks
+  ├── services/          - Business logic services
+  ├── types/             - TypeScript type definitions
+  ├── provider/          - Context providers
+  ├── App.tsx            - Main application component
+  ├── main.tsx           - Entry point
+  └── index.css          - Global styles
+
+BACKEND REQUIREMENT:
+  ❌ NO backend required
+
+TESTING:
+  TypeScript Compilation: tsc --noEmit (no runtime tests configured)
+
+CURRENT STATUS:
+  ✅ Development server running on port 3000
+  ✅ .env.local configured with local node endpoints
+  ✅ Mallchain node responding (RPC & REST verified)
+  ⏳ Browser connection test pending
+
+═══════════════════════════════════════════════════════════════════════════════
+FRONTEND 2: MALLCHAIN MISSION CONTROL V14
+═══════════════════════════════════════════════════════════════════════════════
+
+LOCATION:
+  /home/elle_bryson/Documents/MarketplaceBlockchain-Mallchain/mallchain-os-v14
+
+PACKAGE IDENTIFICATION:
+  Name: mallchain-os-v14
+  Description: Mallchain Mission Control Web3 OS — production-grade frontend (v14)
+  Version: 14.0.0
+  Type: module (ES modules)
+  Privacy: private
+
+START COMMAND:
+  npm run dev
+
+PORT CONFIGURATION:
+  Port: 5173
+  Host: true (accessible from network)
+  URL: http://localhost:5173
+  Vite Config: server: { port: 5173, host: true }
+
+BUILD COMMANDS:
+  dev:        npm run dev         → Start Vite dev server
+  build:      npm run build       → tsc --noEmit && vite build
+  preview:    npm run preview     → Preview dist/ locally
+  typecheck:  npm run typecheck   → tsc --noEmit
+  test:       npm run test        → vitest
+  test:ui:    npm run test:ui     → vitest --ui
+  test:run:   npm run test:run    → vitest run
+
+BUILD VALIDATION:
+  ✅ Fails if VITE_API_BASE_URL is invalid or missing in production
+
+FRAMEWORK STACK:
+  React:        18.3.1
+  React-DOM:    18.3.1
+  TypeScript:   ^5.6.3
+  Vite:         7.3.6
+  Testing:      Vitest (UI testing with happy-dom)
+
+COSMJS DEPENDENCIES:
+  @cosmjs/amino:         ^0.39.0  (Amino encoding)
+  @cosmjs/crypto:        ^0.39.0  (Cryptography)
+  @cosmjs/encoding:      ^0.39.0  (Encoding utilities)
+  @cosmjs/proto-signing: ^0.39.0  (Protobuf signing)
+  @cosmjs/stargate:      ^0.39.0  (Tendermint client)
+
+CRYPTOGRAPHY DEPENDENCIES:
+  @noble/ed25519:      ^3.1.0  (Ed25519 signing)
+  bcryptjs:            ^3.0.3  (Password hashing)
+  bip39:               ^3.1.0  (BIP-39 mnemonic)
+  ed25519-hd-key:      ^2.0.0  (ED25519 key derivation)
+  hash-wasm:           ^4.12.0 (WASM-based hashing)
+  crypto-js:           ^4.2.0  (JavaScript crypto)
+
+REAL-TIME & SOCKET DEPENDENCIES:
+  socket.io-client:    ^4.6.0  (WebSocket real-time updates)
+
+UI DEPENDENCIES:
+  lucide-react:        ^0.576.0  (Icons)
+  framer-motion:       ^12.42.2  (Animations)
+  react-icons:         ^5.7.0    (Additional icons)
+  qrcode:              ^1.5.4    (QR code generation)
+
+AUTHENTICATION DEPENDENCIES:
+  otpauth:             ^9.5.1  (TOTP/HOTP for 2FA)
+
+TESTING DEPENDENCIES:
+  @testing-library/react: ^16.3.2
+  @testing-library/jest-dom: ^6.9.1
+  vitest: ^4.1.11
+  @vitest/ui: ^4.1.11
+  happy-dom: ^20.11.1 (Fast DOM implementation)
+
+ENVIRONMENT FILES:
+  .env.example - Example configuration (provided)
+  .env         - User configuration (in root directory)
+
+ENVIRONMENT CONFIGURATION:
+  File: .env (in project root)
+  
+  VITE_API_BASE_URL=http://localhost:4000
+  (or https://api.mallchain.com for production)
+  
+  VITE_NETWORK=testnet
+  (or mainnet for production)
+  
+  VITE_CHAIN_ID=mallchain-1
+  VITE_CHAIN_PREFIX=mall
+  VITE_GAS_PRICE=0.01stake
+  
+  VITE_SESSION_TTL=120  (minutes)
+
+API/BACKEND CONNECTIVITY:
+  Type: HTTP REST API + WebSocket (Socket.IO)
+  Backend Required: YES (mandatory for operation)
+  API Base URL: VITE_API_BASE_URL (default: http://localhost:4000)
+  Real-Time: Socket.IO for live updates
+  Authentication: Session cookies + JWT (backend-managed)
+  OAuth: Google OAuth integration
+
+WALLET SYSTEM:
+  Type: Backend-managed
+  Storage: Server-side session storage
+  Client-side Signing: Yes, but coordinated with backend
+  Authentication: Session token + Google OAuth
+  Key Management: Backend handles private keys
+  User Interface: Frontend displays wallet data via backend API
+
+APPLICATION ARCHITECTURE:
+  - Sidebar navigation (dynamic based on user role)
+  - Admin sidebar (conditional for admins)
+  - TopBar with user info and controls
+  - Command Palette (Cmd+K or Ctrl+K)
+  - Toast notifications
+  - PIN Challenge for sensitive operations
+  - Cookie consent banner
+  - Error boundary with fallbacks
+  - Maintenance mode handling
+  - Multi-tab store synchronization
+
+SOURCE CODE STRUCTURE:
+  src/
+  ├── services/
+  │   ├── api.ts           - HTTP client for backend REST API
+  │   ├── socket.ts        - WebSocket (Socket.IO) connection
+  │   ├── config.ts        - Configuration with validation
+  │   ├── auth.ts          - Authentication & session management
+  │   └── storeSync.ts     - Cross-tab state synchronization
+  ├── features/            - 22+ feature modules (dashboard, explorer, etc.)
+  ├── components/          - React UI components
+  ├── store/              - Global state management
+  ├── pages/              - Page components
+  ├── router.tsx          - Hash-based routing (#/)
+  ├── hooks/              - React hooks
+  ├── styles/             - CSS stylesheets
+  ├── __tests__/          - Test files
+  ├── bufferPolyfill.ts   - Node.js Buffer polyfill for browser
+  ├── App.tsx             - Main app shell
+  ├── main.tsx            - Entry point
+  └── vite-env.d.ts       - Vite environment type definitions
+
+ROUTING SYSTEM:
+  Type: Hash-based (#/dashboard, #/explorer)
+  Reason: Works from any static host without server rewrites
+  Router Implementation: Custom router.tsx with lazy loading
+  Lazy Loading: Routes loaded on-demand for performance
+
+BUILD CONFIGURATION:
+  Output: dist/ directory
+  Assets: assets/ subdirectory
+  Chunk Size Limit: 700 KB (warnings for larger chunks)
+  Source Maps: Disabled in production
+  Manual Chunks: Pre-split vendor code (@cosmjs, react, socket.io-client)
+
+BACKEND REQUIREMENT:
+  ✅ YES — backend service is mandatory
+
+BACKEND SERVICE DETAILS:
+  Location: /backend/
+  Port: 4000 (typical, must match VITE_API_BASE_URL)
+  Type: Node.js API server
+  Responsibilities:
+    - Authentication & session management
+    - Blockchain queries & transaction signing
+    - Wallet management
+    - Real-time updates via Socket.IO
+    - Database operations
+    - Explorer functionality
+
+TESTING:
+  Framework: Vitest
+  Test Setup: ./src/test-setup.ts
+  Environment: happy-dom (fast DOM simulation)
+  UI Testing: @testing-library/react
+  Coverage: Available via npm run test:coverage
+
+CURRENT STATUS:
+  ⏳ Backend service not verified as running
+  ⏳ VITE_API_BASE_URL needs to be configured
+  ❓ Not currently operational without backend
+
+═══════════════════════════════════════════════════════════════════════════════
+DETAILED COMPARISON
+═══════════════════════════════════════════════════════════════════════════════
+
+ASPECT                    MALLCHAIN APP          MISSION CONTROL V14
+────────────────────────────────────────────────────────────────────────
+Purpose                   Direct blockchain      Centralized dashboard
+                         wallet & explorer       with backend
+
+Port                      3000                   5173
+
+Backend Service           ❌ NO                  ✅ YES (required)
+
+Blockchain Access         Direct RPC/REST        Through backend API
+
+Wallet Storage            Browser keystore       Backend session
+
+Key Management            Client-side            Backend-managed
+
+Signing                   Client-side crypto     Backend coordinated
+
+Authentication            None (local)           Session + OAuth
+
+Real-Time Updates         Polling                WebSocket (Socket.IO)
+
+User Interface            Pages + menu           Sidebar + router
+
+React Version             19.0.1                 18.3.1
+
+Vite Version              6.2.3                  7.3.6
+
+TypeScript Version        ~5.8.2                 ^5.6.3
+
+Testing Setup             tsc only               Vitest + testing-lib
+
+Build Validation          None                   Requires API URL
+
+Environment File          .env.local             .env
+
+Required Env Vars         RPC/REST URLs          API URL (mandatory)
+
+Routing                   Custom pages           Hash-based (#/)
+
+Lazy Loading              No                     Yes (routes)
+
+Multi-Tab Sync            ❌ No                  ✅ Yes (Socket.IO)
+
+Maintenance Mode          ❌ No                  ✅ Yes
+
+OAuth Integration         ❌ No                  ✅ Google OAuth
+
+2FA Support               ❌ No                  ✅ TOTP/HOTP
+
+Admin Panel               ❌ No                  ✅ Yes
+
+Error Boundary            ❌ No                  ✅ Yes
+
+Cookie Consent            ❌ No                  ✅ Yes
+
+Target Audience           Developers             General users
+
+Production Ready          Depends on RPC         Depends on backend
+
+═══════════════════════════════════════════════════════════════════════════════
+BLOCKCHAIN CONNECTIVITY DIAGRAM
+═══════════════════════════════════════════════════════════════════════════════
+
+MALLCHAIN APP (Port 3000):
+  ┌─────────────────────────┐
+  │  Mallchain App Browser  │
+  │      (localhost:3000)   │
+  └────────────┬────────────┘
+               │
+               │ Direct HTTP/REST
+               │ RPC Queries
+               │
+       ┌───────▼────────┐
+       │  Mallchain RPC │
+       │   127.0.0.1    │
+       │    :26657      │
+       └────────────────┘
+
+MISSION CONTROL V14 (Port 5173):
+  ┌──────────────────────────┐
+  │  Mission Control Browser │
+  │    (localhost:5173)      │
+  └────────────┬─────────────┘
+               │
+               │ HTTP REST API
+               │ WebSocket (Socket.IO)
+               │
+       ┌───────▼────────────┐
+       │  Backend API       │
+       │  (localhost:4000)  │
+       └────────┬───────────┘
+                │
+                │ Direct RPC/REST
+                │
+        ┌───────▼────────┐
+        │  Mallchain RPC │
+        │   127.0.0.1    │
+        │    :26657      │
+        └────────────────┘
+
+═══════════════════════════════════════════════════════════════════════════════
+INDEPENDENCE VERIFICATION
+═══════════════════════════════════════════════════════════════════════════════
+
+Cross-references search results:
+  ✅ No references to "mallchain-os-v14" in mallchain-app/src/
+  ✅ No references to "5173" in mallchain-app/src/
+  ✅ No references to "react-example" in mallchain-os-v14/src/
+  ✅ No references to "3000" in mallchain-os-v14/src/
+  ✅ No shared backend between them
+  ✅ No shared wallet system between them
+  ✅ No inter-process communication between them
+
+Shared Resources:
+  • Mallchain blockchain (both can connect to independently)
+  • Component library (/packages/shared-ui) — potentially used by both
+  • Cryptographic dependencies (different implementations)
+
+═══════════════════════════════════════════════════════════════════════════════
+SUMMARY CONCLUSION
+═══════════════════════════════════════════════════════════════════════════════
+
+Two Independent Frontend Applications:
+
+1. MALLCHAIN APP (Port 3000)
+   ✅ Currently running
+   ✅ Configured for local Mallchain node
+   ✅ No backend required
+   ✅ Client-side wallet
+   ✅ Ready for Mainnet connection test
+
+2. MISSION CONTROL V14 (Port 5173)
+   ❓ Not running (backend required)
+   ⏳ Requires backend setup
+   ✅ Production-grade dashboard
+   ✅ Backend-managed wallet
+   ⏳ Awaiting backend service
+
+They DO NOT:
+  • Share backend
+  • Share wallet system
+  • Share blockchain connection
+  • Communicate with each other
+  • Share authentication
+  • Share state
+
+If you see mention of "the frontend", you must clarify which one:
+  • Mallchain App (3000) — for blockchain-direct wallet testing
+  • Mission Control v14 (5173) — for backend-integrated dashboard
+
+═══════════════════════════════════════════════════════════════════════════════

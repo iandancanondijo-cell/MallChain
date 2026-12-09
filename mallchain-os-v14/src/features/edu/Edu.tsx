@@ -1,7 +1,7 @@
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useState } from 'react';
 import { store } from '../../store/store';
 import { useStoreVersion, toast } from '../../components/ui';
-import { eduApi, type EduResource, type EduCategory, type EduVerifyResponse, type RewardRates } from '../../services/eduApi';
+import { eduApi, type EduResource, type EduCategory, type EduVerifyResponse } from '../../services/eduApi';
 
 const CHAIN_LABEL: Record<EduResource['chain']['status'], string> = {
   registered: '⛓ Anchored on-chain',
@@ -53,9 +53,6 @@ export default function Edu() {
   const [historyOpen, setHistoryOpen] = useState<Record<string, boolean>>({});
   const [historyData, setHistoryData] = useState<Record<string, EduResource[]>>({});
 
-  const [rewardRates, setRewardRates] = useState<RewardRates | null>(null);
-  const trackedViews = useRef(new Set<string>());
-
   const load = () => {
     setLoading(true);
     setError(null);
@@ -70,18 +67,6 @@ export default function Edu() {
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [categoryFilter]);
-
-  useEffect(() => {
-    eduApi.getRewardRates().then((res) => {
-      if (res.ok && res.data) setRewardRates(res.data.rates);
-    });
-  }, []);
-
-  const trackView = (resourceId: string) => {
-    if (!st.user.authed || trackedViews.current.has(resourceId)) return;
-    trackedViews.current.add(resourceId);
-    eduApi.trackView(resourceId).catch(() => {});
-  };
 
   const resetUploadForm = () => {
     setShowUpload(false);
@@ -158,7 +143,7 @@ export default function Edu() {
   return (
     <div>
       <div className="view-head">
-        <h1 className="text-gradient">EDU</h1>
+        <h1>EDU</h1>
         <span className="sub">Educational resources posted by the community — guides, decks, and short explainers anyone can download</span>
       </div>
 
@@ -175,32 +160,20 @@ export default function Edu() {
         </select>
 
         {st.user.authed ? (
-          st.wallet.address ? (
-            <button
-              className="btn btn-primary"
-              style={{ marginLeft: 'auto' }}
-              onClick={() => (showUpload ? resetUploadForm() : setShowUpload(true))}
-            >
-              {showUpload ? 'Cancel' : '+ Post a resource'}
-            </button>
-          ) : (
-            <span className="tiny muted" style={{ marginLeft: 'auto', alignSelf: 'center' }}>Connect a wallet to post resources</span>
-          )
+          <button
+            className="btn btn-primary"
+            style={{ marginLeft: 'auto' }}
+            onClick={() => (showUpload ? resetUploadForm() : setShowUpload(true))}
+          >
+            {showUpload ? 'Cancel' : '+ Post a resource'}
+          </button>
         ) : (
           <span className="tiny muted" style={{ marginLeft: 'auto', alignSelf: 'center' }}>Sign in to post a resource</span>
         )}
       </div>
 
-      {rewardRates && (
-        <div className="card mb card-glow bg-gradient-card" style={{ padding: '10px 16px', display: 'flex', gap: 16, alignItems: 'center', flexWrap: 'wrap' }}>
-          <span className="tiny" style={{ color: 'var(--cyan)' }}>Earn rewards for sharing knowledge:</span>
-          <span className="tiny muted">{rewardRates.viewRewardKes} KES ({rewardRates.viewRewardMlpts} MLPTS) per view</span>
-          <span className="tiny muted">{rewardRates.downloadRewardKes} KES ({rewardRates.downloadRewardMlpts} MLPTS) per download</span>
-        </div>
-      )}
-
       {showUpload && (
-        <div className="card mb card-glow bg-gradient-card">
+        <div className="card mb">
           <div className="sec-title">
             <h2>{newVersionOf ? `New version of "${newVersionOf.title}"` : 'Post a new resource'}</h2>
           </div>
@@ -267,15 +240,12 @@ export default function Edu() {
       )}
 
       {!loading && resources.length > 0 && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }} className="stagger">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           {resources.map((r) => {
             const isAuthor = st.user.authed && r.authorId === st.user.id;
             const vr = verifyResults[r.id];
-
-            if (st.user.authed && !isAuthor) trackView(r.id);
-
             return (
-              <div key={r.id} className="card card-glow bg-gradient-card card-hover">
+              <div key={r.id} className="card">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4, flexWrap: 'wrap' }}>
@@ -287,7 +257,7 @@ export default function Edu() {
                     </div>
                     {r.description && <div className="tiny muted" style={{ marginBottom: 6 }}>{r.description}</div>}
                     <div className="tiny muted">
-                      by {r.authorName} · {fmtBytes(r.fileSizeBytes)} · {r.viewCount} view{r.viewCount === 1 ? '' : 's'} · {r.downloadCount} download{r.downloadCount === 1 ? '' : 's'} · {new Date(r.createdAt).toLocaleDateString()}
+                      by {r.authorName} · {fmtBytes(r.fileSizeBytes)} · {r.downloadCount} download{r.downloadCount === 1 ? '' : 's'} · {new Date(r.createdAt).toLocaleDateString()}
                       {r.chain.version > 1 && ` · v${r.chain.version}`}
                     </div>
 
@@ -339,16 +309,13 @@ export default function Edu() {
                     )}
                   </div>
                   <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
-                    <button
+                    <a
                       className="btn btn-ghost"
-                      onClick={async () => {
-                        if (!st.user.authed) { toast('Sign in to download', false); return; }
-                        try { await eduApi.download(r.id, r.fileName); }
-                        catch { toast('Download failed', false); }
-                      }}
+                      href={eduApi.downloadUrl(r.id)}
+                      download={r.fileName}
                     >
                       ⬇ Download
-                    </button>
+                    </a>
                     {isAuthor && (
                       <button className="btn btn-ghost" onClick={() => startNewVersion(r)}>New version</button>
                     )}

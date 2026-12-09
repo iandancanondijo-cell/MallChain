@@ -6,8 +6,7 @@
 
 import { useEffect, useState, useCallback } from 'react';
 import { toast } from '../components/ui';
-import { AddressIdentity } from '../components/WalletIdentity';
-import { getLatestBlock, getBlockchainStats, getRecentTransactions, getRecentBlocks, getBlock, getTransaction } from '../services/explorerApi';
+import { getLatestBlock, getBlockchainStats, getRecentTransactions, getBlock, getTransaction } from '../services/explorerApi';
 import type { BlockData, BlockStats, TransactionData } from '../services/explorerApi';
 import { socketManager, type BlockData as SocketBlockData } from '../services/socket';
 
@@ -28,7 +27,6 @@ export default function BlockchainExplorer() {
   const [latestBlock, setLatestBlock] = useState<BlockData | null>(null);
   const [stats, setStats] = useState<BlockStats | null>(null);
   const [recentTxs, setRecentTxs] = useState<TransactionData[]>([]);
-  const [recentBlocks, setRecentBlocks] = useState<BlockData[]>([]);
   const [selectedBlock, setSelectedBlock] = useState<BlockData | null>(null);
   const [selectedTx, setSelectedTx] = useState<TransactionData | null>(null);
   const [blockSearch, setBlockSearch] = useState('');
@@ -38,49 +36,34 @@ export default function BlockchainExplorer() {
   const [activeTab, setActiveTab] = useState<'overview' | 'blocks' | 'txs'>('overview');
   const [autoRefresh, setAutoRefresh] = useState(true);
 
-  // Load data — each endpoint settles independently. A single failing/503
-  // endpoint used to reject the Promise.all and skip all four setState
-  // calls, freezing every panel at stale data until a fully-clean cycle.
+  // Load data
   const loadData = useCallback(async () => {
-    const results = await Promise.allSettled([
-      getLatestBlock(),
-      getBlockchainStats(),
-      getRecentTransactions(20),
-      getRecentBlocks(20),
-    ]);
-
-    const [block, blockStats, txs, blocks] = results;
-    if (block.status === 'fulfilled') setLatestBlock(block.value);
-    if (blockStats.status === 'fulfilled') setStats(blockStats.value);
-    if (txs.status === 'fulfilled') setRecentTxs(txs.value);
-    if (blocks.status === 'fulfilled') setRecentBlocks(blocks.value);
-
-    const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
-    if (rejected.length === results.length) {
-      const reason = rejected[0].reason;
-      setError(reason instanceof Error ? reason.message : 'Failed to load blockchain data');
-    } else {
-      if (rejected.length > 0) {
-        console.warn('[BlockchainExplorer] Partial load failure:', rejected.map(f => f.reason?.message ?? f.reason));
-      }
+    try {
       setError('');
+      const [block, blockStats, txs] = await Promise.all([
+        getLatestBlock(),
+        getBlockchainStats(),
+        getRecentTransactions(20),
+      ]);
+      setLatestBlock(block);
+      setStats(blockStats);
+      setRecentTxs(txs);
+      setLoading(false);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to load blockchain data';
+      setError(msg);
+      setLoading(false);
+      if (autoRefresh) {
+        setTimeout(loadData, 5000);
+      }
     }
-    setLoading(false);
-  }, []);
+  }, [autoRefresh]);
 
-  // Initial load + periodic reconciliation.
-  //
-  // This interval used to be 10s, because that was the only thing making the
-  // block list move — the page subscribed to `blocks:live` and nothing on the
-  // server ever emitted to it. Blocks now arrive over the socket within a block
-  // of being produced, so what's left here is the two panels the block event
-  // can't feed (chain stats and the transaction list). Four requests every
-  // 10s was 24/min per open tab against a shared 300-requests-per-15-minutes
-  // anonymous budget, so reconciliation runs at 30s instead.
+  // Initial load + auto-refresh
   useEffect(() => {
     loadData();
     if (!autoRefresh) return;
-    const interval = setInterval(loadData, 30000);
+    const interval = setInterval(loadData, 10000);
     return () => clearInterval(interval);
   }, [loadData, autoRefresh]);
 
@@ -96,47 +79,22 @@ export default function BlockchainExplorer() {
 
     // Listen for new block events
     const unsubscribe = socketManager.onBlockUpdate((data: SocketBlockData) => {
+      console.log('[BlockchainExplorer] Received new block from socket:', data);
+      
       // Update stats height only (socket data is limited)
       setStats(prev => prev ? { ...prev, height: data.height } : null);
-
-      const applyBlock = (block: BlockData) => {
-        setLatestBlock(block);
-        setRecentBlocks(prev =>
-          prev.length === 0 || block.height > prev[0].height
-            ? [block, ...prev.filter(b => b.height !== block.height)].slice(0, 20)
-            : prev
-        );
-      };
-
-      // The block event carries every field these cards render, so a new block
-      // costs nothing beyond the socket frame. The fetch path stays for a
-      // backend whose broadcaster isn't running (or an older payload): one REST
-      // call per block, which is exactly what the polling used to be.
-      const hasFullBlock = typeof data.numTxs === 'number' && typeof data.unixTime === 'number';
-      if (hasFullBlock) {
-        applyBlock({
-          height: data.height,
-          hash: data.hash,
-          time: data.timestamp,
-          timestamp: data.unixTime ?? 0,
-          numTxs: data.numTxs ?? data.txCount,
-          proposer: data.proposer ?? '',
-          gasUsed: 0,
-          gasWanted: 0,
-        });
-        return;
-      }
-
+      
       // Fetch full block data from API to get all fields
       getLatestBlock()
         .then(block => {
-          applyBlock(block);
+          setLatestBlock(block);
+          console.log('[BlockchainExplorer] Fetched full block data from API:', block);
         })
         .catch(err => {
           console.error('[BlockchainExplorer] Failed to fetch full block data:', err);
           // Fallback: update with socket data if API fails
           const timestamp = new Date(data.timestamp).getTime() / 1000;
-          applyBlock({
+          setLatestBlock({
             height: data.height,
             hash: data.hash,
             timestamp: timestamp,
@@ -185,33 +143,12 @@ export default function BlockchainExplorer() {
     }
   }, [txSearch]);
 
-  // Deep-link support: Transaction History links here as #/explorer?tx=<hash>.
-  // The router keeps the query in the hash, so parse it from there and load
-  // the referenced transaction on mount.
-  useEffect(() => {
-    const match = window.location.hash.match(/[?&]tx=([0-9A-Fa-f]+)/);
-    if (!match) return;
-    const hash = match[1];
-    setTxSearch(hash);
-    getTransaction(hash)
-      .then((tx) => {
-        setSelectedTx(tx);
-        toast('Transaction loaded');
-      })
-      .catch((err) => {
-        const msg = err instanceof Error ? err.message : 'Failed to load transaction';
-        setError(msg);
-        toast(msg, false);
-      });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   // Loading state
   if (loading && !stats) {
     return (
       <div className="page-explorer">
         <div className="view-head">
-          <h1 className="text-gradient">🔗 Blockchain Explorer</h1>
+          <h1>🔗 Blockchain Explorer</h1>
         </div>
         <div style={{ textAlign: 'center', padding: '40px', color: 'var(--txt-3)' }}>
           Loading blockchain data...
@@ -225,7 +162,7 @@ export default function BlockchainExplorer() {
       {/* Header */}
       <div className="view-head">
         <div>
-          <h1 className="text-gradient">🔗 Blockchain Explorer</h1>
+          <h1>🔗 Blockchain Explorer</h1>
           <span className="sub">Real-time blockchain statistics and data</span>
         </div>
         <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
@@ -253,7 +190,7 @@ export default function BlockchainExplorer() {
 
       {/* Stats Overview */}
       {stats && (
-        <div className="stats-grid stagger">
+        <div className="stats-grid">
           <div className="stat-card">
             <div className="stat-label">Current Block Height</div>
             <div className="stat-value">{stats.height ? stats.height.toLocaleString() : '—'}</div>
@@ -268,7 +205,7 @@ export default function BlockchainExplorer() {
 
           <div className="stat-card">
             <div className="stat-label">Avg Block Time</div>
-            <div className="stat-value">{typeof stats.averageBlockTime === 'number' ? `${stats.averageBlockTime.toFixed(2)}s` : '—'}</div>
+            <div className="stat-value">{stats.averageBlockTime === null ? '—' : `${stats.averageBlockTime.toFixed(2)}s`}</div>
             <div className="stat-detail">Block production rate</div>
           </div>
 
@@ -306,7 +243,7 @@ export default function BlockchainExplorer() {
 
       {/* Overview Tab */}
       {activeTab === 'overview' && latestBlock && (
-        <div className="card card-glow bg-gradient-card">
+        <div className="card">
           <div className="card-title">Latest Block</div>
           <div className="block-info">
             <div className="info-row">
@@ -351,7 +288,7 @@ export default function BlockchainExplorer() {
               placeholder="🔍 Search block height..."
               value={blockSearch}
               onChange={(e) => setBlockSearch(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && handleBlockSearch()}
+              onKeyPress={(e) => e.key === 'Enter' && handleBlockSearch()}
             />
             <button className="btn btn-primary btn-sm" onClick={handleBlockSearch} disabled={!blockSearch || loading}>
               Search
@@ -359,7 +296,7 @@ export default function BlockchainExplorer() {
           </div>
 
           {selectedBlock && (
-            <div className="card card-glow bg-gradient-card">
+            <div className="card">
               <div className="card-title">Block #{selectedBlock.height}</div>
               <div className="block-info">
                 <div className="info-row">
@@ -385,49 +322,6 @@ export default function BlockchainExplorer() {
               </div>
             </div>
           )}
-
-          <div className="card card-glow bg-gradient-card">
-            <div className="card-title">Recent Blocks</div>
-            <div className="tx-list">
-              {recentBlocks.length === 0 ? (
-                <div style={{ padding: '16px', textAlign: 'center', color: 'var(--txt-3)' }}>
-                  No blocks available
-                </div>
-              ) : (
-                recentBlocks.map((block) => (
-                  <div
-                    key={block.height}
-                    className="tx-item card-hover"
-                    onClick={() => {
-                      setSelectedBlock(block);
-                      setBlockSearch(String(block.height));
-                    }}
-                    style={{ cursor: 'pointer', padding: '12px', borderBottom: '1px solid var(--bg-2)' }}
-                  >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <div>
-                        <div style={{ fontSize: '13px', fontWeight: 600 }}>
-                          Block #{block.height.toLocaleString()}
-                        </div>
-                        <div style={{ fontSize: '11px', color: 'var(--txt-3)' }}>
-                          {block.timestamp ? new Date(block.timestamp * 1000).toLocaleString() : '—'}
-                        </div>
-                        <div className="mono" style={{ fontSize: '11px', color: 'var(--txt-3)' }}>
-                          {fmtHash(block.hash)}
-                        </div>
-                      </div>
-                      <div style={{ textAlign: 'right' }}>
-                        <div style={{ fontSize: '12px' }}>{block.numTxs} tx{block.numTxs !== 1 ? 's' : ''}</div>
-                        <div style={{ fontSize: '11px', color: 'var(--txt-3)' }} title={block.proposer}>
-                          Proposer: {fmtHash(block.proposer)}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
         </div>
       )}
 
@@ -441,7 +335,7 @@ export default function BlockchainExplorer() {
               placeholder="🔍 Search transaction hash..."
               value={txSearch}
               onChange={(e) => setTxSearch(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && handleTxSearch()}
+              onKeyPress={(e) => e.key === 'Enter' && handleTxSearch()}
             />
             <button className="btn btn-primary btn-sm" onClick={handleTxSearch} disabled={!txSearch || loading}>
               Search
@@ -449,7 +343,7 @@ export default function BlockchainExplorer() {
           </div>
 
           {selectedTx && (
-            <div className="card card-glow bg-gradient-card" style={{ marginBottom: '16px' }}>
+            <div className="card" style={{ marginBottom: '16px' }}>
               <div className="card-title">Transaction Details</div>
               <div className="block-info">
                 <div className="info-row">
@@ -477,13 +371,13 @@ export default function BlockchainExplorer() {
                 {selectedTx.from && (
                   <div className="info-row">
                     <span className="label">From:</span>
-                    <span className="value mono"><AddressIdentity address={selectedTx.from} label="From" size={16} showAddress={false} />{selectedTx.from}</span>
+                    <span className="value mono">{selectedTx.from}</span>
                   </div>
                 )}
                 {selectedTx.to && (
                   <div className="info-row">
                     <span className="label">To:</span>
-                    <span className="value mono"><AddressIdentity address={selectedTx.to} label="To" size={16} showAddress={false} />{selectedTx.to}</span>
+                    <span className="value mono">{selectedTx.to}</span>
                   </div>
                 )}
                 {selectedTx.amount && (
@@ -502,7 +396,7 @@ export default function BlockchainExplorer() {
             </div>
           )}
 
-          <div className="card card-glow bg-gradient-card">
+          <div className="card">
             <div className="card-title">Recent Transactions</div>
             <div className="tx-list">
               {recentTxs.length === 0 ? (
@@ -513,7 +407,7 @@ export default function BlockchainExplorer() {
                 recentTxs.map((tx) => (
                   <div
                     key={tx.hash}
-                    className="tx-item card-hover"
+                    className="tx-item"
                     onClick={() => setSelectedTx(tx)}
                     style={{ cursor: 'pointer', padding: '12px', borderBottom: '1px solid var(--bg-2)' }}
                   >
@@ -526,10 +420,8 @@ export default function BlockchainExplorer() {
                           Block {tx.height} · {tx.timestamp ? new Date(tx.timestamp * 1000).toLocaleString() : '—'}
                         </div>
                         {tx.from && tx.to && (
-                          <div style={{ fontSize: '11px', color: 'var(--txt-3)', display: 'flex', alignItems: 'center', gap: 6 }}>
-                            <AddressIdentity address={tx.from} label="From" size={16} />
-                            <span aria-hidden="true">→</span>
-                            <AddressIdentity address={tx.to} label="To" size={16} />
+                          <div style={{ fontSize: '11px', color: 'var(--txt-3)' }}>
+                            {fmtHash(tx.from)} → {fmtHash(tx.to)}
                           </div>
                         )}
                       </div>

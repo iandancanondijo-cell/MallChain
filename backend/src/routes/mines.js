@@ -1,93 +1,58 @@
 const express = require('express');
 const router = express.Router();
 const mongoose = require('mongoose');
+const jwt = require('jsonwebtoken');
 const { requireAdmin } = require('../middleware/adminAuth');
-const requireAuth = require('../middleware/requireAuth');
-const activityEvents = require('../services/activityEvents');
 const logger = require('../utils/logger');
 const idempotency = require('../middleware/idempotency');
 
 const User = require('../models/user');
 const TaskSubmission = require('../models/TaskSubmission');
 const Campaign = require('../models/Campaign');
-const CampaignOpen = require('../models/CampaignOpen');
-const CampaignImpression = require('../models/CampaignImpression');
 const WalletTransaction = require('../models/WalletTransaction');
-const MallPointAccount = require('../models/MallPointAccount');
-const { autoAssignReviewers, checkAndResolve } = require('../services/minesReviewService');
+const { autoAssignReviewers } = require('../services/minesReviewService');
 const { PLATFORMS, DEFAULT_DAILY_CAP_MLPTS, getDailyCapMlpts } = require('../config/socialRewardRates');
 const { computeCampaignRate, clampMultiplier, MIN_CAMPAIGN_MULTIPLIER, MAX_CAMPAIGN_MULTIPLIER } = require('../services/rewardEngineService');
 const { markActiveToday } = require('../utils/activityTracker');
-const { syncMallPointAccount, requireWalletAddress } = require('../services/mallpointsService');
-const { uploadProof, PROOFS_UPLOAD_DIR } = require('../middleware/upload');
-const { appendAuditEvent } = require('../services/auditChainService');
-const linkPolicy = require('../utils/linkPolicy');
-const fs = require('fs');
-const path = require('path');
-const { respondFailure } = require('../utils/respondFailure');
 
-const SUBMISSION_CREATE_FIELDS = ['campaign_id', 'title', 'task_type', 'description', 'proof_url'];
-const SUBMISSION_UPDATE_FIELDS = ['title', 'task_type', 'description', 'proof_url'];
-
-// A submission that has already been paid or refused. The reviewer-vote path
-// (minesReviewService.settle) and both admin approve/reject routes write one
-// of these, and every route that moves money has to refuse to touch a
-// submission already in the set — otherwise a second approval (or a late
-// reviewer vote landing after an admin approval) pays the same task twice.
-const TERMINAL_STATUSES = ['auto_approved', 'approved', 'rejected'];
-
-/**
- * Validates and normalizes an incoming `proof_url` for storage. Same rules on
- * every write path: an uploaded screenshot ref owned by this user and
- * present on disk, or a real http(s) URL. Anything else — including a
- * `javascript:` payload that would later fire on whoever reviews the
- * submission — is rejected with a message the submitter can act on.
- */
-function storableProofUrl(value, userId) {
-  return linkPolicy.assertStorableProofUrl(value, {
-    userId,
-    proofExistsOnDisk: (name) => fs.existsSync(path.join(PROOFS_UPLOAD_DIR, name)),
-  });
+function getJwtSecret() {
+  const secret = process.env.JWT_SECRET;
+  if (!secret) throw new Error('JWT_SECRET not configured');
+  return secret;
 }
 
-function pick(obj, fields) {
-  const out = {};
-  for (const f of fields) {
-    if (obj[f] !== undefined) out[f] = obj[f];
+function verifyToken(req, res, next) {
+  // This predates the JWT->httpOnly-cookie migration and never got updated
+  // — it only ever checked the Authorization header, so every /api/mines
+  // route has been unreachable from the actual web app (which stopped
+  // sending that header) since that migration shipped. Mirrors
+  // middleware/requireAuth.js's dual bearer/cookie extraction, minus the
+  // jti revocation check (a smaller, separate gap — this endpoint group
+  // still trusts any signature-valid token even post-logout, same as
+  // before this fix, just no longer *always* rejecting first).
+  const auth = req.headers.authorization || '';
+  let token = null;
+  if (auth.startsWith('Bearer ')) {
+    token = auth.slice(7);
+  } else if (req.cookies && req.cookies.auth_token) {
+    token = req.cookies.auth_token;
   }
-  return out;
-}
-
-const _requireAuth = requireAuth();
-function minesAuth(req, res, next) {
-  _requireAuth(req, res, () => {
-    req.userId = req.user?._id?.toString();
+  if (!token) return res.status(401).json({ ok: false, error: 'missing token' });
+  try {
+    const payload = jwt.verify(token, getJwtSecret());
+    req.userId = payload.userId || payload.id;
+    markActiveToday(req.userId); // fire-and-forget — feeds the badge streak, never blocks the request
     next();
-  });
+  } catch (e) {
+    return res.status(401).json({ ok: false, error: 'invalid token' });
+  }
 }
 
 function ok(data) { return { ok: true, data }; }
 function fail(err, context = {}) {
   // Log full error internally with context
   logger.error('API error', { error: err.message || err, stack: err.stack, ...context });
-  // Surface actual validation messages to the client (frontend reads `error`
-  // key via minesApi unwrap()). Unexpected/internal errors stay generic to
-  // avoid information leakage.
-  if (typeof err === 'string') return { ok: false, error: err };
-  if (err && err.name === 'ValidationError') {
-    const details = Object.values(err.errors || {})
-      .map((v) => v.message)
-      .filter(Boolean)
-      .join('; ');
-    return { ok: false, error: details || err.message || 'Invalid request' };
-  }
-  if (err && err.name === 'CastError') {
-    return { ok: false, error: `Invalid value for "${err.path}"` };
-  }
-  // Mongoose duplicate-key / other errors with a safe, purpose-written message
-  if (err && err.name === 'MongoServerError' && err.code === 11000) {
-    return { ok: false, error: 'Duplicate value for a unique field' };
-  }
+  // Return generic message to client to avoid information leakage
   return { ok: false, error: 'Invalid request' };
 }
 // For expected, safe-to-show rejections (validation, business-rule limits) —
@@ -113,351 +78,10 @@ router.get('/campaigns/active', async (_req, res) => {
   try {
     const q = { status: 'active', budget_remaining: { $gt: 0 } };
     const rows = await Campaign.find(q).sort({ rate_per_task: -1 }).limit(50).lean();
-    // `content_link` is deliberately not part of the list. A campaign link is
-    // worth a reward, so it may only be handed out by POST
-    // /campaigns/:id/open, which records the open and spends the slot. Any
-    // other surface — an anchor in the card, a cached list, a shared link —
-    // lets a participant reach the content without ever telling us, and then
-    // "open once, then submit or forfeit" is a slogan instead of a rule.
-    for (const row of rows) delete row.content_link;
     res.json(ok(rows));
   } catch (e) {
     // Return empty array if DB not configured for this collection
     res.json(ok([]));
-  }
-});
-
-/**
- * campaign_id is Mixed and was written as a string by older paths, so every
- * lookup of a campaign's rows accepts both shapes.
- */
-function campaignIdFilter(campaignId) {
-  return { $in: [campaignId, String(campaignId)] };
-}
-
-/**
- * UTC calendar day as 'YYYY-MM-DD' — the same bucket `$dateToString` gives the
- * rewards aggregation below, so two series fetched different ways still line
- * up on one x-axis.
- */
-function dayKey(when) {
-  return new Date(when).toISOString().slice(0, 10);
-}
-
-/**
- * Note which campaigns appeared on this account's screen today.
- *
- * Upserted per (user, campaign, day) rather than per feed load, because the
- * metric being charted is "how many tasks crossed your window", not how many
- * times the browser asked. A refresh therefore cannot inflate it, and the
- * collection stays bounded at one row per task per day.
- *
- * Fire-and-forget on purpose, and called after the response is already sent:
- * a counter nobody can read is worth less than a Discover that stopped
- * working because the write failed.
- */
-function recordImpressions(userId, campaigns) {
-  if (!campaigns.length) return;
-  const day = dayKey(Date.now());
-  const now = new Date();
-  CampaignImpression.bulkWrite(
-    campaigns.map((c) => ({
-      updateOne: {
-        filter: { user_id: userId, campaign_id: c._id, day },
-        update: { $set: { last_seen_at: now }, $setOnInsert: { first_seen_at: now } },
-        upsert: true,
-      },
-    })),
-    { ordered: false },
-  ).catch((e) => logger.warn('campaign impressions not recorded', { error: e.message }));
-}
-
-/**
- * The participant's feed: what this account may still do, and nothing else.
- *
- * Three exclusions, each one a rule rather than a nicety:
- *  - campaigns the caller created — a creator must not merely be hidden from
- *    Discover, they must never be handed their own task at all (the same
- *    boundary is enforced where the money is, in /open and /submissions);
- *  - campaigns they have opened — that attempt is spent and the work now
- *    belongs to Participation as "finish your screenshot";
- *  - campaigns they have submitted — with reviewers, paid or refused, it has
- *    already crossed their path once and Discover must not show it again.
- *
- * `available_mlpts` is what the cards on this screen can actually pay this
- * account: rate x remaining slots per campaign, capped by what is left of that
- * campaign's budget. It is computed here rather than summed in the browser
- * because the slots a person has left is not list data — it is their history.
- */
-router.get('/campaigns/available', minesAuth, async (req, res) => {
-  try {
-    const userId = String(req.userId);
-    const [rows, opened, submitted] = await Promise.all([
-      Campaign.find({ status: 'active', budget_remaining: { $gt: 0 } })
-        .sort({ rate_per_task: -1 }).limit(200).lean(),
-      CampaignOpen.distinct('campaign_id', { user_id: req.userId }),
-      TaskSubmission.distinct('campaign_id', { miner_id: req.userId }),
-    ]);
-    const touched = new Set([...opened, ...submitted].map((id) => String(id)));
-    const campaigns = rows
-      .filter((c) => String(c.creator_id || '') !== userId)
-      .filter((c) => !touched.has(String(c._id)))
-      .slice(0, 50);
-    for (const c of campaigns) delete c.content_link;
-    const availableMlpts = campaigns.reduce((sum, c) => {
-      const slots = Number(c.max_completions_per_user) || 1;
-      const perCompletion = Number(c.rate_per_task) || 0;
-      const left = Number(c.budget_remaining) || 0;
-      return sum + Math.min(slots * perCompletion, left);
-    }, 0);
-    res.json(ok({
-      campaigns,
-      available_mlpts: Math.round(availableMlpts * 100) / 100,
-    }));
-    recordImpressions(userId, campaigns);
-  } catch (e) { respondFailure(res, e, fail); }
-});
-
-/**
- * Link opens this account spent and never attached a screenshot to. Discover
- * drops a campaign the moment it is touched, so without this list the rule
- * "open once, then upload or forfeit" would strand the attempt: the offer has
- * to stay reachable somewhere until it is either completed or closed.
- */
-router.get('/opens/pending', minesAuth, async (req, res) => {
-  try {
-    const userId = String(req.userId);
-    const opens = await CampaignOpen.find({ user_id: req.userId, status: 'awaiting_proof' })
-      .sort({ opened_at: -1 }).limit(50).lean();
-    const ids = [...new Set(opens.map((o) => String(o.campaign_id)))];
-    // campaign_id is Mixed, so a lookup accepts both stored shapes.
-    const idFilter = ids.flatMap((id) => (
-      mongoose.isValidObjectId(id) ? [new mongoose.Types.ObjectId(id), id] : [id]
-    ));
-    const rows = ids.length
-      ? await Campaign.find({ _id: { $in: idFilter } })
-        .select('title platform rate_per_task budget_remaining status creator_id').lean()
-      : [];
-    const byId = new Map(rows.map((c) => [String(c._id), c]));
-    res.json(ok(opens.filter((o) => {
-      // A row written before /open refused creators would otherwise keep
-      // offering the creator their own task.
-      const c = byId.get(String(o.campaign_id));
-      return String(c?.creator_id || '') !== userId;
-    }).map((o) => {
-      const c = byId.get(String(o.campaign_id)) || null;
-      return {
-        open_id: String(o._id),
-        campaign_id: String(o.campaign_id),
-        slot: o.slot || 1,
-        opened_at: o.opened_at || null,
-        // Already released to this account by /open — showing it again costs
-        // nothing, because the slot is spent either way.
-        content_link: o.content_link || '',
-        title: c?.title || '',
-        platform: c?.platform || '',
-        rate_per_task: c?.rate_per_task ?? null,
-        campaign_status: c?.status || 'unknown',
-      };
-    })));
-  } catch (e) { respondFailure(res, e, fail); }
-});
-
-/**
- * Everything a participant needs to judge a task before spending their one
- * link open: who published it, when, what it pays, what is left of the
- * budget, what the owner actually asked for, and which stage of
- * open → screenshot → approval they are at.
- */
-router.get('/campaigns/:id/task', minesAuth, async (req, res) => {
-  try {
-    const campaign = await Campaign.findById(req.params.id).lean();
-    if (!campaign) return res.status(404).json(fail('campaign not found'));
-    // A creator is not a participant, even as a reader. This endpoint is the
-    // participant's view of a task, so reaching it for one's own campaign is
-    // refused rather than rendered — "never meet your own creation" has to
-    // hold for a deep link someone pastes in, not just for a list they scroll.
-    if (String(campaign.creator_id || '') === String(req.userId)) {
-      return badRequest(res, 'this campaign is yours — you cannot take part in your own task', 403);
-    }
-
-    const platformDef = PLATFORMS[campaign.platform];
-    const activityDef = platformDef?.activities?.[campaign.activity_type];
-    const allowance = Number(campaign.max_completions_per_user) || 1;
-
-    const [opens, submissions, creator] = await Promise.all([
-      CampaignOpen.find({ user_id: req.userId, campaign_id: campaignIdFilter(campaign._id) })
-        .sort({ opened_at: 1 }).lean(),
-      TaskSubmission.find({ miner_id: req.userId, campaign_id: campaignIdFilter(campaign._id) })
-        .sort({ created_at: -1 })
-        .select('status assignment_status reward_amount reward_currency created_at completed_at rejection_note proof_url task_type')
-        .lean(),
-      campaign.creator_id
-        ? User.findById(campaign.creator_id).select('username name banned role').lean()
-        : Promise.resolve(null),
-    ]);
-
-    const openableLink = linkPolicy.isSafeExternalUrl(campaign.content_link);
-    let linkHost = null;
-    if (openableLink) {
-      try { linkHost = new URL(String(campaign.content_link).trim()).hostname.replace(/^www\./, ''); } catch (_) { /* left null */ }
-    }
-    const pendingOpen = opens.find((o) => o.status === 'awaiting_proof');
-    res.json(ok({
-      task: {
-        id: String(campaign._id),
-        title: campaign.title || '',
-        description: campaign.description || '',
-        directive: campaign.directive || '',
-        platform: campaign.platform || '',
-        platform_label: platformDef?.label || campaign.platform || '',
-        activity_type: campaign.activity_type || '',
-        activity_label: activityDef?.label || campaign.activity_type || '',
-        status: campaign.status,
-        created_at: campaign.created_at || null,
-        updated_at: campaign.updated_at || null,
-      },
-      owner: {
-        // Username or profile name only — an email local-part on a
-        // participant-facing endpoint is a PII leak, see /leaderboard above.
-        display_name: creator?.username || creator?.name || null,
-        banned: creator?.banned === true,
-      },
-      reward: {
-        rate_per_task: Number(campaign.rate_per_task) || 0,
-        currency: 'MLPTS',
-        daily_cap_mlpts: getDailyCapMlpts(campaign.platform),
-        // The promise the whole flow is built on: nothing is credited when the
-        // link opens, and nothing is credited when the screenshot uploads.
-        paid_when: 'reviewers approve the proof',
-      },
-      budget: {
-        funded: Number.isFinite(campaign.budget_total) ? campaign.budget_total : null,
-        remaining: Number(campaign.budget_remaining) || 0,
-        completions: Number(campaign.completions_count) || 0,
-      },
-      rules: {
-        max_completions_per_user: allowance,
-        cooldown_seconds: Number(campaign.cooldown_seconds) || 0,
-      },
-      link: {
-        openable: openableLink,
-        host: linkHost,
-        // The address itself is only ever released by POST /campaigns/:id/open
-        // (or below, for a slot that is already spent), so no listing, cache or
-        // shared link can hand out a task without burning an open.
-        released: Boolean(pendingOpen),
-      },
-      me: {
-        allowance,
-        openings_used: opens.length,
-        openings_left: Math.max(0, allowance - opens.length),
-        pending_open: pendingOpen
-          ? {
-              slot: pendingOpen.slot,
-              opened_at: pendingOpen.opened_at,
-              // Already spent slots keep showing their destination: a popup
-              // blocker or a reload must not destroy the only open a
-              // participant is allowed. It is the *second* open that is gone.
-              content_link: pendingOpen.content_link,
-            }
-          : null,
-        rewarded_submissions: submissions.filter((s) => s.status !== 'rejected').length,
-        submissions: submissions.map((s) => ({
-          id: String(s._id),
-          status: s.status,
-          assignment_status: s.assignment_status,
-          reward_amount: s.reward_amount,
-          currency: s.reward_currency || 'MLPTS',
-          created_at: s.created_at,
-          completed_at: s.completed_at || null,
-          rejection_note: s.rejection_note || null,
-          proof_url: s.proof_url || '',
-        })),
-      },
-    }));
-  } catch (e) { respondFailure(res, e, fail); }
-});
-
-/**
- * Spend one link open. Returns the task destination exactly once per slot:
- * the record it writes is what makes the second click, the refresh and the
- * second device all hit the same wall.
- */
-router.post('/campaigns/:id/open', minesAuth, async (req, res) => {
-  try {
-    const campaign = await Campaign.findById(req.params.id).lean();
-    if (!campaign) return res.status(404).json(fail('campaign not found'));
-    if (campaign.status !== 'active' || !(Number(campaign.budget_remaining) > 0)) {
-      return badRequest(res, `campaign is ${campaign.status} or out of budget — no task links are being issued`);
-    }
-    if (!linkPolicy.isSafeExternalUrl(campaign.content_link)) {
-      return badRequest(res, 'this campaign published no openable task link — the owner must fix the address before it can be attempted');
-    }
-    if (!campaign.creator_id) return badRequest(res, 'campaign has no creator — cannot validate task origin');
-    // A creator is not a participant in their own campaign. Without this, the
-    // budget they funded could be paid straight back to themselves through the
-    // reviewer path, and "never meet your own creation" would only be a rule
-    // about which list the campaign appears in.
-    if (String(campaign.creator_id) === String(req.userId)) {
-      return badRequest(res, 'this campaign is yours — you cannot open or complete your own task', 403);
-    }
-    const creator = await User.findById(campaign.creator_id).select('banned creator_level role').lean();
-    if (!creator) return badRequest(res, 'campaign creator no longer exists');
-    if (creator.banned === true) return badRequest(res, 'campaign creator is banned — this task is closed');
-    if ((creator.role === 'admin' || creator.role === 'superadmin') ? false : (Number(creator.creator_level) || 0) < 1) {
-      return badRequest(res, 'campaign creator is no longer authorized to run campaigns');
-    }
-
-    const allowance = Number(campaign.max_completions_per_user) || 1;
-    const filter = { user_id: req.userId, campaign_id: campaignIdFilter(campaign._id) };
-    const opens = await CampaignOpen.find(filter).sort({ opened_at: 1 }).lean();
-    const pending = opens.find((o) => o.status === 'awaiting_proof');
-    if (pending) {
-      return res.status(409).json({
-        ok: false,
-        error: `you opened this task ${pending.slot ? `for slot ${pending.slot}` : 'already'} — the link does not open twice. Upload the screenshot or this slot earns nothing.`,
-      });
-    }
-    if (opens.length >= allowance) {
-      return res.status(409).json({
-        ok: false,
-        error: `all ${allowance} link open${allowance === 1 ? '' : 's'} for this campaign are spent — a task you opened without submitting proof cannot be reopened`,
-      });
-    }
-
-    // The same bounds POST /submissions applies. Checked before the open is
-    // burned, because failing the cap or the cooldown afterwards would leave
-    // the participant with a spent slot and no way to use it.
-    const abuseCheck = await checkCampaignAbuseLimits(req.userId, campaign._id, null);
-    if (!abuseCheck.ok) return badRequest(res, abuseCheck.error, 429);
-
-    const row = await CampaignOpen.create({
-      campaign_id: campaign._id,
-      user_id: req.userId,
-      slot: opens.length + 1,
-      content_link: String(campaign.content_link).trim(),
-    });
-
-    chainMinesAudit(req, 'mines_campaign_link_opened', `campaign:${campaign._id}`, {
-      userId: req.userId,
-      slot: row.slot,
-    });
-
-    res.json(ok({
-      opened: true,
-      slot: row.slot,
-      allowance,
-      opened_at: row.opened_at,
-      content_link: row.content_link,
-    }));
-  } catch (e) {
-    // The unique (user_id, campaign_id, slot) index is the tie-breaker when
-    // two clicks race for the same slot; only one of them may win a link.
-    if (e?.code === 11000) {
-      return res.status(409).json({ ok: false, error: 'this task link was already opened by your account — upload the screenshot for the open you already have' });
-    }
-    res.status(400).json(fail(e));
   }
 });
 
@@ -466,48 +90,24 @@ router.get('/campaigns/creator/:creatorId', async (req, res) => {
     const { creatorId } = req.params;
     const rows = await Campaign.find({ creator_id: creatorId }).sort({ created_at: -1 }).limit(100).lean();
     res.json(ok(rows));
-  } catch (e) { respondFailure(res, e, fail); }
+  } catch (e) { res.status(500).json(fail(e)); }
 });
 
-// Public: top Campaign Participants by what Mines actually paid them.
-//
-// This used to rank every account by their *current* mlpts_balance and label
-// it "lifetime Mallpoints" — so the board rewarded anyone who had never
-// completed a task but had received a referral credit, and a top miner who
-// spent or staked their points fell down it. It also fell back to an email
-// local-part as the display name for users without a username, leaking a
-// piece of a PII field on an unauthenticated endpoint.
-// Now: sum the settled rewards on this user's approved submissions, show a
-// username or an anonymous handle, and skip banned accounts.
+// Public: top Campaign Participants by lifetime Mallpoints / tasks completed
 router.get('/leaderboard', async (_req, res) => {
   try {
-    const ranked = await TaskSubmission.aggregate([
-      { $match: { status: { $in: ['auto_approved', 'approved'] }, miner_id: { $ne: null } } },
-      { $group: { _id: { $toString: '$miner_id' }, earnedMlpts: { $sum: '$reward_amount' }, tasks: { $sum: 1 } } },
-      { $sort: { earnedMlpts: -1, tasks: -1 } },
-      { $limit: 50 },
-      { $lookup: {
-        from: 'users',
-        let: { uid: '$_id' },
-        pipeline: [
-          { $project: { idStr: { $toString: '$_id' }, username: 1, banned: 1, rank_points: 1 } },
-          { $match: { $expr: { $eq: ['$idStr', '$$uid'] } } },
-        ],
-        as: 'user',
-      } },
-      { $unwind: { path: '$user', preserveNullAndEmptyArrays: true } },
-    ]);
-
-    const leaderboard = ranked
-      .filter((r) => r.user && r.user.banned !== true)
-      .map((r, i) => ({
-        id: r._id,
-        name: r.user.username || `participant ${String(r._id).slice(-6)}`,
-        earned: r.earnedMlpts || 0,
-        tasks: r.tasks || 0,
-        rankPoints: r.user.rank_points || 0,
-        position: i + 1,
-      }));
+    const rows = await User.find({ banned: false })
+      .sort({ mlpts_balance: -1 })
+      .limit(50)
+      .select('username email mlpts_balance tasks_completed rank_points')
+      .lean();
+    const leaderboard = rows.map((u) => ({
+      id: u._id.toString(),
+      name: u.username || u.email.split('@')[0],
+      earned: u.mlpts_balance || 0,
+      tasks: u.tasks_completed || 0,
+      rankPoints: u.rank_points || 0,
+    }));
     res.json(ok(leaderboard));
   } catch (e) {
     res.json(ok([]));
@@ -515,28 +115,9 @@ router.get('/leaderboard', async (_req, res) => {
 });
 
 // Authenticated endpoints
-// Tamper-evident chain audit for the admin-privileged mutations in this
-// file (campaign CRUD, submission review, balance credit/deduct). The
-// append is non-fatal and serialized inside the service.
-function chainMinesAudit(req, action, target, payload = {}) {
-  const u = req.user || {};
-  return appendAuditEvent({ id: String(u._id || u.id || 'admin'), role: String(u.role || 'admin') }, action, target, payload);
-}
-
 router.post('/campaigns', requireAdmin, async (req, res) => {
   try {
-    const body = { ...req.body };
-    // Same rule as self-serve creation: even an admin-authored campaign must
-    // not publish a link the participant UI cannot safely open.
-    if (body.content_link !== undefined) {
-      try {
-        body.content_link = linkPolicy.assertStorableContentLink(body.content_link);
-      } catch (e) {
-        return badRequest(res, e.message);
-      }
-    }
-    const row = await Campaign.create(body);
-    chainMinesAudit(req, 'mines_campaign_created', `campaign:${row._id}`, { title: req.body?.title ?? null });
+    const row = await Campaign.create(req.body);
     res.json(ok(row));
   } catch (e) { res.status(400).json(fail(e)); }
 });
@@ -548,7 +129,7 @@ router.post('/campaigns', requireAdmin, async (req, res) => {
 // never trusted from the client — so a creator can't just declare an
 // arbitrary payout. budget_mlpts is escrowed out of the creator's balance
 // immediately so a campaign can never promise more than it can pay.
-router.post('/campaigns/create', minesAuth, async (req, res) => {
+router.post('/campaigns/create', verifyToken, async (req, res) => {
   const { platform, activity_type, content_link, description, directive, multiplier, budget_mlpts } = req.body || {};
 
   const platformDef = PLATFORMS[platform];
@@ -563,17 +144,6 @@ router.post('/campaigns/create', minesAuth, async (req, res) => {
   }
   if (!content_link || typeof content_link !== 'string') {
     return badRequest(res, 'content_link is required');
-  }
-  // The link is published to every participant as a clickable "open the task"
-  // target, so it goes through the same allowlist as proof links: an http(s)
-  // URL only. `new URL("javascript:…")` parses, so a scheme check — not a
-  // parse check — is what keeps a creator from shipping a payload that runs
-  // in each participant's session.
-  let safeContentLink;
-  try {
-    safeContentLink = linkPolicy.assertStorableContentLink(content_link);
-  } catch (e) {
-    return badRequest(res, e.message);
   }
 
   const clampedMultiplier = clampMultiplier(multiplier);
@@ -602,14 +172,13 @@ router.post('/campaigns/create', minesAuth, async (req, res) => {
           creator_id: req.userId,
           title: `${platformDef.label} — ${activity_type.replace(/_/g, ' ')}`,
           description: description || '',
-          content_link: safeContentLink,
+          content_link,
           directive: directive || '',
           platform,
           activity_type,
           base_rate_mlpts: ratePerTask / clampedMultiplier,
           multiplier: clampedMultiplier,
           rate_per_task: ratePerTask,
-          budget_total: budget,
           budget_remaining: budget,
           status: 'active',
         }], { session });
@@ -622,12 +191,6 @@ router.post('/campaigns/create', minesAuth, async (req, res) => {
           currency: 'MLPTS',
           description: `Campaign funding — ${platformDef.label} ${activity_type}`,
         }], { session });
-
-        // GATE 61: Synchronize campaign debit to MallPointAccount for conversion consistency
-        await syncMallPointAccount(User.decryptUserPii(user).walletAddress, -budget, session, {
-          userId: req.userId,
-          flow: 'mines_campaign_create',
-        });
       });
     } finally {
       session.endSession();
@@ -638,31 +201,22 @@ router.post('/campaigns/create', minesAuth, async (req, res) => {
     if (e.message === 'insufficient Mallpoints balance to fund this campaign') {
       return badRequest(res, e.message);
     }
-    respondFailure(res, e, fail, { operation: 'campaign_create', userId: req.userId });
+    res.status(500).json(fail(e, { operation: 'campaign_create', userId: req.userId }));
   }
 });
 
 router.put('/campaigns/:id', requireAdmin, async (req, res) => {
   try {
-    // Whitelist allowed fields — $set: req.body would let an attacker set
-    // any model field (budget, creatorId, status, etc.).
-    const allowed = ['title', 'description', 'platform', 'status', 'budget', 'endDate', 'rewardPerVerification'];
-    const updates = {};
-    for (const key of allowed) {
-      if (req.body[key] !== undefined) updates[key] = req.body[key];
-    }
-    const row = await Campaign.findByIdAndUpdate(req.params.id, { $set: updates }, { new: true }).lean();
+    const row = await Campaign.findByIdAndUpdate(req.params.id, { $set: req.body }, { new: true }).lean();
     if (!row) return res.status(404).json(fail('campaign not found'));
-    chainMinesAudit(req, 'mines_campaign_updated', `campaign:${req.params.id}`, { updatedFields: Object.keys(updates) });
     res.json(ok(row));
   } catch (e) { res.status(400).json(fail(e)); }
 });
 
-router.get('/profile/me', minesAuth, async (req, res) => {
+router.get('/profile/me', verifyToken, async (req, res) => {
    try {
-     const raw = await User.findById(req.userId).lean();
-     if (!raw) return res.status(404).json(fail('user not found'));
-     const u = User.decryptUserPii(raw);
+     const u = await User.findById(req.userId).lean();
+     if (!u) return res.status(404).json(fail('user not found'));
      res.json(ok({
        id: u._id.toString(),
        username: u.username || null,
@@ -681,221 +235,41 @@ router.get('/profile/me', minesAuth, async (req, res) => {
        created_at: (u.createdAt || u.created_at)?.toISOString() || new Date().toISOString(),
        updated_at: (u.updatedAt || u.updated_at)?.toISOString() || new Date().toISOString()
      }));
-   } catch (e) { respondFailure(res, e, fail); }
+   } catch (e) { res.status(500).json(fail(e)); }
  });
 
-router.put('/profile', minesAuth, async (req, res) => {
+router.put('/profile', verifyToken, async (req, res) => {
   try {
-    // Hydrated doc + save(), not findByIdAndUpdate: the pre('save') hook is
-    // what encrypts phone and recomputes phone_blind. A $set through
-    // findByIdAndUpdate would store plaintext phone and leave the blind
-    // index pointing at the old value.
-    const u = await User.findById(req.userId);
-    if (!u) return res.status(404).json(fail('user not found'));
-    if (req.body.username !== undefined) u.username = req.body.username;
-    if (req.body.phone !== undefined) u.phone = req.body.phone;
-    await u.save();
-    const plain = User.decryptUserPii(u);
-    delete plain.password;
-    res.json(ok(plain));
+    const updates = {};
+    if (req.body.username !== undefined) updates.username = req.body.username;
+    if (req.body.phone !== undefined) updates.phone = req.body.phone;
+    const u = await User.findByIdAndUpdate(req.userId, { $set: updates }, { new: true }).select('-password').lean();
+    res.json(ok(u));
   } catch (e) { res.status(400).json(fail(e)); }
 });
 
-router.get('/transactions', minesAuth, async (req, res) => {
+router.get('/transactions', verifyToken, async (req, res) => {
   try {
     const limit = Math.min(parseInt(req.query.limit || '30', 10), 100);
     const rows = await WalletTransaction.find({ user_id: req.userId }).sort({ created_at: -1 }).limit(limit).lean();
     res.json(ok(rows));
-  } catch (e) { respondFailure(res, e, fail); }
+  } catch (e) { res.status(500).json(fail(e)); }
 });
 
-router.post('/transactions', minesAuth, async (req, res) => {
+router.post('/transactions', verifyToken, async (req, res) => {
   try {
-    const allowed = pick(req.body, ['type', 'amount', 'currency', 'description', 'reference_id', 'reference_type']);
-    const row = await WalletTransaction.create({ ...allowed, user_id: req.userId });
+    const row = await WalletTransaction.create({ ...req.body, user_id: req.userId });
     res.json(ok(row));
   } catch (e) { res.status(400).json(fail(e)); }
 });
 
-router.get('/submissions/me', minesAuth, async (req, res) => {
+router.get('/submissions/me', verifyToken, async (req, res) => {
   try {
     const limit = Math.min(parseInt(req.query.limit || '20', 10), 100);
     const page = Math.max(parseInt(req.query.page || '0', 10), 0);
-    // Hydrated documents, not .lean(): a submission whose voting window has
-    // closed still has to be settle()d, and settle() saves. There is no
-    // scheduler in this codebase, so reads are the sweep — reviewers already
-    // resolve expired tasks when they open their queue
-    // (taskAssignment.js /my-assigned); before this, a task assigned to
-    // reviewers who never opened the app stayed "pending" for its owner
-    // forever, with the campaign budget stuck behind it.
-    const rows = await TaskSubmission.find({ miner_id: req.userId })
-      .sort({ created_at: -1 }).skip(page * limit).limit(limit);
-
-    const out = [];
-    for (const t of rows) {
-      let doc = t;
-      if (['assigned', 'voting'].includes(t.assignment_status)
-        && t.voting_deadline && new Date(t.voting_deadline) < new Date()) {
-        try {
-          const resolved = await checkAndResolve(t);
-          if (resolved) doc = resolved;
-        } catch (e) {
-          // A settlement that cannot complete (e.g. the miner has no linked
-          // wallet yet) must not blank the list — show it as still pending.
-          logger.error('minesSweep', { submissionId: String(t._id), error: e.message || String(e) });
-        }
-      }
-      out.push(doc.toObject ? doc.toObject() : doc);
-    }
-    res.json(ok(out));
-  } catch (e) { respondFailure(res, e, fail); }
-});
-
-/**
- * Earnings summary for the Mines panels — computed from what the server
- * actually paid, not from the wallet ledger.
- *
- * The Earnings/Analytics screens used to sum every MLPTS *credit* in
- * WalletTransaction and label it "Total earned from campaigns", which counted
- * referral payouts, conversions and admin credits as if they were mining
- * rewards and left the "avg reward/task" figure wrong whenever any of those
- * existed. Mining earnings only exist as settled TaskSubmissions, so that is
- * what this reads: reward_amount on each approved submission, its completed_at
- * for the window, and — for still-open ones — the campaign's committed
- * rate_per_task as the amount at stake.
- *
- * It also answers the owner's other question, "what appeared against what I
- * did", as `activity`: per day, `shown` from the impressions the Discover feed
- * recorded, `opened` from CampaignOpen, `done` from submissions and `paid_*`
- * from settled rewards. `impressions_since` is the first day that counting
- * existed, because any earlier day would read as an empty screen when it was
- * simply an unmeasured one.
- */
-router.get('/earnings/summary', minesAuth, async (req, res) => {
-  try {
-    const userId = req.userId;
-    const approvedStatuses = ['auto_approved', 'approved'];
-    const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-
-    const [byStatus, weekly, balanceRow] = await Promise.all([
-      TaskSubmission.aggregate([
-        { $match: { miner_id: userId } },
-        { $group: { _id: '$status', count: { $sum: 1 }, mlpts: { $sum: '$reward_amount' } } },
-      ]),
-      TaskSubmission.aggregate([
-        { $match: { miner_id: userId, status: { $in: approvedStatuses }, completed_at: { $gte: weekAgo } } },
-        { $group: {
-          _id: { $dateToString: { format: '%Y-%m-%d', date: '$completed_at' } },
-          mlpts: { $sum: '$reward_amount' },
-          count: { $sum: 1 },
-        } },
-        { $sort: { _id: 1 } },
-      ]),
-      User.findById(userId).select('mlpts_balance tasks_completed').lean(),
-    ]);
-
-    const tally = (statuses) => byStatus.reduce((acc, r) => (
-      statuses.includes(r._id) ? { count: acc.count + r.count, mlpts: acc.mlpts + (r.mlpts || 0) } : acc
-    ), { count: 0, mlpts: 0 });
-
-    const approved = tally(approvedStatuses);
-    const rejected = tally(['rejected']);
-    const openCounts = byStatus
-      .filter((r) => !TERMINAL_STATUSES.includes(r._id))
-      .reduce((acc, r) => acc + r.count, 0);
-
-    // What the still-open submissions could pay if approved. Same tolerant
-    // lookup as checkCampaignAbuseLimits: campaign_id is Mixed and has been
-    // written as a string, so a plain localField/foreignField join against
-    // campaigns._id matches nothing.
-    const openPending = await TaskSubmission.aggregate([
-      { $match: { miner_id: userId, status: { $nin: TERMINAL_STATUSES } } },
-      { $lookup: {
-        from: 'campaigns',
-        let: { cid: { $toString: '$campaign_id' } },
-        pipeline: [
-          { $project: { idStr: { $toString: '$_id' }, rate_per_task: 1 } },
-          { $match: { $expr: { $eq: ['$idStr', '$$cid'] } } },
-        ],
-        as: 'campaign',
-      } },
-      { $unwind: { path: '$campaign', preserveNullAndEmptyArrays: true } },
-      { $group: { _id: null, atStake: { $sum: { $ifNull: ['$campaign.rate_per_task', 0] } }, known: { $sum: { $cond: [{ $eq: ['$campaign', null] }, 0, 1] } } } },
-    ]);
-
-    const pending = openPending[0] || { atStake: 0, known: 0 };
-
-    // Screen-vs-action, for the Earnings charts: how many tasks appeared on
-    // this account's window, how many it opened, how many it actually did, and
-    // what was paid — per UTC day for the last seven.
-    //
-    // Days with nothing in them are still emitted. A chart that only carries
-    // the days something happened turns "you did not act" into "nothing was
-    // offered", and that gap is precisely the thing being measured.
-    const days = [];
-    for (let i = 6; i >= 0; i -= 1) days.push(dayKey(Date.now() - i * 24 * 60 * 60 * 1000));
-
-    const [shownRows, openedRows, doneRows, firstSeen] = await Promise.all([
-      CampaignImpression.aggregate([
-        { $match: { user_id: userId, day: { $gte: days[0] } } },
-        { $group: { _id: '$day', count: { $sum: 1 } } },
-      ]),
-      CampaignOpen.aggregate([
-        { $match: { user_id: userId, opened_at: { $gte: weekAgo } } },
-        { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$opened_at' } }, count: { $sum: 1 } } },
-      ]),
-      TaskSubmission.aggregate([
-        { $match: { miner_id: userId, created_at: { $gte: weekAgo } } },
-        { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$created_at' } }, count: { $sum: 1 } } },
-      ]),
-      // The oldest day this account has on the books, so the screen can say
-      // where the comparison begins instead of implying it has always been
-      // measured: days before this one were never counted at all.
-      CampaignImpression.findOne({ user_id: userId }).sort({ day: 1 }).select('day').lean(),
-    ]);
-
-    const byDay = (rows) => new Map(rows.map((r) => [r._id, r.count]));
-    const shownBy = byDay(shownRows);
-    const openedBy = byDay(openedRows);
-    const doneBy = byDay(doneRows);
-    const paidBy = new Map(weekly.map((r) => [r._id, r]));
-
-    const activity = days.map((date) => {
-      const paid = paidBy.get(date);
-      return {
-        date,
-        shown: shownBy.get(date) || 0,
-        opened: openedBy.get(date) || 0,
-        done: doneBy.get(date) || 0,
-        paid_count: paid?.count || 0,
-        paid_mlpts: paid?.mlpts || 0,
-      };
-    });
-    const totalOf = (key) => activity.reduce((a, r) => a + r[key], 0);
-
-    res.json(ok({
-      currency: 'MLPTS',
-      approvedCount: approved.count,
-      approvedMlpts: approved.mlpts,
-      rejectedCount: rejected.count,
-      pendingCount: openCounts,
-      pendingMlptsAtStake: pending.atStake,
-      pendingCampaignsUnresolved: openCounts - (pending.known || 0),
-      // Same seven UTC days the chart below draws, so the headline figure and
-      // the bars can never disagree at a day boundary — two definitions of
-      // "this week" on one screen is how a panel starts to look wrong.
-      thisWeekMlpts: Math.round(totalOf('paid_mlpts') * 1000) / 1000,
-      avgRewardMlpts: approved.count ? Math.round((approved.mlpts / approved.count) * 1000) / 1000 : 0,
-      daily: weekly.map((r) => ({ date: r._id, mlpts: r.mlpts, count: r.count })),
-      activity,
-      impressions_since: firstSeen?.day || null,
-      balanceMlpts: balanceRow?.mlpts_balance || 0,
-      tasksCompleted: balanceRow?.tasks_completed || 0,
-      // Honest provenance: these numbers count settled submissions only, so
-      // they never silently include referral or admin credits.
-      source: 'task_submissions',
-    }));
-  } catch (e) { respondFailure(res, e, fail); }
+    const rows = await TaskSubmission.find({ miner_id: req.userId }).sort({ created_at: -1 }).skip(page * limit).limit(limit).lean();
+    res.json(ok(rows));
+  } catch (e) { res.status(500).json(fail(e)); }
 });
 
 // Anti-abuse for campaign submissions: caps how many times one user can be
@@ -966,158 +340,7 @@ async function checkCampaignAbuseLimits(userId, campaignId, session) {
   return { ok: true };
 }
 
-// Upload a screenshot proof of activity — required before /submissions
-// will accept a `proof_url` that references a local file. The returned
-// `documentRef` is the on-disk filename inside PROOFS_UPLOAD_DIR; the
-// client passes that ref to /submissions, which then resolves and
-// confirms the file actually exists. This breaks the old "any string is
-// a valid proof" loophole that let submitters paste a placeholder URL
-// and get rewarded.
-router.post('/upload', minesAuth, uploadProof.single('proof'), (req, res) => {
-  if (!req.file) return badRequest(res, 'proof file is required (PNG or JPG)');
-  res.json(ok({ documentRef: req.file.filename }));
-});
-
-// Look up an uploaded proof file. Same authorization model as KYC's
-// /document — owner can read their own, admin/superadmin can read any
-// for review purposes. Path-traversal hardening mirrors kycController.js
-// (only the basename may be served), and every read is logged.
-//
-// "Owner or admin" was not enough for Mines: the reviewer queue is opened by
-// staked reviewers, who are neither the submitter nor an admin, so every proof
-// link this UI shows them answered 403. They were being asked to vote
-// yes/no on evidence they could not open. A reviewer is therefore allowed to
-// read a proof exactly while it is assigned to them.
-router.get('/proof/:ref', minesAuth, async (req, res) => {
-  const userId = req.userId;
-  const isAdmin = req.user?.role === 'admin' || req.user?.role === 'superadmin';
-  const ref = path.basename(req.params.ref);
-  const filePath = path.join(PROOFS_UPLOAD_DIR, ref);
-  if (!fs.existsSync(filePath)) return badRequest(res, 'proof not found', 404);
-  // Owner check: filename must start with `${userId}-` unless the
-  // caller is admin. Without this, any logged-in user could request
-  // another user's proof filename and read it.
-  if (!isAdmin && !ref.startsWith(`${userId}-`)) {
-    const assigned = await TaskSubmission.findOne({
-      proof_url: ref,
-      assigned_validators: { $in: [userId] },
-      assignment_status: { $in: ['assigned', 'voting'] },
-    }).lean();
-    if (!assigned) {
-      return res.status(403).json({ ok: false, error: 'forbidden' });
-    }
-    logger.info('minesProofReviewed', { submissionId: String(assigned._id), reviewerId: String(userId) });
-  }
-  res.sendFile(filePath, (err) => {
-    if (err && !res.headersSent) res.status(404).json({ ok: false, error: 'not found' });
-  });
-});
-
-router.post('/submissions', minesAuth, async (req, res) => {
-  // Validate required fields
-  const { campaign_id, proof_url, description } = req.body;
-
-  if (!campaign_id) {
-    return badRequest(res, 'campaign_id is required');
-  }
-
-  if (!proof_url || typeof proof_url !== 'string') {
-    return badRequest(res, 'proof_url is required (screenshot ref or external URL)');
-  }
-
-  // The campaign is read before the proof is validated, because for a creator
-  // the answer is "this is yours, and a task you published is not a task you
-  // take part in" — and that is more useful than a complaint about their
-  // screenshot. Same valid-task enforcement as below.
-  let campaign;
-  try {
-    campaign = await Campaign.findById(campaign_id).lean();
-  } catch (_) {
-    campaign = null;
-  }
-  if (!campaign) {
-    return badRequest(res, 'campaign not found');
-  }
-  if (String(campaign.creator_id || '') === String(req.userId)) {
-    return badRequest(res, 'this campaign is yours — you cannot submit proof for your own task', 403);
-  }
-
-  // proof_url must be EITHER a local screenshot ref produced by /upload
-  // (filename starts with the userId- prefix and lives in PROOFS_UPLOAD_DIR)
-  // OR a real external URL. Two separate rules instead of one permissive
-  // regex — anything not matching both is rejected. The filesystem check
-  // for local refs is what closes the "any string is fine" hole; just
-  // passing `https://example.com/x.png` does not satisfy the local-ref
-  // branch, so submitters are pushed toward the upload path that
-  // produces an actual on-disk image.
-  // Identical rules now run on PUT /submissions/:id — before, an editable
-  // submission could be re-pointed at a `javascript:` string that POST would
-  // have refused, and reviewers clicked it.
-  let proof;
-  try {
-    proof = storableProofUrl(proof_url, req.userId);
-  } catch (e) {
-    return badRequest(res, e.message);
-  }
-
-  // Description validation if provided
-  if (description && typeof description === 'string' && description.length > 500) {
-    return badRequest(res, 'Description must be under 500 characters');
-  }
-
-  // Valid-task enforcement: refuse submissions pointing at a campaign
-  // that isn't active, doesn't exist, or was created by a user who's
-  // since been banned / downgraded below creator_level 1. Without this
-  // guard, a previously-valid campaign keeps paying out rewards long
-  // after its creator lost the right to run one — turning the Mines
-  // queue into a way for banned accounts to launder activity.
-  if (campaign.status !== 'active') {
-    return badRequest(res, `campaign is ${campaign.status} — no longer accepting submissions`);
-  }
-  if (!campaign.creator_id) {
-    return badRequest(res, 'campaign has no creator — cannot validate task origin');
-  }
-  const creator = await User.findById(campaign.creator_id)
-    .select('banned creator_level role')
-    .lean();
-  if (!creator) {
-    return badRequest(res, 'campaign creator no longer exists');
-  }
-  if (creator.banned === true) {
-    return badRequest(res, 'campaign creator is banned — submissions blocked');
-  }
-  if ((creator.role === 'admin' || creator.role === 'superadmin') ? false : (Number(creator.creator_level) || 0) < 1) {
-    return badRequest(res, 'campaign creator is no longer authorized to run campaigns');
-  }
-
-  // The issued link is the task. Proof only counts when it closes an open
-  // this account was actually given, otherwise a submission could be filed
-  // against a campaign whose content was never seen — and "open once, then
-  // upload or forfeit" would be decorative. Campaigns that publish no
-  // openable link (admin-authored rows predating the rule) keep accepting
-  // proof directly so their participants are not stranded.
-  const linkIssued = linkPolicy.isSafeExternalUrl(campaign.content_link);
-  if (linkIssued) {
-    if (!linkPolicy.localProofRefOwnedBy(proof, req.userId)) {
-      return badRequest(res, 'attach the screenshot you uploaded — for a campaign with a task link, a URL is not proof');
-    }
-    const awaitingOpen = await CampaignOpen.findOne({
-      user_id: req.userId,
-      campaign_id: campaignIdFilter(campaign._id),
-      status: 'awaiting_proof',
-    }).lean();
-    if (!awaitingOpen) {
-      const usedOpens = await CampaignOpen.countDocuments({
-        user_id: req.userId,
-        campaign_id: campaignIdFilter(campaign._id),
-        status: 'proof_submitted',
-      });
-      return badRequest(res, usedOpens > 0
-        ? `you already filed proof for that link — a campaign allows ${Number(campaign.max_completions_per_user) || 1} completion(s), each needing its own open`
-        : 'open the task link first — proof is only accepted for a task this account was sent to', 409);
-    }
-  }
-
+router.post('/submissions', verifyToken, async (req, res) => {
   // The check-then-create below must be atomic: without a transaction,
   // concurrent requests for the same campaign can all read the same
   // under-limit submission count before any of their creates land,
@@ -1125,7 +348,6 @@ router.post('/submissions', minesAuth, async (req, res) => {
   const session = await mongoose.startSession();
   try {
     let row;
-    let closedOpen;
     await session.withTransaction(async () => {
       const abuseCheck = await checkCampaignAbuseLimits(req.userId, req.body?.campaign_id, session);
       if (!abuseCheck.ok) {
@@ -1134,82 +356,28 @@ router.post('/submissions', minesAuth, async (req, res) => {
         throw err;
       }
 
-      // Consume the open here, not before: a submission that fails the abuse
-      // limits above must leave the slot spendable, and two proofs racing for
-      // one open must only let one of them file.
-      if (linkIssued) {
-        const live = await CampaignOpen.findOne({
-          user_id: req.userId,
-          campaign_id: campaignIdFilter(campaign._id),
-          status: 'awaiting_proof',
-        }).session(session).sort({ opened_at: 1 }).lean();
-        if (!live) {
-          const err = new Error('this task link open has already been used — submit once per open');
-          err.linkOpenUsed = true;
-          throw err;
-        }
-        closedOpen = await CampaignOpen.findOneAndUpdate(
-          { _id: live._id, status: 'awaiting_proof' },
-          { $set: { status: 'proof_submitted', proof_submitted_at: new Date() } },
-          { session, new: true }
-        ).lean();
-        if (!closedOpen) {
-          const err = new Error('this task link open has already been used — submit once per open');
-          err.linkOpenUsed = true;
-          throw err;
-        }
-      }
-
-      const body = { ...pick(req.body, SUBMISSION_CREATE_FIELDS), proof_url: proof, miner_id: req.userId };
+      const body = { ...req.body, miner_id: req.userId };
       [row] = await TaskSubmission.create([body], { session });
-      if (closedOpen) {
-        await CampaignOpen.updateOne({ _id: closedOpen._id }, { $set: { submission_id: row._id } }).session(session);
-      }
     });
     // Randomly assign up to 6 staked reviewers; if none are eligible yet the
     // submission is untouched and falls back to the admin manual-review queue.
     await autoAssignReviewers(row);
-    activityEvents.emitProofSubmitted(req.userId, { submissionId: row._id, campaignId: row.campaign_id, taskType: row.task_type }).catch(() => {});
     res.json(ok(row));
   } catch (e) {
     if (e.abuseCheck) return badRequest(res, e.message, 429);
-    if (e.linkOpenUsed) return badRequest(res, e.message, 409);
     res.status(400).json(fail(e));
   } finally {
     session.endSession();
   }
 });
 
-router.put('/submissions/:id', minesAuth, async (req, res) => {
+router.put('/submissions/:id', verifyToken, async (req, res) => {
   try {
     const sub = await TaskSubmission.findById(req.params.id).lean();
     if (!sub) return res.status(404).json(fail('submission not found'));
-    if (sub.miner_id.toString() !== req.userId) return res.status(403).json(fail('forbidden: not your submission'));
-    if (!['manual_review', 'pending_assignment'].includes(sub.status)) {
-      return res.status(409).json(fail('submission can no longer be edited'));
-    }
-
-    const updates = pick(req.body, SUBMISSION_UPDATE_FIELDS);
-    // The same proof rules as POST /submissions. Without this, editing a
-    // still-open submission replaced a legitimate screenshot ref with an
-    // arbitrary string — and the reviewer queue rendered it as an href, so a
-    // `javascript:` payload executed in the reviewer's own session.
-    if (updates.proof_url !== undefined) {
-      try {
-        updates.proof_url = storableProofUrl(updates.proof_url, req.userId);
-      } catch (e) {
-        return badRequest(res, e.message);
-      }
-    }
-    if (typeof updates.description === 'string' && updates.description.length > 500) {
-      return badRequest(res, 'Description must be under 500 characters');
-    }
-
-    const row = await TaskSubmission.findByIdAndUpdate(
-      req.params.id,
-      { $set: updates },
-      { new: true }
-    ).lean();
+    if (sub.miner_id !== req.userId) return res.status(403).json(fail('forbidden: not your submission'));
+    
+    const row = await TaskSubmission.findByIdAndUpdate(req.params.id, { $set: req.body }, { new: true }).lean();
     res.json(ok(row));
   } catch (e) { res.status(400).json(fail(e)); }
 });
@@ -1221,136 +389,54 @@ router.get('/submissions/pending', requireAdmin, async (_req, res) => {
   } catch (e) { res.json(ok([])); }
 });
 
-// P0 ISSUE #3 WORKAROUND: Add idempotency to reward approval
-// Prevents double-crediting if endpoint called twice (race condition fix)
-router.post('/submissions/:id/approve', requireAdmin, idempotency({ required: true }), async (req, res) => {
+router.post('/submissions/:id/approve', requireAdmin, async (req, res) => {
   try {
     const { rewardAmount } = req.body || {};
     const sub = await TaskSubmission.findById(req.params.id).lean();
     if (!sub) return res.status(404).json(fail('submission not found'));
 
-    // Never re-pay a settled task. The idempotency middleware above only keys
-    // on the caller's Idempotency-Key header, so a second approval with a
-    // fresh key (or a different admin) would otherwise credit the reward
-    // again — and leaving assignment_status at 'assigned'/'voting' would also
-    // let a late reviewer vote re-run settle() and pay a third time.
-    if (TERMINAL_STATUSES.includes(sub.status)) {
-      return badRequest(res, `submission is already ${sub.status} — nothing to pay`, 409);
-    }
-
     // Determine reward: use provided amount, or auto-use campaign rate_per_task
-    let finalReward = Number(rewardAmount) || 0;
+    let finalReward = rewardAmount || 0;
     if (sub.campaign_id && !rewardAmount) {
       const campaign = await Campaign.findById(sub.campaign_id).lean();
       if (campaign && campaign.rate_per_task) {
         finalReward = campaign.rate_per_task;
       }
     }
-    // A negative or non-numeric rewardAmount from the request body would
-    // otherwise flow straight into $inc: the miner debited and the campaign
-    // budget inflated. Same clamp as adminPanel's approve route.
-    if (!Number.isFinite(finalReward) || finalReward < 0) finalReward = 0;
 
-    // The claim and the payout share one transaction. Run separately, a
-    // failing credit (miner unlinked, dead session) left the row already
-    // marked 'auto_approved' while nothing was paid — the caller got a 500,
-    // and the retry then answered 409 "nothing was paid", which was no longer
-    // true. Inside one transaction a failed payout rolls the status write
-    // back too, so the submission stays reviewable and the retry is honest.
+    const updated = await TaskSubmission.findByIdAndUpdate(
+      req.params.id,
+      { $set: { status: 'auto_approved', completed_at: new Date().toISOString(), reward_amount: finalReward } },
+      { new: true }
+    ).lean();
+
+    // Use transaction for atomic balance update
     const session = await mongoose.startSession();
-    let updated;
     try {
       await session.withTransaction(async () => {
-        // Atomic claim: the status filter is part of the update itself, so two
-        // approvals racing (different idempotency keys, or admin + reviewer vote)
-        // cannot both land — the loser matches no document.
-        updated = await TaskSubmission.findOneAndUpdate(
-          { _id: req.params.id, status: { $nin: TERMINAL_STATUSES } },
-          { $set: {
-            status: 'auto_approved',
-            // Closing the voting state is what stops checkAndResolve() from
-            // settling this task a second time after an admin approves it first.
-            assignment_status: 'approved',
-            completed_at: new Date().toISOString(),
-            reward_amount: finalReward,
-          } },
-          { new: true, session }
-        ).lean();
-        if (!updated) {
-          const settled = new Error('already settled');
-          settled.alreadySettled = true;
-          throw settled;
-        }
+        // Create wallet transaction record
+        await WalletTransaction.create([{
+          user_id: sub.miner_id,
+          type: 'credit',
+          amount: finalReward,
+          currency: 'MLPTS',
+          description: 'Task reward approved by admin',
+        }], { session });
 
-        if (finalReward > 0) {
-          // Fetch full user document (need walletAddress for MallPointAccount sync)
-          const user = await User.findById(sub.miner_id).session(session);
-          if (!user) {
-            throw new Error('miner user not found during transaction');
-          }
-
-          // GATE 61.1: Wallet-first enforcement — reject reward if no wallet linked
-          requireWalletAddress(user, { userId: sub.miner_id, flow: 'mining_approval' });
-
-          // Create wallet transaction record
-          await WalletTransaction.create([{
-            user_id: sub.miner_id,
-            type: 'credit',
-            amount: finalReward,
-            currency: 'MLPTS',
-            description: 'Task reward approved by admin',
-          }], { session });
-
-          // Update user's mlpts_balance atomically
-          await User.findByIdAndUpdate(sub.miner_id, { $inc: { mlpts_balance: finalReward } }).session(session);
-
-          // GATE 61: Synchronize mining reward to MallPointAccount (conversion-eligible ledger)
-          await syncMallPointAccount(User.decryptUserPii(user).walletAddress, finalReward, session, {
-            userId: sub.miner_id,
-            flow: 'mining_approval',
-          });
-        }
-
-        if (sub.campaign_id) {
-          await Campaign.findByIdAndUpdate(sub.campaign_id, {
-            $inc: finalReward > 0
-              ? { completions_count: 1, budget_remaining: -finalReward }
-              : { completions_count: 1 },
-          }).session(session);
-        }
+        // Update user's mlpts_balance atomically
+        await User.findByIdAndUpdate(sub.miner_id, { $inc: { mlpts_balance: finalReward } }).session(session);
       });
-    } catch (e) {
-      if (e.alreadySettled) {
-        return badRequest(res, 'submission was settled by another review moments ago — nothing was paid', 409);
-      }
-      throw e;
     } finally {
       session.endSession();
     }
-    const minerId = sub.miner_id.toString();
-    // Template-required field names (campaign_name/reward_amount/
-    // submission_reference, amount/earning_activity/reward_status/
-    // activity_reference) — the previous payloads used camelCase keys the
-    // engine's validateRequired rejected, so these emails never sent.
-    let campaignName = 'Mining task';
+
     if (sub.campaign_id) {
-      const camp = await Campaign.findById(sub.campaign_id).select('title').lean().catch(() => null);
-      if (camp?.title) campaignName = camp.title;
+      await Campaign.findByIdAndUpdate(sub.campaign_id, {
+        $inc: { completions_count: 1, budget_remaining: -finalReward },
+      });
     }
-    activityEvents.emitProofApproved(minerId, {
-      campaign_name: campaignName,
-      reward_amount: finalReward,
-      submission_reference: String(sub._id),
-    }).catch(() => {});
-    activityEvents.emitMlptsEarned(minerId, {
-      amount: finalReward,
-      earning_activity: 'Mining submission approved',
-      reward_status: 'approved',
-      activity_reference: String(sub._id),
-    }).catch(() => {});
-    chainMinesAudit(req, 'mines_submission_approved', `submission:${req.params.id}`, { minerId: sub.miner_id.toString(), rewardAmount: finalReward });
     res.json(ok(updated));
-  } catch (e) { respondFailure(res, e, fail); }
+  } catch (e) { res.status(500).json(fail(e)); }
 });
 
 router.post('/submissions/:id/reject', requireAdmin, async (req, res) => {
@@ -1362,10 +448,6 @@ router.post('/submissions/:id/reject', requireAdmin, async (req, res) => {
       { new: true }
     ).lean();
     if (!row) return res.status(404).json(fail('submission not found'));
-    if (row.miner_id) {
-      activityEvents.emitProofRejected(row.miner_id.toString(), { submissionId: req.params.id, note }).catch(() => {});
-    }
-    chainMinesAudit(req, 'mines_submission_rejected', `submission:${req.params.id}`, { note: note || null });
     res.json(ok(row));
   } catch (e) { res.status(400).json(fail(e)); }
 });
@@ -1382,10 +464,7 @@ router.post('/balance/credit', idempotency({ required: true }), requireAdmin, as
       
       const user = await User.findById(userId).session(session);
       if (!user) throw new Error('user not found');
-
-      // GATE 61.1: Wallet-first enforcement — reject credit if no wallet linked
-      requireWalletAddress(user, { userId, flow: 'admin_balance_credit' });
-
+      
       await User.findByIdAndUpdate(userId, { $inc: { mlpts_balance: amount } }).session(session);
       await WalletTransaction.create([{
         user_id: userId,
@@ -1394,15 +473,9 @@ router.post('/balance/credit', idempotency({ required: true }), requireAdmin, as
         currency: 'MLPTS',
         description: 'Balance credit by admin',
       }], { session });
-      // GATE 61: Synchronize admin credit to MallPointAccount for conversion
-      await syncMallPointAccount(User.decryptUserPii(user).walletAddress, amount, session, {
-        userId,
-        flow: 'admin_balance_credit',
-      });
-      chainMinesAudit(req, 'admin_mlpts_credit', `user:${userId}`, { amount, currency: 'MLPTS' });
     });
     res.json(ok({ success: true }));
-  } catch (e) { respondFailure(res, e, fail, { operation: 'balance_credit' }); }
+  } catch (e) { res.status(500).json(fail(e, { operation: 'balance_credit' })); }
   finally { session.endSession(); }
 });
 
@@ -1431,15 +504,9 @@ router.post('/balance/deduct', idempotency({ required: true }), requireAdmin, as
         currency: 'MLPTS',
         description: 'Balance deduction by admin',
       }], { session });
-      // GATE 61: Synchronize admin deduct to MallPointAccount for conversion consistency
-      await syncMallPointAccount(User.decryptUserPii(result).walletAddress, -amount, session, {
-        userId,
-        flow: 'admin_balance_deduct',
-      });
-      chainMinesAudit(req, 'admin_mlpts_deduct', `user:${userId}`, { amount, currency: 'MLPTS' });
     });
     res.json(ok({ success: true }));
-  } catch (e) { respondFailure(res, e, fail, { operation: 'balance_deduct' }); }
+  } catch (e) { res.status(500).json(fail(e, { operation: 'balance_deduct' })); }
   finally { session.endSession(); }
 });
 

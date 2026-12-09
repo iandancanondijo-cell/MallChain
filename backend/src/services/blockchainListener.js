@@ -2,8 +2,6 @@ const axios = require('axios')
 const Transaction = require('../models/transaction')
 const logger = require('../utils/logger')
 const { createBlockchainBackoff } = require('../utils/circuitBreaker')
-const { notify, notifyUser } = require('./notify')
-const User = require('../models/user')
 
 const CHAIN_REST = process.env.CHAIN_REST_URL || process.env.CHAIN_REST || 'http://localhost:1317'
 const BASE_POLL_INTERVAL_MS = Number(process.env.BLOCKCHAIN_LISTENER_INTERVAL_MS || 3000)
@@ -63,34 +61,6 @@ async function reconcilePendingTransactions() {
           blockHeight: tx.blockHeight,
         })
 
-        // Send notification when transaction is confirmed or failed
-        if (tx.userId && (tx.status === 'confirmed' || tx.status === 'failed')) {
-          const title = tx.status === 'confirmed'
-            ? 'Transaction Confirmed'
-            : 'Transaction Failed'
-          const body = tx.status === 'confirmed'
-            ? `Your transaction of ${tx.amount || ''} ${tx.denom || 'MLCNS'} has been confirmed on-chain.`
-            : `Your transaction failed: ${tx.error || 'Unknown error'}`
-
-          // In-app notification
-          await notify(tx.userId, { kind: 'transaction', title, body })
-
-          // Multi-channel notification (email, SMS, WhatsApp) based on user preferences
-          try {
-            const user = await User.findById(tx.userId).lean()
-            if (user) {
-              await notifyUser(user, {
-                kind: 'transaction',
-                title,
-                body,
-                category: 'transactions',
-              })
-            }
-          } catch (notifyErr) {
-            logger.warn('blockchainListener', 'Failed to send transaction notification', notifyErr, { txHash: tx.txHash, userId: tx.userId })
-          }
-        }
-
         if (global.io) {
           global.io.emit('tx:update', {
             transactionId: tx._id,
@@ -128,32 +98,17 @@ function startBlockchainListener() {
     baseIntervalMs: BASE_POLL_INTERVAL_MS,
     maxIntervalMs: MAX_POLL_INTERVAL_MS,
   })
-
-  let stopped = false
-  let timer = null
-
+  
   // Use recursive setTimeout to support dynamic interval changes
   function scheduleNext() {
-    if (stopped) return
-    timer = setTimeout(() => {
+    setTimeout(() => {
       reconcilePendingTransactions().finally(() => {
         scheduleNext()
       })
     }, currentIntervalMs)
-    // Don't hold the event loop open in tests / during shutdown.
-    if (typeof timer.unref === 'function') timer.unref()
   }
-
+  
   scheduleNext()
-
-  // The caller wires this to SIGINT; returning nothing used to make
-  // `stopBlockListener()` in index.js a no-op guard that never fired, so the
-  // loop kept reconciling transactions against the chain after shutdown began.
-  return () => {
-    stopped = true
-    if (timer) clearTimeout(timer)
-    timer = null
-  }
 }
 
 module.exports = {

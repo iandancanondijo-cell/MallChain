@@ -1,0 +1,150 @@
+================================================================================
+MALLCHAIN SERVICES — CURRENT STATUS (September 18, 2026)
+================================================================================
+
+COMMAND TO VIEW THIS LATER:
+  curl http://127.0.0.1:4000/api/health | jq '.'
+
+SERVICE ENDPOINTS
+-----------------
+Blockchain RPC:       http://127.0.0.1:26657/status
+Blockchain REST:      http://127.0.0.1:1317/cosmos/base/tendermint/v1beta1/blocks/latest
+Backend API:          http://127.0.0.1:4000/api/health
+Mallchain App:        http://localhost:3000
+Mission Control V14:  http://localhost:5173
+
+BLOCKCHAIN STATUS
+-----------------
+Status: ✅ RUNNING
+PID: 16521
+RPC Port: 26657
+REST Port: 1317
+P2P Port: 26656
+Network: mallchain-1
+Block Height: 31512+ (continuously incrementing)
+Sync Status: catching_up = false
+Validator: validator1
+CometBFT Version: 0.38.19
+
+Sample RPC Response (/status):
+  {
+    "latest_block_height": "31512",
+    "latest_block_time": "2026-09-17T21:20:19.308863443Z",
+    "catching_up": false
+  }
+
+BACKEND API STATUS
+------------------
+Status: ✅ RUNNING
+PID: 19207
+Port: 4000
+Database: ✅ OK
+Redis: ✅ OK
+Blockchain Connection: ✅ OK (connected to 127.0.0.1:1317)
+
+Sample Health Response (/api/health):
+  {
+    "status": "ok",
+    "backend": "ok",
+    "chain": {
+      "status": "ok",
+      "chainId": "mallchain-1",
+      "latestHeight": "31512",
+      "blockAgeMs": 10231,
+      "restEndpoint": "http://127.0.0.1:1317"
+    },
+    "database": {"status": "ok"},
+    "redis": {"status": "ok"}
+  }
+
+FRONTEND (MISSION CONTROL V14) STATUS
+--------------------------------------
+Status: ✅ RUNNING
+PID: 19734
+Port: 5173
+Backend API: http://127.0.0.1:4000
+URL: http://localhost:5173
+
+MALLCHAIN APP STATUS
+--------------------
+Status: ✅ RUNNING (dev server)
+Port: 3000
+Configuration: .env.local (loaded at startup)
+RPC Endpoint: http://127.0.0.1:26657
+REST Endpoint: http://127.0.0.1:1317
+URL: http://localhost:3000
+
+DEPENDENCIES
+------------
+✅ MongoDB (replica set rs0)
+   Status: Running on port 27018
+   PID: 15814
+   
+✅ Redis
+   Status: Running on port 6379
+   PID: 16492
+
+LOGS (for troubleshooting)
+---------------------------
+Blockchain:  /tmp/blockchain.log
+Backend:     /tmp/backend.log
+Frontend:    /tmp/frontend.log
+
+View logs with:
+  tail -f /tmp/blockchain.log
+  tail -f /tmp/backend.log
+  tail -f /tmp/frontend.log
+
+HOW TO STOP ALL SERVICES
+------------------------
+Execute:
+  cd /home/elle_bryson/Documents/MarketplaceBlockchain-Mallchain
+  ./STOP_ALL.sh
+
+HOW TO RESTART ALL SERVICES
+---------------------------
+Execute:
+  cd /home/elle_bryson/Documents/MarketplaceBlockchain-Mallchain
+  ./STOP_ALL.sh
+  sleep 5
+  ./START_ALL.sh
+
+WHAT TO TEST IN BROWSER
+------------------------
+1. Open http://localhost:3000
+2. Press F12 to open DevTools
+3. Go to Network tab
+4. Switch to "Mainnet" in app
+5. Verify requests to 127.0.0.1:26657 return 200
+6. Check Console for no errors
+7. Verify blockchain data displays (block height, chain ID, etc.)
+
+IMPORTANT NOTES
+---------------
+• These services will continue running until you execute ./STOP_ALL.sh
+• The app will use these endpoints until the services stop
+• Blockchain data continues to update in real-time
+• All connections are read-only (no transactions broadcast)
+• This is a local development environment (127.0.0.1 only, not public)
+
+FILES CREATED TODAY
+-------------------
+1. MALLCHAIN_APP_CONNECTION_VERIFICATION.md
+   → Complete verification report with technical details
+   
+2. BROWSER_TESTING_GUIDE.md
+   → Step-by-step browser testing instructions
+   
+3. CONNECTION_ISSUE_RESOLUTION_SUMMARY.txt
+   → Root cause analysis and resolution
+
+4. SERVICES_STATUS_NOW.txt
+   → This file
+
+NEXT ACTION
+-----------
+Open your browser and test: http://localhost:3000
+
+All services are running and ready for testing.
+
+================================================================================

@@ -1,0 +1,191 @@
+================================================================================
+TERRAFORM PLAN REVIEW — MALLCHAIN STAGING ENVIRONMENT
+================================================================================
+Generated: 2026-09-16
+
+PLAN SUMMARY
+────────────────────────────────────────────────────────────────────────────────
+Total Resources:    107 to create, 0 to change, 0 to destroy
+Environment:        staging
+Region:             eu-west-1
+Backend:            S3 (mallchain-terraform-state) + DynamoDB lock
+State:              Fresh (no existing infrastructure)
+
+DOMAIN CONFIGURATION (UPDATED)
+────────────────────────────────────────────────────────────────────────────────
+Primary Domain:           staging.mallchain.network
+Subject Alternative:      www.staging.mallchain.network
+                         api.staging.mallchain.network
+                         sentry.staging.mallchain.network
+
+ACM Certificate:          Will be created and validated via DNS
+                         (Validation records must be added to DNS provider)
+
+KEY INFRASTRUCTURE COMPONENTS
+────────────────────────────────────────────────────────────────────────────────
+
+NETWORKING (10 resources)
+  • VPC: 10.20.0.0/16
+  • Public Subnets: 10.20.100.0/24, 10.20.101.0/24, 10.20.102.0/24 (3 AZs)
+  • Private Subnets: 10.20.0.0/24, 10.20.1.0/24, 10.20.2.0/24 (3 AZs)
+  • Internet Gateway: For public subnet egress
+  • NAT Gateway: For private subnet egress (single NAT in 1 AZ)
+  • Route Tables: Separate public and private routing
+
+KUBERNETES (EKS) - 23 resources
+  • Cluster: mallchain-staging (v1.31)
+  • Endpoint: Public (0.0.0.0/0 access) — suitable for staging
+  • Node Group: default with 2-6 t3.large nodes on-demand
+  • Encryption: KMS key for EKS secrets
+  • Logging: CloudWatch logs enabled
+  • OIDC Provider: For GitHub Actions integration
+
+DATABASES (15 resources)
+  
+  PostgreSQL RDS (5 resources)
+    • Instance: db.r6g.large
+    • Allocated: 100 GB, scalable to 500 GB
+    • Multi-AZ: Enabled (high availability)
+    • Encryption: At-rest with KMS, in-transit with SSL
+    • Retention: 35-day backup window
+    • Monitoring: Enhanced CloudWatch metrics (60s interval)
+  
+  MongoDB DocumentDB (7 resources)
+    • Instances: 3 (1 primary, 2 read replicas across AZs)
+    • Instance Type: db.r6g.large
+    • Engine: 5.0.0
+    • Encryption: At-rest with KMS, in-transit with TLS
+    • Retention: 35-day backup window
+    • Cluster Deletion Protection: Disabled for staging
+  
+  Redis Sentinel (3 resources)
+    • Nodes: 3 (1 primary, 2 replicas)
+    • Node Type: cache.r6g.large
+    • Engine: 7.0 (corrected from 7)
+    • Multi-AZ: Enabled
+    • Encryption: At-rest with KMS, in-transit with TLS
+    • TTL Policy: LRU eviction
+
+SECRETS MANAGEMENT
+  • Vault (EC2 Instance): Single m5.large with dedicated encrypted EBS volume
+    • EBS: 30 GB encrypted volume for persistent storage
+    • IAM: KMS permissions for sealing/unsealing
+    • Security Group: Access only from app subnet (10.20.10.0/23) on port 8200
+  
+  • Secrets Manager: Auto-generated credentials for Postgres, DocumentDB, Redis
+  • Parameter Store: Vault token and TLS certificates
+
+INGRESS & LOAD BALANCING (19 resources)
+  • Application Load Balancer: In public subnets
+  • Target Groups: 3 (backend/frontend/sentry) with health checks
+  • HTTPS: ACM certificate for staging.mallchain.network
+  • HTTP: Port 80 → 443 redirect
+  • WAF: AWS WAFv2 web ACL attached to ALB
+    - Rate limiting: 2000 requests per IP per 5 minutes
+    - DDoS protection rules
+  • Access Logs: Stored in encrypted S3 bucket
+
+SECURITY & ENCRYPTION (8 resources)
+  • KMS Key 1 (Vault Master): For Vault sealing and EC2 EBS encryption
+  • KMS Key 2 (Data Services): For RDS, DocumentDB, Redis, ALB logs
+  • Security Groups: Segregated by service with principle of least privilege
+    - EKS cluster/nodes
+    - RDS PostgreSQL (from app subnet)
+    - DocumentDB (from app subnet)
+    - Redis (from app subnet)
+    - Vault (from app subnet only)
+    - ALB (HTTP/HTTPS from 0.0.0.0/0)
+
+IAM & GITHUB ACTIONS INTEGRATION (4 resources)
+  • GitHub OIDC Provider: For GitHub Actions deployments
+  • Assume Role: Limited to main branch + version tags
+  • ECR Permissions: Push/pull container images
+  • EKS Permissions: Describe cluster (for deployments)
+
+CRITICAL REVIEW CHECKLIST
+────────────────────────────────────────────────────────────────────────────────
+
+☐ EKS ENDPOINT EXPOSURE
+  Status: PUBLIC access from 0.0.0.0/0
+  Decision: Intentional for staging (review for production)
+  
+☐ DATABASE INSTANCE SIZES
+  PostgreSQL:  db.r6g.large (14 GB RAM, 2 vCPU) — suitable for staging
+  DocumentDB: db.r6g.large (14 GB RAM, 2 vCPU) × 3 — suitable for staging
+  Redis:      cache.r6g.large (14 GB RAM, 2 vCPU) × 3 — suitable for staging
+  
+☐ DOMAIN NAMES
+  Primary:    staging.mallchain.network ✓ (updated)
+  Subdomains: www.api.sentry variants ✓ (updated)
+  
+☐ DNS CONFIGURATION NEEDED
+  Action: Add ACM certificate validation CNAME records to mailchain.network DNS
+  Timing: Required before certificate is issued
+  
+☐ VAULT BOOTSTRAP
+  Status: EC2 instance with user data script
+  Action: Review bootstrap process (initialization, unsealing, backups)
+  
+☐ REDIS VERSION FIX
+  Status: 7.0 ✓ (corrected from 7)
+  
+☐ BACKUP RETENTION
+  PostgreSQL: 35 days ✓
+  DocumentDB: 35 days ✓
+  
+☐ MULTI-AZ DEPLOYMENT
+  PostgreSQL: Enabled ✓
+  DocumentDB: 3 instances across AZs ✓
+  Redis: 3 nodes across AZs ✓
+  
+☐ NAT GATEWAY
+  Status: Single in 1 AZ (sufficient for staging)
+  Review: Consider HA multi-AZ NAT for production
+
+COST CONSIDERATIONS
+────────────────────────────────────────────────────────────────────────────────
+These services will generate ongoing AWS charges:
+
+  • EKS Cluster: $0.10/hour (hourly charge)
+  • EC2 Instances: t3.large × 2-6 nodes + m5.large Vault instance
+  • RDS PostgreSQL: db.r6g.large + storage
+  • DocumentDB: 3 × db.r6g.large + storage
+  • Redis: 3 × cache.r6g.large + data transfer
+  • NAT Gateway: $0.032/hour (per GB processed)
+  • ALB: $0.0225/hour + per LU processed
+  • Data Transfer: Inter-AZ traffic between services
+
+NEXT STEPS
+────────────────────────────────────────────────────────────────────────────────
+1. Review this summary and tfplan-readable.txt for any concerns
+2. Verify DNS configuration readiness for mallchain.network domains
+3. Confirm ACM validation process is documented
+4. If all checks pass, proceed with:
+   
+   terraform apply tfplan
+   
+   Do NOT regenerate the plan; use the saved binary tfplan
+
+5. After apply completes:
+   - Extract outputs: terraform output
+   - Configure DNS validation CNAME records
+   - Initialize Vault instance
+   - Configure GitHub Actions deployment role
+   - Test connectivity to EKS cluster
+
+FILES TO KEEP
+────────────────────────────────────────────────────────────────────────────────
+✓ tfplan               (binary plan — do not modify, use with terraform apply)
+✓ tfplan-readable.txt  (human-readable plan — for review)
+✓ plan-review-summary.txt (this file — for reference)
+
+DO NOT COMMIT:
+✗ tfplan
+✗ tfplan-readable.txt
+✗ terraform.tfvars
+✗ *.tfstate
+✗ *.tfstate.*
+
+These are protected by .gitignore
+
+================================================================================

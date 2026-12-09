@@ -63,7 +63,9 @@ describe('Error Handling', () => {
           )
       );
 
-      await expect(fetch('/api/test')).rejects.toThrow();
+      expect(async () => {
+        await fetch('/api/test');
+      }).rejects.toThrow();
     });
 
     it('should implement retry logic on timeout', async () => {

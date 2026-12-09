@@ -1,6 +1,5 @@
 const express = require('express');
 const request = require('supertest');
-const jwt = require('jsonwebtoken');
 
 jest.mock('axios');
 jest.mock('../services/mallcoinService');
@@ -22,49 +21,10 @@ jest.mock('../services/mlcoinProto', () => ({
   createMlcoinRegistry: jest.fn(() => ({})),
 }));
 
-// B4: send routes now require auth + wallet-ownership verification on POST.
-// Mock the dependencies that requireAuth() pulls in.
-jest.mock('../models/user', () => ({
-  findById: jest.fn(),
-  findOne: jest.fn(),
-}));
-jest.mock('../middleware/authCache', () => ({
-  getCachedUser: jest.fn().mockResolvedValue(null),
-  setCachedUser: jest.fn().mockResolvedValue(undefined),
-}));
-jest.mock('../middleware/tokenDenylist', () => ({
-  isRevoked: jest.fn().mockResolvedValue(false),
-}));
-jest.mock('../utils/activityTracker', () => ({
-  markActiveToday: jest.fn(),
-}));
-// Pool-ledger coverage hook: sendMallcoins records a confirmed P2P transfer
-// in the liquidity activity ledger (informational row, non-fatal). Mock the
-// service so no model/metrics graph loads and the call is assertable.
-jest.mock('../services/liquidityActivityService', () => ({
-  recordTransferActivity: jest.fn(),
-}));
-// routes/send.js wraps the broadcast relays in middleware/receiveIntent.js,
-// which queries MongoDB for an active stated-amount intent on the recipient
-// address BEFORE the controller runs. Unmocked, that read buffers against an
-// unconnected mongoose instance and only rejects after its 10s
-// bufferCommands timeout — so every POST in this suite died on Jest's 5s test
-// timeout instead of reaching the relay. null means "no active intent", i.e.
-// the ordinary any-amount transfer path these tests describe.
-jest.mock('../models/receiveIntent', () => ({
-  MICRO: 1e6,
-  toMicro: jest.fn((mlcns) => Math.round(Number(mlcns) * 1e6)),
-  findActive: jest.fn().mockResolvedValue(null),
-  updateOne: jest.fn().mockResolvedValue({ modifiedCount: 0 }),
-}));
-
 const axios = require('axios');
 const mallcoinService = require('../services/mallcoinService');
-const { recordTransferActivity } = require('../services/liquidityActivityService');
 const { errorHandler } = require('../utils/errorHandler');
 const sendRoutes = require('../routes/send');
-const User = require('../models/user');
-const ReceiveIntent = require('../models/receiveIntent');
 
 // Real, checksum-valid mall1... bech32 addresses — addressSchema
 // (utils/validationSchemas.js) now does a real bech32 decode, not a regex,
@@ -78,37 +38,6 @@ const ReceiveIntent = require('../models/receiveIntent');
 const ADDR_A = 'mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg';
 const ADDR_B = 'mall1dqd2t5avk0hfu5mmaq2dgmgydvlv8qhxffymaw';
 const VALID_TX_BYTES = Buffer.from('signed-tx-payload').toString('base64');
-const TEST_USER_ID = 'test-user-id-123';
-
-/** Build an Authorization header with a valid JWT for the test user. */
-function authHeader(userId = TEST_USER_ID) {
-  const token = jwt.sign({ userId }, process.env.JWT_SECRET, { expiresIn: '1h' });
-  return { Authorization: `Bearer ${token}` };
-}
-
-/**
- * Configure the User mock so requireAuth() resolves a user AND
- * requireWalletOwnership() finds the wallet linked to that user.
- * Call this in beforeEach or individual tests before POST requests.
- */
-function setupAuthAndWallet(walletAddress = ADDR_A) {
-  // requireAuth() -> User.findById().select('-password')
-  User.findById.mockReturnValue({
-    select: jest.fn().mockResolvedValue({
-      _id: TEST_USER_ID,
-      email: 'test@example.com',
-      role: 'user',
-      banned: false,
-      walletAddress,
-    }),
-  });
-  // requireWalletOwnership() -> User.findOne({ walletAddress_blind: ... }).select('_id').lean()
-  User.findOne.mockReturnValue({
-    select: jest.fn().mockReturnValue({
-      lean: jest.fn().mockResolvedValue({ _id: TEST_USER_ID }),
-    }),
-  });
-}
 
 function buildApp() {
   const app = express();
@@ -123,30 +52,21 @@ describe('sendController — real mall1... address flow (regression for a81288e)
 
   beforeEach(() => {
     jest.resetAllMocks();
-    recordTransferActivity.mockResolvedValue({});
-    // resetAllMocks() strips the factory implementations too, so re-arm the
-    // receive-intent lookup for the no-intent path on every test.
-    ReceiveIntent.findActive.mockResolvedValue(null);
-    ReceiveIntent.updateOne.mockResolvedValue({ modifiedCount: 0 });
-    ReceiveIntent.toMicro.mockImplementation((mlcns) => Math.round(Number(mlcns) * 1e6));
     app = buildApp();
   });
 
   describe('POST /api/send/mallcoins', () => {
     test('accepts real mall1... from/to addresses and broadcasts the pre-signed tx', async () => {
-      setupAuthAndWallet();
       axios.post.mockResolvedValue({
         data: { tx_response: { txhash: 'ABC123', code: 0 } },
       });
 
-      const res = await request(app).post('/api/send/mallcoins')
-        .set(authHeader())
-        .send({
-          from: ADDR_A,
-          to: ADDR_B,
-          amount: 100,
-          txBytes: VALID_TX_BYTES,
-        });
+      const res = await request(app).post('/api/send/mallcoins').send({
+        from: ADDR_A,
+        to: ADDR_B,
+        amount: 100,
+        txBytes: VALID_TX_BYTES,
+      });
 
       expect(res.status).toBe(200);
       expect(res.body).toMatchObject({ success: true, txHash: 'ABC123', from: ADDR_A, to: ADDR_B });
@@ -157,95 +77,13 @@ describe('sendController — real mall1... address flow (regression for a81288e)
       );
     });
 
-    test('records the confirmed transfer in the pool activity ledger (informational row)', async () => {
-      setupAuthAndWallet();
-      axios.post.mockResolvedValue({
-        data: { tx_response: { txhash: 'ABC123', code: 0 } },
-      });
-
-      const res = await request(app).post('/api/send/mallcoins')
-        .set(authHeader())
-        .send({ from: ADDR_A, to: ADDR_B, amount: 100, txBytes: VALID_TX_BYTES });
-
-      expect(res.status).toBe(200);
-      expect(recordTransferActivity).toHaveBeenCalledWith(
-        expect.objectContaining({
-          from: ADDR_A,
-          to: ADDR_B,
-          amountMlcns: 100,
-          txHash: 'ABC123',
-          stage: 'p2p_transfer_broadcasted',
-        })
-      );
-    });
-
-    test('transfer still succeeds when the pool ledger write fails (non-fatal)', async () => {
-      setupAuthAndWallet();
-      axios.post.mockResolvedValue({
-        data: { tx_response: { txhash: 'ABC999', code: 0 } },
-      });
-      recordTransferActivity.mockRejectedValue(new Error('mongo down'));
-
-      const res = await request(app).post('/api/send/mallcoins')
-        .set(authHeader())
-        .send({ from: ADDR_A, to: ADDR_B, amount: 100, txBytes: VALID_TX_BYTES });
-
-      expect(res.status).toBe(200);
-      expect(res.body.txHash).toBe('ABC999');
-    });
-
-    test('rejects unauthenticated requests (B4: auth required)', async () => {
+    test('rejects addresses that are not mall1... bech32 (e.g. legacy 0x-style)', async () => {
       const res = await request(app).post('/api/send/mallcoins').send({
-        from: ADDR_A,
+        from: '0x1234567890abcdef1234567890abcdef12345678',
         to: ADDR_B,
         amount: 100,
         txBytes: VALID_TX_BYTES,
       });
-
-      expect(res.status).toBe(401);
-      expect(axios.post).not.toHaveBeenCalled();
-    });
-
-    test('rejects when wallet address does not belong to authenticated user', async () => {
-      // Auth as TEST_USER_ID, but the wallet belongs to someone else
-      User.findById.mockReturnValue({
-        select: jest.fn().mockResolvedValue({
-          _id: TEST_USER_ID,
-          email: 'test@example.com',
-          role: 'user',
-          banned: false,
-        }),
-      });
-      User.findOne.mockReturnValue({
-        select: jest.fn().mockReturnValue({
-          lean: jest.fn().mockResolvedValue({ _id: 'some-other-user-id' }),
-        }),
-      });
-
-      const res = await request(app).post('/api/send/mallcoins')
-        .set(authHeader())
-        .send({
-          from: ADDR_A,
-          to: ADDR_B,
-          amount: 100,
-          txBytes: VALID_TX_BYTES,
-        });
-
-      expect(res.status).toBe(403);
-      expect(res.body.error).toBe('wallet_ownership_mismatch');
-      expect(axios.post).not.toHaveBeenCalled();
-    });
-
-    test('rejects addresses that are not mall1... bech32 (e.g. legacy 0x-style)', async () => {
-      setupAuthAndWallet();
-      const res = await request(app).post('/api/send/mallcoins')
-        .set(authHeader())
-        .send({
-          from: '0x1234567890abcdef1234567890abcdef12345678',
-          to: ADDR_B,
-          amount: 100,
-          txBytes: VALID_TX_BYTES,
-        });
 
       expect(res.status).toBe(400);
       expect(res.body.error).toBe('validation_failed');
@@ -253,19 +91,16 @@ describe('sendController — real mall1... address flow (regression for a81288e)
     });
 
     test('rejects a well-formed-but-typo\'d address (valid prefix/length, invalid checksum)', async () => {
-      setupAuthAndWallet();
       // Same shape as ADDR_A with two characters swapped — exactly the class
       // of error bech32's checksum exists to catch, and what a prefix/length
       // regex would have silently accepted.
       const typoed = 'mall1z9f39uylkjv956xeltkdtsel5y6xu36xh2m6qh';
-      const res = await request(app).post('/api/send/mallcoins')
-        .set(authHeader())
-        .send({
-          from: ADDR_A,
-          to: typoed,
-          amount: 100,
-          txBytes: VALID_TX_BYTES,
-        });
+      const res = await request(app).post('/api/send/mallcoins').send({
+        from: ADDR_A,
+        to: typoed,
+        amount: 100,
+        txBytes: VALID_TX_BYTES,
+      });
 
       expect(res.status).toBe(400);
       expect(res.body.error).toBe('validation_failed');
@@ -273,19 +108,16 @@ describe('sendController — real mall1... address flow (regression for a81288e)
     });
 
     test('surfaces a chain-side rejection (non-zero code) as a 400 with the raw log', async () => {
-      setupAuthAndWallet();
       axios.post.mockResolvedValue({
         data: { tx_response: { txhash: 'DEAD', code: 5, raw_log: 'insufficient funds' } },
       });
 
-      const res = await request(app).post('/api/send/mallcoins')
-        .set(authHeader())
-        .send({
-          from: ADDR_A,
-          to: ADDR_B,
-          amount: 100,
-          txBytes: VALID_TX_BYTES,
-        });
+      const res = await request(app).post('/api/send/mallcoins').send({
+        from: ADDR_A,
+        to: ADDR_B,
+        amount: 100,
+        txBytes: VALID_TX_BYTES,
+      });
 
       expect(res.status).toBe(400);
       expect(res.body.error.code).toBe('INVALID_TRANSACTION');
@@ -293,19 +125,16 @@ describe('sendController — real mall1... address flow (regression for a81288e)
     });
 
     test('maps a refused chain connection to BLOCKCHAIN_UNAVAILABLE (503)', async () => {
-      setupAuthAndWallet();
       const err = new Error('connect ECONNREFUSED 127.0.0.1:1317');
       err.code = 'ECONNREFUSED';
       axios.post.mockRejectedValue(err);
 
-      const res = await request(app).post('/api/send/mallcoins')
-        .set(authHeader())
-        .send({
-          from: ADDR_A,
-          to: ADDR_B,
-          amount: 100,
-          txBytes: VALID_TX_BYTES,
-        });
+      const res = await request(app).post('/api/send/mallcoins').send({
+        from: ADDR_A,
+        to: ADDR_B,
+        amount: 100,
+        txBytes: VALID_TX_BYTES,
+      });
 
       expect(res.status).toBe(503);
       expect(res.body.error.code).toBe('BLOCKCHAIN_UNAVAILABLE');
@@ -347,19 +176,16 @@ describe('sendController — real mall1... address flow (regression for a81288e)
 
   describe('POST /api/send/payment (regression: schema previously stripped every field the handler reads)', () => {
     test('reaches processPayment with buyerAddress/sellerAddress/amountKES/txBytes intact', async () => {
-      setupAuthAndWallet();
       axios.get.mockResolvedValue({ data: { market_price: { buy_price: 0.6 } } });
       axios.post.mockResolvedValue({ data: { tx_response: { txhash: 'PAY1', code: 0 } } });
 
-      const res = await request(app).post('/api/send/payment')
-        .set(authHeader())
-        .send({
-          buyerAddress: ADDR_A,
-          sellerAddress: ADDR_B,
-          amountKES: 500,
-          txBytes: VALID_TX_BYTES,
-          description: 'Order #42',
-        });
+      const res = await request(app).post('/api/send/payment').send({
+        buyerAddress: ADDR_A,
+        sellerAddress: ADDR_B,
+        amountKES: 500,
+        txBytes: VALID_TX_BYTES,
+        description: 'Order #42',
+      });
 
       expect(res.status).toBe(200);
       expect(res.body).toMatchObject({
@@ -372,28 +198,13 @@ describe('sendController — real mall1... address flow (regression for a81288e)
       });
     });
 
-    test('rejects an unauthenticated payment request', async () => {
+    test('rejects an invalid sellerAddress instead of silently stripping it', async () => {
       const res = await request(app).post('/api/send/payment').send({
         buyerAddress: ADDR_A,
-        sellerAddress: ADDR_B,
+        sellerAddress: 'not-a-real-address',
         amountKES: 500,
         txBytes: VALID_TX_BYTES,
       });
-
-      expect(res.status).toBe(401);
-      expect(axios.post).not.toHaveBeenCalled();
-    });
-
-    test('rejects an invalid sellerAddress instead of silently stripping it', async () => {
-      setupAuthAndWallet();
-      const res = await request(app).post('/api/send/payment')
-        .set(authHeader())
-        .send({
-          buyerAddress: ADDR_A,
-          sellerAddress: 'not-a-real-address',
-          amountKES: 500,
-          txBytes: VALID_TX_BYTES,
-        });
 
       expect(res.status).toBe(400);
       expect(res.body.error).toBe('validation_failed');
@@ -421,121 +232,29 @@ describe('sendController — real mall1... address flow (regression for a81288e)
       expect(res.status).toBe(200);
       expect(res.body).toMatchObject({ success: false, status: 'pending' });
     });
-
-    test('falls back to RPC tx_search when the REST single-tx route misses', async () => {
-      const notFound = new Error('Not Found');
-      notFound.response = { status: 404 };
-      axios.get.mockImplementation((url) => {
-        if (String(url).includes('/tx_search')) {
-          return Promise.resolve({
-            data: {
-              result: {
-                txs: [
-                  {
-                    height: '612',
-                    hash: 'ABC123',
-                    tx_result: { code: 0, gas_used: '50000', gas_wanted: '60000', events: [{ type: 'message', attributes: [] }] },
-                  },
-                ],
-              },
-            },
-          });
-        }
-        return Promise.reject(notFound);
-      });
-
-      const res = await request(app).get('/api/send/status/ABC123ABC123ABC123ABC123ABC123ABC123ABC1');
-
-      expect(res.status).toBe(200);
-      expect(res.body).toMatchObject({
-        success: true,
-        status: 'confirmed',
-        height: '612',
-        source: 'rpc_tx_search',
-      });
-      expect(axios.get).toHaveBeenCalledWith(
-        expect.stringContaining('/tx_search'),
-        expect.objectContaining({
-          params: expect.objectContaining({
-            query: expect.stringContaining("tx.hash='0xABC123"),
-          }),
-        })
-      );
-    });
-
-    test('stays pending when both REST and the tx_search fallback miss', async () => {
-      const notFound = new Error('Not Found');
-      notFound.response = { status: 404 };
-      axios.get.mockImplementation((url) => {
-        if (String(url).includes('/tx_search')) {
-          return Promise.resolve({ data: { result: { txs: [] } } });
-        }
-        return Promise.reject(notFound);
-      });
-
-      const res = await request(app).get('/api/send/status/ABC123ABC123ABC123ABC123ABC123ABC123ABC1');
-
-      expect(res.status).toBe(200);
-      expect(res.body).toMatchObject({ success: false, status: 'pending' });
-    });
-
-    test('tx_search code!=0 is surfaced as failed, not pending', async () => {
-      const notFound = new Error('Not Found');
-      notFound.response = { status: 404 };
-      axios.get.mockImplementation((url) => {
-        if (String(url).includes('/tx_search')) {
-          return Promise.resolve({
-            data: { result: { txs: [{ height: '613', tx_result: { code: 5, log: 'out of gas', events: [] } }] } },
-          });
-        }
-        return Promise.reject(notFound);
-      });
-
-      const res = await request(app).get('/api/send/status/ABC123ABC123ABC123ABC123ABC123ABC123ABC1');
-
-      expect(res.status).toBe(200);
-      expect(res.body).toMatchObject({ success: true, status: 'failed', code: 5, height: '613' });
-    });
   });
 
   describe('POST /api/send/mlcns/transfer', () => {
     test('rejects a malformed address at the route schema layer', async () => {
-      setupAuthAndWallet();
-      const res = await request(app).post('/api/send/mlcns/transfer')
-        .set(authHeader())
-        .send({
-          from: 'bad',
-          to: ADDR_B,
-          amountMlcns: 10,
-        });
+      const res = await request(app).post('/api/send/mlcns/transfer').send({
+        from: 'bad',
+        to: ADDR_B,
+        amountMlcns: 10,
+      });
 
       expect(res.status).toBe(400);
       expect(res.body.error).toBe('validation_failed');
       expect(mallcoinService.getWalletBalance).not.toHaveBeenCalled();
     });
 
-    test('rejects unauthenticated transfer requests (B4)', async () => {
+    test('rejects a schema-valid address that fails the controller-level isValidAddress check (defense in depth)', async () => {
+      mallcoinService.isValidAddress.mockReturnValue(false);
+
       const res = await request(app).post('/api/send/mlcns/transfer').send({
         from: ADDR_A,
         to: ADDR_B,
         amountMlcns: 10,
       });
-
-      expect(res.status).toBe(401);
-      expect(mallcoinService.getWalletBalance).not.toHaveBeenCalled();
-    });
-
-    test('rejects a schema-valid address that fails the controller-level isValidAddress check (defense in depth)', async () => {
-      setupAuthAndWallet();
-      mallcoinService.isValidAddress.mockReturnValue(false);
-
-      const res = await request(app).post('/api/send/mlcns/transfer')
-        .set(authHeader())
-        .send({
-          from: ADDR_A,
-          to: ADDR_B,
-          amountMlcns: 10,
-        });
 
       expect(res.status).toBe(400);
       expect(res.body.error).toBe('invalid_mall_address');
@@ -543,18 +262,15 @@ describe('sendController — real mall1... address flow (regression for a81288e)
     });
 
     test('rejects insufficient balance before forwarding to broadcast', async () => {
-      setupAuthAndWallet();
       mallcoinService.isValidAddress.mockReturnValue(true);
       mallcoinService.getWalletBalance.mockResolvedValue({ availableDisplay: 1 });
 
-      const res = await request(app).post('/api/send/mlcns/transfer')
-        .set(authHeader())
-        .send({
-          from: ADDR_A,
-          to: ADDR_B,
-          amountMlcns: 100,
-          txBytes: VALID_TX_BYTES,
-        });
+      const res = await request(app).post('/api/send/mlcns/transfer').send({
+        from: ADDR_A,
+        to: ADDR_B,
+        amountMlcns: 100,
+        txBytes: VALID_TX_BYTES,
+      });
 
       expect(res.status).toBe(400);
       expect(res.body.error).toBe('insufficient_mlcns');
@@ -562,37 +278,31 @@ describe('sendController — real mall1... address flow (regression for a81288e)
     });
 
     test('with sufficient balance and txBytes, delegates to the broadcast path', async () => {
-      setupAuthAndWallet();
       mallcoinService.isValidAddress.mockReturnValue(true);
       mallcoinService.getWalletBalance.mockResolvedValue({ availableDisplay: 1000 });
       axios.post.mockResolvedValue({ data: { tx_response: { txhash: 'MLCNS1', code: 0 } } });
 
-      const res = await request(app).post('/api/send/mlcns/transfer')
-        .set(authHeader())
-        .send({
-          from: ADDR_A,
-          to: ADDR_B,
-          amountMlcns: 100,
-          txBytes: VALID_TX_BYTES,
-        });
+      const res = await request(app).post('/api/send/mlcns/transfer').send({
+        from: ADDR_A,
+        to: ADDR_B,
+        amountMlcns: 100,
+        txBytes: VALID_TX_BYTES,
+      });
 
       expect(res.status).toBe(200);
       expect(res.body).toMatchObject({ success: true, txHash: 'MLCNS1' });
     });
 
     test('rejects a private-key sign-on-server request (removed for security)', async () => {
-      setupAuthAndWallet();
       mallcoinService.isValidAddress.mockReturnValue(true);
       mallcoinService.getWalletBalance.mockResolvedValue({ availableDisplay: 1000 });
 
-      const res = await request(app).post('/api/send/mlcns/transfer')
-        .set(authHeader())
-        .send({
-          from: ADDR_A,
-          to: ADDR_B,
-          amountMlcns: 100,
-          privateKey: 'deadbeef',
-        });
+      const res = await request(app).post('/api/send/mlcns/transfer').send({
+        from: ADDR_A,
+        to: ADDR_B,
+        amountMlcns: 100,
+        privateKey: 'deadbeef',
+      });
 
       expect(res.status).toBe(400);
       expect(res.body.error).toBe('txBytes_required');

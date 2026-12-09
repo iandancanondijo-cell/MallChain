@@ -2,26 +2,19 @@ import { useState, useCallback, useEffect } from 'react';
 import { store } from '../../store/store';
 import { useStoreVersion, fmtNum, StatusChip, toast } from '../../components/ui';
 import { useTransactionData } from '../../hooks/useTransactionData';
-import { useTxTypes } from '../../hooks/useTxTypes';
 import { TransactionDetailModal } from './TransactionDetailModal';
-import { AddressIdentity } from '../../components/WalletIdentity';
-import { txIcon, txTimeText, txTitle } from '../../utils/txPresentation';
-import { LoadingState } from '../../components/LoadingState';
 
 /**
  * Task 13.5-13.12: Real transaction history with pagination, filtering, and real-time updates
  * - Fetches real transactions from API
  * - Implements pagination (20 per page)
- * - Supports type filtering by direction (send/receive) and by category, the
- *   options for which are read from GET /api/tx/types rather than hardcoded
- *   here (see hooks/useTxTypes)
+ * - Supports type filtering (send, receive, swap, stake, etc.)
  * - Supports status filtering (pending, confirmed, failed)
  * - Real-time auto-updates via Socket.IO
  */
 export default function WalletHistory() {
   useStoreVersion();
   const st = store.state;
-  const txTypes = useTxTypes();
   const [type, setType] = useState('');
   const [status, setStatus] = useState('');
   const [search, setSearch] = useState('');
@@ -57,34 +50,22 @@ export default function WalletHistory() {
 
   /**
    * Export transactions as CSV
-   *
-   * `type` is the direction and `tx_type` the published category, because a
-   * stake and a transfer both read as 'send' on the first axis alone. An
-   * unknown timestamp exports as blank rather than 1970-01-01, which a
-   * spreadsheet would otherwise silently accept as a date.
    */
   const exportCsv = useCallback(() => {
-    const cell = (value: string | number | undefined | null) => {
-      const text = String(value ?? '').replace(/,/g, ' ');
-      return /["]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
-    };
-    const rows = [['id', 'type', 'tx_type', 'amount', 'asset', 'status', 'from', 'to', 'fee', 'note', 'timestamp', 'block'].join(',')];
+    const rows = [['id', 'type', 'amount', 'asset', 'status', 'to', 'fee', 'note', 'ts'].join(',')];
     transactions.forEach((t) =>
       rows.push(
         [
           t.id,
           t.type,
-          t.txType,
           t.amount,
           t.asset,
           t.status,
-          t.from || '',
           t.to || '',
           t.fee || '',
-          t.note || '',
-          t.ts > 0 ? new Date(t.ts).toISOString() : '',
-          t.blockNumber ?? '',
-        ].map(cell).join(',')
+          (t.note || '').replace(/,/g, ' '),
+          new Date(t.ts).toISOString(),
+        ].join(',')
       )
     );
     const blob = new Blob([rows.join('\n')], { type: 'text/csv' });
@@ -96,10 +77,32 @@ export default function WalletHistory() {
     toast('Transaction history exported as CSV');
   }, [transactions]);
 
+  /**
+   * Task 13.13: Loading skeleton for transactions
+   */
+  const TransactionSkeleton = () => (
+    <div className="list-row" style={{ opacity: 0.5 }}>
+      <span style={{ fontSize: 15 }}>⋯</span>
+      <div className="grow">
+        <div style={{ backgroundColor: 'var(--bg-2)', height: '16px', borderRadius: '4px', width: '200px' }} />
+        <div
+          style={{
+            backgroundColor: 'var(--bg-2)',
+            height: '12px',
+            borderRadius: '4px',
+            width: '150px',
+            marginTop: '8px',
+          }}
+        />
+      </div>
+      <div style={{ backgroundColor: 'var(--bg-2)', height: '20px', borderRadius: '4px', width: '80px' }} />
+    </div>
+  );
+
   return (
     <div>
       <div className="view-head">
-        <h1 className="text-gradient">Transaction history</h1>
+        <h1>Transaction history</h1>
         <span className="sub">{total} transactions</span>
         <button className="btn btn-ghost btn-sm" onClick={exportCsv} disabled={transactions.length === 0}>
           ⬇ Export CSV
@@ -108,37 +111,20 @@ export default function WalletHistory() {
 
       {/* Task 13.13: Error message */}
       {error && (
-        <div className="card card-glow bg-gradient-card" style={{ backgroundColor: 'var(--red-dark)', borderColor: 'var(--red)', padding: '16px', marginBottom: '16px' }}>
+        <div className="card" style={{ backgroundColor: 'var(--red-dark)', borderColor: 'var(--red)', padding: '16px', marginBottom: '16px' }}>
           <div style={{ color: 'var(--red)', fontSize: '13px' }}>⚠ {error}</div>
         </div>
       )}
 
-      {/* Task 13.8-13.9: Filters. The category options come from
-          GET /api/tx/types — the same table /api/tx/history classifies rows
-          with — so the filter cannot offer a category the server would answer
-          an empty page for, and a new module's transactions become filterable
-          as soon as the backend classifies them. */}
+      {/* Task 13.8-13.9: Filters. Type is limited to send/receive — this
+          history endpoint reads generic bank-transfer events only, so it
+          can never actually classify a tx as swap/stake/reward/etc; Swap
+          and Staking each have their own dedicated history views. */}
       <div className="filter-row" style={{ flexWrap: 'wrap', gap: 8 }}>
-        <select className="input" value={type} onChange={(e) => { setType(e.target.value); setPage(1); }} aria-label="Filter by transaction type">
+        <select className="input" value={type} onChange={(e) => { setType(e.target.value); setPage(1); }}>
           <option value="">All types</option>
-          <optgroup label="Direction">
-            {txTypes.directions.map((direction) => (
-              <option key={direction} value={direction}>
-                {direction === 'send' ? 'Sent by this wallet' : 'Received by this wallet'}
-              </option>
-            ))}
-          </optgroup>
-          {txTypes.types.length > 0 && (
-            <optgroup label="Category">
-              {txTypes.types
-                .filter((entry) => !txTypes.directions.includes(entry.value))
-                .map((entry) => (
-                  <option key={entry.value} value={entry.value} title={entry.description}>
-                    {entry.label}
-                  </option>
-                ))}
-            </optgroup>
-          )}
+          <option value="send">Send</option>
+          <option value="receive">Receive</option>
         </select>
         <select className="input" value={status} onChange={(e) => { setStatus(e.target.value); setPage(1); }}>
           <option value="">All statuses</option>
@@ -186,9 +172,13 @@ export default function WalletHistory() {
         )}
       </div>
 
-      <div className="card card-glow bg-gradient-card stagger" aria-busy={loading && transactions.length === 0} aria-label={loading && transactions.length === 0 ? 'Loading transactions' : undefined}>
+      <div className="card" aria-busy={loading && transactions.length === 0} aria-label={loading && transactions.length === 0 ? 'Loading transactions' : undefined}>
         {loading && transactions.length === 0 ? (
-          <LoadingState fill />
+          <>
+            {[1, 2, 3, 4, 5].map((i) => (
+              <TransactionSkeleton key={i} />
+            ))}
+          </>
         ) : transactions.length === 0 ? (
           <div className="empty" style={{ color: 'var(--txt-3)', padding: 26, textAlign: 'center' }}>
             No transactions yet — send or receive MALL to get started.
@@ -196,12 +186,7 @@ export default function WalletHistory() {
         ) : (
           <>
             {/* Task 13.6: Display only real transactions */}
-            {transactions.map((t) => {
-              // The row's other side: a received tx came *from* someone,
-              // everything else went *to* someone. Swap/stake records carry a
-              // `to` when they have one at all.
-              const party = t.type === 'receive' ? t.from : (t.to || t.from);
-              return (
+            {transactions.map((t) => (
               <div
                 key={t.id}
                 className="list-row"
@@ -210,33 +195,27 @@ export default function WalletHistory() {
                 onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = 'var(--bg-2)')}
                 onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
               >
-                <span style={{ fontSize: 15 }} title={t.txTypeLabel}>{txIcon(t)}</span>
+                <span style={{ fontSize: 15 }}>
+                  {t.type === 'send' ? '➤' : t.type === 'receive' ? '⬇' : t.type === 'swap' ? '⇄' : t.type === 'stake' ? '📌' : '✦'}
+                </span>
                 <div className="grow">
                   <div className="t">
-                    {txTitle(t)} · {fmtNum(t.amount)} {t.asset}
+                    {t.type} · {fmtNum(t.amount)} {t.asset}
                   </div>
                   <div className="m mono">
-                    {t.note
-                      ? t.note
-                      : party
-                        ? <AddressIdentity address={party} label={t.type === 'receive' ? 'From' : 'To'} size={18} />
-                        // No counterparty on this record at all — the hash is
-                        // the only thing left that identifies it.
-                        : (t.hash?.slice(0, 8) || '')}
-                    {' · '}{txTimeText(t.ts)}
+                    {t.note || t.to || t.from || t.hash?.slice(0, 8) || ''} · {new Date(t.ts).toLocaleString()}
                   </div>
                 </div>
                 <StatusChip status={t.status} />
               </div>
-              );
-            })}
+            ))}
           </>
         )}
       </div>
 
       {/* Task 13.7: Pagination controls */}
       {totalPages > 1 && (
-        <div className="card card-glow bg-gradient-card" style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '8px', padding: '16px' }}>
+        <div className="card" style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '8px', padding: '16px' }}>
           <button
             className="btn btn-ghost btn-sm"
             onClick={() => setPage(Math.max(1, page - 1))}
@@ -262,7 +241,6 @@ export default function WalletHistory() {
         transactionId={selectedTxId || ''}
         isOpen={selectedTxId !== null}
         onClose={() => setSelectedTxId(null)}
-        address={st.wallet.address}
       />
     </div>
   );
