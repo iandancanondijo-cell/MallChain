@@ -23,14 +23,18 @@ set -u
 REPO=/home/elle_bryson/Documents/MarketplaceBlockchain-Mallchain
 GUARD="$REPO/scripts/health-guard.sh"
 
-# Which checkout the API and the frontend are restarted from. This is the one
-# line to change when the working branch moves: the two worktrees in this repo
-# are not ancestors of each other, so a guard that keeps starting :4000 from the
-# older snapshot serves code without the newer routes and every fresh feature
-# looks broken (`Cannot GET /api/...`) while health still reports 200.
-# See the CHAIN_ROOT/SERVICES_ROOT header in health-guard.sh — the chain binary
-# and its data home deliberately stay at $REPO.
-export SERVICES_ROOT=${SERVICES_ROOT:-/home/elle_bryson/Documents/mallchain-main-56caea3e}
+# Which checkout the API and the frontend are restarted from used to be resolved
+# here as well — duplicated from health-guard.sh, and that duplication was itself a
+# bug: the two lists drifted, and on 2026-12-02 both pointed at
+# .../mallchain-main-56caea3e after the working tree had been renamed to
+# ....archived-20261202. The guard then found no backend/ under the dead path,
+# killed the healthy API and vite, and failed to restart them — a real outage on
+# every pass. Resolution now lives in exactly one place (health-guard.sh, which
+# prefers the cwd of the process already serving :4000 over any hardcoded path), so
+# this wrapper only passes an override through when the operator sets one.
+#
+# Export SERVICES_ROOT=$PWD if you ever want the guard to follow a specific tree.
+if [ -n "${SERVICES_ROOT:-}" ]; then export SERVICES_ROOT; fi
 MODE=${1:-cron}
 LOG=/tmp/health-guard-$MODE.log
 MAX_BYTES=2000000
@@ -45,13 +49,16 @@ pass() {
   local label=$1 wait=$2
   {
     echo "=== $(date -u '+%Y-%m-%d %H:%M:%SZ') health-guard $label (BOOT_WAIT=$wait) ==="
-    # --foreground: on timeout only the guard shell is signalled. Without it
-    # timeout kills the whole process group, which includes the nohup'd services
-    # this pass just started. 900s is far above the worst boot pass (~6 min).
+    # --foreground: on timeout only the guard shell is signalled. That used to be
+    # the dangerous option, because the guard also owned the lock fd and any child
+    # still running at that moment (a hung mongosh, the indexer's node query) kept
+    # the flock for its whole life. It is safe again now that the lock lives in a
+    # holder process that watches for the guard's death and releases immediately.
     BOOT_WAIT=$wait timeout --foreground -k 30 900 bash "$GUARD" 2>&1
     echo "--- exit $? ---"
   } >> "$LOG"
 }
+
 
 rotate
 case "$MODE" in

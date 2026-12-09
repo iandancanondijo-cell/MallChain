@@ -156,8 +156,10 @@ func (k *Keeper) GetParams(ctx context.Context) types.Params {
 	return p
 }
 
-// GetConversionRateBounds returns the min and max allowed conversion rates
-// (fixed-point, 6 decimals) for dynamic rate validation.
+// GetConversionRateBounds returns the min and max conversion rates a
+// MsgConvertToMallcoin's proposed_rate may carry. Both are in the same
+// 6-decimal fixed-point scale as the rate itself (1 MLCNS per MLPTS =
+// 1_000_000), so the defaults 1_000 and 100_000_000 are 0.001 and 100.
 func (k *Keeper) GetConversionRateBounds(ctx context.Context) (minRate uint64, maxRate uint64) {
 	p, err := k.Params.Get(ctx)
 	if err != nil {

@@ -19,6 +19,10 @@
 # service is down and start it twice — worst case a second `marketplaced` node on
 # the same home dir, which wedges the chain. An exclusive lock makes any second
 # invocation exit immediately instead of racing the first.
+#
+# The lock is held by a detached holder process, NOT by this shell's fd table.
+# Read the LOCK section below before changing it — the previous design leaked the
+# lock to every child and silently disabled the healer.
 set -u
 
 # Two roots, because the repo has two git worktrees checked out side by side.
@@ -37,7 +41,38 @@ set -u
 # endpoints answered `Cannot GET /api/...` no matter how many times they were
 # verified. Override with an env var if the working checkout moves again.
 CHAIN_ROOT=${CHAIN_ROOT:-/home/elle_bryson/Documents/MarketplaceBlockchain-Mallchain}
-SERVICES_ROOT=${SERVICES_ROOT:-/home/elle_bryson/Documents/mallchain-main-56caea3e}
+# Resolve to a tree that actually exists (2026-12-02 outage, hardened 2026-12-03).
+# This default used to point at .../mallchain-main-56caea3e, which has since been
+# renamed to ....archived-20261202. Because the cwd check below is a raw string
+# compare, leaving it stale made the guard pkill the healthy API and vite (serving
+# from the archived tree) every pass and then fail to restart them.
+#
+# The candidate list fixed that one rename but not the class of failure: any future
+# move of the working checkout re-creates it, and the guard's own cwd test is
+# strictly less informed than the process already holding :4000. So resolve in
+# this order — explicit env override, then the cwd of the live API process, then
+# the known candidates — and hard-fail rather than act if none has a backend/.
+# Deriving the root from the running service means a renamed tree is adopted, not
+# killed: the guard now follows the stack instead of overwriting it.
+if [ -z "${SERVICES_ROOT:-}" ]; then
+  for _p in $(pgrep -f 'node src/index\.js' 2>/dev/null); do
+    _cwd=$(readlink "/proc/$_p/cwd" 2>/dev/null) || continue
+    case "$_cwd" in */backend) if [ -d "${_cwd%/backend}/mallchain-os-v14" ]; then
+      SERVICES_ROOT=${_cwd%/backend}; break; fi ;; esac
+  done
+fi
+if [ -z "${SERVICES_ROOT:-}" ]; then
+  for _cand in \
+    /home/elle_bryson/Documents/mallchain-main-56caea3e \
+    /home/elle_bryson/Documents/mallchain-main-56caea3e.archived-20261202; do
+    if [ -d "$_cand/backend" ]; then SERVICES_ROOT=$_cand; break; fi
+  done
+fi
+if [ -z "${SERVICES_ROOT:-}" ] || [ ! -d "$SERVICES_ROOT/backend" ]; then
+  echo "FATAL: SERVICES_ROOT '$SERVICES_ROOT' has no backend/ — refusing to run so a stale path cannot take the API down" >&2
+  exit 1
+fi
+
 # Kept as an alias for the chain-side callers below; never repoint this to
 # SERVICES_ROOT unless build/marketplaced + blockchain_working exist there too.
 REPO=$CHAIN_ROOT
@@ -46,43 +81,63 @@ EXPLORER_ROOT=${EXPLORER_ROOT:-$CHAIN_ROOT}
 MONGO_DBPATH=/home/elle_bryson/mongodb-data
 STATUS=0
 
-# fd 9 must NOT be handed to the services we start: an inherited open fd keeps
-# the flock held for the lifetime of that process, so after the first pass that
-# launched a long-lived service, every later scheduled pass found the lock "held"
-# and exited 0 having checked nothing. Verified 2026-11-11: marketplaced, mongod,
-# redis-server and the explorer all still had fd 9 -> /tmp/health-guard.lock open,
-# and /tmp/health-guard-cron.log was a run of "another health-guard pass holds the
-# Every launch below therefore ends in `9>&-`.
+# THE LOCK MUST NOT LIVE IN THIS SHELL'S FD TABLE (2026-12-03, third occurrence).
 #
-# The path is versioned rather than reused: services started before this fix are
-# still alive and still hold a locked fd on /tmp/health-guard.lock, and a flock
-# cannot be taken away from a running process without restarting it (restarting
-# the producing validator is exactly what this script must never do). Moving to a
-# fresh file makes the next scheduled pass actually run again, while the `9>&-`
-# above guarantees it can never be silenced the same way.
-# Liveness beats strict exclusion (2026-12-01 incident): a pass whose launcher is
-# killed (agent tool timeout, closed session) can survive as orphaned wait4-ing
-# subshells that hold $LOCK for their whole lifetime, and every later pass then
-# exits with "another pass holds the lock" — the healer silently off again. A
-# flock cannot be taken from a live process, so if the holder has not touched the
-# heartbeat for STALE_AFTER seconds it is wedged: move to a fresh versioned inode
-# and heal anyway. Duplicate starts are covered by the pgrep checks below.
-LOCK=/tmp/health-guard.lock.v2
-HB=/tmp/health-guard.heartbeat
-STALE_AFTER=${STALE_AFTER:-900}
-exec 9>"$LOCK" || exit 0
+# The previous form was `exec 9>"$LOCK"; flock -n 9`, and every child of this shell
+# inherited that open fd. So when a pass was killed mid-flight — an agent Bash-tool
+# timeout, the wrapper's `timeout --foreground`, a closed session — only the guard
+# shell died. Whatever it was waiting on at the time survived and kept the flock:
+# a hung `mongosh --eval` (there was no timeout on it), the indexer's `node -e`
+# PostgreSQL query, or a plain async subshell. From then on every scheduled pass
+# found $LOCK held. Proven A/B on 2026-12-03: kill a guard that owns fd 9 -> the
+# lock stays HELD indefinitely; kill one that handed the lock to a holder -> the
+# lock is FREE within ~2s while its `sleep 60` children are still running.
+#
+# The damage was silent: /tmp/health-guard-cron.log shows 27 "skipping this run"
+# passes and 18 "took fresh lock /tmp/health-guard.lock.v2.<ts>" lines — the heartbeat
+# fallback only fires after STALE_AFTER=900s, which is longer than nothing but
+# shorter than the 1200s those skips added up to. Net effect: the healer ran every
+# *other* pass (once per 20 min instead of 10) and leaked a new lock file each time.
+#
+# Fix: take the flock on fd 9 to get an authoritative, synchronous answer, then
+# hand the resulting open file description to a detached holder and close fd 9 here.
+# A flock belongs to the open file description, not the process, so the holder keeps
+# it while this shell owns nothing that a service or probe can inherit. The holder
+# polls for the guard's death and releases within a second, so a killed pass can no
+# longer blind the next one. No versioned inodes, no heartbeat arithmetic.
+LOCK=/tmp/health-guard.lock
+GPID=$$
+exec 9<>"$LOCK" || exit 0
 if ! flock -n 9; then
-  age=$(( $(date +%s) - $(stat -c %Y "$HB" 2>/dev/null || echo 0) ))
-  if [ "$age" -lt "$STALE_AFTER" ]; then
-    echo "OK guard (another health-guard pass holds $LOCK; skipping this run)"
-    exit 0
-  fi
-  LOCK="$LOCK.$(date +%s)"
-  exec 9>"$LOCK" || exit 0
-  flock -n 9 || { echo "OK guard (fresh lock $LOCK also held; skipping this run)"; exit 0; }
-  echo "WARN guard (previous holder idle ${age}s; took fresh lock $LOCK and continued)"
+  echo "OK guard (another health-guard pass holds $LOCK; skipping this run)"
+  exit 0
 fi
+(
+  # Watch for the guard's death without forking a probe per second: read the
+  # process state with bash builtins only. A zombie must count as dead — kill -0
+  # succeeds on one, and if the parent never reaps it this holder would sit on the
+  # lock forever, which is the exact failure being fixed.
+  while :; do
+    IFS= read -r _line </proc/$GPID/stat 2>/dev/null || break
+    _st=${_line##*) }
+    _st=${_st%% *}
+    [ "$_st" = Z ] && break
+    # `9>&-` because the holder legitimately has the lock fd and a child that
+    # outlived it would reproduce the original bug (the test harness caught two
+    # one-second sleeps holding it).
+    sleep 1 9>&-
+  done
+) &
+HOLDER=$!
+exec 9>&-
+# Belt and braces: release on any normal or signalled exit, and make sure the
+# holder cannot outlive us if this shell is stopped rather than killed.
+cleanup_guard() { kill "$HOLDER" 2>/dev/null; }
+trap cleanup_guard EXIT
+trap 'cleanup_guard; exit 143' TERM INT
+HB=/tmp/health-guard.heartbeat
 touch "$HB"
+
 
 # Cold-boot patience (2026-11-09): after a power loss the node has to replay
 # blocks before :26657 answers, and systemd takes a minute to bring the tunnel
@@ -93,9 +148,21 @@ BOOT_WAIT=${BOOT_WAIT:-1}
 
 say() { echo "$@"; }
 
+# ---------------------------------------------------------------- Process lookup
+# Anchor every pattern on argv. An unanchored `pgrep -f "node src/index.js"` also
+# matches any shell, editor, test run or agent whose command text merely mentions
+# that path — and the `pkill -f` built on it killed those too (the indexer pattern
+# made the same mistake on 2026-12-01 and took out the invoking shell). Match the
+# executable itself instead: a shell's argv starts with bash/sh, not with `node`.
+api_pids() { pgrep -f '^node .*src/index\.js$' 2>/dev/null; }
+
 # ------------------------------------------------------------------ MongoDB
 check_mongo() {
-  if mongosh --port 27020 --quiet --eval 'rs.status().ok' >/dev/null 2>&1; then
+  # Every mongosh call is bounded (2026-12-03): an unguarded `mongosh --eval`
+  # against a mongod that is up but wedged blocks for as long as the driver
+  # retries. That hung process is precisely what used to inherit the lock fd and
+  # keep it after the pass above it was killed.
+  if timeout 10 mongosh --port 27020 --quiet --eval 'rs.status().ok' >/dev/null 2>&1; then
     say "OK mongo (rs0 mallchain :27020, persistent dbpath)"
     return
   fi
@@ -103,16 +170,16 @@ check_mongo() {
   if ! pgrep -f "mongod.*27020" >/dev/null; then
     mkdir -p "$MONGO_DBPATH"
     mongod --replSet mallchain --port 27020 --dbpath "$MONGO_DBPATH" \
-           --logpath /tmp/mongo-rs.log --bind_ip 127.0.0.1 --fork >/dev/null 2>&1 9>&-
+           --logpath /tmp/mongo-rs.log --bind_ip 127.0.0.1 --fork >/dev/null 2>&1 </dev/null
   fi
   for i in $(seq 1 15); do
-    if mongosh --port 27020 --quiet --eval 'rs.status().ok' >/dev/null 2>&1; then break; fi
+    if timeout 10 mongosh --port 27020 --quiet --eval 'rs.status().ok' >/dev/null 2>&1; then break; fi
     if [ "$i" = 1 ]; then
-      mongosh --port 27020 --quiet --eval "try { rs.initiate() } catch(e) { rs.status() }" >/dev/null 2>&1
+      timeout 15 mongosh --port 27020 --quiet --eval "try { rs.initiate() } catch(e) { rs.status() }" >/dev/null 2>&1
     fi
     sleep 2
   done
-  if mongosh --port 27020 --quiet --eval 'rs.status().ok' >/dev/null 2>&1; then
+  if timeout 10 mongosh --port 27020 --quiet --eval 'rs.status().ok' >/dev/null 2>&1; then
     say "REPAIRED mongo (replset restarted on :27020)"
   else
     say "FAILED mongo — not responding on :27020; check /tmp/mongo-rs.log (dbpath $MONGO_DBPATH)"
@@ -120,15 +187,16 @@ check_mongo() {
   fi
 }
 
+
 # -------------------------------------------------------------------- Redis
 check_redis() {
-  if redis-cli ping 2>/dev/null | grep -q PONG; then
+  if timeout 5 redis-cli ping 2>/dev/null | grep -q PONG; then
     say "OK redis (:6379)"
     return
   fi
-  pgrep -x redis-server >/dev/null || redis-server --daemonize yes --logfile /tmp/redis.log >/dev/null 2>&1 9>&-
-  for i in $(seq 1 10); do redis-cli ping 2>/dev/null | grep -q PONG && break; sleep 1; done
-  if redis-cli ping 2>/dev/null | grep -q PONG; then
+  pgrep -x redis-server >/dev/null || redis-server --daemonize yes --logfile /tmp/redis.log >/dev/null 2>&1 </dev/null
+  for i in $(seq 1 10); do timeout 5 redis-cli ping 2>/dev/null | grep -q PONG && break; sleep 1; done
+  if timeout 5 redis-cli ping 2>/dev/null | grep -q PONG; then
     say "REPAIRED redis"
   else
     say "FAILED redis — not responding on :6379 (background workers/crons need it)"
@@ -149,7 +217,7 @@ check_chain() {
     pgrep -x marketplaced >/dev/null || {
       cd "$REPO" && nohup "$REPO/build/marketplaced" start \
         --home "$REPO/blockchain_working" --minimum-gas-prices "0.01stake" \
-        > /tmp/chain.log 2>&1 9>&- &
+        > /tmp/chain.log 2>&1 </dev/null &
     }
     for i in $(seq 1 $((20 * BOOT_WAIT))); do h1=$(chain_height); [ -n "$h1" ] && break; sleep 2; done
     if [ -z "$h1" ]; then
@@ -178,33 +246,48 @@ backend_health() {
 }
 
 check_backend() {
-  local code
+  local code p right="" wrong=""
   code=$(backend_health)
   # A 200 from the WRONG checkout is the failure mode this guard used to hide:
   # the legacy worktree answers /api/health perfectly while every newer route
   # 404s. So the cwd of the process holding the port decides, not just the code.
-  local wrong
-  wrong=$(pgrep -f "node src/index.js" | while read -r p; do
-    [ "$(readlink /proc/$p/cwd 2>/dev/null)" = "$SERVICES_ROOT/backend" ] || echo "$p"
-  done)
-  if [ -n "$wrong" ]; then
-    say "REPAIRING backend (running from a stale checkout: $(readlink /proc/$(echo "$wrong" | head -1)/cwd 2>/dev/null); restarting from $SERVICES_ROOT/backend)"
-    pkill -f "node src/index.js" 2>/dev/null
+  wrong=""
+  for p in $(api_pids); do
+    if [ "$(readlink "/proc/$p/cwd" 2>/dev/null)" = "$SERVICES_ROOT/backend" ]; then
+      right="$right $p"
+    else
+      wrong="$wrong $p"
+    fi
+  done
+  if [ -n "${wrong// /}" ]; then
+    say "REPAIRING backend (running from a stale checkout: $(readlink "/proc/$(echo $wrong | awk '{print $1}')/cwd" 2>/dev/null); restarting from $SERVICES_ROOT/backend)"
+    # These exact PIDs only — never `pkill -f "node src/index.js"`, which reaches
+    # any unrelated process whose command line happens to contain that string.
+    kill $wrong 2>/dev/null
     sleep 3
-    code=000
+    # Re-probe instead of assuming damage: when a leftover from another worktree
+    # shares the box with a healthy API, removing the leftover IS the whole repair.
+    # Forcing code=000 here restarted the correct process too, which is how a pass
+    # could take a working :4000 down on an otherwise healthy stack.
+    code=$(backend_health)
+    if [ "$code" = "200" ] && [ -n "${right// /}" ]; then
+      say "OK backend (:4000 health 200 from $SERVICES_ROOT/backend; stale process removed, nothing restarted)"
+      return
+    fi
+    [ "$code" = "200" ] && code=000
   fi
   if [ "$code" = "200" ]; then
     say "OK backend (:4000 health 200)"
     return
   fi
-  pgrep -f "node src/index.js" >/dev/null && {
+  [ -n "$(api_pids)" ] && {
     # process alive but unhealthy — give it a moment, then restart it
     sleep 5
     code=$(backend_health)
     if [ "$code" = "200" ]; then say "OK backend (recovered without restart)"; return; fi
-    pkill -f "node src/index.js" 2>/dev/null; sleep 3
+    kill $(api_pids) 2>/dev/null; sleep 3
   }
-  cd "$SERVICES_ROOT/backend" && nohup node src/index.js > /tmp/backend.log 2>&1 9>&- &
+  cd "$SERVICES_ROOT/backend" && nohup node src/index.js > /tmp/backend.log 2>&1 </dev/null &
   for i in $(seq 1 30); do
     code=$(backend_health); [ "$code" = "200" ] && break; sleep 4
   done
@@ -219,8 +302,8 @@ check_backend() {
   if grep -q "Background workers started" /tmp/backend.log; then
     say "REPAIRED backend (health 200, background workers active)"
   else
-    pkill -f "node src/index.js" 2>/dev/null; sleep 3
-    cd "$SERVICES_ROOT/backend" && nohup node src/index.js > /tmp/backend.log 2>&1 9>&- &
+    kill $(api_pids) 2>/dev/null; sleep 3
+    cd "$SERVICES_ROOT/backend" && nohup node src/index.js > /tmp/backend.log 2>&1 </dev/null &
     for i in $(seq 1 30); do
       code=$(backend_health); [ "$code" = "200" ] && break; sleep 4
     done
@@ -234,6 +317,7 @@ check_backend() {
   fi
 }
 
+
 # --------------------------------------------------------------- Explorer
 check_explorer() {
   # Probe the real stats endpoint (root returns 404 and the indexer can be
@@ -242,8 +326,11 @@ check_explorer() {
     say "OK explorer (:4100)"
     return
   fi
-  if ! pgrep -f "explorer.*server.js" >/dev/null && ! ss -tln 2>/dev/null | grep -q ':4100'; then
-    cd "$EXPLORER_ROOT/explorer/backend" && nohup node server.js >> /tmp/explorer.log 2>&1 9>&- &
+  # The explorer's argv is literally `node server.js` — the old pattern asked for
+  # "explorer" in it, so it never matched and the liveness test silently fell back
+  # to the port check alone. Match the real argv; the :4100 probe still gates it.
+  if ! pgrep -f '^node server\.js$' >/dev/null && ! ss -tln 2>/dev/null | grep -q ':4100'; then
+    cd "$EXPLORER_ROOT/explorer/backend" && nohup node server.js >> /tmp/explorer.log 2>&1 </dev/null &
   fi
   for i in $(seq 1 10); do
     curl -s --max-time 5 http://127.0.0.1:4100/api/explorer/stats 2>/dev/null | grep -q '"success":true' && break
@@ -257,25 +344,147 @@ check_explorer() {
   fi
 }
 
+# --------------------------------------------------- Explorer indexer
+# server.js only exports helpers; it never starts the indexer. On 2026-12-01
+# that meant no `node indexer.js` process at all: PostgreSQL sat frozen at
+# block 80,015 while the chain passed 112k, and /api/explorer/stats still
+# answered success, so the explorer looked healthy with 32k blocks missing.
+# The indexer is a long-running loop, and its emit target is the API on :4100,
+# so it starts only after check_explorer and is probed by indexed height —
+# TCP liveness would have missed the entire failure.
+explorer_index_head() {
+  # Bounded (2026-12-03): this node process talks to PostgreSQL with no timeout of
+  # its own. When pg was slow it hung, the guard hung waiting on the command
+  # substitution, the wrapper's `timeout --foreground` killed only the guard shell,
+  # and the orphaned node kept the flock — the exact leak the holder above exists
+  # to make impossible. 25s is well past a healthy query on this box.
+  ( cd "$EXPLORER_ROOT/explorer/backend" 2>/dev/null || exit 1
+    DOTENV_CONFIG_QUIET=true timeout 25 node -e 'require("dotenv").config();
+      const p=require("./db");
+      p.query("select coalesce(max(height),0)::bigint as h from blocks")
+       .then(r=>{console.log(String(r.rows[0].h));process.exit(0)})
+       .catch(e=>{console.error(e.message);process.exit(1)})' 2>/dev/null \
+    | grep -E '^[0-9]+$' | tail -1 )
+}
+
+
+check_explorer_indexer() {
+  local head chain_h lag started=0
+  # Same stale-checkout trap as the backend and dev server: a leftover indexer
+  # from the other worktree would write into the wrong database, or fail to
+  # load its modules at all.
+  local wrong
+  # Anchored on purpose: a bare `pgrep -f "node indexer.js"` also matches any
+  # shell, editor or agent whose command text merely mentions that string, and
+  # the repair below would then kill the wrong process (observed 2026-12-01:
+  # it took out the invoking shell). ^...$ requires the exact argv.
+  wrong=$(pgrep -f '^node indexer\.js$' | while read -r p; do
+    [ "$(readlink /proc/$p/cwd 2>/dev/null)" = "$EXPLORER_ROOT/explorer/backend" ] || echo "$p"
+  done)
+  if [ -n "$wrong" ]; then
+    say "REPAIRING explorer-indexer (running from stale checkout $(readlink /proc/$(echo "$wrong" | head -1)/cwd 2>/dev/null); restarting)"
+    kill $wrong 2>/dev/null
+    sleep 2
+  fi
+  if ! pgrep -f '^node indexer\.js$' >/dev/null; then
+    # Launch detached: `</dev/null` so it cannot keep the pass's stdin open, and a
+    # top-level `cd ... && nohup ... &`. Do NOT wrap it in `( ... & )` — verified
+    # 2026-12-01 that the parenthesised form leaves a lingering bash subshell behind,
+    # which is how this guard went silent once already. It can no longer take the
+    # lock with it (the lock now lives in the holder process, not in this shell's fd
+    # table), but a stray subshell still pollutes the process list the next pass
+    # greps, so keep the launch shape as written.
+    cd "$EXPLORER_ROOT/explorer/backend" || true
+    EXPLORER_EMIT_API_URL="http://127.0.0.1:4100/internal/emit" \
+      nohup node indexer.js > /tmp/explorer-indexer.log 2>&1 </dev/null &
+    for i in $(seq 1 10); do
+      pgrep -f '^node indexer\.js$' >/dev/null && break
+      sleep 1
+    done
+    if ! pgrep -f '^node indexer\.js$' >/dev/null; then
+      say "FAILED explorer-indexer — could not start; check /tmp/explorer-indexer.log"
+      STATUS=1
+      return
+    fi
+    started=1
+  fi
+  head=$(explorer_index_head)
+  chain_h=$(chain_height)
+  chain_h=${chain_h:-$head}
+  if [ -z "$head" ]; then
+    say "WARN explorer-indexer (process alive but PostgreSQL unreadable; check /tmp/explorer-indexer.log)"
+    return
+  fi
+  lag=$(( chain_h - head ))
+  [ "$lag" -lt 0 ] && lag=0
+  if [ "$started" = "1" ]; then
+    say "REPAIRED explorer-indexer (started; head $head, chain $chain_h, $lag behind — catching up)"
+  elif [ "$lag" -le 50 ]; then
+    say "OK explorer-indexer (head $head, chain $chain_h)"
+  else
+    say "OK explorer-indexer (catching up: head $head, chain $chain_h, $lag behind)"
+  fi
+}
+
 # ------------------------------------------------------------- Dev server
+# Is this pid the `npm run dev` / `sh -c vite` launcher, or a supervisor that
+# merely happens to have adopted the orphan? Only the launcher may be torn down.
+# Found while testing the stale-vite branch (2026-12-03): a vite detached with
+# setsid is reparented to systemd --user, which is this machine's subreaper, and
+# a `ppid != 1` test alone would have sent it SIGTERM — taking every user service
+# (mongod, the tunnel, this session) down with it.
+is_npm_launcher() {
+  local cmd
+  [ -n "$1" ] && [ "$1" != 1 ] || return 1
+  cmd=$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null) || return 1
+  case "$cmd" in
+    *'npm run dev'* | *'npm-cli.js'*'run dev'* | *'sh -c vite'*) return 0 ;;
+  esac
+  return 1
+}
+
 check_devserver() {
   # Same stale-checkout trap as the backend: :5173 answers for any vite, and a
   # vite started from the other worktree serves that branch's source.
-  local wrong
-  wrong=$(pgrep -f '\.bin/vite' | while read -r p; do
-    [ "$(readlink /proc/$p/cwd 2>/dev/null)" = "$SERVICES_ROOT/mallchain-os-v14" ] || echo "$p"
-  done)
-  if [ -n "$wrong" ]; then
-    say "REPAIRING devserver (vite serving a stale checkout: $(readlink /proc/$(echo "$wrong" | head -1)/cwd 2>/dev/null); restarting from $SERVICES_ROOT/mallchain-os-v14)"
-    kill $wrong 2>/dev/null
-    # vite's esbuild/npm parent has to go too or the port stays claimed
-    pkill -f 'npm run dev' 2>/dev/null
+  local right="" wrong="" p pp
+  wrong=""
+  for p in $(pgrep -f '\.bin/vite$' 2>/dev/null); do
+    if [ "$(readlink /proc/$p/cwd 2>/dev/null)" = "$SERVICES_ROOT/mallchain-os-v14" ]; then
+      right="$right $p"
+    else
+      wrong="$wrong $p"
+    fi
+  done
+  if [ -n "${wrong// /}" ]; then
+    say "REPAIRING devserver (vite serving a stale checkout: $(readlink /proc/$(echo $wrong | awk '{print $1}')/cwd 2>/dev/null); restarting from $SERVICES_ROOT/mallchain-os-v14)"
+    # Kill vite and its own parent, not every `npm run dev` on the box: the
+    # unanchored pattern also matched the agent/editor shell that invoked the
+    # guard, and killing that is how a pass lost its stdin mid-run. The parent has
+    # to go or the port stays claimed by npm's esbuild tree.
+    for p in $wrong; do
+      pp=$(awk '{print $4}' "/proc/$p/stat" 2>/dev/null)
+      kill "$p" 2>/dev/null
+      # The parent has to go or npm keeps the port tree alive — but only if it is
+      # genuinely the launcher, and only if it belongs to the stale checkout.
+      if is_npm_launcher "$pp" && \
+         [ "$(readlink "/proc/$pp/cwd" 2>/dev/null)" = "$(readlink "/proc/$p/cwd" 2>/dev/null)" ]; then
+        kill "$pp" 2>/dev/null
+      fi
+    done
     sleep 4
+    # Same re-probe as the backend: if a vite from the live tree is already serving
+    # :5173, deleting the stale one is the repair. Falling through here started a
+    # second vite, which silently takes :5174 and leaves the browser on the tree the
+    # guard was trying to retire.
+    if [ -n "${right// /}" ] && curl -s --max-time 4 -o /dev/null http://localhost:5173/ 2>/dev/null; then
+      say "OK devserver (:5173 from $SERVICES_ROOT/mallchain-os-v14; stale process removed, nothing restarted)"
+      return
+    fi
   elif curl -s --max-time 4 -o /dev/null http://localhost:5173/ 2>/dev/null; then
     say "OK devserver (:5173)"
     return
   fi
-  cd "$SERVICES_ROOT/mallchain-os-v14" && nohup npm run dev > /tmp/vite-dev.log 2>&1 9>&- &
+  cd "$SERVICES_ROOT/mallchain-os-v14" && nohup npm run dev > /tmp/vite-dev.log 2>&1 </dev/null &
   for i in $(seq 1 15); do
     curl -s --max-time 3 -o /dev/null http://localhost:5173/ 2>/dev/null && break
     sleep 2
@@ -322,6 +531,47 @@ check_stake_watcher() {
   fi
 }
 
+# ------------------------------------------------- Trapped treasury mlcoin
+check_trapped_treasury() {
+  # Advisory only: one REST read, no state change on the chain.
+  #
+  # x/mlcoin's DistributeFees sends the treasury leg of each fee sweep to
+  # authtypes.NewModuleAddress("treasury"). That address is not in
+  # app_config.go's moduleAccPerms, so auth never materialises it as a
+  # ModuleAccount — bank writes coins to a keyless BaseAccount that nothing can
+  # ever sign from. Every tick therefore buries more mlcoin. This is fixed at
+  # the node (app_config.go + a redeploy), not from the backend, so the guard
+  # only makes the growth visible instead of silently tolerating it.
+  #
+  # The 470,835 mlcoin already there is a genesis allocation, not DistributeFees
+  # output, so the alarm is about growth on top of it: 600,000 means roughly
+  # 130,000 mlcoin of fee sweeps have been buried.
+  local addr="${TRAPPED_TREASURY_ADDR:-mall1vmafl8f3s6uuzwnxkqz0eza47v6ecn0tznkrak}"
+  local warn_at="${TRAPPED_TREASURY_WARN:-600000}"
+  local state=/tmp/health-guard.trapped-treasury balance prev delta
+  balance=$(curl -s --max-time 5 "http://localhost:1317/cosmos/bank/v1beta1/balances/$addr" 2>/dev/null \
+            | grep -o '{"denom":"mlcoin","amount":"[0-9]*"}' | grep -o '[0-9]*' | head -1)
+
+  if [ -z "$balance" ]; then
+    say "WARN trapped-treasury — no mlcoin balance readable from $addr (node or REST down?)"
+    return
+  fi
+
+  prev=$(cat "$state" 2>/dev/null || echo "")
+  delta=""
+  if [ -n "$prev" ] && [ "$prev" -eq "$prev" ] 2>/dev/null; then
+    delta=" (+$((balance - prev)) since last pass)"
+  fi
+
+  echo "$balance" > "$state"
+
+  if [ "$balance" -ge "$warn_at" ]; then
+    say "WARN trapped-treasury — $balance mlcoin$delta sits on the keyless treasury module account and cannot be spent; fix moduleAccPerms in app/app_config.go"
+  else
+    say "OK trapped-treasury ($balance mlcoin unreachable on the unregistered treasury module account, threshold $warn_at)$delta"
+  fi
+}
+
 # Chain FIRST: whenever this runs (PC wake, cold boot, scheduled watchdog),
 # confirming the blockchain is alive and advancing is the top priority —
 # everything else (users, KYC, conversions) ultimately depends on it.
@@ -335,10 +585,14 @@ check_backend
 touch "$HB"
 check_explorer
 touch "$HB"
+check_explorer_indexer
+touch "$HB"
 check_devserver
 touch "$HB"
 check_cloudflared
 touch "$HB"
 check_stake_watcher
+touch "$HB"
+check_trapped_treasury
 
 exit $STATUS

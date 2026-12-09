@@ -35,12 +35,19 @@ const DefaultMlptsPerMlcns uint64 = 3_200_000
 // Params.MlptsPerMlcns.
 const MLPTSPerMlcnsScale uint64 = 1_000_000
 
-// DefaultMinConversionRate is the minimum allowed conversion rate (fixed-point, 6 decimals).
-// Represents 0.1 MLCNS per MLPTS as the floor bound for dynamic rate validation.
+// DefaultMinConversionRate is the minimum allowed conversion rate, in the same
+// 6-decimal fixed-point scale as MLPTSPerMlcnsScale: 1 MLCNS per MLPTS is
+// 1_000_000. So 1_000 is 0.001 MLCNS per MLPTS, not 0.1 — the bound is far
+// looser than the ~3.2 MLCNS-per-MLPTS default ratio it guards, and only the
+// hard floor that stops the backend oracle submitting a zero rate. Tightening
+// it is a params change (governance or genesis), not a code change.
 const DefaultMinConversionRate uint64 = 1_000
 
-// DefaultMaxConversionRate is the maximum allowed conversion rate (fixed-point, 6 decimals).
-// Represents 10.0 MLCNS per MLPTS as the ceiling bound for dynamic rate validation.
+// DefaultMaxConversionRate is the maximum allowed conversion rate, in the same
+// 6-decimal fixed-point scale: 100_000_000 / 1_000_000 = 100 MLCNS per MLPTS.
+// That is the ceiling on MsgConvertToMallcoin's proposed_rate, i.e. up to ~31x
+// the 3.2 default — a mint-rate guardrail worth reviewing, not a typo to
+// "fix" silently, since live params can already differ from these defaults.
 const DefaultMaxConversionRate uint64 = 100_000_000
 
 // NewParams creates a new Params instance.

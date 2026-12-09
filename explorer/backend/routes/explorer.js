@@ -47,6 +47,62 @@ router.get('/blocks/:height', async (req, res) => {
   }
 });
 
+// Get transactions across the whole chain (newest first)
+router.get('/transactions', async (req, res) => {
+  try {
+    const limit = Math.min(parseInt(req.query.limit) || 20, 100);
+    const offset = parseInt(req.query.offset) || 0;
+    const filters = [];
+    const params = [];
+
+    if (req.query.address) {
+      params.push(String(req.query.address).toLowerCase());
+      filters.push(`(LOWER(sender) = $${params.length} OR LOWER(receiver) = $${params.length})`);
+    }
+    if (req.query.type) {
+      params.push(String(req.query.type).toLowerCase());
+      filters.push(`LOWER(tx_type) = $${params.length}`);
+    }
+    if (req.query.status === 'success' || req.query.status === 'failed') {
+      params.push(req.query.status);
+      filters.push(`status = $${params.length}`);
+    }
+    if (req.query.height) {
+      params.push(parseInt(req.query.height, 10));
+      filters.push(`block_height = $${params.length}`);
+    }
+
+    const where = filters.length ? `WHERE ${filters.join(' AND ')}` : '';
+    const filterParams = params.slice();
+    params.push(limit, offset);
+
+    const [result, counted] = await Promise.all([
+      db.query(
+        `
+        SELECT * FROM transactions
+        ${where}
+        ORDER BY block_height DESC, tx_index ASC
+        LIMIT $${params.length - 1} OFFSET $${params.length}
+        `,
+        params
+      ),
+      db.query(`SELECT count(*)::int AS total FROM transactions ${where}`, filterParams),
+    ]);
+
+    res.json({
+      success: true,
+      data: result.rows,
+      count: result.rows.length,
+      total: counted.rows[0].total,
+      limit,
+      offset
+    });
+  } catch (err) {
+    console.error('Error fetching transactions:', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 // Get transactions for a block
 router.get('/blocks/:height/transactions', async (req, res) => {
   try {
@@ -54,7 +110,7 @@ router.get('/blocks/:height/transactions', async (req, res) => {
       `
       SELECT * FROM transactions
       WHERE block_height = $1
-      ORDER BY created_at ASC
+      ORDER BY tx_index ASC
       `,
       [req.params.height]
     );
@@ -70,7 +126,7 @@ router.get('/blocks/:height/transactions', async (req, res) => {
 router.get('/tx/:hash', async (req, res) => {
   try {
     const result = await db.query(
-      'SELECT * FROM transactions WHERE hash = $1',
+      'SELECT * FROM transactions WHERE UPPER(hash) = UPPER($1)',
       [req.params.hash]
     );
 
@@ -193,9 +249,19 @@ router.get('/search/:query', async (req, res) => {
       results.blocks = blockResult.rows;
     }
 
-    // Search transactions by hash
+    // Search transactions by hash, by the addresses involved, or by type.
+    // Hash-only search made a tx that a user just sent unfindable unless they
+    // had copied the digest.
     const txResult = await db.query(
-      'SELECT * FROM transactions WHERE hash ILIKE $1 LIMIT 5',
+      `
+      SELECT * FROM transactions
+      WHERE hash ILIKE $1
+         OR sender ILIKE $1
+         OR receiver ILIKE $1
+         OR tx_type ILIKE $1
+      ORDER BY block_height DESC
+      LIMIT 5
+      `,
       [`%${query}%`]
     );
     results.transactions = txResult.rows;

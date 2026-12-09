@@ -84,12 +84,14 @@ func (k Keeper) GetTotalStaked(ctx context.Context) uint64 {
 	return total
 }
 
-// GetTreasuryBalance queries the real on-chain balance of the treasury
-// module account (the same address DistributeFees pays the treasury's fee
-// share into — see end_blocker.go's authtypes.NewModuleAddress("treasury")).
+// GetTreasuryBalance queries the real on-chain balance of the protocol revenue
+// sink — the fee collector, which is where DistributeFees now routes the
+// treasury share (end_blocker.go). It used to read
+// authtypes.NewModuleAddress("treasury"), an unregistered, keyless account
+// nothing can ever spend from.
 func (k Keeper) GetTreasuryBalance(ctx context.Context) uint64 {
 	sdkCtx := sdk.UnwrapSDKContext(ctx)
-	treasuryAddr := authtypes.NewModuleAddress("treasury")
+	treasuryAddr := authtypes.NewModuleAddress(authtypes.FeeCollectorName)
 	balance := k.bankKeeper.GetBalance(sdkCtx, treasuryAddr, "mlcoin")
 	return balance.Amount.Uint64()
 }

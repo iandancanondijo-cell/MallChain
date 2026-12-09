@@ -12,8 +12,18 @@ import (
 
 const (
 	// Production WASM limits
-	MaxWasmMemoryPages = uint32(64 * 1024 / 4) // 64MB max memory (64KB pages)
-	MaxWasmCodeSize    = int(256 * 1024)       // 256KB max contract code size
+	//
+	// WebAssembly pages are 65536 bytes, so 1024 pages = 64MB. wazero's own
+	// default is 65536 pages (4GB) per instance, and a module that declares no
+	// memory maximum simply inherits that default. `memory.grow` is not a
+	// function call, so the per-call gas listener below charges it nothing and
+	// the wall-clock backstop can lose the race against a few grows: without an
+	// explicit limit, one deployed contract can OOM the whole node. NewWasmVM
+	// passes this to the runtime, where wazero clamps the declared minimum and
+	// maximum at decode time (so an oversized declaration fails the compile
+	// that every call runs) and rejects any grow past the cap.
+	MaxWasmMemoryPages = uint32(1024)    // 1024 x 64KB = 64MB max memory per instance
+	MaxWasmCodeSize    = int(256 * 1024) // 256KB max contract code size
 
 	// WasmExecutionTimeout is a wall-clock backstop, not the primary cost
 	// control (that's the real per-function-call gas meter below). It's
@@ -65,7 +75,15 @@ func NewWasmVM(_ context.Context) *WasmVM {
 	// WithCloseOnContextDone can promptly tear down a module once gas runs
 	// out or the timeout backstop fires, instead of running compiled native
 	// code to completion regardless of context cancellation.
-	config := wazero.NewRuntimeConfigInterpreter().WithCloseOnContextDone(true)
+	//
+	// WithMemoryLimitPages is the per-instance linear-memory cap (see
+	// MaxWasmMemoryPages) — the runtime default is 4GB, which no contract on
+	// this chain needs. WithMemoryCapacityFromMax is deliberately left at its
+	// default (false): turning it on would eagerly allocate the full 64MB for
+	// every contract call instead of only what the contract actually uses.
+	config := wazero.NewRuntimeConfigInterpreter().
+		WithCloseOnContextDone(true).
+		WithMemoryLimitPages(MaxWasmMemoryPages)
 	return &WasmVM{Runtime: wazero.NewRuntimeWithConfig(context.Background(), config)}
 }
 

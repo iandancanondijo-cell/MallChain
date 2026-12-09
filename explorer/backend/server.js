@@ -54,11 +54,11 @@ app.post('/internal/emit/new_transactions', async (req, res) => {
   }
 });
 
+// The indexer refreshes the whole validator set every 20 blocks and reports the
+// height that triggered it, so a set-level update is the normal payload here.
+// `address` stays supported for a targeted refresh.
 app.post('/internal/emit/validator_update', async (req, res) => {
   const { address } = req.body;
-  if (!address) {
-    return res.status(400).json({ success: false, error: 'address is required' });
-  }
 
   try {
     await emitValidatorUpdate(address);
@@ -132,12 +132,11 @@ async function emitNewTransactions(blockHeight) {
 // Function to emit validator update
 async function emitValidatorUpdate(address) {
   try {
-    const result = await db.query(
-      'SELECT * FROM validators WHERE address = $1',
-      [address]
-    );
+    const result = address
+      ? await db.query('SELECT * FROM validators WHERE address = $1', [address])
+      : await db.query('SELECT * FROM validators');
     if (result.rows.length > 0) {
-      io.to('validators').emit('validator_update', result.rows[0]);
+      io.to('validators').emit('validator_update', address ? result.rows[0] : result.rows);
     }
   } catch (err) {
     console.error('Error emitting validator update:', err);

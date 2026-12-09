@@ -168,12 +168,22 @@ func (k Keeper) InstantiateContract(ctx context.Context, sender string, codeID u
 	if err != nil {
 		return "", fmt.Errorf("failed to get gas config: %w", err)
 	}
-	if _, _, err := vm.InitializeWASM(ctx, wasmCode, initMsg, contractAddr, sender, gasCfg.DefaultGasLimit, gasCfg.InstantiateCost); err != nil {
+	_, gasUsed, err := vm.InitializeWASM(ctx, wasmCode, initMsg, contractAddr, sender, gasCfg.DefaultGasLimit, gasCfg.InstantiateCost)
+	if err != nil {
 		return "", fmt.Errorf("failed to initialize WASM contract: %w", err)
 	}
 
 	// Emit instantiation event
 	sdkCtx := sdk.UnwrapSDKContext(ctx)
+	// The gas the guest actually burned belongs on the tx gas meter as well as
+	// inside the VM's own cap — executeWASMRaw does this; without it a
+	// contract whose _instantiate spends its full DefaultGasLimit would be
+	// billed nothing beyond the tx's flat gas, so instantiation is the
+	// cheapest way to burn node CPU per transaction.
+	if err := k.consumeSDKGas(sdkCtx, gasUsed, "wasm instantiate"); err != nil {
+		return "", err
+	}
+
 	sdkCtx.EventManager().EmitEvent(
 		sdk.NewEvent(
 			types.EventTypeInstantiate,

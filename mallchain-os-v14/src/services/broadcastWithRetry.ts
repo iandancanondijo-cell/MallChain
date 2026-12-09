@@ -5,6 +5,7 @@ interface BroadcastResponse {
   success: boolean;
   txHash: string;
   error?: string;
+  message?: string;
 }
 
 const MAX_RETRIES = 2;
@@ -51,6 +52,14 @@ export async function broadcastWithRetry(
             Number(d.attempted ?? 0),
           );
         }
+      }
+      // 501 chain_capability_unavailable: the backend refused to relay a
+      // message the node cannot execute (unregistered module account). No gas
+      // was spent, so say why instead of showing the bare error code.
+      if (res.code === 501 && res.data?.error === 'chain_capability_unavailable') {
+        throw new Error(
+          res.data.message || 'This on-chain action is not available on the network yet.'
+        );
       }
       const errorMsg = res.data?.error || res.error || 'Transaction failed during broadcast';
       throw new Error(errorMsg);

@@ -96,3 +96,47 @@ func TestWasmVMRejectsMissingAllocate(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "allocate")
 }
+
+// memoryModule encodes `(module (memory <pages>))` by hand: magic + version,
+// then the memory section (id 5) with one entry, limit flags 0 (no maximum)
+// and the page count as uleb128. The precompiled testdata fixtures all declare
+// 2 pages, so a contract that asks for more than the chain's cap needs its own
+// binary here.
+func memoryModule(pages uint32) []byte {
+	var uleb []byte
+	for pages >= 0x80 {
+		uleb = append(uleb, byte(pages&0x7F)|0x80)
+		pages >>= 7
+	}
+	uleb = append(uleb, byte(pages))
+
+	entry := append([]byte{0x00}, uleb...)
+	section := append([]byte{0x05, byte(1 + len(entry)), 0x01}, entry...)
+	return append([]byte{0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00}, section...)
+}
+
+// TestWasmVMMemoryCapIsEnforced guards the runtime's linear-memory ceiling.
+// wazero's own default is 4GB per instance and `memory.grow` is not a function
+// call, so neither the per-call gas meter nor the timeout reliably stops a
+// contract from allocating it — the cap has to be set on the runtime config.
+func TestWasmVMMemoryCapIsEnforced(t *testing.T) {
+	sender := "cosmos1wdjkuer9wf0kzerywfjhxu6lta047h6lta047h6ltukxm685"
+
+	// 2000 pages = 128MB, above MaxWasmMemoryPages (64MB).
+	k, ctx := newWasmTestKeeper(t)
+	codeID, err := k.StoreCode(ctx, memoryModule(2000))
+	require.NoError(t, err)
+	_, err = k.InstantiateContract(ctx, sender, codeID, "greedy-memory", []byte("{}"))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "over limit of")
+
+	// Same encoding under the cap must get past the decode and fail only on the
+	// missing entry point, which proves the error above is the limit and not a
+	// malformed hand-encoded binary.
+	k2, ctx2 := newWasmTestKeeper(t)
+	codeID2, err := k2.StoreCode(ctx2, memoryModule(2))
+	require.NoError(t, err)
+	_, err = k2.InstantiateContract(ctx2, sender, codeID2, "small-memory", []byte("{}"))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "does not export _instantiate")
+}

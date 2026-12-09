@@ -17,8 +17,8 @@ import (
 	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
 	"github.com/stretchr/testify/require"
 
-	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
 	"cosmossdk.io/log"
+	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
 
 	"marketplace/x/mlcoin/keeper"
 	mlcoinmodule "marketplace/x/mlcoin/module"
@@ -69,11 +69,13 @@ func newRealBankTestKeeper(t *testing.T) (keeper.Keeper, bankkeeper.BaseKeeper, 
 	authorityAddr := authtypes.NewModuleAddress(types.GovModuleName)
 	addressCodec := addresscodec.NewBech32Codec(sdk.GetConfig().GetBech32AccountAddrPrefix())
 
-	// Matches app/app_config.go's real moduleAccPerms exactly — this is the
-	// permission grant this whole test exists to prove is both necessary
-	// and sufficient.
+	// Matches app/app_config.go's real moduleAccPerms for every account this
+	// path touches: mlcoin is the sender, the fee collector is the treasury
+	// sink DistributeFees routes into. The grant for mlcoin is the whole
+	// reason this test exists — bank panics without it.
 	maccPerms := map[string][]string{
-		types.ModuleName: {authtypes.Minter, authtypes.Burner},
+		types.ModuleName:           {authtypes.Minter, authtypes.Burner},
+		authtypes.FeeCollectorName: nil,
 	}
 
 	accountKeeper := authkeeper.NewAccountKeeper(
@@ -128,9 +130,9 @@ func TestDistributeFees_MintsRealCoinsAndPaysStakerAndTreasury(t *testing.T) {
 	stakerBalance := bankKeeper.GetBalance(ctx, stakerAddr, "mlcoin")
 	require.True(t, stakerBalance.Amount.IsPositive(), "staker should have actually received real mlcoin coins, not just a bookkeeping entry")
 
-	treasuryAddr := authtypes.NewModuleAddress("treasury")
+	treasuryAddr := authtypes.NewModuleAddress(authtypes.FeeCollectorName)
 	treasuryBalance := bankKeeper.GetBalance(ctx, treasuryAddr, "mlcoin")
-	require.True(t, treasuryBalance.Amount.IsPositive(), "treasury should have actually received real mlcoin coins")
+	require.True(t, treasuryBalance.Amount.IsPositive(), "treasury revenue must land in the fee collector, which x/distr spends — not on the keyless \"treasury\" address nobody can sign from")
 
 	// The full accumulated total (minus integer-division dust) must have
 	// been minted and delivered — nothing silently destroyed.
@@ -148,7 +150,7 @@ func TestDistributeFees_NoActiveStakers_TreasuryStillPaidForReal(t *testing.T) {
 	require.NoError(t, k.AccumulateFees(ctx, "transfer", 100_00))
 	require.NoError(t, k.DistributeFees(ctx))
 
-	treasuryAddr := authtypes.NewModuleAddress("treasury")
+	treasuryAddr := authtypes.NewModuleAddress(authtypes.FeeCollectorName)
 	treasuryBalance := bankKeeper.GetBalance(ctx, treasuryAddr, "mlcoin")
 	require.True(t, treasuryBalance.Amount.IsPositive())
 

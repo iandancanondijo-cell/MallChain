@@ -111,6 +111,18 @@ var (
 		// EndBlocker was itself only wired up in an earlier fix this
 		// session — see module/module.go's EndBlock).
 		{Account: mlcoinmoduletypes.ModuleName, Permissions: []string{authtypes.Minter, authtypes.Burner}},
+		// dex, marketplace and crosschain move bank coins inside their own
+		// handlers (swap settlement, escrow custody, bridge mint/release).
+		// They were missing from this list, so authtypes.GetModuleAddress
+		// returned nil for them and every one of those handlers panicked on
+		// the nil module account — recovered by baseapp, so the transaction
+		// simply failed with an internal error after the sender paid gas.
+		// The backend refuses to relay these messages until a node carrying
+		// them has been observed on a live block (see
+		// backend/src/services/chainCapability.js).
+		{Account: dexmoduletypes.ModuleName},
+		{Account: marketplacemoduletypes.ModuleName},
+		{Account: crosschainmoduletypes.ModuleName, Permissions: []string{authtypes.Minter, authtypes.Burner}},
 	}
 
 	blockAccAddrs = []string{

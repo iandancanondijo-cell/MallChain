@@ -29,4 +29,11 @@ regexes = [
   # Idempotency-Key test fixtures (e.g. backend/src/__tests__/withdrawIdempotency.test.js)
   # — literal fake strings like 'withdraw-key-1', not real credentials.
   '''withdraw-key-\d+''',
+  # backend/scripts/stack-monitor.js websocketProbe: the base64 value is the
+  # literal example Sec-WebSocket-Key from RFC 6455 §1.3 ("the sample
+  # nonce"), published in the standard itself and required to be exactly that
+  # for the handshake probe to demonstrate a 101. It carries no entropy, so
+  # there is nothing to steal; matched on the exact string rather than the
+  # file path so future findings in that script still surface.
+  '''dGhlIHNhbXBsZSBub25jZQ==''',
 ]

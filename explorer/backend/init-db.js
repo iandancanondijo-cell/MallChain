@@ -16,15 +16,43 @@ CREATE TABLE IF NOT EXISTS blocks (
 CREATE TABLE IF NOT EXISTS transactions (
     hash TEXT PRIMARY KEY,
     block_height BIGINT NOT NULL,
+    tx_index INT,
     sender TEXT,
     receiver TEXT,
     amount BIGINT,
+    denom TEXT,
     fee BIGINT,
+    fee_denom TEXT,
     status TEXT,
+    tx_type TEXT,
+    type_url TEXT,
+    memo TEXT,
+    messages JSONB,
+    message_count INT,
+    gas_used BIGINT,
+    gas_wanted BIGINT,
+    decode_source TEXT,
+    raw_log TEXT,
     timestamp TIMESTAMP,
     created_at TIMESTAMP DEFAULT NOW(),
     FOREIGN KEY (block_height) REFERENCES blocks(height)
 );
+
+-- Columns added after the first release, for installs that already have the
+-- table. The indexer originally stored no message data at all: sender,
+-- receiver and amount were written as literal NULLs and fee held gas_used.
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS tx_index INT;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS denom TEXT;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS fee_denom TEXT;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS tx_type TEXT;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS type_url TEXT;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS memo TEXT;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS messages JSONB;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS message_count INT;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS gas_used BIGINT;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS gas_wanted BIGINT;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS decode_source TEXT;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS raw_log TEXT;
 
 -- Validators Table
 CREATE TABLE IF NOT EXISTS validators (
@@ -96,6 +124,8 @@ CREATE INDEX IF NOT EXISTS idx_blocks_timestamp ON blocks(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_transactions_sender ON transactions(sender);
 CREATE INDEX IF NOT EXISTS idx_transactions_receiver ON transactions(receiver);
 CREATE INDEX IF NOT EXISTS idx_transactions_block_height ON transactions(block_height);
+CREATE INDEX IF NOT EXISTS idx_transactions_timestamp ON transactions(timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_transactions_tx_type ON transactions(tx_type);
 CREATE INDEX IF NOT EXISTS idx_validators_voting_power ON validators(voting_power DESC);
 CREATE INDEX IF NOT EXISTS idx_staking_events_delegator ON staking_events(delegator);
 CREATE INDEX IF NOT EXISTS idx_staking_events_validator ON staking_events(validator);

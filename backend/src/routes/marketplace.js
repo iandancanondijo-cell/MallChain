@@ -6,8 +6,9 @@
 const express = require('express');
 const router = express.Router();
 const escrowController = require('../controllers/marketplaceEscrowController');
+const { rejectNonExecutableTx } = require('../services/chainCapability');
 
-router.post('/escrow/broadcast', escrowController.broadcast);
+router.post('/escrow/broadcast', rejectNonExecutableTx, escrowController.broadcast);
 router.get('/escrow/:id', escrowController.getEscrow);
 router.get('/escrow', escrowController.listEscrows);
 

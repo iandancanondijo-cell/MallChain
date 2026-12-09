@@ -521,8 +521,17 @@ func (k Keeper) DistributeFees(ctx context.Context) error {
 		return err
 	}
 
-	// Distribute fees: 50% to stakers, 50% to treasury
-	stakersShareAmount := totalFees / 2
+	// Distribute fees across the split the module is configured with.
+	// FeeSplitPercent is the staker half; the remainder is protocol revenue.
+	intervals, err := k.Intervals.Get(ctx)
+	if err != nil {
+		intervals = types.DefaultModuleIntervals()
+	}
+	splitPercent := intervals.FeeSplitPercent
+	if splitPercent > 100 {
+		splitPercent = 50
+	}
+	stakersShareAmount := totalFees * splitPercent / 100
 	treasuryShareAmount := totalFees - stakersShareAmount
 
 	// Collect all active stakers and their total stake
@@ -586,19 +595,26 @@ func (k Keeper) DistributeFees(ctx context.Context) error {
 		}
 	}
 
-	// Send treasury share to treasury module account
+	// Send treasury share to the protocol revenue sink.
 	if treasuryShareAmount > 0 {
-		treasuryAddr := authtypes.NewModuleAddress("treasury")
 		coins := sdk.NewCoins(sdk.NewCoin("mlcoin", math.NewIntFromUint64(treasuryShareAmount)))
 
-		if err := k.bankKeeper.SendCoinsFromModuleToAccount(
+		// This used to send to authtypes.NewModuleAddress("treasury"), which is
+		// not in app_config.go's moduleAccPerms, so auth never created it as a
+		// ModuleAccount: bank wrote the coins onto a keyless BaseAccount that
+		// nothing can ever sign from (470,835 mlcoin of genesis allocation is
+		// already sitting there). The fee collector is the one module account
+		// whose balance the SDK already spends, via AllocateTokens in
+		// BeginBlock, so revenue routed here stays reachable instead of
+		// accumulating as dead storage.
+		if err := k.bankKeeper.SendCoinsFromModuleToModule(
 			sdkCtx,
 			types.ModuleName,
-			treasuryAddr,
+			authtypes.FeeCollectorName,
 			coins,
 		); err != nil {
 			// Log error but don't fail the entire function
-			sdkCtx.Logger().Error("Failed to send treasury share", "error", err)
+			sdkCtx.Logger().Error("Failed to route treasury share to the fee collector", "error", err)
 		}
 	}
 
@@ -618,7 +634,15 @@ func (k Keeper) AccumulateFees(ctx context.Context, txType string, amount uint64
 		fees = types.FeesAccumulated{}
 	}
 
-	feeAmount := amount / 100 // 1% fee
+	intervals, err := k.Intervals.Get(ctx)
+	if err != nil {
+		intervals = types.DefaultModuleIntervals()
+	}
+	feeRateBps := intervals.FeeRateBps
+	if feeRateBps == 0 || feeRateBps > 10_000 {
+		feeRateBps = types.DefaultModuleIntervals().FeeRateBps
+	}
+	feeAmount := amount * feeRateBps / 10_000
 
 	switch txType {
 	case "transfer", "mint":

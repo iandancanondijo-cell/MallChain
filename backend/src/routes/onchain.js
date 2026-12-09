@@ -4,6 +4,7 @@ const logger = require('../utils/logger')
 const axios = require('axios');
 const requireAuth = require('../middleware/requireAuth');
 const mallcoinService = require('../services/mallcoinService');
+const { rejectNonExecutableTx } = require('../services/chainCapability');
 
 const CHAIN_RPC = process.env.CHAIN_RPC || 'http://localhost:26657';
 const CHAIN_REST = process.env.CHAIN_REST || 'http://localhost:1317';
@@ -149,7 +150,7 @@ router.get('/wallet/:address/balance', async (req, res) => {
  * Broadcast a signed transaction to the chain
  * Body: { tx: base64_encoded_signed_transaction }
  */
-router.post('/broadcast', requireAuth(), async (req, res) => {
+router.post('/broadcast', requireAuth(), rejectNonExecutableTx, async (req, res) => {
   try {
     const { tx } = req.body;
     if (!tx) {

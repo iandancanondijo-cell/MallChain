@@ -3,11 +3,12 @@ const router = express.Router();
 const dexCtrl = require('../controllers/dexController');
 const { createLimiter } = require('../middleware/rateLimiter');
 const { preventNoSQLInjection, limitPayloadSize } = require('../middleware/inputValidation');
+const { rejectNonExecutableTx } = require('../services/chainCapability');
 
-// x/dex REST wrapper — the chain module (CreatePool/AddLiquidity/RemoveLiquidity/
-// Swap/EstimateSwap) is fully implemented and unit-tested, but had zero
-// backend routes and zero frontend pages before this (see WalletSwap.tsx's
-// former "not available yet" stub).
+// x/dex REST wrapper. Reads are live against the chain; writes are not — the
+// module has no entry in app_config.go's moduleAccPerms, so its bank-moving
+// handlers panic. /broadcast therefore answers 501 until that is fixed (see
+// services/chainCapability.js). The swap UI computes quotes off-chain.
 const txLimiter = createLimiter({ windowMs: 60 * 1000, max: 30 });
 
 router.get('/pools', preventNoSQLInjection, dexCtrl.listPools);
@@ -19,6 +20,7 @@ router.post('/broadcast',
   txLimiter,
   limitPayloadSize(0.5),
   preventNoSQLInjection,
+  rejectNonExecutableTx,
   dexCtrl.broadcast
 );
 

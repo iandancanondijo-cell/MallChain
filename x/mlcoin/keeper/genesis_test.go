@@ -34,7 +34,14 @@ func TestGenesis(t *testing.T) {
 	require.NotNil(t, got)
 
 	require.EqualExportedValues(t, genesisState.Params, got.Params)
-	require.EqualExportedValues(t, genesisState.WalletBalanceMap, got.WalletBalanceMap)
+	// ExportGenesis backfills a blank Address/Index from the store key (the key IS
+	// the wallet address) so a later InitGenesis can't collapse wallets onto one
+	// key — so the round trip preserves the keys, not the blank input fields.
+	require.Len(t, got.WalletBalanceMap, len(genesisState.WalletBalanceMap))
+	for i, wallet := range got.WalletBalanceMap {
+		require.Equal(t, genesisState.WalletBalanceMap[i].Index, wallet.Index)
+		require.Equal(t, genesisState.WalletBalanceMap[i].Index, wallet.Address)
+	}
 	require.EqualExportedValues(t, genesisState.EmissionState, got.EmissionState)
 	require.EqualExportedValues(t, genesisState.FeesAccumulated, got.FeesAccumulated)
 }

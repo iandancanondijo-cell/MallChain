@@ -350,6 +350,12 @@ The storefront's look is `src/features/marketplace/`
 different app and you inherit four Mallchain-internal dependencies, all of which are real
 coupling and worth knowing before planning around them:
 
+> **2026-12-04:** Mallchain's storefront no longer mounts `ShopForm` itself — the "My
+> shop" CTA redirects to the marketplace main website (`VITE_MARKETPLACE_SITE_URL` in
+> `config.ts`), because shops are created on the storefront side, not in the wallet app.
+> The backend `shop`/`saveShop` seams are unchanged and open to a session; `ShopForm.tsx`
+> stays in the tree as exactly the vendable shop-management form described below.
+
 - `src/store/store.ts` — the components read and commit to the app's singleton store
   (`useStoreVersion`, cart, auth, wallet).
 - `src/components/ui.tsx` — `Modal`, `StatusChip`, `Stepper`, and the toast API
