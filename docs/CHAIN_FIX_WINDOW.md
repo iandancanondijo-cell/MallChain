@@ -249,6 +249,19 @@ Still pending, by design:
   validator-owner seed phrase, which is not on this machine.
 - The trapped 470,835 mlcoin (state edit, above).
 - The 0.001–100 conversion-rate bounds (params change).
+- **`MsgBurnMallcoin` was dropped by the swap (discovered during verification, not a
+  break).** Enumerating the wire names in both binaries:
+  `grep -aoE "marketplace\.mlcoin\.v1\.Msg[A-Za-z]*"` shows the preserved pre-chainfix
+  binary registers `MsgBurnMallcoin`/`MsgBurnMallcoinResponse` and the new one does not —
+  because the burn keeper (`x/mlcoin/keeper/msg_server_burn.go`) exists only in the
+  archived live tree, not in this branch. Nothing broadcasts it, so no live path changed.
+- **The real burn defect predates the window.** `backend/src/services/burnTxBuilder.js:49`
+  broadcasts `/marketplace.mlcoin.v1.MsgBurn` — a type URL **neither** binary ever
+  registered. `sellBurnService.js` wraps that call in a `catch` that only logs, so the
+  30% cash-out burn has been silently no-oping (0 `Burn executed` / 0
+  `Burn transaction failed` in the current backend log, and prod has no cash-outs yet).
+  Fix is either to port the burn keeper here and align the type URL, or add the burn URL
+  to `chainCapability.js` so the gap is explicit instead of swallowed.
 - Deploy-time validation of stored WASM: `StoreCode` checks size only, so an invalid
   binary is still accepted and fails at first call.
 - `x/wasm` still has no signing path for `MsgStoreCode` from the backend.
