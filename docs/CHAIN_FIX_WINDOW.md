@@ -252,6 +252,13 @@ Verified after the swap:
   +50% spike. The honest gap this leaves is that the upward branch has never been observed
   responding to real volume — the "dynamic" in dynamic pricing is still unproven in
   production, not because it is broken but because nothing has traded.
+  Corroborated straight from state, the only way to see it since there is no REST route for
+  these metrics: `abci_query /store/mlcoin/key "activityMetrics/value/"` decodes to
+  `total_transactions`/`total_volume`/`active_users`/`engagement_score` all **absent (0)**,
+  `price_impact_multiplier = **-50**`, `last_reset_height = 221600`, `current_period = "daily"`.
+  So the signed intent is -50, the applied move is the -10% cap, and the floor alone keeps
+  62/58 upright. Also note the "daily" window has not rolled since height 221,600 while the
+  chain is past 231,000 — the reset is driven by `BlocksPerDay`, not wall clock.
 
 Still pending, by design:
 
