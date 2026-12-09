@@ -52,6 +52,7 @@ cd "$REPO_DIR"
 APP_NAME="marketplaced"
 CHAIN_ID="mallchain-1"
 BOND_DENOM="stake"
+MLC_DENOM="mlcoin"
 VERSION=""
 ARCHS="amd64,arm64"
 RPC="${RPC:-http://127.0.0.1:26657}"
@@ -254,9 +255,9 @@ PY
   # app.toml.example — API on 1317, gRPC FORCE-disabled (trap: gRPC on 9090
   # binds first and kills the shared errgroup => REST API dies silently).
   cp "$NODE_HOME/config/app.toml" "$STAGE/config/app.toml.example"
-  python3 - "$STAGE/config/app.toml.example" <<'PY'
-import sys
-p=sys.argv[1]; lines=open(p).read().splitlines(True)
+  python3 - "$STAGE/config/app.toml.example" "$BOND_DENOM" <<'PY'
+import re,sys
+p,denom=sys.argv[1],sys.argv[2]; lines=open(p).read().splitlines(True)
 ingrpc=False
 for i,l in enumerate(lines):
     s=l.strip()
@@ -270,6 +271,12 @@ try:
                       '# servers share one errgroup; a failed gRPC bind kills API :1317 silently.\n')
 except StopIteration: pass
 open(p,'w').write(''.join(lines))
+# INSTALL.md tells the operator --minimum-gas-prices=0.01<denom>, copied straight
+# from this file. If the reference node's app.toml ever carries a denom the chain
+# has no supply for, the operator's node rejects every tx in CheckTx — so fail here.
+mgp=re.search(r'^minimum-gas-prices\s*=\s*"([^"]*)"', ''.join(lines), re.M)
+if not mgp or not re.search(r'\b0?\.?\d*%s\b' % re.escape(denom), mgp.group(1)):
+    sys.exit(f"app.toml minimum-gas-prices {mgp.group(1) if mgp else '<missing>'!r} does not price in the bond denom {denom!r} — fix the reference node's app.toml before bundling")
 PY
 
   cat > "$STAGE/config/client.toml.example" <<EOF
@@ -368,8 +375,9 @@ EOF
   cat > "$STAGE/INSTALL.md" <<EOF
 # Mallchain node — ${NAME}
 
-Network **${CHAIN_ID}** · binary \`${APP_NAME}\` · bond denom **${BOND_DENOM}** ·
-denom \`umal\` (MLCN, 6dp).
+Network **${CHAIN_ID}** · binary \`${APP_NAME}\` · bond/fee denom **${BOND_DENOM}** ·
+the MLC coin is \`${MLC_DENOM}\`. There is no \`umal\` denom on this chain
+(total supply 0) — do not use it for gas.
 
 > **You do NOT need our backend or MongoDB.** A validator/full node is just
 > the binary + genesis.json + a peer address in this folder. Your node
@@ -411,7 +419,7 @@ cp config/config.toml.example "\$MALLCHAIN_HOME/config/config.toml"   # then edi
 
 ## 4 · Start & sync
 \`\`\`bash
-${APP_NAME} start --home "\$MALLCHAIN_HOME" --minimum-gas-prices="0.01umal" &
+${APP_NAME} start --home "\$MALLCHAIN_HOME" --minimum-gas-prices="0.01${BOND_DENOM}" &
 curl -s http://127.0.0.1:26657/status | python3 -m json.tool | grep -E 'latest_block_height|catching_up'
 \`\`\`
 Blocks land every ~5-6s. \`catching_up: false\` = synced. Verify independently:

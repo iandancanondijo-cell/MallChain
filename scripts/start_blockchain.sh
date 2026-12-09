@@ -61,7 +61,7 @@ echo ""
 
 $MARKETPLACED_BIN start \
   --home="$BLOCKCHAIN_HOME" \
-  --minimum-gas-prices="0.01umal" \
+  --minimum-gas-prices="0.01stake" \
   --rpc.laddr="tcp://127.0.0.1:26657" \
   --api.enable \
   --api.address="tcp://localhost:1317"

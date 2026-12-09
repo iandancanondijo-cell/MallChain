@@ -203,7 +203,7 @@ echo "Node id:    $("$BINARY" tendermint show-node-id --home="$NODE_HOME" 2>&1)"
 echo "Home:       $NODE_HOME"
 echo ""
 echo "Start the node:"
-echo "  $BINARY start --home=$NODE_HOME --minimum-gas-prices=0.01umal"
+echo "  $BINARY start --home=$NODE_HOME --minimum-gas-prices=0.01stake"
 echo ""
 echo "Verify sync (height should climb every ~5-6s):"
 echo "  curl -s http://127.0.0.1:26657/status | jq '.result.sync_info.latest_block_height'"
@@ -216,5 +216,5 @@ if $START_NODE; then
   echo "Starting node (Ctrl+C to stop)..."
   exec "$BINARY" start \
     --home="$NODE_HOME" \
-    --minimum-gas-prices="0.01umal"
+    --minimum-gas-prices="0.01stake"
 fi
