@@ -291,13 +291,36 @@ Still pending, by design:
   binary registers `MsgBurnMallcoin`/`MsgBurnMallcoinResponse` and the new one does not —
   because the burn keeper (`x/mlcoin/keeper/msg_server_burn.go`) exists only in the
   archived live tree, not in this branch. Nothing broadcasts it, so no live path changed.
-- **The real burn defect predates the window.** `backend/src/services/burnTxBuilder.js:49`
-  broadcasts `/marketplace.mlcoin.v1.MsgBurn` — a type URL **neither** binary ever
-  registered. `sellBurnService.js` wraps that call in a `catch` that only logs, so the
-  30% cash-out burn has been silently no-oping (0 `Burn executed` / 0
-  `Burn transaction failed` in the current backend log, and prod has no cash-outs yet).
-  Fix is either to port the burn keeper here and align the type URL, or add the burn URL
-  to `chainCapability.js` so the gap is explicit instead of swallowed.
+- **The real burn defect predates the window.** The branch's
+  `backend/src/services/burnTxBuilder.js` broadcast `/marketplace.mlcoin.v1.MsgBurn` — a
+  type URL **neither** binary ever registered — with a whole-coin display figure where the
+  chain expects base units, and a fee built from `Number('0.01stake')` (NaN).
+  `sellBurnService.js` wrapped that call in a `catch` that only logged, and
+  `sellExecutionService.js` then wrote `notes: 'burn workflow completed'` plus a
+  `burn_recorded/success` activity row regardless. So the 30% cash-out burn no-oped
+  silently while the treasury ledger described the coins as destroyed (0
+  `Burn executed` / 0 `Burn transaction failed` in the current backend log, and prod has
+  no cash-outs yet, so no user is affected). The *deployed* backend runs from the archived
+  live tree, which already signs the correct `MsgBurnMallcoin` — the failure there is only
+  that the running binary does not register it.
+- **Fixed in this branch (2026-12-09), verified not asserted.** Ported from the live tree:
+  the proto RPC + messages, `x/mlcoin/types/tx.pb.go`, the codec registration,
+  `EventTypeBurn`/`AttributeKeyBurnedTotal`, `msg_server_burn.go` and its tests (minus the
+  activity-position write, which has no ledger in this tree); plus `mlcoinProto.js`,
+  `burnTxBuilder.js`, `supplyService.js`, `utils/signingKeys.js`, `sellBurnService.js`,
+  the `MallcoinSale` burn-status fields and the three burn suites.
+  `go build ./...` is clean, `go test ./x/mlcoin/...` passes (7 burn tests, incl. a wire-name
+  pin), and the 3 ported JS suites are 27/27 green with 38 green in the adjacent
+  quote/sell/buy/calculator suites. A scratch binary from this tree
+  (`go build -o /tmp/marketplaced-burn-66 ./cmd/marketplaced`) carries 83
+  `MsgBurnMallcoin` name hits where the running one carries 0.
+- **What that does NOT buy yet.** Production still runs `build/marketplaced`
+  (sha `790d2ffb`), so a cash-out burn now fails **loudly**: `sale.burnStatus='failed'`,
+  `burnError` from the chain, a `reconciliation` treasury row saying
+  `BURN DID NOT EXECUTE`, and a `burn_failed` liquidity activity row instead of the old
+  false `burn_recorded`. Making the burn actually land needs a binary cut from this tree
+  swapped in during an approved window (same guard-lock procedure as above), which is an
+  owner call — none was scheduled here.
 - Deploy-time validation of stored WASM: `StoreCode` checks size only, so an invalid
   binary is still accepted and fails at first call.
 - `x/wasm` still has no signing path for `MsgStoreCode` from the backend.

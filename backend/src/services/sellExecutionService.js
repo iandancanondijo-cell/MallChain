@@ -151,29 +151,43 @@ async function executeSellSettlement({ sale, withdrawal, txBytes, amount, phone,
     reference_id: txHash || withdrawalId,
   });
 
-  const OPERATOR_MNEMONIC = process.env.OPERATOR_MNEMONIC;
+  // No key is handed in: sellBurnService resolves the operator signing key
+  // through utils/signingKeys — Vault first, environment fallback only outside
+  // production. Reading `process.env.OPERATOR_MNEMONIC` here is what made a
+  // Vault-backed deployment unable to burn at all.
   const burnResult = await executeSellBurnWorkflow({
     saleId,
     amount,
     txHash,
-    operatorMnemonic: OPERATOR_MNEMONIC,
     sale,
   });
 
   await sale.save();
   withdrawal.burnTxHash = burnResult.burnTxHash || withdrawal.burnTxHash;
-  withdrawal.notes = 'Sell broadcast succeeded and burn workflow completed.';
+  // The payout is not gated on the burn (the holder has been paid from the
+  // pool either way), but the note and the activity row must not claim the
+  // burn happened when it did not — until MsgBurnMallcoin existed this always
+  // claimed success. See sellBurnService.js.
+  withdrawal.notes = burnResult.burnExecuted
+    ? 'Sell broadcast succeeded and the burn share was destroyed on-chain.'
+    : `Sell broadcast succeeded; the burn share did NOT execute${
+        burnResult.burnError ? ` (${burnResult.burnError})` : ''
+      }. The treasury still holds it — see the sale's burnStatus.`;
   await withdrawal.save();
-  await recordWithdrawLiquidityActivity('burn_recorded', withdrawal, {
-    status: 'success',
+  await recordWithdrawLiquidityActivity(burnResult.burnExecuted ? 'burn_recorded' : 'burn_failed', withdrawal, {
+    status: burnResult.burnExecuted ? 'success' : 'failed',
     saleId,
     sellTxHash: txHash,
     burnTxHash: burnResult.burnTxHash,
-    note: 'Cash-out burn and treasury split recorded.',
+    note: burnResult.burnExecuted
+      ? 'Cash-out burn and treasury split recorded.'
+      : `Cash-out burn did not execute on-chain: ${burnResult.burnError || 'unknown reason'}. Treasury share recorded as unburned.`,
     metadata: {
       burnAmount: burnResult.burnAmount,
       treasuryAmount: burnResult.treasuryAmount,
       burnPercentage: burnResult.burnPercentage,
+      burnExecuted: burnResult.burnExecuted,
+      burnedTotalAfter: burnResult.burnedTotalAfter,
     },
   });
 

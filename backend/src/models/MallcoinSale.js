@@ -28,6 +28,24 @@ const MallcoinSaleSchema = new mongoose.Schema({
   burnTxHash: { type: String }, // on-chain burn tx
   treasuryAmount: { type: Number, default: 0 }, // MLCNS to treasury
   burnPercentage: { type: Number, default: 30 }, // applied burn rate
+  // Whether the burn share really landed on-chain. Until MsgBurnMallcoin
+  // existed this step could only ever fail — the backend signed a message type
+  // the chain never defined, logged the error, and still described the sale as
+  // burned in the treasury ledger. These fields make the difference
+  // queryable instead of inferable from the absence of a hash.
+  //   executed     — burn tx confirmed (burnTxHash set)
+  //   failed       — burn computed but the chain rejected it (see burnError)
+  //   not_required — zero burn for this sale
+  //   pending      — settlement has not reached the burn step
+  burnStatus: {
+    type: String,
+    enum: ['pending', 'executed', 'failed', 'not_required'],
+    default: 'pending',
+  },
+  burnError: { type: String },
+  // Module cumulative burned_total, read from the burn tx itself, so an audit
+  // can tie the ledger entry to a chain figure without a second query.
+  burnedTotalAfter: { type: Number },
   reason: { type: String },
   // The client-signed tx bytes held while queued_liquidity — decrypted and
   // broadcast once withdrawalLiquidityQueueService.js releases this sale.
@@ -44,6 +62,11 @@ MallcoinSaleSchema.index({ status: 1 })
 MallcoinSaleSchema.index({ phone_blind: 1 })
 MallcoinSaleSchema.index({ txHash: 1 })
 MallcoinSaleSchema.index({ burnTxHash: 1 })
+// Failed burns stay queryable: burnStatus:'failed' plus burnError is the record
+// of a sale whose burn share was computed but never left circulation, so the
+// treasury reconciliation can find them instead of inferring it from a missing
+// burnTxHash.
+MallcoinSaleSchema.index({ burnStatus: 1 })
 MallcoinSaleSchema.index({ createdAt: -1 })
 MallcoinSaleSchema.index({ sellerAddress: 1, status: 1 })
 MallcoinSaleSchema.index({ status: 1, createdAt: -1 })

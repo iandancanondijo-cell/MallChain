@@ -41,6 +41,11 @@ service Msg {
 
   // TransferFrom moves amount from owner to recipient using spender's allowance (MGP-20).
   rpc TransferFrom(MsgTransferFrom) returns (MsgTransferFromResponse);
+
+  // BurnMallcoin permanently destroys MLCN held by the signer's own wallet and
+  // takes it out of circulation. The cash-out settlement uses it for the burn
+  // share of a sale (see backend sellBurnService).
+  rpc BurnMallcoin(MsgBurnMallcoin) returns (MsgBurnMallcoinResponse);
 }
 
 // Admin: set currency rate (rate is scaled by 100, e.g., 13745 = 137.45 KES)
@@ -176,4 +181,29 @@ message MsgTransferFrom {
 
 message MsgTransferFromResponse {
   string tx_id = 1;
+}
+
+// MsgBurnMallcoin permanently removes MLCN from the signer's own wallet and
+// from circulating supply.
+//
+// Deliberately self-burn only: there is no `from` field other than the signer,
+// so burning somebody else's coins is impossible by construction and the
+// message needs no governance authority. The cash-out settlement signs it with
+// the operator/treasury key, which is the wallet that just received the
+// holder's MLCNS by MsgTransferMallcoin, so the burn share of a sale is
+// destroyed by the account that actually holds it.
+message MsgBurnMallcoin {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  // amount is expressed in base units (MLCNS * 10^decimals), the same scale as
+  // WalletBalance and MsgTransferMallcoin — not whole-coin display units.
+  uint64 amount = 2;
+  // memo is stored as the on-chain transaction description.
+  string memo = 3;
+}
+
+message MsgBurnMallcoinResponse {
+  string tx_id = 1;
+  // cumulative MLCN destroyed by the module, counted after this burn.
+  uint64 burned_total = 2;
 }
