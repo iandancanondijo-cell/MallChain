@@ -215,17 +215,46 @@ Verified after the swap:
   `{"tmp","marketplace","mlcoin","v1","market","price"}`, so `/marketplace/mlcoin/v1/…`
   answering code 12 is a wrong path, not a broken node.
 
+## Follow-up: the 228,000 distribution tick
+
+- **Fee sink fired, 2026-12-09 01:40:32Z, height 228,000.** Three independent readings,
+  taken 2026-12-09 at height 231,035:
+  1. `feesAccumulated/value/` now decodes to **only** field 4,
+     `last_distribution_time = 1796780432` = **2026-12-09T01:40:32Z**, which is the timestamp
+     of block 228,000 itself (`/tmp/chain.log`: proposal for 228,000 at 01:40:37Z). All three
+     fee counters are absent, i.e. zero. `LastDistributionTime` is written at
+     `end_blocker.go:625`, *past* the `totalFees == 0` early return at `:505`, so the tick
+     had a non-zero pool (it read 10,206 at height 219,914) and reset it.
+  2. The dead treasury account holds **470,835 mlcoin exactly** — unchanged. Had the old
+     `NewModuleAddress("treasury")` sink still be in force it would have grown by the
+     treasury half (~5,103). The half went somewhere reachable instead.
+  3. That somewhere is visible: `GET /cosmos/distribution/v1beta1/validators/mallvaloper130ec9…/outstanding_rewards`
+     = `mlcoin 5016.62`, `commission` = `mlcoin 501.662` — 10% of it, i.e. mlcoin really is
+     transiting fee collector → `AllocateTokens` → validator rewards. (The delegator-side
+     routes are unusable here: `/delegators/{addr}/rewards` → 400, `/withdrawal_address` →
+     501, and note a `valoper`→`mall` swap must be re-encoded, not string-replaced — the
+     checksum differs. `bank/balances/{fee_collector}` reads `[]` because BeginBlock drains it
+     every block, so an empty collector is the healthy state, not a missing payment.)
+- `/tmp/chain.log` (which spans from 19:14 on 2026-12-08, so it covers 228,000) has **0**
+  occurrences of each of: `Failed to distribute accumulated fees`, `Failed to route treasury
+  share to the fee collector`, `Failed to mint accumulated fees for distribution`,
+  `Failed to send staker rewards`.
+- One thing that verification exposed, unrelated to this bundle: the pricing circuit breaker
+  fires on **every** 100-block pricing tick — 94 of 94 occurrences in this log, latest at
+  height 231,000, always `requested_pct=50 capped_pct=10` — while `total_buy_volume` and
+  `total_sell_volume` are both `0`. Reading `end_blocker.go:233-288` shows this is **the
+  designed idle path, not a fault**: an empty window scores `EngagementScore = 0`, so
+  line 246 gives `-(300 - 0)/6 = -50` — the maximum *downward* impact — the breaker caps it
+  at 10%, and `clampPrice(..., base, …)` pins the result back at base, which is why price
+  reads 62/58 instead of decaying away. Two real wrinkles follow from that, neither urgent:
+  the WARN is spurious log noise on a healthy idle chain, and the log prints the absolute
+  value (`impactPct` at line 262), so it cannot distinguish the idle -50% from a hypothetical
+  +50% spike. The honest gap this leaves is that the upward branch has never been observed
+  responding to real volume — the "dynamic" in dynamic pricing is still unproven in
+  production, not because it is broken but because nothing has traded.
+
 Still pending, by design:
 
-- **Fee sink is not yet observable.** `DistributeFees` runs only when
-  `BlockHeight % 12000 == 0` (`x/mlcoin/keeper/end_blocker.go:118`, `tick =
-  EmissionTickBlocks = 12000`), so the multiples are 216,000 (already run, on the old
-  binary) and **228,000** — not 222,000. At height 220,089 that is ~7,900 blocks out,
-  ≈12 h, i.e. early 2026-12-09. Check at that point:
-  `GET /cosmos/bank/v1beta1/balances/mall1vmafl8f3s6uuzwnxkqz0eza47v6ecn0tznkrak`
-  must still read **470,835 mlcoin** and `feesAccumulated/value/` must reset
-  `transaction_fees` (it read 10,206 at height 219,914, `last_distribution_time`
-  = 2026-12-08T04:10:40Z = block 216,000).
 - **The 501 gate stays up.** `GET /marketplace/dex/v1/pools` returns
   `{"pools":[], "total":"0"}` — with no pool there is no way to prove `MsgSwap` or the
   escrow/crosschain paths end-to-end, so lifting the gate would be a claim the chain
