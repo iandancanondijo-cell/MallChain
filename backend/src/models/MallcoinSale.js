@@ -62,10 +62,9 @@ MallcoinSaleSchema.index({ status: 1 })
 MallcoinSaleSchema.index({ phone_blind: 1 })
 MallcoinSaleSchema.index({ txHash: 1 })
 MallcoinSaleSchema.index({ burnTxHash: 1 })
-// Failed burns stay queryable: burnStatus:'failed' plus burnError is the record
-// of a sale whose burn share was computed but never left circulation, so the
-// treasury reconciliation can find them instead of inferring it from a missing
-// burnTxHash.
+// Burn backlog queries: GET /api/admin/treasury/burn-backlog lists these rows
+// and POST .../burn-backlog/replay burns them, so a deployment-level burn
+// failure is recoverable instead of permanent (see burnBacklogService.js).
 MallcoinSaleSchema.index({ burnStatus: 1 })
 MallcoinSaleSchema.index({ createdAt: -1 })
 MallcoinSaleSchema.index({ sellerAddress: 1, status: 1 })

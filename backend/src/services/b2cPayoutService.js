@@ -6,6 +6,7 @@ const { config } = require('../config');
 const { createBlockchainBreaker, createPaymentBackoff } = require('../utils/circuitBreaker');
 const { paymentFailuresTotal } = require('../utils/metrics');
 const { getMarketPrice } = require('./mallcoinService');
+const { requireVerifiedMarketPrice } = require('./marketPriceContract');
 const { checkPayoutLimits, recordPayout } = require('./treasuryLimitsService');
 const logger = require('../utils/logger');
 
@@ -19,14 +20,28 @@ const {
   commandId: COMMAND_ID,
   payoutCallbackUrl: PAYOUT_CALLBACK_URL,
 } = config.payment.safaricom;
-// Fallback only, matching mallcoinService's on-chain MarketPrice default
-// (SellPrice: 58 => KES 0.58) — used if the chain is unreachable.
-const DEFAULT_PESA_PRICE_KES = Number(process.env.MLCNS_SELL_PRICE_KES || 0.58);
 const safaricomBreaker = createBlockchainBreaker();
 const paymentBackoff = createPaymentBackoff();
 
 function getProviderMode() {
   return SAFARICOM_KEY && SAFARICOM_SECRET ? 'live' : 'unconfigured';
+}
+
+/**
+ * Resolve `promise` or reject after `ms`, whichever comes first. The underlying
+ * query is NOT cancelled by the timeout — Mongo will still finish it — but the
+ * payout path gets a bounded answer instead of waiting on mongoose's command
+ * buffer, which holds a request open indefinitely while the replica set is
+ * unreachable.
+ */
+function withTimeout(promise, ms, label) {
+  let timer;
+  return Promise.race([
+    promise.finally(() => clearTimeout(timer)),
+    new Promise((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    }),
+  ]);
 }
 
 async function getSafaricomToken() {
@@ -36,12 +51,28 @@ async function getSafaricomToken() {
 
   try {
     const auth = Buffer.from(`${SAFARICOM_KEY}:${SAFARICOM_SECRET}`).toString('base64');
-    const tokenRes = await safaricomBreaker.execute(async () => {
-      return await axios.get(
-        `${SAFARICOM_API.replace(/\/$/, '')}/oauth/v1/generate?grant_type=client_credentials`,
-        { headers: { Authorization: `Basic ${auth}` }, timeout: 5000 }
-      );
-    });
+    // Two attempts, and a window wide enough for Daraja's OAuth tier. This token
+    // is fetched on the way to a payout whose sell transaction has ALREADY been
+    // broadcast — the user's MLCNS has left their wallet — so a single 5s blip
+    // here used to end the request as a permanently 'failed' withdrawal with no
+    // money sent and nothing left to retry it.
+    let tokenRes;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        tokenRes = await safaricomBreaker.execute(async () => {
+          return await axios.get(
+            `${SAFARICOM_API.replace(/\/$/, '')}/oauth/v1/generate?grant_type=client_credentials`,
+            { headers: { Authorization: `Basic ${auth}` }, timeout: 15000 }
+          );
+        });
+        break;
+      } catch (err) {
+        const transient = !err.response || err.response.status >= 500 || err.code === 'ECONNABORTED';
+        if (!transient || attempt >= 2) throw err;
+        logger.warn('b2cPayout', 'token fetch failed, retrying', { attempt, error: err.message || String(err) });
+        await new Promise((r) => setTimeout(r, 1000 * attempt));
+      }
+    }
 
     const token = tokenRes.data?.access_token;
     if (!token) throw new Error('No access token from Safaricom');
@@ -53,11 +84,23 @@ async function getSafaricomToken() {
 }
 
 async function initiateB2CPayout({ sellerPhone, mlcnsAmount, saleId }) {
-  // Use the live on-chain sell price so payouts track dynamic pricing
-  // instead of a stale fixed rate; fall back to the default if the chain
-  // is unreachable (getMarketPrice already handles that internally).
-  const { sellPriceKes } = await getMarketPrice();
-  const effectiveSellPriceKes = sellPriceKes || DEFAULT_PESA_PRICE_KES;
+  // A payout is a financial action: never price it from configured defaults or
+  // a legacy cache entry whose provenance cannot be proven. The caller can
+  // retry after the chain read recovers; no Safaricom request has been made.
+  let effectiveSellPriceKes;
+  try {
+    const market = await getMarketPrice();
+    effectiveSellPriceKes = requireVerifiedMarketPrice(market).sellPriceKes;
+  } catch (err) {
+    paymentFailuresTotal.inc({ reason: 'b2c_price_unverified' });
+    return {
+      ok: false,
+      error: 'Unable to verify the current market price right now. Please try again shortly.',
+      code: 'market_price_unverified',
+      retryable: true,
+      providerMode: getProviderMode(),
+    };
+  }
 
   // Calculate pesa amount from MLCNS
   const pesaAmount = Math.round(mlcnsAmount * effectiveSellPriceKes * 100);
@@ -66,7 +109,11 @@ async function initiateB2CPayout({ sellerPhone, mlcnsAmount, saleId }) {
   }
 
   if (!SAFARICOM_KEY || !SAFARICOM_SECRET || !SECURITY_CREDENTIAL || !BUSINESS_SHORT_CODE) {
-    return { ok: false, error: 'Safaricom payout is not configured yet', providerMode: 'unconfigured' };
+    // Held, not failed: nothing was sent to Safaricom, so this is a deployment
+    // gap rather than a refused payment, and the caller's sell transaction has
+    // already moved the user's MLCNS. Marking it 'failed' here used to close the
+    // only door a later re-payout could walk through.
+    return { ok: false, error: 'Safaricom payout is not configured yet', retryable: true, providerMode: 'unconfigured' };
   }
 
   // SEC3: per-tx / daily caps — checked before any Safaricom call is made.
@@ -83,7 +130,53 @@ async function initiateB2CPayout({ sellerPhone, mlcnsAmount, saleId }) {
     const token = await getSafaricomToken();
     if (!token) {
       paymentFailuresTotal.inc({ reason: 'b2c_token_unavailable' });
-      return { ok: false, error: 'Safaricom token could not be generated', providerMode: 'unconfigured' };
+      // Retryable: the payout request was never made, so Safaricom has not
+      // refused anything and the money is still ours to send.
+      return { ok: false, error: 'Safaricom token could not be generated', retryable: true, providerMode: 'unconfigured' };
+    }
+
+    // Idempotency gate. Two callers re-push a payout for a sale that has
+    // already broadcast: the 72h SLA sweep (retryStalledPayout) and the treasury
+    // admin's retry-payout button. Without this check, re-running a transfer that
+    // Safaricom ALREADY accepted — a row left 'initiated' because its callback
+    // never arrived — would pay the same seller twice from the treasury. An
+    // in-flight or succeeded row therefore returns its existing reference
+    // instead of a new request; only a 'failed' row may be re-sent.
+    const B2CPayout = require('../models/B2CPayout');
+    // Bounded: an unreachable Mongo must not stall a payout indefinitely, and an
+    // unreadable answer is treated as "cannot prove we have not already paid",
+    // which holds the withdrawal for review rather than risking a double payment.
+    let existing = null;
+    try {
+      existing = await withTimeout(
+        B2CPayout.findOne({ saleId, payoutStatus: { $in: ['pending', 'initiated', 'succeeded'] } }),
+        4000,
+        'existing payout lookup'
+      );
+    } catch (err) {
+      paymentFailuresTotal.inc({ reason: 'b2c_dedup_lookup_failed' });
+      logger.warn('b2cPayout', 'could not check for an existing payout, holding', { saleId, error: err.message });
+      return {
+        ok: false,
+        error: 'Could not confirm whether this payout was already sent, so it is being held for review.',
+        requiresApproval: true,
+        providerMode: 'live',
+      };
+    }
+    if (existing) {
+      logger.warn('b2cPayout', 'payout already exists for this sale, not re-sending', {
+        saleId,
+        payoutRef: existing.payoutRef || null,
+        payoutStatus: existing.payoutStatus,
+      });
+      return {
+        ok: true,
+        payoutRef: existing.payoutRef || `B2C-${saleId}`,
+        status: existing.payoutStatus,
+        pesaAmount: existing.pesaAmount,
+        deduplicated: true,
+        providerMode: 'live',
+      };
     }
 
     // Prepare B2C request
@@ -128,7 +221,20 @@ async function initiateB2CPayout({ sellerPhone, mlcnsAmount, saleId }) {
   } catch (err) {
     logger.warn('b2cPayout', 'B2C payout initiation failed', { error: err.message || String(err) });
     paymentFailuresTotal.inc({ reason: 'b2c_initiation_error' });
-    return { ok: false, error: err.message || 'Payout initiation failed', providerMode: 'live' };
+    // Safaricom answered -> the payment was refused, and that is terminal.
+    // No answer at all (timeout, connection reset, 5xx) -> the request may have
+    // been accepted, so this is held for a human to confirm against Daraja
+    // rather than closed as 'failed'. Auto-retrying it could pay twice;
+    // marking it failed strands the user's MLCNS with nothing left to re-send.
+    const refusedByProvider = Boolean(err.response);
+    return {
+      ok: false,
+      error: refusedByProvider
+        ? (err.response.data?.errorMessage || err.message || 'Safaricom refused the payout')
+        : 'Payout initiation did not reach Safaricom — awaiting confirmation',
+      requiresApproval: !refusedByProvider,
+      providerMode: 'live',
+    };
   }
 }
 
@@ -212,6 +318,10 @@ async function handlePayoutCallback(callbackData) {
             asset: 'MLCNS',
             tx_status: 'completed',
             reference_id: payoutRef || withdrawal.withdrawalId,
+            // Safaricom redelivers this callback until it gets a 200, so without
+            // a key the holder got one "paid" email per retry.
+            eventId: `withdrawal.completed:${withdrawal.withdrawalId}`,
+            referenceId: payoutRef || withdrawal.withdrawalId,
           });
         }
         return emitWithdrawalFailed(uid, {
@@ -219,6 +329,8 @@ async function handlePayoutCallback(callbackData) {
           asset: 'MLCNS',
           user_safe_reason: userSafeReason(resultDesc, 'The Safaricom payout for your withdrawal could not be completed. Our team has been alerted.'),
           reference_id: payoutRef || withdrawal.withdrawalId,
+          eventId: `withdrawal.failed:${withdrawal.withdrawalId}`,
+          referenceId: payoutRef || withdrawal.withdrawalId,
         });
       })
       .catch(() => {});
@@ -234,6 +346,28 @@ async function handlePayoutCallback(callbackData) {
         metadata: { callbackResult: result },
       }
     );
+
+    // Safaricom has now refused this payout for good, so if the MLCNS behind it
+    // already left the user's wallet at the sell step, they are owed it back
+    // (services/withdrawalRefundService.js). Fired off the response path on
+    // purpose: a refund signs a transaction and polls for its confirmation, and
+    // Daraja re-delivers a callback it doesn't get a fast ResultCode for.
+    // The service decides whether anything is actually owed — with no
+    // `sellTxHash` the wallet never lost the MLCNS and there is nothing to return.
+    if (resultCode !== 0) {
+      require('./withdrawalRefundService')
+        .refundFailedWithdrawal(withdrawal, { trigger: 'payout_callback' })
+        .then((outcome) => {
+          if (outcome.action !== 'refunded') {
+            logger.info('b2cPayout', 'payout failed without an MLCNS refund', {
+              withdrawalId: withdrawal.withdrawalId,
+              action: outcome.action,
+              reason: outcome.reason,
+            });
+          }
+        })
+        .catch(() => {});
+    }
   } else {
     await recordWithdrawLiquidityActivity(
       resultCode === 0 ? 'payout_completed' : 'payout_failed',

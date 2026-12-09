@@ -298,11 +298,14 @@ Still pending, by design:
   `sellBurnService.js` wrapped that call in a `catch` that only logged, and
   `sellExecutionService.js` then wrote `notes: 'burn workflow completed'` plus a
   `burn_recorded/success` activity row regardless. So the 30% cash-out burn no-oped
-  silently while the treasury ledger described the coins as destroyed (0
-  `Burn executed` / 0 `Burn transaction failed` in the current backend log, and prod has
-  no cash-outs yet, so no user is affected). The *deployed* backend runs from the archived
-  live tree, which already signs the correct `MsgBurnMallcoin` — the failure there is only
-  that the running binary does not register it.
+  silently **in this branch** while its treasury ledger described the coins as
+  destroyed. ~~and prod has no cash-outs yet, so no user is affected~~ — **that
+  clause was wrong, corrected 2026-12-09 from live state**: the deployed backend
+  (the archived live tree) had already cash out and burned for real, so the branch
+  defect was never the production picture. See §Production's one real burn below.
+  The *deployed* backend runs from the archived live tree, which already signs the
+  correct `MsgBurnMallcoin` — the failure there is only that the running binary does
+  not register it.
 - **Fixed in this branch (2026-12-09), verified not asserted.** Ported from the live tree:
   the proto RPC + messages, `x/mlcoin/types/tx.pb.go`, the codec registration,
   `EventTypeBurn`/`AttributeKeyBurnedTotal`, `msg_server_burn.go` and its tests (minus the
@@ -314,13 +317,14 @@ Still pending, by design:
   quote/sell/buy/calculator suites. A scratch binary from this tree
   (`go build -o /tmp/marketplaced-burn-66 ./cmd/marketplaced`) carries 83
   `MsgBurnMallcoin` name hits where the running one carries 0.
-- **What that does NOT buy yet.** Production still runs `build/marketplaced`
-  (sha `790d2ffb`), so a cash-out burn now fails **loudly**: `sale.burnStatus='failed'`,
-  `burnError` from the chain, a `reconciliation` treasury row saying
-  `BURN DID NOT EXECUTE`, and a `burn_failed` liquidity activity row instead of the old
-  false `burn_recorded`. Making the burn actually land needs a binary cut from this tree
-  swapped in during an approved window (same guard-lock procedure as above), which is an
-  owner call — none was scheduled here.
+- **What that did NOT buy at the time.** Production still ran `build/marketplaced`
+  (sha `790d2ffb`, version `chainfix-20261208`) after this window, so a cash-out burn
+  failed **loudly**: `sale.burnStatus='failed'`, `burnError` from the chain, a
+  `reconciliation` treasury row saying `BURN DID NOT EXECUTE`, and a `burn_failed`
+  liquidity activity row instead of the old false `burn_recorded`. Making the burn
+  actually land needed a binary cut from this tree swapped in during an approved
+  window — **that window was authorised and executed on 2026-12-09 at 14:12Z, see
+  §Second window.**
 - Deploy-time validation of stored WASM: `StoreCode` checks size only, so an invalid
   binary is still accepted and fails at first call.
 - `x/wasm` still has no signing path for `MsgStoreCode` from the backend.
@@ -340,3 +344,158 @@ semantics at the cost of needing an explicit spend path for treasury-funded jobs
 The current bundle takes the fee-collector route because it reuses an existing,
 already-spent pipeline and adds no new authority. Say the word and item 2 is a
 five-line change before the binary is cut again.
+
+## Second window (2026-12-09 14:12Z): the burn binary swap
+
+Authorized explicitly by the owner ("go ahead with the binary swap for #66"), which is
+the form this decision has always required — the Dec-8 section's "none was scheduled
+here" was correct at the time it was written.
+
+### What moved
+
+`build/marketplaced`: `chainfix-20261208` (sha `790d2ffb…`, 126,542,008 B, **0**
+`MsgBurnMallcoin`) → a build of this branch's HEAD `c787f930`, version label
+**`burn-20261209`**, sha256 `75d327921e07cb42…`, 126,574,776 B. The replaced binary is
+preserved as `build/marketplaced.pre-burn-swap-20261209` and the candidate kept as
+`build/marketplaced.burn-20261209`; nothing was deleted.
+
+Downtime: **2 s** to exit plus relaunch, **16 s** with no block produced, height
+220,703 → 220,704, no rollback. Re-measured later the same day (this is the current
+production state, not a remembered one): `pgrep -x marketplaced` → pid 505319,
+`readlink /proc/505319/exe` → `MarketplaceBlockchain-Mallchain/build/marketplaced`,
+`sha256sum` of that exe `75d32792…`, `strings -a … | grep -c MsgBurnMallcoin` → **44**,
+`/status` → height 221,397, `catching_up=false`.
+
+### Why adding the registration cannot fork the chain
+
+The Dec-8 recipe's strongest pre-check was `module-hash-by-height` run with both
+binaries against a copy of the live `data/`. **It was not re-run in this window**, and
+the substitute evidence is weaker in one specific way, so record it as such:
+
+- `git diff 98ace11b..HEAD -- x/ app/ cmd/ proto/` is **purely additive** — proto
+  messages appended, `x/mlcoin/types/codec.go` +1 implementation registration, a new
+  handler file, new event constants. `app/` is untouched, and the only removed lines in
+  the whole diff are the recompressed `fileDescriptor` bytes inside `tx.pb.go`.
+- Binary-level name enumeration: `strings -a | grep -oE 'marketplace\.mlcoin\.v[0-9]+\.Msg[A-Za-z]+'`
+  → **334 → 336**, the delta being exactly `MsgBurnMallcoin` + `MsgBurnMallcoinResponse`.
+  Nothing renamed, nothing dropped.
+- The candidate therefore adds a *new* route to an existing router. A message no client
+  broadcasts cannot alter blocks that were produced before it is broadcast.
+
+The residual gap: with one bonded validator (100% of power, see §Not fixed → F3) there
+is no second node whose app hash could disagree, so a state-machine divergence would not
+be self-detected here. App-hash continuity across the boundary is the real check — and
+because the same single node keeps producing, that continuity proves the new binary
+resumed the old one's committed root, nothing more. Use `module-hash-by-height` next
+window; it is the step that closes this gap in one command.
+
+### App-hash continuity
+
+Cosmos convention on this chain: block `N`'s `header.app_hash` is the state after block
+**N−1**, so never compare the naive way. Pre-stop `/status` at 220,703 read `2422FBCB…`;
+after the restart the handshake reported `hash=5A317B5F height=220703`, and
+`/header?height=220704` indeed carries `5A317B5F`. Same root across the swap — the new
+binary resumed the old one's state instead of rebuilding it. (`/header?height=` returns
+`result.header.app_hash`, not `result.SignedHeader…`.)
+
+### Live execution proof
+
+1. Gas **simulation** of the burn returned 53,806 — the route resolves and the handler
+   runs in a branched store, so zero state change.
+2. A real 1-base-unit burn then went through the production module
+   (`backend/src/services/burnTxBuilder.js` → `sellBurnService` path, not a hand-built
+   tx): tx `376C368A…` at **h=220,740**, `code 0`, gas_used 70,488.
+3. State moved exactly as designed, read raw from the mlcoin store:
+   `burned_total` **181,000,000 → 181,000,001**, `circulating`
+   **4,499,819,000,000 → 4,499,818,999,999**, `total_supply`
+   **670,000,000,000,000 unchanged** — a burn debits the module ledger and the
+   circulation counter, never x/bank. Re-read at h=221,397 the same figures still hold,
+   i.e. nothing has burned since and no drift appeared.
+4. `/tmp/chain.log` shows `INF mallcoin burned … module=baseapp`;
+   `tx_search` with `query="mlcoin_burn.amount=1"` returns exactly that tx; REST
+   `GET /cosmos/tx/v1beta1/txs/<hash>` **and** RPC `/tx?hash=0x…` both decode it. So the
+   `burnTxBuilder.js:31` comment claiming GetTx nil-pointer panics for custom mlcoin
+   messages is false on this binary.
+5. Post-swap `./scripts/health-guard.sh` (14:17:09Z): 10/10, exit 0, indexer head equal
+   to chain height.
+
+### Production's one real burn (and the correction it forced)
+
+The paragraph above §Not fixed used to say production had no cash-outs, so the silent
+burn no-op had cost nobody. Measured on-chain, that was wrong: the **deployed** backend
+had already executed a burn for real.
+
+- Mongo (`marketplace`, port 27020, re-counted 2026-12-09): `mallcoinsales` **1**,
+  `withdrawalrequests` **1**, `b2cpayouts` 0, `treasuryledgers` 2.
+- That sale: `d2dec203e4aeca2592ba2eaa`, createdAt 2026-12-06T17:40:59Z, `status
+  broadcasted`, `burnAmount 181`, `burnStatus 'executed'`,
+  `burnTxHash 2FEC84361D2EF1F813C45D837F7D583A386D343C31DACDA6863FD4C552AAFD0A`.
+- The hash resolves in the tx index to **h=196,112 (2026-12-06T17:41:00Z)** carrying
+  `mlcoin_burn{amount: 181000000, burned_total: 181000000, tx_id: TX-89}` — ledger and
+  consensus agree to the base unit. That block was produced by the Dec-5 burn build,
+  which is why it worked, and by the `chainfix-20261208` build it would not have.
+
+So the honest statement is: the backend's sign → broadcast → poll path was already
+proven against real money; what this window fixed is that **the binary the network
+runs** can execute the message it is being sent.
+
+### Bundle consequence: v6 replaces v5, and v4/v5 are archived
+
+Every published bundle up to and including **v5** ships a binary with **0** burn
+registration — not merely "an older build". A peer running one *accepts* a block whose
+burn the proposer executed, but its own app rejects the message, so `burned_total` and
+`circulating` diverge from the proposer's. That makes the swap a distribution event, not
+just a local one:
+
+- Built from commit `c787f930`, live genesis sha `ef6d3ba9…`, at height 220,761:
+  **`mallchain-node-v6-burn-20261209`** (amd64 49,465,605 B / `ed661f1c41a5512c…`,
+  arm64 43,748,766 B / `59133ee0d6ea4876…`, full 93,215,391 B / `6b2d4d46d64ad795…`).
+- Installed **in the tree the download route actually reads** —
+  `mallchain-main-56caea3e.archived-20261202/build/validator-bundle`. `backend/src/routes/downloads.js:109`
+  resolves `ROOT` three directories up from `src/routes`, so a bundle built only inside
+  this repo is invisible to `/downloads/node/`: the deployed backend runs from the
+  archived live tree and that tree is the one whose `build/validator-bundle` is served
+  (see §Production runs from the live tree in `docs/LIVE_TREE_MERGE_2026-12-09.md`).
+  v4/v5 zips, their per-arch files and their stale `SHA256SUMS*.txt` were `mv`'d —
+  nothing deleted — into `build/archive/pre-burn-20261209{,/zips}`.
+- Verified over HTTP after the copy: `/downloads/node/` reports the v6 names for
+  `amd64`/`arm64`/`full.zip`, all three route **206** with matching
+  `Content-Disposition`, `/node/sha256sums.txt` lists only v6 paths, and `sha256sum -c`
+  passes on every sidecar.
+- One nuance worth keeping: the binary **inside** the amd64 zip is `f50a2543…` while the
+  running one is `75d32792…`. Same size, same source commit, both stripped, both 44
+  `MsgBurnMallcoin` hits — they differ only because the bundle step compiles separately
+  (BuildIDs differ). So the bundle carries the same capability; do not chase the sha
+  mismatch as if a wrong file had been zipped.
+
+### Rollback
+
+`cp build/marketplaced.pre-burn-swap-20261209 build/marketplaced` and restart under the
+guard lock. State-wise this is safe rather than a one-way door, and the evidence is
+historical rather than theoretical: the Dec-6 burn put `burned_total` at 181,000,000 at
+h=196,112, and the burn-less `chainfix-20261208` build then read and produced from that
+same state for the 831 blocks between its own start (219,872) and this window's stop
+(220,703). Rolling back would make cash-out burns fail loudly again
+(`burnStatus:'failed'` + the `BURN DID NOT EXECUTE` reconciliation row), which is exactly
+the state §Not fixed describes.
+
+### Two query-syntax traps this window hit, so the next operator does not
+
+- `tx_search?query="event.type='mlcoin_burn'"` returns **total 0** on this node even
+  though the events are indexed (`indexer = "kv"`, `tx_index.db` actively written).
+  `event.type` is not a matchable key here. Use `mlcoin_burn.amount>=0`,
+  `message.action='/marketplace.mlcoin.v1.MsgBurnMallcoin'`, or a
+  `tx.height>=A AND tx.height<=B` range; the whole `query` must be a JSON string with
+  single-quoted values, and per-tx events are at `result.txs[].tx_result.events`.
+- `abci_query` on the mlcoin store needs `data` **quoted** (`data=%22emissionState%2Fvalue%2F%22`);
+  an unquoted raw key now errors `invalid hex string`. Field map by decode: 1
+  `total_supply`, 2 `circulating`, 8 `burned_total`.
+
+### Guard lock, and the leak this method avoids
+
+The swap body ran **outside** `flock -c`: a bounded holder
+(`nohup flock /tmp/health-guard.lock -c 'sleep 240' &`) muted the healer while the node
+was stopped, and the node was relaunched from the shell, so
+`ls -l /proc/<newpid>/fd | grep -c health-guard.lock` = **0**. Measured here:
+`flock FILE -c cmd` leaks the lock on **fd 21** and a `setsid` grandchild inherits it —
+launching the node *inside* `flock -c` would have muted the watchdog indefinitely.

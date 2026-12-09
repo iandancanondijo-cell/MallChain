@@ -772,6 +772,46 @@ router.delete('/treasury/dynamic-thresholds/:id', requireCategory('treasury'), l
   }
 });
 
+router.get('/treasury/burn-backlog', requireCategory('treasury'), async (req, res) => {
+  // Required here rather than at the top of the file: burnBacklogService pulls
+  // in burnTxBuilder and @cosmjs, and loading that into every consumer of this
+  // router — including the several Jest suites that mount it without a cosmjs
+  // mock — is a needless dependency for a route only an operator ever calls.
+  const { getBurnBacklog } = require('../services/burnBacklogService');
+  try {
+    const backlog = await getBurnBacklog({ limit: req.query.limit });
+    return res.json({ ok: true, ...backlog });
+  } catch (err) {
+    logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
+    return res.status(500).json({ error: 'internal error' });
+  }
+});
+
+// Destroying supply is a deliberate act, so this is manual-only and dry-run by
+// default: a POST with an empty body reports the plan and changes nothing,
+// apply:true executes it. Nothing schedules this call — in particular it is not
+// wired into a cron, because an automatic supply reduction is not something a
+// background job should ever decide to do.
+router.post('/treasury/burn-backlog/replay', requireSuperAdmin, requireCategory('treasury'), limiters.strict, async (req, res) => {
+  const { replayBurnBacklog } = require('../services/burnBacklogService');
+  const apply = req.body && req.body.apply === true;
+  try {
+    const outcome = await replayBurnBacklog({ apply, limit: req.body?.limit, actor: req.user?.email || String(req.user?._id || 'unknown') });
+    if (apply) {
+      await auditLog('treasury_burn_backlog_replay', req.user, { burned: outcome.burned, mlcnsBurned: outcome.mlcnsBurned, remaining: outcome.remaining });
+      chainAudit(req, 'admin_treasury_burn_replay', 'burnBacklog', { burned: outcome.burned, mlcnsBurned: outcome.mlcnsBurned, signingKeySource: outcome.signingKeySource });
+    }
+    return res.json({ ok: true, ...outcome });
+  } catch (err) {
+    if (err.code === 'burn_replay_in_progress') return res.status(409).json({ error: err.message });
+    if (err.code === 'operator_key_unavailable') {
+      return res.status(503).json({ error: err.message, hint: 'configure Vault (VAULT_ADDR + VAULT_ROLE_ID/VAULT_SECRET_ID) or OPERATOR_MNEMONIC for this process' });
+    }
+    logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
+    return res.status(500).json({ error: 'internal error' });
+  }
+});
+
 router.get('/treasury/ledger', requireCategory('treasury'), async (req, res) => {
   try {
     const { activity, direction, limit = 100 } = req.query;

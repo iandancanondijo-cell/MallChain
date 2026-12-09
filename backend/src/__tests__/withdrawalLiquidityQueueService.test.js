@@ -28,11 +28,31 @@ jest.mock('../services/liquidityActivityService', () => ({
 jest.mock('../services/notify', () => ({
   notifyUser: jest.fn().mockResolvedValue(undefined),
 }));
+// The wallet-age gate (services/walletAgeService.js) is consulted before a
+// held withdrawal is released. These tests are about queue behaviour — FIFO,
+// reserve pressure, stale signatures — so the gate is stubbed "old enough"
+// here and its own behaviour is covered by walletAgeService.test.js. Without
+// the mock the real module tries blindIndex() + a live Mongo read, fails
+// closed, and every release path below returns ok:false.
+jest.mock('../services/walletAgeService', () => ({
+  MIN_WALLET_AGE_DAYS: 29,
+  checkWalletWithdrawalAge: jest.fn().mockResolvedValue({
+    ok: true,
+    code: null,
+    minimumDays: 29,
+    ageDays: 40,
+    reference: 'walletLinkedAt',
+    referenceAt: '2026-10-01T00:00:00.000Z',
+    unlockAt: '2026-10-30T00:00:00.000Z',
+    walletLinked: true,
+  }),
+}));
 
 const WithdrawalRequest = require('../models/WithdrawalRequest');
 const MallcoinSale = require('../models/MallcoinSale');
 const liquidityController = require('../controllers/liquidityController');
 const { executeSellSettlement } = require('../services/sellExecutionService');
+const { checkWalletWithdrawalAge } = require('../services/walletAgeService');
 const {
   holdForLiquidity,
   releaseQueuedWithdrawal,
@@ -76,7 +96,7 @@ describe('withdrawalLiquidityQueueService', () => {
   });
 
   describe('releaseQueuedWithdrawal', () => {
-    test('decrypts the held tx bytes and settles it, clearing pendingTxBytes', async () => {
+    test('decrypts the held tx bytes and settles without consuming the signature itself', async () => {
       const withdrawal = makeWithdrawal();
       const sale = { pendingTxBytes: 'ENCRYPTED', pendingTxBytesSetAt: new Date() };
       MallcoinSale.findOne.mockResolvedValue(sale);
@@ -86,10 +106,33 @@ describe('withdrawalLiquidityQueueService', () => {
       const result = await releaseQueuedWithdrawal(withdrawal);
 
       expect(result.ok).toBe(true);
-      expect(sale.pendingTxBytes).toBeNull();
+      // Signature consumption belongs to executeSellSettlement and happens only
+      // after its price and wallet-age preflight gates pass.
+      expect(sale.pendingTxBytes).toBe('ENCRYPTED');
       expect(executeSellSettlement).toHaveBeenCalledWith(
         expect.objectContaining({ txBytes: 'DECRYPTED_TX_BYTES', sellerAddress: withdrawal.walletAddress })
       );
+    });
+
+    test('a retryable price-verification failure keeps the held signature intact', async () => {
+      const withdrawal = makeWithdrawal({ status: 'queued_liquidity' });
+      const sale = { pendingTxBytes: 'ENCRYPTED', pendingTxBytesSetAt: new Date() };
+      MallcoinSale.findOne.mockResolvedValue(sale);
+      MallcoinSale.decryptPendingTxBytes.mockReturnValue('DECRYPTED_TX_BYTES');
+      executeSellSettlement.mockResolvedValue({
+        status: 503,
+        body: { code: 'market_price_unverified', retryable: true },
+      });
+
+      const result = await releaseQueuedWithdrawal(withdrawal);
+
+      expect(result).toMatchObject({
+        ok: false,
+        code: 'market_price_unverified',
+        retryable: true,
+      });
+      expect(sale.pendingTxBytes).toBe('ENCRYPTED');
+      expect(withdrawal.status).toBe('queued_liquidity');
     });
 
     test('classifies a sequence-mismatch settlement result as resignRequired, not a hard failure', async () => {
@@ -101,6 +144,44 @@ describe('withdrawalLiquidityQueueService', () => {
       const result = await releaseQueuedWithdrawal(withdrawal);
       expect(result.ok).toBe(false);
       expect(result.resignRequired).toBe(true);
+    });
+
+    test('treats a 202 — sold, payout held for retry — as a completed release', async () => {
+      // Reporting this as a failed release would let the next scan retry a
+      // withdrawal whose MLCNS was already broadcast, selling it twice.
+      const withdrawal = makeWithdrawal();
+      MallcoinSale.findOne.mockResolvedValue({ pendingTxBytes: 'ENCRYPTED' });
+      MallcoinSale.decryptPendingTxBytes.mockReturnValue('TX');
+      executeSellSettlement.mockResolvedValue({ status: 202, body: { success: true, payoutState: 'held' } });
+
+      const result = await releaseQueuedWithdrawal(withdrawal);
+
+      expect(result.ok).toBe(true);
+    });
+
+    test('a wallet that has not met the cash-out age rule stays queued with its signature intact', async () => {
+      // The age gate is checked BEFORE pendingTxBytes is cleared: consuming
+      // the held signature and then refusing to pay would strand the
+      // withdrawal in a state nothing can release.
+      const withdrawal = makeWithdrawal();
+      const sale = { pendingTxBytes: 'ENCRYPTED', pendingTxBytesSetAt: new Date() };
+      MallcoinSale.findOne.mockResolvedValue(sale);
+      checkWalletWithdrawalAge.mockResolvedValueOnce({
+        ok: false, code: 'wallet_age_not_met', minimumDays: 29, ageDays: 12,
+        reference: 'walletLinkedAt', referenceAt: '2026-10-30T00:00:00.000Z',
+        unlockAt: '2026-11-28T00:00:00.000Z', walletLinked: true,
+      });
+
+      const result = await releaseQueuedWithdrawal(withdrawal);
+
+      expect(result).toMatchObject({ ok: false, reason: 'wallet_age_not_met' });
+      expect(sale.pendingTxBytes).toBe('ENCRYPTED');
+      expect(withdrawal.status).toBe('pending_review');
+      expect(executeSellSettlement).not.toHaveBeenCalled();
+      checkWalletWithdrawalAge.mockResolvedValue({
+        ok: true, code: null, minimumDays: 29, ageDays: 40, reference: 'walletLinkedAt',
+        referenceAt: '2026-10-01T00:00:00.000Z', unlockAt: '2026-10-30T00:00:00.000Z', walletLinked: true,
+      });
     });
 
     test('returns a plain failure when there is no held transaction to release', async () => {
@@ -122,10 +203,9 @@ describe('withdrawalLiquidityQueueService', () => {
       const w1 = makeWithdrawal({ withdrawalId: 'w1', amountKes: 1000 });
       const w2 = makeWithdrawal({ withdrawalId: 'w2', amountKes: 400 });
       mockQueue([w1, w2]);
-      // A fresh object per call — mockResolvedValue would return the exact
-      // same object reference every time, and releaseQueuedWithdrawal
-      // mutates it (pendingTxBytes = null), which would otherwise make the
-      // second release see the first release's already-cleared object.
+      // A fresh object per call — the queue no longer mutates the held
+      // transaction (settlement owns signature consumption), so this fixture
+      // deliberately returns an untouched document for every withdrawal.
       MallcoinSale.findOne.mockImplementation(() => Promise.resolve({ pendingTxBytes: 'ENCRYPTED' }));
       MallcoinSale.decryptPendingTxBytes.mockReturnValue('TX');
       executeSellSettlement.mockResolvedValue({ status: 200, body: { success: true } });

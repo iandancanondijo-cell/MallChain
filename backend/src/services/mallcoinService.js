@@ -3,15 +3,10 @@ const { bech32 } = require('bech32');
 const { config } = require('../config');
 const { createBlockchainBreaker } = require('../utils/circuitBreaker');
 const { getCacheService, CacheService } = require('./cacheService');
+const { initialMarketPrice, marketPriceFromCents, hasMarketPriceCents, marketPriceRawPayload, normalizeMarketPrice, isVerifiedMarketPrice } = require('./marketPriceContract');
 
 const CHAIN_REST = config.chain.rest.replace(/\/$/, '');
 const MLCNS_DECIMALS = Number(process.env.MLCNS_DECIMALS || 6);
-// Matches the on-chain MarketPrice default (x/mlcoin/keeper/end_blocker.go:
-// BuyPrice: 62, SellPrice: 58, i.e. cents of KES) — used only when the chain
-// is unreachable, so the fallback should reflect the same buy/sell spread
-// rather than quoting one flat rate for both sides.
-const DEFAULT_BUY_PRICE_KES = Number(process.env.MLCNS_BUY_PRICE_KES || 0.62);
-const DEFAULT_SELL_PRICE_KES = Number(process.env.MLCNS_SELL_PRICE_KES || 0.58);
 // Single source of truth for the Mallpoints -> Mallcoin conversion ratio.
 // Mirrors x/mlcoin/types/params.go DefaultMlptsPerMlcns (3_200_000 = 3.2
 // fixed-point with 6 decimals). Used only as a safe fallback when the live
@@ -161,15 +156,130 @@ async function getWalletBalance(address) {
   }
 }
 
+/**
+ * The x/mlcoin `walletBalance` map key, exactly as collections encodes it:
+ * the NewPrefix string followed by the raw bech32 address (StringKey adds no
+ * length prefix or terminator for a single-key map).
+ */
+const WALLET_BALANCE_PREFIX = 'walletBalance/value/';
+
+// Resolved per call rather than at module scope: suites that mock `../config`
+// with only the fields they use would otherwise make this file unloadable — the
+// whole suite fails to start on `undefined.replace` before a single test runs.
+const chainRpc = () => String(config.chain.rpc || '').replace(/\/$/, '');
+
+/** Read one protobuf varint; returns [value, nextIndex]. */
+function readVarint(buf, i) {
+  let value = 0n;
+  let shift = 0n;
+  for (;;) {
+    const byte = buf[i++];
+    if (byte === undefined) throw new Error('truncated varint');
+    value |= BigInt(byte & 0x7f) << shift;
+    if (!(byte & 0x80)) return [value, i];
+    shift += 7n;
+  }
+}
+
+/**
+ * Decode a `WalletBalance` record (proto/marketplace/mlcoin/v1/
+ * wallet_balance.proto): index=1, address=2, balance=3, locked=4,
+ * unlock_time=5. Only the varint fields are kept; the two strings are skipped.
+ */
+function decodeWalletBalance(buf) {
+  const out = {};
+  let i = 0;
+  while (i < buf.length) {
+    const [tag, afterTag] = readVarint(buf, i);
+    i = afterTag;
+    const field = Number(tag >> 3n);
+    const wireType = Number(tag & 7n);
+    if (wireType === 0) {
+      const [value, afterValue] = readVarint(buf, i);
+      i = afterValue;
+      if (field === 3) out.balance = value;
+      if (field === 4) out.locked = value;
+    } else if (wireType === 2) {
+      const [len, afterLen] = readVarint(buf, i);
+      i = Number(afterLen) + Number(len);
+    } else {
+      throw new Error(`unexpected wire type ${wireType}`);
+    }
+  }
+  return out;
+}
+
+/**
+ * The wallet's MLCNS balance as the chain's own state recorded it at a specific
+ * block height.
+ *
+ * This is a raw KV read of the application store through the CometBFT RPC, not
+ * a reconstruction: the LCD's gRPC-gateway on this node ignores its `?height=`
+ * parameter (a query for a height that has not happened yet answers with the
+ * current value), so a per-transaction "balance before / after" cannot come
+ * from the REST module query. `/abci_query` does honour the height, and with
+ * `pruning = "default"` the node keeps the last 362,880 states, so every height
+ * a history page can show is still readable.
+ *
+ * Returns null — never a guess — when the height is unusable, the node no
+ * longer holds that state, or the record is absent (a wallet that did not exist
+ * yet genuinely has no record at that height).
+ */
+async function getWalletBalanceAtHeight(address, height) {
+  const h = Number(height);
+  if (!Number.isSafeInteger(h) || h < 1) return null;
+  if (typeof address !== 'string' || !/^mall1[a-z0-9]+$/.test(address)) return null;
+
+  const key = WALLET_BALANCE_PREFIX + address;
+  const rpc = chainRpc();
+  if (!rpc) return null;
+  try {
+    const r = await axios.post(
+      rpc,
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'abci_query',
+        // CometBFT's URL/JSON param decoder is strict: `path` is a JSON string,
+        // `data` bare hex, and `height` must be a *string* integer.
+        params: { path: '/store/mlcoin/key', data: Buffer.from(key, 'utf8').toString('hex'), height: String(h), prove: false },
+      },
+      { timeout: 6000, headers: { 'Content-Type': 'application/json' } },
+    );
+    const resp = r.data?.result?.response;
+    if (!resp || resp.code !== 0 || !resp.value) return null;
+    // The node echoes the key it looked up. If it is not the one asked for, the
+    // encoding is wrong and the bytes belong to some other record — reading them
+    // would show one wallet's money on another's transaction.
+    if (Buffer.from(resp.key || '', 'base64').toString('utf8') !== key) return null;
+    const decoded = decodeWalletBalance(Buffer.from(resp.value, 'base64'));
+    if (decoded.balance === undefined) return null;
+    return {
+      height: h,
+      balance: decoded.balance.toString(),
+      locked: (decoded.locked ?? 0n).toString(),
+      denom: 'MLCNS',
+      balanceDisplay: fromBaseUnits(decoded.balance),
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function getMarketPrice() {
   const cache = getCacheService();
   const cacheKey = CacheService.Keys.marketPrice();
   
-  // Try cache first
+  // Try cache first. Values written before provenance was introduced are not
+  // safe to reuse for a financial decision, so evict them and read the chain.
   if (cache) {
     const cached = await cache.get(cacheKey);
     if (cached) {
-      return cached;
+      if (cached.fallback === true) return cached;
+      if (isVerifiedMarketPrice(cached)) {
+        return { ...cached, ...normalizeMarketPrice(cached) };
+      }
+      await cache.del(cacheKey);
     }
   }
 
@@ -180,16 +290,16 @@ async function getMarketPrice() {
       });
     });
     const mp = data.market_price || data.marketPrice || {};
-    const buy = Number(mp.buy_price || 0) / 100;
-    const sell = Number(mp.sell_price || 0) / 100;
-    const mid = buy && sell ? (buy + sell) / 2 : buy || sell || DEFAULT_BUY_PRICE_KES;
+    if (!hasMarketPriceCents(mp)) {
+      throw new Error('Chain market-price response did not contain a complete quote');
+    }
     const result = {
-      buyPriceKes: buy || DEFAULT_BUY_PRICE_KES,
-      sellPriceKes: sell || DEFAULT_SELL_PRICE_KES,
-      midPriceKes: mid,
+      ...marketPriceFromCents(mp),
       engagementScore: data.activity_metrics?.engagement_score,
       priceImpactMultiplier: data.activity_metrics?.price_impact_multiplier,
-      raw: mp,
+      raw: marketPriceRawPayload(mp),
+      fallback: false,
+      source: 'onchain',
     };
     
     // Cache for 30 seconds
@@ -200,10 +310,9 @@ async function getMarketPrice() {
     return result;
   } catch {
     const fallbackResult = {
-      buyPriceKes: DEFAULT_BUY_PRICE_KES,
-      sellPriceKes: DEFAULT_SELL_PRICE_KES,
-      midPriceKes: (DEFAULT_BUY_PRICE_KES + DEFAULT_SELL_PRICE_KES) / 2,
+      ...initialMarketPrice(),
       fallback: true,
+      source: 'fallback',
     };
     // Cache fallback for shorter time
     if (cache) {
@@ -276,6 +385,7 @@ module.exports = {
   getMlptsPerMlcnsScale,
   getChainParams,
   getWalletBalance,
+  getWalletBalanceAtHeight,
   getMarketPrice,
   getActivityMetrics,
   isValidAddress,

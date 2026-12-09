@@ -192,6 +192,11 @@ function toPublicUser(user) {
     username: user.username || null,
     phone,
     walletAddress,
+    // Server-side wallet-age clock (see services/walletAgeService.js). The
+    // wallet panel reads its "Wallet age" from this instead of from the
+    // local store's `wallet.createdAt`, which only ever existed for wallets
+    // created in this browser and reported "Unknown" for every linked one.
+    walletLinkedAt: user.walletLinkedAt || null,
     avatarUrl: user.avatarUrl || null,
     role: user.role || 'user',
     creator_level: String(user.creator_level ?? 0),
@@ -530,7 +535,14 @@ exports.linkWallet = async (req, res) => {
   // it computes walletAddress_blind and encrypts the address at rest.
   const user = await User.findById(userId).select('-password');
   if (!user) return res.status(401).json({ error: 'user not found' });
+  // Wallet-age clock for the withdrawal rule (services/walletAgeService.js).
+  // Stamped only when this is a *different* address than the one on file:
+  // re-attaching the wallet the cipher wall disconnected must not restart a
+  // 29-day wait the person already served, while swapping to a new address
+  // genuinely is a new wallet and starts a fresh clock.
+  const previousAddress = user.walletAddress ? decryptField(user.walletAddress) : null;
   user.walletAddress = address;
+  if (previousAddress !== address) user.walletLinkedAt = new Date();
   await user.save();
 
   return res.json({ ok: true, walletAddress: address });

@@ -6,6 +6,15 @@
 jest.mock('../models/B2CPayout');
 jest.mock('../models/MallcoinSale');
 jest.mock('../models/WithdrawalRequest');
+jest.mock('../services/mallcoinService', () => ({
+  getMarketPrice: jest.fn().mockResolvedValue({
+    buyPriceKes: 0.62,
+    sellPriceKes: 0.58,
+    midPriceKes: 0.6,
+    fallback: false,
+    source: 'onchain',
+  }),
+}));
 jest.mock('../services/liquidityActivityService', () => ({
   recordWithdrawLiquidityActivity: jest.fn().mockResolvedValue(undefined),
 }));

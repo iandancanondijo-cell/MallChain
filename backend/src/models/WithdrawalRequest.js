@@ -39,10 +39,58 @@ const WithdrawalRequestSchema = new mongoose.Schema({
   // queue position reflects when the user first joined the queue, not when
   // their last (re-)signed transaction happened to arrive.
   queuedAt: { type: Date },
+  // --- the 72-hour payment ceiling (services/withdrawalSlaService.js) ------
+  // A user's payment may not sit in any of the platform's holding states for
+  // more than WITHDRAWAL_MAX_DELAY_HOURS (72 by default). This is the deadline
+  // computed from when the wait started (queuedAt, else createdAt), stored so
+  // the queue depth, the wallet screen and the admin panel all count down the
+  // same instant instead of each re-deriving it.
+  slaDeadlineAt: { type: Date },
+  slaBreachedAt: { type: Date },
+  // What the breach sweep actually did about it. One-shot per withdrawal:
+  // 'settled' paid it under the deeper SLA floor, 'payout_retried' re-issued a
+  // stalled M-Pesa payout, 'cancelled_fund_returned' ended a wait that could
+  // not be paid (the MLCNS never left the user's wallet), 'escalated' means
+  // the sweep could not resolve it and told a human.
+  slaResolution: {
+    type: String,
+    enum: ['settled', 'payout_retried', 'cancelled_fund_returned', 'escalated'],
+  },
+  slaResolvedAt: { type: Date },
+  // Bounds re-attempts for a resolution that failed, so a broken payout is
+  // retried on a schedule rather than on every 60-second scan.
+  slaLastAttemptAt: { type: Date },
+  // --- the MLCNS refund (services/withdrawalRefundService.js) ---------------
+  // A cash-out whose sell BROADCAST but whose fiat payout then failed has
+  // already lost the MLCNS from the user's wallet, so closing it as `failed`
+  // alone leaves them sold and unpaid. The refund sends that MLCNS back.
+  //
+  // Deliberately NOT a `status` value: 'failed' -> 'refunded' is the whole
+  // user-visible transition (and the post-save hook below journals it), while
+  // these fields carry the mechanics. `refundState` is what makes a retry safe
+  // — 'broadcast' means the transfer is on chain and only its recording is
+  // missing, so the sweeper finishes the bookkeeping instead of signing a
+  // second payment.
+  refundState: { type: String, enum: ['pending', 'broadcast', 'credited', 'abandoned'] },
+  refundAmountMlcns: { type: Number },
+  refundTxHash: { type: String },
+  refundHeight: { type: Number },
+  refundTrigger: {
+    type: String,
+    enum: ['payout_callback', 'payout_status_mirror', 'sla_ceiling', 'scheduled_sweep', 'admin_retry'],
+  },
+  refundInitiatedAt: { type: Date },
+  refundedAt: { type: Date },
+  refundAttempts: { type: Number, default: 0 },
+  refundLastError: { type: String },
   amlReviewId: { type: mongoose.Schema.Types.ObjectId, ref: 'WithdrawalAmlReview' },
 }, {
   timestamps: true,
 });
+
+// Index for the SLA sweep: "held withdrawals whose deadline has passed",
+// oldest first (withdrawalSlaService.js runs every scan).
+WithdrawalRequestSchema.index({ status: 1, slaDeadlineAt: 1 })
 
 // Add indexes for common query patterns
 WithdrawalRequestSchema.index({ walletAddress: 1 })
@@ -61,6 +109,9 @@ WithdrawalRequestSchema.index({ status: 1, queuedAt: 1 })
 // Rolling-window rate-limit/structuring queries (withdrawalRateLimitService.js,
 // withdrawalAmlGateService.js) — both scan "this wallet's requests since N days ago".
 WithdrawalRequestSchema.index({ walletAddress: 1, createdAt: -1 })
+// The refund backlog scan (withdrawalRefundService.js): "failed cash-outs that
+// still owe the user their MLCNS", oldest first.
+WithdrawalRequestSchema.index({ refundState: 1, status: 1, createdAt: 1 })
 
 // Synchronous, zero-argument pre-hook — Mongoose 9's Kareem middleware runner
 // only recognizes this style as promise-returning-or-synchronous. Encrypts

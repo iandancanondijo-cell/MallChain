@@ -8,6 +8,7 @@ const { recordWithdrawLiquidityActivity } = require('./liquidityActivityService'
 const { notifyUser } = require('./notify');
 const logger = require('../utils/logger');
 const { blindIndex } = require('../utils/fieldEncryption');
+const { checkWalletWithdrawalAge } = require('./walletAgeService');
 
 /**
  * Notifies the withdrawer of a state change. Falls back to a direct SMS
@@ -82,9 +83,27 @@ async function releaseQueuedWithdrawal(withdrawal) {
   }
 
   const txBytes = MallcoinSale.decryptPendingTxBytes(sale);
-  sale.pendingTxBytes = null;
-  sale.pendingTxBytesSetAt = null;
 
+  // Wallet-age rule, checked before settlement or any write: a withdrawal for
+  // a wallet under the minimum simply stays queued with its signature intact.
+  // executeSellSettlement performs the same check again at the final broadcast
+  // boundary, where it owns signature consumption.
+  const ageCheck = await checkWalletWithdrawalAge(withdrawal.walletAddress);
+  if (!ageCheck.ok) {
+    logger.info('withdrawalLiquidityQueueService: held withdrawal skipped — wallet age not met', {
+      withdrawalId: withdrawal.withdrawalId,
+      walletAddress: withdrawal.walletAddress,
+      code: ageCheck.code,
+      ageDays: ageCheck.ageDays,
+      minimumDays: ageCheck.minimumDays,
+    });
+    return { ok: false, reason: ageCheck.code || 'wallet_age_not_met' };
+  }
+
+  // pendingTxBytes are deliberately NOT cleared here: executeSellSettlement
+  // consumes them only after its price and wallet-age preflight gates pass, so a
+  // temporary verification failure leaves the signed transaction intact for the
+  // next scan instead of stranding the withdrawal.
   const result = await executeSellSettlement({
     sale,
     withdrawal,
@@ -97,10 +116,17 @@ async function releaseQueuedWithdrawal(withdrawal) {
     estimatedKes: withdrawal.amountKes,
   });
 
-  if (result.status === 200) {
+  // 200 = sold and payout in flight, 202 = sold and payout held for retry. Both
+  // mean the queue did its job (the signature was broadcast and the withdrawal
+  // left the queue), so neither may be reported as a failed release — a release
+  // that "failed" after broadcasting would be re-tried by the next scan and
+  // sell the same MLCNS twice.
+  if (result.status === 200 || result.status === 202) {
     await notifyWithdrawalStateChange(withdrawal, {
       title: 'Withdrawal released',
-      body: 'Pool liquidity has recovered — your withdrawal is now processing.',
+      body: result.status === 202
+        ? 'Pool liquidity has recovered and your MLCNS was cashed out. The M-Pesa payment is queued and will be sent shortly.'
+        : 'Pool liquidity has recovered — your withdrawal is now processing.',
     });
     return { ok: true };
   }
@@ -113,7 +139,12 @@ async function releaseQueuedWithdrawal(withdrawal) {
     return { ok: false, resignRequired: true };
   }
 
-  return { ok: false, reason: result.body?.error || 'settlement_failed' };
+  return {
+    ok: false,
+    reason: result.body?.error || 'settlement_failed',
+    code: result.body?.code,
+    retryable: result.body?.retryable === true,
+  };
 }
 
 /**

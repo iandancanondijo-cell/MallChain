@@ -171,7 +171,8 @@ async function executeSellBurnWorkflow({ saleId, amount, txHash, operatorMnemoni
         description:
           `BURN DID NOT EXECUTE for sale ${saleId}: ${burnAmount} MLCNS (${appliedBurnPercentage}%) ` +
           `was scheduled to burn and remains in the treasury wallet. Reason: ${burnError || 'unknown'}. ` +
-          `The sale row carries burnStatus='failed' with this error — do not count these coins as destroyed.`,
+          `Re-burn it with GET/POST /api/admin/treasury/burn-backlog[/replay] once the cause is fixed ` +
+          `(see burnBacklogService.js) — do not count it as destroyed.`,
       });
     } catch (burnLedgerErr) {
       console.warn('[Sell] Failed to record burn-failure ledger:', burnLedgerErr.message);
