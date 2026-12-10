@@ -2,7 +2,12 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useStoreVersion } from '../components/ui';
 import { store } from '../store/store';
 import { useLivePrice } from '../hooks/useLivePrice';
+import { useNetworkStatus, type NetworkStatusState } from '../hooks/useNetworkStatus';
+import { usePwaState } from '../hooks/usePwa';
 import { config } from '../services/config';
+import { platform } from '../services/platform';
+import { promptInstall } from '../services/pwa';
+import { ThemeToggle } from '../components/ThemeToggle';
 import '../styles/landing.css';
 
 interface LandingProps {
@@ -106,14 +111,14 @@ const ECOSYSTEM = [
   },
   {
     title: 'Mallcoin (MLCNS)',
-    body: "The ecosystem's native digital currency, designed to support value exchange and blockchain-based economic activity.",
+    body: 'A six-decimal ledger asset used in Mallchain economic activity. It is distinct from MALL, the native stake asset used for gas and marketplace escrow.',
     color: '#7d95ff',
     link: 'See live status',
     to: 'network-status',
   },
   {
     title: 'Mallpoints (MLPTS)',
-    body: 'A digital rewards and participation asset designed to support eligible activities within the Mallchain ecosystem.',
+    body: 'A platform point balance for eligible creator activities, with a configured peg. It is not a live market quote and does not pay automatic shopping rewards.',
     color: '#5CF2C0',
     link: 'See live status',
     to: 'network-status',
@@ -131,21 +136,21 @@ const ECOSYSTEM = [
 const OPPORTUNITIES = [
   { title: 'Build on Mallchain', body: 'Create applications, websites, games and blockchain-powered projects.', color: '#FFC83D' },
   { title: 'Digital Wallets', body: 'Manage supported digital assets and blockchain transactions.', color: '#7d95ff' },
-  { title: 'Digital Commerce', body: 'Participate in a connected marketplace economy.', color: '#5CF2C0' },
+  { title: 'Digital Commerce', body: 'Browse the public catalog and use account-gated order and seller tools.', color: '#5CF2C0' },
   { title: 'Creator Economy', body: 'Connect creators, campaigns and eligible participation activities.', color: '#FF4A3D' },
-  { title: 'Smart Contracts', body: 'Develop programmable applications and blockchain-based services.', color: '#3D63FF' },
-  { title: 'Digital Payments', body: 'Explore supported digital payment and value-transfer services.', color: '#FFC83D' },
+  { title: 'Smart Contracts', body: 'Inspect custom-ABI WASM modules locally; browser deployment and execution are unavailable.', color: '#3D63FF' },
+  { title: 'Digital Payments', body: 'Use supported wallet transfers; fiat routes depend on provider and production configuration.', color: '#FFC83D' },
 ];
 
 // Infrastructure statements. `state` stays honest: only what genuinely runs
 // today is claimed live; the rest is marked as in development.
 const INFRA = [
   { title: 'Independent blockchain architecture', state: 'live', body: 'Mallchain runs its own network on Cosmos SDK with CometBFT consensus — independently verifiable, and you can run a node to check it yourself.' },
-  { title: 'On-chain transactions', state: 'live', body: 'Wallet transfers and marketplace settlements are recorded on-chain with real block heights and transaction hashes.' },
-  { title: 'Digital wallet & payments', state: 'live', body: 'Create, import, send, receive and swap supported assets from the in-app wallet.' },
-  { title: 'Connected marketplace', state: 'live', body: 'Buyers, sellers and creators transact in one commerce layer built on the network.' },
-  { title: 'Smart contract infrastructure', state: 'dev', body: 'Programmable contract tooling is under active development for the ecosystem.' },
-  { title: 'Open node distribution', state: 'dev', body: 'Packaged node setups with full documentation and SHA256 verification are rolling out — see the Run a Node section.' },
+  { title: 'On-chain transactions', state: 'live', body: 'Signed wallet transfers and marketplace escrow actions are submitted to the chain. Check each transaction result and resulting state rather than treating a hash as success.' },
+  { title: 'Digital wallet & payments', state: 'live', body: 'Create, import, send, receive and swap supported assets from the in-app wallet; node and provider availability still apply.' },
+  { title: 'Connected marketplace', state: 'live', body: 'Browse the public catalog, then use an account for checkout, orders, listings and shop management. Checkout escrow uses MALL, not MLCNS or MLPTS.' },
+  { title: 'Smart contract infrastructure', state: 'dev', body: 'The WASM lab inspects custom-ABI modules locally. Browser deployment and execution are unavailable, and no public SDK package is advertised.' },
+  { title: 'Open node distribution', state: 'live', body: 'Bundle download routes and setup documentation are available; the download index reports which artifacts are present. Peer onboarding is operator-assisted until a stable public peer exists.' },
 ];
 
 // Why Mallchain — the four principles.
@@ -163,6 +168,12 @@ const NODE_DOWNLOADS = [
   { label: 'Download Node Setup (arm64)', href: `${API_BASE}/downloads/node/arm64.zip` },
 ];
 const NODE_DOCS_INDEX = `${API_BASE}/downloads/node/`;
+
+// The signed Android package ships with the site (public/downloads/app/ via
+// scripts/stage-app-downloads.mjs). Keep the version in step with
+// package.json, android versionName and src-tauri/tauri.conf.json.
+const APP_VERSION = '14.0.0';
+const ANDROID_APK_URL = '/downloads/app/mallchain-android.apk';
 
 // Auto-contrast glyph color for a chip background (WCAG relative luminance)
 function iconFg(hex: string): string {
@@ -284,51 +295,198 @@ function Typewriter({ text }: { text: string }) {
 }
 
 // ── Live network status ──────────────────────────────────────────────────
-// Every row below the fixed product-status ones is fetched from public
-// backend endpoints on an interval (same cadence as useLivePrice). Nothing
-// here is a hardcoded number: when an endpoint is unreachable the row says
-// so, it never invents a value.
+// Every row below the fixed product-status ones comes from ONE public
+// endpoint, GET /api/blockchain/overview, polled on the shared interval in
+// services/networkStatus.ts. Nothing here is a hardcoded number.
+//
+// The wording is the contract: "rate-limited", "the API answered 5xx", "the
+// API is unreachable" and "the node is not producing blocks" are four
+// different facts, and an earlier version of this table collapsed the first
+// three into "UNREACHABLE" — which reported a healthy mainnet as an outage
+// simply because too many visitors were watching it. These helpers keep the
+// distinctions on purpose.
 
-const STATUS_POLL_MS = 30 * 1000;
+type PillTone = 'live' | 'soon' | 'dev' | 'warn';
 
-interface LiveNet {
-  chainId: string | null;
-  moniker: string | null;
-  height: number | null;
-  totalTxs: number | null;
-  avgBlockTime: number | null;
-  nodeVersion: string | null;
-  explorerLive: boolean;
-  chainReachable: boolean;
-  fetchedAt: number | null;
+interface StatusLine {
+  pill: string;
+  tone: PillTone;
+  detail: React.ReactNode;
 }
 
-const LIVE_IDLE: LiveNet = {
-  chainId: null,
-  moniker: null,
-  height: null,
-  totalTxs: null,
-  avgBlockTime: null,
-  nodeVersion: null,
-  explorerLive: false,
-  chainReachable: false,
-  fetchedAt: null,
-};
+const CHECKING: StatusLine = { pill: 'Checking', tone: 'soon', detail: 'First status check in progress…' };
 
-async function getJson<T>(path: string): Promise<T | null> {
-  try {
-    const res = await fetch(`${API_BASE}${path}`, { headers: { Accept: 'application/json' } });
-    if (!res.ok) return null;
-    return (await res.json()) as T;
-  } catch {
-    // Fail soft on the public landing page: an unreachable backend just means
-    // the status table reports "unreachable" — no toasts, no thrown errors.
-    return null;
+/**
+ * Why the status feed itself has no answer. Returned for every row when there
+ * is no overview to show, so one transport problem is described the same way
+ * across the whole table instead of each row guessing at a cause.
+ */
+export function feedProblem(status: NetworkStatusState): StatusLine | null {
+  const o = status.outcome;
+  if (!o) return status.loading ? CHECKING : null;
+  switch (o.kind) {
+    case 'rate_limited':
+      return {
+        pill: 'Rate-limited',
+        tone: 'warn',
+        detail: status.retryAfterSeconds
+          ? <>The public API is throttling this address — the feed retries automatically in <b>{status.retryAfterSeconds}s</b>. That is the request budget, not the network.</>
+          : 'The public API was throttling this address; retrying now.',
+      };
+    case 'unreachable':
+      return { pill: 'Unreachable', tone: 'warn', detail: 'Could not reach /api/blockchain/overview from this device.' };
+    case 'server_error':
+      return {
+        pill: 'API error',
+        tone: 'warn',
+        detail: `GET /api/blockchain/overview answered ${o.status}${o.code ? ` (${o.code})` : ''}.`,
+      };
+    default:
+      return null;
   }
 }
 
-function Pill({ tone, children }: { tone: 'live' | 'soon' | 'dev'; children: React.ReactNode }) {
+/**
+ * Appended to any row that is still displaying values from an earlier
+ * successful poll while the latest attempt failed. The values are real, so
+ * hiding them would be its own lie — but they must not look current, so the
+ * note names both the age and the reason the feed stopped.
+ */
+function freshnessNote(status: NetworkStatusState): React.ReactNode {
+  const o = status.outcome;
+  if (!o || o.kind === 'ok' || !status.overview) return null;
+  const reason = o.kind === 'rate_limited'
+    ? (status.retryAfterSeconds ? `status feed rate-limited, retrying in ${status.retryAfterSeconds}s` : 'status feed rate-limited')
+    : o.kind === 'unreachable'
+      ? 'status feed unreachable'
+      : `status feed erroring (${o.status})`;
+  return <> · {reason} · last good check {new Date(status.overview.generatedAt).toLocaleTimeString()}</>;
+}
+
+/** The chain row: reachable-but-stalled must not read as either Live or Down. */
+export function chainLine(status: NetworkStatusState): StatusLine {
+  const ov = status.overview;
+  if (!ov) return feedProblem(status) ?? CHECKING;
+  const staleNote = freshnessNote(status);
+  if (!ov.sources.chain.ok) {
+    return feedProblem(status) ?? {
+      pill: 'Down',
+      tone: 'warn',
+      detail: <>The node's REST endpoint is not answering{ov.chain.error ? ` (${ov.chain.error})` : ''}.</>,
+    };
+  }
+  if (!ov.chain.producing) {
+    return {
+      pill: 'Stalled',
+      tone: 'warn',
+      detail: <>Reachable, but the last block is {ov.chain.blockAgeMs != null ? `${Math.round(ov.chain.blockAgeMs / 1000)}s` : 'too old'} old (stale threshold {Math.round((ov.chain.staleThresholdMs ?? 60000) / 1000)}s).{staleNote}</>,
+    };
+  }
+  return {
+    pill: 'Live',
+    tone: 'live',
+    detail: ov.chain.height != null
+      ? <>Block height <b>#{ov.chain.height.toLocaleString()}</b>{ov.chain.nodeVersion ? ` · node ${ov.chain.nodeVersion}` : ''}{staleNote}</>
+      : <>Responding, height unavailable.{staleNote}</>,
+  };
+}
+
+export function blockTimeLine(status: NetworkStatusState): StatusLine {
+  const ov = status.overview;
+  if (!ov) return feedProblem(status) ?? CHECKING;
+  if (!ov.sources.chain.ok) return feedProblem(status) ?? { pill: 'Down', tone: 'warn', detail: 'Block time needs the node to answer.' };
+  return ov.chain.averageBlockTime != null
+    ? { pill: 'Live', tone: 'live', detail: <>≈ {ov.chain.averageBlockTime.toFixed(2)}s, measured on-chain{freshnessNote(status)}</> }
+    : { pill: 'Measuring', tone: 'soon', detail: <>Not enough blocks sampled yet{freshnessNote(status)}</> };
+}
+
+export function totalTxsLine(status: NetworkStatusState): StatusLine {
+  const ov = status.overview;
+  if (!ov) return feedProblem(status) ?? CHECKING;
+  if (!ov.sources.chain.ok) return feedProblem(status) ?? { pill: 'Down', tone: 'warn', detail: 'The transaction index needs the node to answer.' };
+  return ov.chain.totalTxs != null
+    // Named for what it actually is. This node's CometBFT index answers with
+    // `total_count` for its own query, which on a chain whose blocks are
+    // mostly empty is far below the number of transactions ever executed —
+    // calling it "total transactions" would understate the network in one
+    // direction and misrepresent the source in the other.
+    ? { pill: 'Live', tone: 'live', detail: <>{ov.chain.totalTxs.toLocaleString()} transactions in this node&apos;s tx index{freshnessNote(status)}</> }
+    : { pill: 'Unavailable', tone: 'soon', detail: <>The node exposes no transaction index, so no total is claimed.{freshnessNote(status)}</> };
+}
+
+export function explorerLine(status: NetworkStatusState): StatusLine {
+  const ov = status.overview;
+  if (!ov) return feedProblem(status) ?? CHECKING;
+  if (ov.explorer.ok) {
+    return { pill: 'Live', tone: 'live', detail: <>{ov.explorer.recentBlockCount} recent blocks read from the explorer feed{freshnessNote(status)}</> };
+  }
+  const problem = feedProblem(status);
+  if (problem) return problem;
+  return {
+    pill: 'Not responding',
+    tone: 'warn',
+    detail: <>The explorer feed returned no blocks{ov.explorer.error ? ` (${ov.explorer.error})` : ''} — blocks remain verifiable on-chain.</>,
+  };
+}
+
+/**
+ * The price row distinguishes three things the old table merged: a price read
+ * from the on-chain market, a configured fallback standing in for one, and no
+ * answer at all. A fallback is never labelled "Live" and its number is not
+ * shown, because displaying an unverified rate as the network price is the
+ * same mistake as a hardcoded figure.
+ */
+export function priceLine(status: NetworkStatusState): StatusLine {
+  const ov = status.overview;
+  if (!ov) return feedProblem(status) ?? CHECKING;
+  if (ov.price.ok && ov.price.midKes != null) {
+    return {
+      pill: 'Live',
+      tone: 'live',
+      detail: <><span className="rate">1 MLCNS ≈ KSh {ov.price.midKes.toFixed(2)}</span> — read from the on-chain market{freshnessNote(status)}</>,
+    };
+  }
+  const problem = feedProblem(status);
+  if (problem) return problem;
+  if (ov.price.source === 'fallback') {
+    return { pill: 'Unverified', tone: 'warn', detail: <>The on-chain market feed is not answering, so no price is displayed rather than a configured guess.{freshnessNote(status)}</> };
+  }
+  return { pill: 'Unavailable', tone: 'warn', detail: <>Market price feed is not responding.{freshnessNote(status)}</> };
+}
+
+/**
+ * The one line above the table. Says which of the four situations the feed is
+ * in, and when a previous good check exists it is shown as stale rather than
+ * thrown away — a visitor who arrives during a cool-down still sees the last
+ * real height, labelled with when it was read.
+ */
+export function statusHead(status: NetworkStatusState): React.ReactNode {
+  const o = status.outcome;
+  if (!o) return status.loading ? 'Checking the network…' : 'Preparing the status feed…';
+  if (o.kind === 'rate_limited') {
+    return status.retryAfterSeconds
+      ? <>Status feed rate-limited — retrying in {status.retryAfterSeconds}s. This is the request budget, not the network.</>
+      : 'Status feed rate-limited — retrying now.';
+  }
+  if (o.kind === 'unreachable') return 'API unreachable right now — retry below.';
+  if (o.kind === 'server_error') return `Status API returned ${o.status}${o.code ? ` (${o.code})` : ''} — retry below.`;
+  const chain = o.overview.chain;
+  if (!chain.reachable) return 'The API is answering, but the blockchain node is not.';
+  return <>Live from <b>{chain.chainId ?? 'mallchain'}</b>{chain.moniker && chain.moniker !== 'unknown' ? ` · node ${chain.moniker}` : ''}</>;
+}
+
+function Pill({ tone, children }: { tone: PillTone; children: React.ReactNode }) {
   return <span className={`pill ${tone}`}>{children}</span>;
+}
+
+function StatusRow({ label, line }: { label: string; line: StatusLine }) {
+  return (
+    <tr>
+      <td className="svc">{label}</td>
+      <td><Pill tone={line.tone}>{line.pill}</Pill></td>
+      <td className="det">{line.detail}</td>
+    </tr>
+  );
 }
 
 export default function Landing({ navigate }: LandingProps) {
@@ -336,12 +494,18 @@ export default function Landing({ navigate }: LandingProps) {
 
   const st = store.state;
   const price = useLivePrice();
+  const status = useNetworkStatus();
+  const pwa = usePwaState();
+  const os = platform.os;
 
   const [doorOpen, setDoorOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
 
-  const [live, setLive] = useState<LiveNet>(LIVE_IDLE);
-  const [liveLoading, setLiveLoading] = useState(true);
+  // The last good overview, whether or not the latest poll succeeded — rows
+  // that can be labelled "as of <time>" beat blanking the table during a
+  // cool-down, and the outcome field says which one it is.
+  const live = status.outcome?.kind === 'ok' ? status.outcome.overview : status.overview;
+  const chainLineView = chainLine(status);
 
   const ringRef = useRef<HTMLDivElement>(null);
   const pupilRef = useRef<SVGGElement>(null);
@@ -413,45 +577,8 @@ export default function Landing({ navigate }: LandingProps) {
     return () => observers.forEach((io) => io.disconnect());
   }, []);
 
-  // Live network status: fetch on mount, then poll on the same cadence as
-  // useLivePrice. The refresh button re-runs the same loader.
-  const loadLive = useCallback(async () => {
-    const [health, stats, blocks] = await Promise.all([
-      getJson<{ chainId?: string; moniker?: string; latestHeight?: string | number }>('/api/blockchain/health'),
-      getJson<{ height?: number; totalTxs?: number | null; averageBlockTime?: number | null; nodeVersion?: string }>('/api/blockchain/stats'),
-      getJson<{ blocks?: unknown[] }>('/api/explorer/blocks?limit=5'),
-    ]);
-    const height =
-      typeof stats?.height === 'number' ? stats.height
-      : typeof health?.latestHeight === 'number' ? health.latestHeight
-      : health?.latestHeight != null ? Number(health.latestHeight)
-      : null;
-    setLive({
-      chainId: health?.chainId ?? null,
-      moniker: health?.moniker ?? null,
-      height: Number.isFinite(height) ? height : null,
-      totalTxs: typeof stats?.totalTxs === 'number' ? stats.totalTxs : null,
-      avgBlockTime: typeof stats?.averageBlockTime === 'number' ? stats.averageBlockTime : null,
-      nodeVersion: stats?.nodeVersion ?? null,
-      explorerLive: Array.isArray(blocks?.blocks) && (blocks?.blocks?.length ?? 0) > 0,
-      chainReachable: !!health || !!stats,
-      fetchedAt: Date.now(),
-    });
-    setLiveLoading(false);
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    const load = async () => {
-      if (!cancelled) await loadLive();
-    };
-    load();
-    const id = window.setInterval(load, STATUS_POLL_MS);
-    return () => {
-      cancelled = true;
-      window.clearInterval(id);
-    };
-  }, [loadLive]);
+  // Live network status is owned by services/networkStatus.ts (one shared
+  // 30s poll for the whole tab). The refresh button re-runs that same poll.
 
   // Ring parallax + pupil pointer tracking (disabled on mobile to prevent Android compositor flicker)
   useEffect(() => {
@@ -493,7 +620,8 @@ export default function Landing({ navigate }: LandingProps) {
       // 0.476 mirrors .landing-ring's CSS top (hero tagline center); center-anchored
       const rise = window.innerHeight * (0.5 - 0.476);
       ring!.style.transform = `translate(-50%, ${(-size / 2 + rise * pc).toFixed(1)}px) scale(${(1 + pc * 1.2).toFixed(3)})`;
-      ring!.style.opacity = (0.62 - pc * 0.17).toFixed(2);
+      // Fade the hero art out as the reader moves into the content sections.
+      ring!.style.opacity = Math.max(0, 0.24 - pc * 0.55).toFixed(2);
       updatePupil();
 
       raf = Math.abs(y - cur) > 0.2 ? requestAnimationFrame(tick) : 0;
@@ -530,9 +658,10 @@ export default function Landing({ navigate }: LandingProps) {
 
   return (
     <div className="landing-page">
-      {/* Background blobs */}
-      <div className="landing-blob a" aria-hidden="true" />
-      <div className="landing-blob b" aria-hidden="true" />
+      <div className="landing-ambient" aria-hidden="true">
+        <div className="landing-blob a" />
+        <div className="landing-blob b" />
+      </div>
 
       {/* Animated ring */}
       <div className="landing-ring" ref={ringRef} aria-hidden="true">
@@ -567,10 +696,10 @@ export default function Landing({ navigate }: LandingProps) {
               <circle ref={setBandRef(3)} className="bd" data-b="3" cx="200" cy="200" r="84" fill="none" stroke="#5CF2C0" strokeWidth="10" strokeDasharray="10 7 3 7" />
             </g>
           </g>
-          <circle cx="200" cy="200" r="66" fill="#04050D" stroke="#F3F1EA" strokeWidth="3" opacity="0.9" />
+          <circle cx="200" cy="200" r="66" fill="#f6f3ec" stroke="#a86204" strokeWidth="2" strokeOpacity="0.5" opacity="0.9" />
           <g ref={pupilRef as React.Ref<SVGGElement>}>
-            <circle cx="200" cy="200" r="15" fill="#F3F1EA" />
-            <circle cx="222" cy="222" r="5" fill="#3D63FF" />
+            <circle cx="200" cy="200" r="15" fill="#a86204" />
+            <circle cx="222" cy="222" r="5" fill="#ffffff" />
           </g>
         </svg>
       </div>
@@ -579,9 +708,12 @@ export default function Landing({ navigate }: LandingProps) {
       <nav className={menuOpen ? 'menu-open' : ''}>
         <div className="landing-nav-wrap">
           <div className="landing-nav-inner">
-            <div className="landing-logo" onClick={() => goTo('/landing')}>
-              <img src="/mallchain.svg" alt="Mallchain" className="landing-logo-mark" />
-              Mallchain
+            <div className="landing-brand">
+              <div className="landing-logo" onClick={() => goTo('/landing')}>
+                <img src="/mallchain.svg" alt="Mallchain" className="landing-logo-mark" />
+                Mallchain
+              </div>
+              <ThemeToggle />
             </div>
             <div className="landing-nav-links">
               {NAV_LINKS.map((l) => (
@@ -654,6 +786,7 @@ export default function Landing({ navigate }: LandingProps) {
             ) : (
               <button className="bt g" onClick={goSignup}>Create account</button>
             )}
+            <button className="bt g" onClick={() => scrollToSection('apps')}>Get the app</button>
           </div>
           <div className="cue">
             <svg width="16" height="24" viewBox="0 0 16 24" fill="none" strokeLinecap="round" strokeLinejoin="round">
@@ -680,7 +813,7 @@ export default function Landing({ navigate }: LandingProps) {
             <div className="stmts rv">
               <span>Independent network</span>
               <span>Shared digital economy</span>
-              <span>Open developer infrastructure</span>
+              <span>Documented node software</span>
             </div>
           </div>
         </section>
@@ -706,19 +839,64 @@ export default function Landing({ navigate }: LandingProps) {
                   <em />
                   <h3>{c.title}</h3>
                   <p>{c.body}</p>
-                  {c.title.startsWith('Mallcoin') && price.midKes != null && (
+                  {c.title.startsWith('Mallcoin') && !price.loading && !price.error && price.midKes != null && (
                     <p className="tile-live">
-                      Live network price: <span className="rate">1 MLCNS ≈ KSh {price.midKes.toFixed(2)}</span>
+                      On-chain algorithmic rate: <span className="rate">1 MLCNS ≈ KSh {price.midKes.toFixed(2)}</span>
                     </p>
                   )}
-                  {c.title.startsWith('Mallpoints') && price.pointPriceKes != null && (
+                  {c.title.startsWith('Mallpoints') && !price.loading && !price.error && price.pointPriceKes != null && (
                     <p className="tile-live">
-                      Live network price: <span className="rate">1 MLPTS ≈ KSh {price.pointPriceKes.toFixed(2)}</span>
+                      Configured platform peg: <span className="rate">1 MLPTS ≈ KSh {price.pointPriceKes.toFixed(2)}</span> — not a live market quote
                     </p>
                   )}
                   <span className="go">{c.link} &rarr;</span>
                 </a>
               ))}
+            </div>
+          </div>
+        </section>
+
+        {/* Buyer and merchant value */}
+        <section id="commerce">
+          <div className="w commerce-layout rv">
+            <div className="commerce-intro">
+              <p className="eyebrow">Everyday commerce</p>
+              <h2>Browse freely. Trade with the details in view.</h2>
+              <p className="lead">
+                The catalog and public shops are readable without an account. Sign in only when you want
+                to check out, manage an order, publish a listing or run a shop.
+              </p>
+              <button className="bt" onClick={() => goTo('/marketplace')}>
+                Browse the marketplace <span aria-hidden="true">&rarr;</span>
+              </button>
+            </div>
+            <div className="commerce-sides">
+              <article>
+                <h3>For shoppers</h3>
+                <p>
+                  Review product images, seller and shop details, delivery terms and the token total before
+                  ordering. Checkout locks MALL in one on-chain escrow per seller; network gas is separate,
+                  and release is manual rather than automatic after a timer.
+                </p>
+              </article>
+              <article>
+                <h3>For merchants</h3>
+                <p>
+                  Publish listings, manage shop information and track orders in one workspace. Blockchain
+                  records provide transaction references, while the off-chain service handles catalog
+                  discovery and order coordination. No automatic purchase rewards or merchant fee discount
+                  is currently advertised.
+                </p>
+              </article>
+              <article>
+                <h3>Fiat on-ramps &amp; cash-out</h3>
+                <p>
+                  M-Pesa routes exist, but production MLCNS purchase crediting and MLPTS conversion are
+                  blocked by a development-only helper in the source reviewed on 28 November 2026. A phone
+                  prompt is not proof of settlement, and no direct MLPTS-to-KES redemption is advertised.
+                </p>
+                <a className="lk inline" href="#/tokenomics">Read the current payment limitations</a>
+              </article>
             </div>
           </div>
         </section>
@@ -807,8 +985,9 @@ export default function Landing({ navigate }: LandingProps) {
               <p className="eyebrow">For developers &amp; builders</p>
               <h2>Your ideas. Your applications. <em>Your network.</em></h2>
               <p className="fin-lead">
-                Build on Mallchain. Explore blockchain infrastructure, developer tooling and
-                opportunities to create the next generation of digital applications.
+                Run the node software, inspect custom-ABI WASM modules locally and read the chain-query
+                documentation. Browser contract deployment and execution are unavailable, and no public SDK
+                package or canonical source repository is currently advertised.
               </p>
               <div className="cta">
                 <button className="bt" onClick={() => goTo('/devhub')}>
@@ -827,9 +1006,10 @@ export default function Landing({ navigate }: LandingProps) {
               <p className="eyebrow">Independence you can verify</p>
               <h2>Run a node. Verify the chain yourself.</h2>
               <p className="lead">
-                Mallchain is not a black box. Anyone can download a packaged node setup, run it and
-                independently validate and verify the chain — compare block heights and app hashes
-                with any other node on the network.
+                Mallchain is not a black box. Download a packaged node setup, run it and independently
+                validate the chain — compare block heights and app hashes with any other node. The current
+                reference node has no stable public peer address, so first-time peer onboarding is
+                operator-assisted; a publicly reachable seed node is still needed for self-service joining.
               </p>
               <div className="cta">
                 {NODE_DOWNLOADS.map((d) => (
@@ -840,11 +1020,113 @@ export default function Landing({ navigate }: LandingProps) {
                 <a className="bt g" href={NODE_DOCS_INDEX} target="_blank" rel="noreferrer">Docs index</a>
               </div>
               <p className="note">
-                Each bundle ships with full setup documentation and SHA256 checksums, so you can
-                verify exactly what you downloaded before running it. A step-by-step in-app guide
-                lives under <button className="lk inline" onClick={() => goTo('/run-node')}>Run a Node</button>.
+                Each bundle includes setup documentation and SHA256 checksums. The download index reports
+                which artifacts are currently present; a missing bundle can return 404. Genesis is captured
+                from the running chain when the builder can reach it, otherwise the committed copy is used.
+                A step-by-step in-app guide lives under <button className="lk inline" onClick={() => goTo('/run-node')}>Run a Node</button>.
               </p>
             </div>
+          </div>
+        </section>
+
+        {/* Get the app */}
+        <section id="apps">
+          <div className="w">
+            <p className="eyebrow rv">Install it, don't bookmark it</p>
+            <h2 className="rv">Mallchain on your device.</h2>
+            <p className="lead rv">
+              The same account, wallet, marketplace and Mines on every screen. Install once and the
+              app opens full screen, keeps you signed in the way the website does, and picks up new
+              builds from this domain — no store account needed.
+            </p>
+            <div className="apps rv">
+              <article className={`app-card${os === 'android' ? ' mine' : ''}`}>
+                <div className="app-head">
+                  <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="currentColor">
+                    <path d="M17.6 9.5l1.9-3.3a.4.4 0 00-.7-.4l-1.9 3.4A11.6 11.6 0 0012 8.4c-1.8 0-3.5.3-4.9.8L5.2 5.8a.4.4 0 00-.7.4l1.9 3.3A8.4 8.4 0 002 16.3h20a8.4 8.4 0 00-4.4-6.8zM7.5 13.6a1 1 0 110-2 1 1 0 010 2zm9 0a1 1 0 110-2 1 1 0 010 2z" />
+                  </svg>
+                  <h3>Android</h3>
+                  {os === 'android' && <span className="app-tag">This device</span>}
+                </div>
+                <p>
+                  Download the signed app package. Android asks once to allow installs from your
+                  browser; after that it installs and launches like any other app.
+                </p>
+                <ul className="app-facts">
+                  <li>Version {APP_VERSION}</li>
+                  <li>Android 6.0 or newer</li>
+                  <li>Signed release build</li>
+                </ul>
+                <div className="app-actions">
+                  <a className="bt" href={ANDROID_APK_URL} download>
+                    Download the APK <span aria-hidden="true">&darr;</span>
+                  </a>
+                  {pwa.canInstall && (
+                    <button className="bt g" onClick={() => { void promptInstall(); }}>
+                      Install with Chrome
+                    </button>
+                  )}
+                </div>
+                <p className="app-note">
+                  No file needed? Chrome can also install the web app from the address bar.
+                </p>
+              </article>
+
+              <article className={`app-card${os === 'ios' ? ' mine' : ''}`}>
+                <div className="app-head">
+                  <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="currentColor">
+                    <path d="M16.4 12.9c0-2.2 1.8-3.3 1.9-3.4-1-1.5-2.6-1.7-3.2-1.7-1.4-.1-2.7.8-3.4.8-.7 0-1.8-.8-2.9-.8-1.5 0-2.9.9-3.7 2.2-1.6 2.7-.4 6.7 1.1 8.9.7 1.1 1.6 2.3 2.8 2.2 1.1 0 1.5-.7 2.9-.7 1.3 0 1.7.7 2.9.7 1.2 0 2-1.1 2.7-2.2.9-1.3 1.2-2.5 1.2-2.6-.1 0-2.3-.9-2.3-3.4zM14.3 6.3c.6-.7 1-1.7.9-2.7-.9 0-2 .6-2.6 1.3-.6.6-1 1.6-.9 2.6 1 .1 2-.5 2.6-1.2z" />
+                  </svg>
+                  <h3>iPhone &amp; iPad</h3>
+                  {os === 'ios' && <span className="app-tag">This device</span>}
+                </div>
+                <p>Installs from Safari in three steps — the app then runs full screen with its own icon.</p>
+                <ol className="app-steps">
+                  <li>Open this site in Safari.</li>
+                  <li>Tap Share, then <b>Add to Home Screen</b>.</li>
+                  <li>Open Mallchain from your Home Screen.</li>
+                </ol>
+                <p className="app-note">
+                  An App Store listing is not published yet; the Home Screen app is the same product.
+                </p>
+              </article>
+
+              <article className={`app-card${os === 'windows' || os === 'macos' || os === 'linux' ? ' mine' : ''}`}>
+                <div className="app-head">
+                  <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="currentColor">
+                    <rect x="2" y="4" width="20" height="13" rx="2" />
+                    <path d="M8 20h8v-1.5H8z" />
+                  </svg>
+                  <h3>Windows, macOS &amp; Linux</h3>
+                  {(os === 'windows' || os === 'macos' || os === 'linux') && (
+                    <span className="app-tag">This device</span>
+                  )}
+                </div>
+                <p>
+                  Install from Chrome or Edge: Mallchain opens in its own window and appears in your
+                  app list beside your other desktop applications.
+                </p>
+                {pwa.installed ? (
+                  <p className="app-note">This copy is already running as an installed app.</p>
+                ) : pwa.canInstall ? (
+                  <div className="app-actions">
+                    <button className="bt" onClick={() => { void promptInstall(); }}>
+                      Install on this computer
+                    </button>
+                  </div>
+                ) : (
+                  <p className="app-note">
+                    Use the install icon in your browser's address bar — the app is installable here.
+                  </p>
+                )}
+              </article>
+            </div>
+            <p className="note">
+              The Android APK is the only direct file download today. iOS installs through Safari's
+              Add to Home Screen, and the desktop app installs from the browser with no installer
+              file. Every version runs the same live product at mallchain.network, with the same
+              account, wallet and data.
+            </p>
           </div>
         </section>
 
@@ -854,16 +1136,14 @@ export default function Landing({ navigate }: LandingProps) {
             <p className="eyebrow rv">Transparency &amp; reliability</p>
             <h2 className="rv">Network &amp; ecosystem status.</h2>
             <p className="lead rv">
-              Chain metrics below are fetched live from Mallchain's public API every 30 seconds —
-              when an endpoint can't be reached, the row says so instead of showing a made-up number.
+              Chain metrics below are fetched live from Mallchain's public API every 30 seconds, from
+              one aggregated status endpoint. When a feed cannot answer, the row says which feed and
+              why — a throttled request, an API error, a lost connection, or a stalled node —
+              instead of showing a made-up number or treating a busy request budget as an outage.
             </p>
             <div className="status-wrap rv">
               <div className="status-head">
-                <span>
-                  {liveLoading ? 'Checking the network…' : live.chainReachable
-                    ? <>Live from <b>{live.chainId ?? 'mallchain'}</b>{live.moniker && live.moniker !== 'unknown' ? ` · node ${live.moniker}` : ''}</>
-                    : 'API unreachable right now — retry below.'}
-                </span>
+                <span>{statusHead(status)}</span>
               </div>
               <div className="status-scroll">
                 <table className="status">
@@ -875,66 +1155,44 @@ export default function Landing({ navigate }: LandingProps) {
                     </tr>
                   </thead>
                   <tbody>
-                    <tr>
-                      <td className="svc">Mallchain Network</td>
-                      <td>{live.chainReachable ? <Pill tone="live">Live</Pill> : <Pill tone="soon">Unreachable</Pill>}</td>
-                      <td className="det">
-                        {live.height != null
-                          ? <>Block height <b>#{live.height.toLocaleString()}</b>{live.nodeVersion ? ` · node ${live.nodeVersion}` : ''}</>
-                          : live.chainReachable ? 'Height unavailable' : 'Could not reach /api/blockchain/health'}
-                      </td>
-                    </tr>
-                    <tr>
-                      <td className="svc">Block time</td>
-                      <td>{live.avgBlockTime != null ? <Pill tone="live">Live</Pill> : <Pill tone="soon">Measuring</Pill>}</td>
-                      <td className="det">{live.avgBlockTime != null ? <>≈ {live.avgBlockTime.toFixed(2)}s, measured on-chain</> : 'Not enough blocks sampled yet'}</td>
-                    </tr>
-                    <tr>
-                      <td className="svc">Total transactions</td>
-                      <td>{live.totalTxs != null ? <Pill tone="live">Live</Pill> : <Pill tone="soon">Unavailable</Pill>}</td>
-                      <td className="det">{live.totalTxs != null ? <>{live.totalTxs.toLocaleString()} indexed on-chain</> : 'Tx index not reachable'}</td>
-                    </tr>
-                    <tr>
-                      <td className="svc">Blockchain Explorer</td>
-                      <td>{live.explorerLive ? <Pill tone="live">Live</Pill> : <Pill tone="soon">Coming soon</Pill>}</td>
-                      <td className="det">{live.explorerLive ? 'Recent blocks are streaming from the explorer API' : 'Explorer feed is not responding — blocks are still verifiable on-chain'}</td>
-                    </tr>
+                    <StatusRow label="Mallchain Network" line={chainLineView} />
+                    <StatusRow label="Block time" line={blockTimeLine(status)} />
+                    <StatusRow label="Transaction index" line={totalTxsLine(status)} />
+                    <StatusRow label="Blockchain Explorer" line={explorerLine(status)} />
                     <tr>
                       <td className="svc">Mallchain Wallet</td>
-                      <td><Pill tone="live">Live</Pill></td>
-                      <td className="det">In-app: create, send, receive, swap — sign in to use it</td>
+                      <td><Pill tone="live">App feature</Pill></td>
+                      <td className="det">Sign in to create or import a wallet and submit supported transactions; node availability still applies</td>
                     </tr>
                     <tr>
                       <td className="svc">The Market Place</td>
-                      <td><Pill tone="live">Live</Pill></td>
-                      <td className="det">In-app commerce layer connecting buyers, sellers and creators</td>
+                      <td><Pill tone="live">Public catalog</Pill></td>
+                      <td className="det">Browse listings and shops without an account; checkout, orders and seller tools require sign-in</td>
                     </tr>
-                    <tr>
-                      <td className="svc">Mallcoin (MLCNS) price</td>
-                      <td>{price.midKes != null ? <Pill tone="live">Live</Pill> : <Pill tone="soon">Unavailable</Pill>}</td>
-                      <td className="det">{price.midKes != null ? <><span className="rate">1 MLCNS ≈ KSh {price.midKes.toFixed(2)}</span> — read from the on-chain market</> : 'Economy feed not responding'}</td>
-                    </tr>
+                    <StatusRow label="Mallcoin (MLCNS) price" line={priceLine(status)} />
                     <tr>
                       <td className="svc">Smart contracts / SDKs</td>
                       <td><Pill tone="dev">In development</Pill></td>
-                      <td className="det">Contract tooling and developer SDKs are being built out</td>
+                      <td className="det">Local WASM inspection only; browser deployment and execution unavailable; no public SDK advertised</td>
                     </tr>
                   </tbody>
                 </table>
               </div>
               <div className="status-foot">
                 <span>
-                  {live.fetchedAt ? <>Last checked {new Date(live.fetchedAt).toLocaleTimeString()} · refreshes every 30s</> : 'First check in progress…'}
+                  {live
+                    ? <>Last checked {new Date(live.generatedAt).toLocaleTimeString()} · single status request every 30s{live.fromCache ? ' · served from the shared status cache' : ''}</>
+                    : 'First check in progress…'}
+                  {status.retryAfterSeconds
+                    ? <> · new status request automatically in {status.retryAfterSeconds}s</>
+                    : null}
                 </span>
                 <button
                   className="status-refresh"
-                  onClick={() => {
-                    setLiveLoading(true);
-                    void loadLive();
-                  }}
-                  disabled={liveLoading}
+                  onClick={() => { void status.reload(); }}
+                  disabled={status.loading && status.overview === null}
                 >
-                  Refresh now
+                  {status.retryAfterSeconds ? `Retry in ${status.retryAfterSeconds}s` : 'Refresh now'}
                 </button>
               </div>
             </div>
@@ -995,23 +1253,30 @@ export default function Landing({ navigate }: LandingProps) {
             <div className="foot-col">
               <h4>Resources</h4>
               <button className="lk" onClick={() => scrollToSection('developers')}>Developers</button>
+              <a className="lk" href="#/docs">Documentation</a>
               <button className="lk" onClick={() => goTo('/run-node')}>Run a Node</button>
               <a className="lk" href={NODE_DOCS_INDEX} target="_blank" rel="noreferrer">Node downloads</a>
+              <button className="lk" onClick={() => scrollToSection('apps')}>Get the app</button>
               <button className="lk" onClick={() => goTo('/explorer')}>Network Explorer</button>
               <button className="lk" onClick={() => scrollToSection('network-status')}>Network Status</button>
             </div>
             <div className="foot-col">
-              <h4>Company</h4>
+              <h4>Company &amp; trust</h4>
               <button className="lk" onClick={() => scrollToSection('about')}>About Mallchain</button>
               <button className="lk" onClick={() => goTo('/help')}>Help Center</button>
+              <a className="lk" href="#/terms">Terms of Service</a>
+              <a className="lk" href="#/privacy">Privacy Policy</a>
+              <a className="lk" href="#/tokenomics">Tokenomics &amp; Value Flows</a>
+              <a className="lk" href="#/security-audit">Security &amp; Disclosure</a>
               <button className="lk" onClick={() => goTo('/dmca')}>DMCA / Risk Disclosures</button>
               <button className="lk" onClick={goLogin}>Launch App</button>
             </div>
           </div>
           <p className="foot-risk">
             Digital assets carry risk and their value can go down as well as up. Nothing on this
-            page is financial advice, and no outcome or return is guaranteed. Privacy policy and
-            terms of service are presented for acceptance inside the app during registration.
+            page is financial advice, and no outcome or return is guaranteed. Read the public Terms,
+            Privacy, Tokenomics and Security &amp; Disclosure pages before using wallet, marketplace or
+            payment features.
           </p>
           <div className="foot-bottom">
             <span>© {new Date().getFullYear()} Mallchain. All rights reserved.</span>
@@ -1032,10 +1297,6 @@ export default function Landing({ navigate }: LandingProps) {
         <div className="door-frame">
           <div className="door-panel">
             <div className="door-handle" />
-            <div className="door-plate">
-              <span className="door-plate-icon">&#9670;</span>
-              <span className="door-plate-text">Enter</span>
-            </div>
           </div>
           <div className="door-interior">
             <button className="bt" onClick={(e) => { e.stopPropagation(); goSignup(); }}>Sign up</button>

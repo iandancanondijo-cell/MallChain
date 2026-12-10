@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { store } from '../../store/store';
 import { useStoreVersion, toast } from '../../components/ui';
 import { messagingApi, type ConversationSummary, type ChatMessage } from '../../services/messagingApi';
-import { socketManager } from '../../services/socket';
+import { socketManager, type ChatMessageData } from '../../services/socket';
 import { MessageCircle, Send, Plus, Users } from 'lucide-react';
 
 /** Messaging — chat/social glassmorphism layout with real conversations + live Socket.IO updates. */
@@ -33,7 +33,7 @@ export default function Messaging() {
     messagingApi.markRead(selId).then(() => loadConversations());
 
     if (socketManager.isConnected()) socketManager.subscribeConversation(selId);
-    const unsubscribe = socketManager.onMessage((m) => {
+    const unsubscribe = socketManager.onMessageNew((m: ChatMessageData) => {
       if (m.conversationId !== selId) return;
       setMessages((prev) => [...prev, { id: m.id, from: m.senderId === st.user.id ? 'me' : 'them', text: m.text, ts: m.ts }]);
       loadConversations();

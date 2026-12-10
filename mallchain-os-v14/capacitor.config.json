@@ -1,0 +1,36 @@
+{
+  "appId": "network.mallchain.app",
+  "appName": "Mallchain",
+  "webDir": "dist",
+  "server": {
+    "url": "https://mallchain.network",
+    "errorPath": "offline.html",
+    "hostname": "mallchain.network",
+    "androidScheme": "https",
+    "iosScheme": "https",
+    "cleartext": false,
+    "allowNavigation": [
+      "mallchain.network",
+      "www.mallchain.network",
+      "api.mallchain.network"
+    ]
+  },
+  "android": {
+    "backgroundColor": "#f6f3ec",
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  },
+  "ios": {
+    "backgroundColor": "#f6f3ec",
+    "contentInset": "never",
+    "limitsNavigationsToAppBoundDomains": false,
+    "scrollEnabled": true
+  },
+  "plugins": {
+    "Keyboard": {
+      "resize": "body",
+      "resizeOnFullScreen": true
+    }
+  }
+}

@@ -14,8 +14,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ChangeEvent, ReactNode } from 'react';
 import { AlertTriangle, Check, Shield } from 'lucide-react';
-import { kycApi, buildKycSubmissionPayload } from '../../services/kycApi';
+import { kycApi } from '../../services/kycApi';
 import { api } from '../../services/api';
+import { invalidateWalletGate } from '../wallet/walletGate';
 import CameraCapture from '../../components/CameraCapture';
 import '../auth/KycWizard.css';
 import './KycSession.css';
@@ -123,8 +124,10 @@ function applyDraft(d: Record<string, unknown>): KycForm {
 function WizardShell({ children }: { children: ReactNode }) {
   return (
     <div className="kyc-wizard kyc-session">
-      <div className="kyc-bg-a" aria-hidden="true" />
-      <div className="kyc-bg-b" aria-hidden="true" />
+      <div className="kyc-ambient" aria-hidden="true">
+        <div className="kyc-bg-a" />
+        <div className="kyc-bg-b" />
+      </div>
       <div className="kyc-vignette" aria-hidden="true" />
       <div className="kyc-shell">{children}</div>
     </div>
@@ -141,9 +144,10 @@ export default function KycSession({ navigate }: { navigate: (p: string) => void
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState('');
   // Per-slot upload state — front and back are independent, and Continue is
-  // blocked until both in-flight requests settle.
+  // blocked until every in-flight request settles.
   const [uploadingFront, setUploadingFront] = useState(false);
   const [uploadingBack, setUploadingBack] = useState(false);
+  const uploadsInFlight = uploadingFront || uploadingBack;
 
   /* Load current status + any saved draft. Status decides the phase;
      pending/review/approved users land on a result screen instead of the
@@ -214,6 +218,7 @@ export default function KycSession({ navigate }: { navigate: (p: string) => void
   }, []);
 
   const next = () => {
+    if (uploadsInFlight) return;
     if (missing.length > 0) {
       setShowErrors(true);
       return;
@@ -238,9 +243,10 @@ export default function KycSession({ navigate }: { navigate: (p: string) => void
   }, []);
 
   const submit = async () => {
-    if (submitting || uploadingFront || uploadingBack) return;
+    if (submitting || uploadsInFlight) return;
     setSubmitError('');
 
+    // Validate both front and back required
     if (!form.idFrontUrl || !form.idBackUrl) {
       setSubmitError('Both front and back of your ID are required');
       return;
@@ -248,15 +254,37 @@ export default function KycSession({ navigate }: { navigate: (p: string) => void
 
     setSubmitting(true);
     try {
-      const res = await kycApi.submit(buildKycSubmissionPayload(form));
+      const res = await kycApi.submit({
+        firstName: form.firstName.trim(),
+        lastName: form.lastName.trim(),
+        dateOfBirth: form.dateOfBirth,
+        nationality: form.nationality,
+        address: form.address.trim(),
+        city: form.city.trim(),
+        country: form.country,
+        postalCode: form.postalCode.trim(),
+        phoneNumber: form.phoneNumber.trim(),
+        idType: form.idType,
+        idNumber: form.idNumber.trim(),
+        idExpiry: form.idExpiry,
+        idFrontUrl: form.idFrontUrl,
+        idBackUrl: form.idBackUrl,
+        occupation: form.occupation.trim(),
+        sourceOfFunds: form.sourceOfFunds,
+        annualIncome: form.annualIncome,
+        politicalExposure: form.politicalExposure,
+      });
       if (!res.ok) {
         setSubmitError(res.error ?? 'Submission failed — please try again.');
         return;
       }
+      // The submission changes what the wallet doors are allowed to offer, and
+      // the gate caches the verdict for 30s. Without dropping that cache here a
+      // person who just verified would keep seeing "verify first" on a page they
+      // can now leave, with no way to tell whether the app knows.
+      invalidateWalletGate();
       api.delete('/api/kyc/draft');
       setPhase('success');
-    } catch {
-      setSubmitError('Submission failed — check your connection and try again.');
     } finally {
       setSubmitting(false);
     }
@@ -640,12 +668,12 @@ export default function KycSession({ navigate }: { navigate: (p: string) => void
 
           <div className="kyc-nav">
             {stepIndex > 0 && (
-              <button type="button" className="kyc-btn kyc-btn-ghost" onClick={() => goTo(stepIndex - 1)}>
+              <button type="button" className="kyc-btn kyc-btn-ghost" onClick={() => goTo(stepIndex - 1)} disabled={uploadsInFlight}>
                 Back
               </button>
             )}
             {stepIndex < STEPS.length - 1 && (
-              <button type="button" className="kyc-btn kyc-btn-primary" onClick={next} disabled={uploadingFront || uploadingBack}>
+              <button type="button" className="kyc-btn kyc-btn-primary" onClick={next} disabled={uploadsInFlight}>
                 Continue
               </button>
             )}
@@ -653,7 +681,7 @@ export default function KycSession({ navigate }: { navigate: (p: string) => void
               <button
                 type="button"
                 className="kyc-btn kyc-btn-primary"
-                disabled={!form.confirm || submitting}
+                disabled={!form.confirm || submitting || uploadsInFlight}
                 onClick={submit}
               >
                 {submitting ? 'Submitting…' : 'Submit verification'}

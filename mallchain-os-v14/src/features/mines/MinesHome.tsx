@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useStoreVersion, fmtNum } from '../../components/ui';
 import { minesApi, type MinesProfile, type MinesCampaign, type MinesSubmission } from '../../services/minesApi';
-import { Compass, Clock, Wallet, ShieldCheck, AlertTriangle, Sparkles, ArrowRight } from 'lucide-react';
+import { submissionLabel, submissionState } from './submissionStatus';
+import { Compass, Clock, Wallet, ShieldCheck, AlertTriangle, Sparkles, ArrowRight, Camera } from 'lucide-react';
 
 /** Mines Command Center — discovery/rewards glassmorphism layout with real profile + campaign + submission data. */
 export default function MinesHome({ navigate }: { navigate: (p: string) => void }) {
@@ -9,6 +10,8 @@ export default function MinesHome({ navigate }: { navigate: (p: string) => void 
 
   const [profile, setProfile] = useState<MinesProfile | null>(null);
   const [campaigns, setCampaigns] = useState<MinesCampaign[] | null>(null);
+  const [earnable, setEarnable] = useState<number | null>(null);
+  const [opensAwaitingProof, setOpensAwaitingProof] = useState<number | null>(null);
   const [submissions, setSubmissions] = useState<MinesSubmission[] | null>(null);
   const [reviewQueueCount, setReviewQueueCount] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
@@ -19,28 +22,36 @@ export default function MinesHome({ navigate }: { navigate: (p: string) => void 
     setLoading(true);
     setError(null);
     setFailedModules([]);
-    const [profileResult, campaignsResult, submissionsResult, queueResult] = await Promise.all([
+    const [profileResult, campaignsResult, submissionsResult, queueResult, opensResult] = await Promise.all([
       minesApi.getProfile(),
-      minesApi.listActiveCampaigns(),
+      minesApi.listAvailableCampaigns(),
       minesApi.mySubmissions(),
       minesApi.getQueue(),
+      minesApi.pendingOpens(),
     ]);
 
     const failures: string[] = [];
     if (profileResult.ok && profileResult.data) setProfile(profileResult.data);
     else failures.push('Profile');
-    if (campaignsResult.ok && campaignsResult.data) setCampaigns(campaignsResult.data);
-    else failures.push('Campaigns');
+    // The per-user feed, not the public list: this card counts what the
+    // account can still attempt, so it has to exclude its own campaigns and
+    // everything it already touched — the same screen Discover shows.
+    if (campaignsResult.ok && campaignsResult.data) {
+      setCampaigns(campaignsResult.data.campaigns);
+      setEarnable(campaignsResult.data.available_mlpts);
+    } else failures.push('Campaigns');
     if (submissionsResult.ok && submissionsResult.data) setSubmissions(submissionsResult.data);
     else failures.push('Submissions');
     if (queueResult.ok && queueResult.data) setReviewQueueCount(queueResult.data.length);
     else failures.push('Review Queue');
+    if (opensResult.ok && opensResult.data) setOpensAwaitingProof(opensResult.data.length);
+    else failures.push('Open Tasks');
 
     if (failures.length > 0) {
-      const firstError = profileResult.error || campaignsResult.error || submissionsResult.error || queueResult.error;
+      const firstError = profileResult.error || campaignsResult.error || submissionsResult.error || queueResult.error || opensResult.error;
       setFailedModules(failures);
       setError(
-        failures.length === 4
+        failures.length === 5
           ? `Mines service unavailable — ${firstError || 'backend not reachable'}`
           : `Some Mines data could not load (${failures.join(', ')}). ${firstError || ''}`
       );
@@ -51,7 +62,7 @@ export default function MinesHome({ navigate }: { navigate: (p: string) => void 
   useEffect(() => { load(); }, [load]);
 
   const pendingSubmissions =
-    submissions === null ? null : submissions.filter((s) => !['auto_approved', 'rejected'].includes(s.status)).length;
+    submissions === null ? null : submissions.filter((s) => submissionState(s) !== 'paid' && submissionState(s) !== 'rejected').length;
 
   const cards: Array<{
     label: string;
@@ -63,13 +74,27 @@ export default function MinesHome({ navigate }: { navigate: (p: string) => void 
     color: string;
   }> = [
     {
-      label: 'Active Campaigns',
+      label: 'Tasks New to You',
       icon: <Compass size={20} />,
       value: failedModules.includes('Campaigns') ? 'N/A' : campaigns?.length ?? '—',
-      sub: failedModules.includes('Campaigns') ? 'data unavailable' : 'live',
+      sub: failedModules.includes('Campaigns')
+        ? 'data unavailable'
+        : earnable === null ? 'live' : `${fmtNum(earnable)} MLPTS earnable`,
       path: '/mines/discover',
       degraded: failedModules.includes('Campaigns'),
       color: 'rgba(var(--section-accent-rgb),0.12)',
+    },
+    {
+      // The attempt a link open spent and the screenshot has not yet paid for.
+      // Discover drops these, so if the snapshot dropped them too the user
+      // would have nowhere that reminds them the attempt is still live.
+      label: 'Awaiting Your Screenshot',
+      icon: <Camera size={20} />,
+      value: failedModules.includes('Open Tasks') ? 'N/A' : opensAwaitingProof ?? '—',
+      sub: failedModules.includes('Open Tasks') ? 'data unavailable' : 'open, unproven',
+      path: '/mines/participation',
+      degraded: failedModules.includes('Open Tasks'),
+      color: 'rgba(251,191,36,0.12)',
     },
     {
       label: 'My Pending Submissions',
@@ -177,18 +202,40 @@ export default function MinesHome({ navigate }: { navigate: (p: string) => void 
         ) : submissions?.length === 0 ? (
           <div className="wallet-empty-inline">No submissions yet — join a campaign to get started.</div>
         ) : (
-          (submissions || []).slice(0, 6).map((s) => (
+          (submissions || []).slice(0, 6).map((s) => {
+            const state = submissionState(s);
+            return (
             <div key={s._id} className="list-row">
               <div className="grow">
                 <div className="t">{s.title || `Submission ${s._id}`}</div>
-                <div className="m" style={{ fontSize: 11.5, color: 'var(--txt-2)' }}>{s.status}</div>
+                <div className="m" style={{ fontSize: 11.5, color: 'var(--txt-2)' }}>{submissionLabel(s)}</div>
               </div>
-              {s.status === 'auto_approved' && (
-                <span style={{ color: 'var(--green-2)', fontWeight: 700, fontSize: 13 }}>+{s.reward_amount} MLPTS</span>
+              {state === 'paid' ? (
+                <span style={{ color: 'var(--green-2)', fontWeight: 700, fontSize: 13 }}>+{fmtNum(s.reward_amount)} {s.reward_currency || 'MLPTS'}</span>
+              ) : state === 'rejected' ? (
+                <span style={{ color: 'var(--red-2)', fontWeight: 700, fontSize: 12 }}>no reward</span>
+              ) : (
+                <span style={{ color: 'var(--txt-3)', fontSize: 12 }}>unpaid</span>
               )}
             </div>
-          ))
+            );
+          })
         )}
+      </div>
+
+      <div className="card card-glow bg-gradient-card mt">
+        <div className="sec-title"><h2>How a campaign pays</h2></div>
+        <ol className="mc-flow">
+          <li><b>1 · Discover</b><span>Pick an active campaign and see what it pays.</span></li>
+          <li><b>2 · Open the task</b><span>The creator's published link opens in a new tab.</span></li>
+          <li><b>3 · Do the activity</b><span>Follow the directive on the platform itself.</span></li>
+          <li><b>4 · Upload proof</b><span>A screenshot from your account, or the link to your post.</span></li>
+          <li><b>5 · Reviewers vote</b><span>Up to six staked reviewers decide, weighted by reputation. With nobody staked, an admin reviews it instead.</span></li>
+          <li><b>6 · Paid</b><span>Approved rewards land in your Mallpoints balance.</span></li>
+        </ol>
+        <div className="tiny mt" style={{ color: 'var(--txt-3)' }}>
+          Nothing pays before step 6 — a submission sitting in review is not an earning yet.
+        </div>
       </div>
     </div>
   );

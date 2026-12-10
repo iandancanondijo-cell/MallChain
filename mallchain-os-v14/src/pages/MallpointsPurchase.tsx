@@ -3,18 +3,30 @@ import { CreditCard, Phone, Coins, CheckCircle2, Loader2, Smartphone, ShoppingBa
 import { api } from '../services/api';
 import { store } from '../store/store';
 import { authService } from '../services/auth';
+import { useMallpointsPrice } from '../hooks/useMallpointsPrice';
 import { useStoreVersion, toast } from '../components/ui';
+import { useWalletGate, reportLinkFailure, linkAttemptGuard } from '../features/wallet/walletGate';
+import WalletGateNotice from '../features/wallet/WalletGateNotice';
 
 type Step = 'form' | 'awaiting_payment' | 'stalled' | 'crediting' | 'done';
 
 /**
- * Mallpoints price in KES — a fixed product constant (backend default:
- * MALLPOINT_PRICE_KES=2, see backend/src/routes/mallpointsPurchase.js).
+ * The Mallpoints rate is whatever the server's economy constants say — read
+ * from its own endpoint (GET /api/mallpoints/price, backed by
+ * `MALLPOINT_PRICE_KES` in services/economyConstants.js) rather than borrowed
+ * from `/api/economy/state`, which answers with the whole tokenomics payload to
+ * state one number. It is the same number the reserve quote divides by.
+ * Quoting a total from a client-side constant would show a buyer one figure
+ * and STK-push them another the moment a deployment moves off the default, so
+ * there is deliberately no fallback rate here: with no rate loaded, nothing can
+ * be paid.
+ *
  * The purchase lifecycle mirrors WalletBuy's MLCNS flow: reserve a quote →
  * M-Pesa STK push → poll status → credit the MLPTS balance.
  */
-const MALLPOINT_PRICE_KES = 2;
-const MIN_MLPTS = 5; // backend enforces amount_kes >= 10
+// routes/mallpointsPurchase.js refuses a quote under KSH 10; the field asks for
+// MLPTS, so that floor is expressed through the live rate.
+const MIN_KES = 10;
 
 // 40 × 3s ≈ 2 minutes with no callback means the prompt was never answered.
 const STALL_TICKS = 40;
@@ -31,12 +43,24 @@ const STEP_INDEX: Record<Step, number> = { form: 0, awaiting_payment: 1, stalled
 /** Purchase Mallpoints (MLPTS) with real money via M-Pesa STK push. */
 export default function MallpointsPurchase({ navigate }: { navigate: (p: string) => void }) {
   useStoreVersion();
+  // MLPTS credit to a wallet, a wallet links to an account, and the link needs
+  // a verified identity — the gate is checked before any of those are offered.
+  const { gate, refresh: refreshGate } = useWalletGate();
+  const peg = useMallpointsPrice();
+  /** Null until the server states it — the rate is never assumed. */
+  const rateKes = peg.pointPriceKes;
+  const minMlpts = rateKes ? Math.ceil(MIN_KES / rateKes) : null;
 
   const [amount, setAmount] = useState(50);
   const [phone, setPhone] = useState('');
   const [busy, setBusy] = useState(false);
   const [step, setStep] = useState<Step>('form');
   const [quoteId, setQuoteId] = useState<string | null>(null);
+  /** The server's own figures for the reserved quote, shown while it is being paid. */
+  const [quote, setQuote] = useState<{ kes: number; mlpts: number } | null>(null);
+  /** Set when a payment confirmed but the credit call refused — the id is the
+   *  support reference, so the form keeps it visible until a new quote replaces it. */
+  const [uncreditedQuoteId, setUncreditedQuoteId] = useState<string | null>(null);
   const [balance, setBalance] = useState<number | null>(null);
   const [walletAddress, setWalletAddress] = useState('');
   const [credited, setCredited] = useState(0);
@@ -72,14 +96,21 @@ export default function MallpointsPurchase({ navigate }: { navigate: (p: string)
     const localAddress = store.state.wallet.address;
     const linkWalletNow = async () => {
       if (!localAddress || linking) return;
+      const refused = linkAttemptGuard(gate, localAddress);
+      if (refused) { toast(refused, false); return; }
       setLinking(true);
       // Opens the cipher wall, signs the link message, POSTs /api/auth/link-wallet.
-      await authService.linkWallet(localAddress);
-      const res = await api.get<{ ok: boolean; mlpts_balance: number; walletAddress?: string }>('/api/creator-space/balance');
-      if (res.ok && res.data?.walletAddress) {
+      const res = await authService.linkWallet(localAddress);
+      const after = await api.get<{ ok: boolean; mlpts_balance: number; walletAddress?: string }>('/api/creator-space/balance');
+      if (after.ok && after.data?.walletAddress) {
         toast('Wallet linked — you can purchase Mallpoints now');
+      } else if (!res.ok) {
+        // The verification refusal has its own words and its own way out; the
+        // generic "try again and enter your cipher" is a lie when the cipher
+        // was entered correctly and the account simply isn't verified yet.
+        if (!reportLinkFailure(res.reason)) toast('Linking was cancelled — nothing was changed', false);
       } else {
-        toast('Linking was cancelled or failed — try again and enter your cipher', false);
+        toast('The link did not land on your account — try again', false);
       }
       setLinking(false);
       loadBalance();
@@ -92,7 +123,7 @@ export default function MallpointsPurchase({ navigate }: { navigate: (p: string)
           </div>
           <div className="wo-hero-body">
             <div className="wo-hero-title">Purchase Mallpoints</div>
-            <div className="wo-hero-sub">{localAddress ? 'Link your wallet to buy MLPTS' : 'Connect a wallet to buy MLPTS'}</div>
+            <div className="wo-hero-sub">{gate.blocked ? 'Verify your identity, then connect a wallet to buy MLPTS' : localAddress ? 'Link your wallet to buy MLPTS' : 'Connect a wallet to buy MLPTS'}</div>
           </div>
         </div>
         <div className="wo-card" style={{ maxWidth: 520 }}>
@@ -100,14 +131,20 @@ export default function MallpointsPurchase({ navigate }: { navigate: (p: string)
             <div style={{ width: 56, height: 56, borderRadius: '50%', background: 'rgba(34, 211, 238, 0.08)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginBottom: 16 }}>
               {localAddress ? <Link2 size={24} style={{ color: 'var(--cyan)' }} /> : <Wallet size={24} style={{ color: 'var(--cyan)', opacity: 0.5 }} />}
             </div>
-            {localAddress ? (
+            {/* A purchase can only be credited to a server-linked wallet, and
+                only a verified account can have one — so an unverified session
+                is sent to verification, not offered a cipher prompt that would
+                come back 403. */}
+            {gate.blocked ? (
+              <WalletGateNotice gate={gate} onRetry={refreshGate} />
+            ) : localAddress ? (
               <>
                 <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 6 }}>Wallet connected — one step left</div>
                 <div style={{ fontSize: 13, color: 'var(--txt-3)', lineHeight: 1.6, maxWidth: 360, margin: '0 auto' }}>
                   This device holds your wallet <span style={{ fontFamily: 'monospace' }}>{localAddress.slice(0, 14)}…</span>, but it isn't linked to your account on the server yet. Confirm your cipher so purchases can be credited.
                 </div>
-                <button className="btn btn-primary" style={{ marginTop: 20 }} onClick={linkWalletNow} disabled={linking}>
-                  {linking ? 'Waiting for cipher…' : 'Unlock with your cipher'}
+                <button className="btn btn-primary" style={{ marginTop: 20 }} onClick={linkWalletNow} disabled={linking || gate.state === 'checking'}>
+                  {linking ? 'Waiting for cipher…' : gate.state === 'checking' ? 'Checking…' : 'Unlock with your cipher'}
                 </button>
               </>
             ) : (
@@ -116,8 +153,8 @@ export default function MallpointsPurchase({ navigate }: { navigate: (p: string)
                 <div style={{ fontSize: 13, color: 'var(--txt-3)', lineHeight: 1.6, maxWidth: 360, margin: '0 auto' }}>
                   Mallpoints are credited to a Mallchain wallet. Connect one first — purchases without a wallet can't be credited to you.
                 </div>
-                <button className="btn btn-primary" style={{ marginTop: 20 }} onClick={() => navigate('/auth')}>
-                  Connect a wallet
+                <button className="btn btn-primary" style={{ marginTop: 20 }} onClick={() => navigate('/wallet/connect')} disabled={gate.state === 'checking'}>
+                  {gate.state === 'checking' ? 'Checking…' : 'Connect a wallet'}
                 </button>
               </>
             )}
@@ -127,7 +164,58 @@ export default function MallpointsPurchase({ navigate }: { navigate: (p: string)
     );
   }
 
-  const totalKes = Math.max(0, amount) * MALLPOINT_PRICE_KES;
+  // The account has a linked wallet, but this device holds no keys for it —
+  // another device set it up, or this one deliberately disconnected. Credit
+  // would land on a wallet this browser cannot spend from, so the form is not
+  // offered; connecting the account wallet here is the only way forward.
+  if (balLoaded && walletAddress && !store.hasLocalWalletKeys()) {
+    return (
+      <div>
+        <div className="wo-hero">
+          <div className="wo-hero-icon" style={{ background: 'rgba(34, 211, 238, 0.1)', color: 'var(--cyan)' }}>
+            <Wallet size={22} />
+          </div>
+          <div className="wo-hero-body">
+            <div className="wo-hero-title">Purchase Mallpoints</div>
+            <div className="wo-hero-sub">This device can only view this wallet</div>
+          </div>
+        </div>
+        <div className="wo-card" style={{ maxWidth: 520 }}>
+          <div style={{ textAlign: 'center', padding: '32px 16px' }}>
+            <div style={{ width: 56, height: 56, borderRadius: '50%', background: 'rgba(34, 211, 238, 0.08)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginBottom: 16 }}>
+              <Wallet size={24} style={{ color: 'var(--cyan)', opacity: 0.6 }} />
+            </div>
+            {gate.blocked ? (
+              // Keeping the purchase behind the same verification door as the
+              // connect flow: the reconnect button would only be refused.
+              <WalletGateNotice gate={gate} onRetry={refreshGate} />
+            ) : (
+              <>
+                <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 6 }}>Read-only on this device</div>
+                <div style={{ fontSize: 13, color: 'var(--txt-3)', lineHeight: 1.6, maxWidth: 380, margin: '0 auto' }}>
+                  Your account wallet <span style={{ fontFamily: 'monospace' }}>{walletAddress.slice(0, 10)}…{walletAddress.slice(-6)}</span> is
+                  linked, but this device does not hold its signing keys. Mallpoints bought here would be credited to a wallet you cannot
+                  spend from on this device. Connect the account wallet here first.
+                </div>
+                <button className="btn btn-primary" style={{ marginTop: 20 }} onClick={() => navigate('/wallet/connect')} disabled={gate.state === 'checking'}>
+                  {gate.state === 'checking' ? 'Checking…' : 'Connect this device'}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const totalKes = rateKes ? Math.max(0, amount) * rateKes : 0;
+
+  /** Leave the payment screens: the quote reference goes with them. */
+  const backToForm = () => {
+    setStep('form');
+    setQuoteId(null);
+    setQuote(null);
+  };
 
   /** Poll the quote every 3s until Safaricom's callback confirms or fails it. */
   const pollStatus = (id: string) => {
@@ -151,7 +239,11 @@ export default function MallpointsPurchase({ navigate }: { navigate: (p: string)
         const creditRes = await api.post<{ ok: boolean; mallpointsCredited: number; newBalance: number }>('/api/mallpoints/purchase/credit', { quoteId: id });
         if (!creditRes.ok || !creditRes.data?.ok) {
           toast(creditRes.error || 'Payment received but crediting failed — contact support with your quote id', false);
+          // The money moved. The quote id is the only thing support can work
+          // from, so it stays on screen after returning to the form.
+          setUncreditedQuoteId(id);
           setStep('form');
+          setQuote(null);
           setBusy(false);
           return;
         }
@@ -164,7 +256,7 @@ export default function MallpointsPurchase({ navigate }: { navigate: (p: string)
       } else if (res.data.status === 'failed') {
         if (pollRef.current) clearInterval(pollRef.current);
         toast('Payment failed — no Mallpoints were credited', false);
-        setStep('form');
+        backToForm();
         setBusy(false);
       }
     }, 3000);
@@ -173,7 +265,7 @@ export default function MallpointsPurchase({ navigate }: { navigate: (p: string)
   const cancelPayment = () => {
     if (pollRef.current) clearInterval(pollRef.current);
     setBusy(false);
-    setStep('form');
+    backToForm();
   };
 
   const submit = async () => {
@@ -181,8 +273,12 @@ export default function MallpointsPurchase({ navigate }: { navigate: (p: string)
       toast('No wallet connected — reload the page or log in again', false);
       return;
     }
-    if (!Number.isFinite(amount) || amount < MIN_MLPTS) {
-      toast(`Minimum purchase is ${MIN_MLPTS} MLPTS (KSH ${MIN_MLPTS * MALLPOINT_PRICE_KES})`, false);
+    if (!rateKes || !minMlpts) {
+      toast('The Mallpoints rate is not loaded — reload to get the current price', false);
+      return;
+    }
+    if (!Number.isFinite(amount) || amount < minMlpts) {
+      toast(`Minimum purchase is KSH ${MIN_KES} — ${minMlpts} MLPTS at ${rateKes} KES each`, false);
       return;
     }
     const normalized = phone.replace(/\s/g, '').replace(/^0/, '254');
@@ -193,7 +289,13 @@ export default function MallpointsPurchase({ navigate }: { navigate: (p: string)
 
     setBusy(true);
 
-    const reserveRes = await api.post<{ ok: boolean; quoteId: string; mallpointsAmount: number }>('/api/mallpoints/purchase/reserve', {
+    const reserveRes = await api.post<{
+      ok: boolean;
+      quoteId: string;
+      amountKes?: number;
+      mallpointsAmount?: number;
+      pricePerMallpoint?: number;
+    }>('/api/mallpoints/purchase/reserve', {
       amount_kes: totalKes,
       address: walletAddress,
     });
@@ -205,6 +307,17 @@ export default function MallpointsPurchase({ navigate }: { navigate: (p: string)
 
     const id = reserveRes.data.quoteId;
     setQuoteId(id);
+    setUncreditedQuoteId(null);
+    // Once the server has priced the quote its figures are the truth for this
+    // payment — if the rate moved between page load and reserve, the STK push
+    // settles the quote's amount, not the one previewed on the form.
+    setQuote({
+      kes: reserveRes.data.amountKes ?? totalKes,
+      mlpts: reserveRes.data.mallpointsAmount ?? amount,
+    });
+    if (reserveRes.data.pricePerMallpoint && reserveRes.data.pricePerMallpoint !== rateKes) {
+      toast(`Rate updated to ${reserveRes.data.pricePerMallpoint} KES / MLPTS for this quote`);
+    }
 
     const stkRes = await api.post<{ ok: boolean }>('/api/mallpoints/purchase/mpesa', {
       quoteId: id,
@@ -253,6 +366,17 @@ export default function MallpointsPurchase({ navigate }: { navigate: (p: string)
       <div className="wo-card card-glow bg-gradient-card" style={{ maxWidth: 520 }}>
         {step === 'form' && (
           <>
+            {uncreditedQuoteId && (
+              <div className="wo-status" role="alert" style={{ padding: '12px 14px', marginBottom: 14, textAlign: 'left' }}>
+                <div className="wo-status-title" style={{ color: 'var(--warning, var(--gold))', fontSize: 14 }}>
+                  A payment landed but was not credited
+                </div>
+                <div className="wo-status-text" style={{ fontSize: 12.5 }}>
+                  Quote <span className="mono">{uncreditedQuoteId}</span> was confirmed and the balance credit failed.
+                  Contact support with that id — do not pay the same quote again.
+                </div>
+              </div>
+            )}
             <div className="field mb">
               <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                 <Coins size={13} style={{ color: 'var(--gold)' }} /> Amount (MLPTS)
@@ -260,14 +384,18 @@ export default function MallpointsPurchase({ navigate }: { navigate: (p: string)
               <input
                 className="input"
                 type="number"
-                min={MIN_MLPTS}
+                min={minMlpts ?? undefined}
                 step={1}
                 value={amount}
                 onChange={(e) => setAmount(Number(e.target.value))}
                 disabled={busy}
               />
               <div className="hint" style={{ fontSize: 11.5, color: 'var(--txt-3)', marginTop: 4 }}>
-                Your balance: {balance === null ? '…' : balance} MLPTS · minimum {MIN_MLPTS} MLPTS (KSH {MIN_MLPTS * MALLPOINT_PRICE_KES})
+                Your balance: {balance === null ? '…' : balance} MLPTS
+                {' · '}
+                {rateKes && minMlpts
+                  ? `minimum ${minMlpts} MLPTS (KSH ${MIN_KES})`
+                  : 'minimum KSH 10'}
               </div>
             </div>
 
@@ -292,11 +420,13 @@ export default function MallpointsPurchase({ navigate }: { navigate: (p: string)
             <div className="wo-summary" style={{ marginBottom: 16 }}>
               <div className="wo-summary-row">
                 <span className="wo-summary-label">You receive</span>
-                <span className="wo-summary-value" style={{ color: 'var(--gold)' }}>{Math.max(0, amount) || 0} MLPTS</span>
+                <span className="wo-summary-value" style={{ color: 'var(--gold)' }}>
+                  {rateKes ? `${Math.max(0, amount) || 0} MLPTS` : '—'}
+                </span>
               </div>
               <div className="wo-summary-row">
                 <span className="wo-summary-label">You pay</span>
-                <span className="wo-summary-value">{totalKes.toLocaleString()} KES</span>
+                <span className="wo-summary-value">{rateKes ? `${totalKes.toLocaleString()} KES` : '—'}</span>
               </div>
               <div className="wo-summary-row">
                 <span className="wo-summary-label">Phone</span>
@@ -304,9 +434,26 @@ export default function MallpointsPurchase({ navigate }: { navigate: (p: string)
               </div>
               <div className="wo-summary-row total">
                 <span className="wo-summary-label">Rate</span>
-                <span className="wo-summary-value">{MALLPOINT_PRICE_KES} KES / MLPTS</span>
+                <span className="wo-summary-value">
+                  {rateKes
+                    ? `${rateKes} KES / MLPTS`
+                    : peg.loading
+                      ? 'loading the current rate…'
+                      : 'rate unavailable'}
+                </span>
               </div>
             </div>
+
+            {/* Nothing here is priced until the server states the rate; the
+                reserve quote would still be right, but showing a "You pay"
+                figure we made up next to real money is not. */}
+            {!rateKes && (
+              <div className="tiny" style={{ marginBottom: 10, color: 'var(--warning, var(--gold))' }}>
+                {peg.loading
+                  ? 'Waiting for the current Mallpoints rate from the network…'
+                  : 'Could not load the current Mallpoints rate. Check your connection and reload — paying is disabled until the rate is known.'}
+              </div>
+            )}
 
             {walletAddress && (
               <div className="tiny" style={{ marginBottom: 10, color: 'var(--txt-3)' }}>
@@ -317,7 +464,7 @@ export default function MallpointsPurchase({ navigate }: { navigate: (p: string)
             <button
               className="btn btn-primary btn-block"
               onClick={submit}
-              disabled={busy || !walletAddress}
+              disabled={busy || !walletAddress || !rateKes}
               style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
             >
               {busy ? <><span className="wo-spinner" /> Processing…</> : <><CreditCard size={14} /> Pay with M-Pesa <ArrowRight size={14} /></>}
@@ -335,7 +482,9 @@ export default function MallpointsPurchase({ navigate }: { navigate: (p: string)
             </div>
             <div className="wo-status-title">Check your phone</div>
             <div className="wo-status-text">
-              Complete the M-Pesa prompt sent to <b className="mono">{phone}</b> for <b>{totalKes.toLocaleString()} KES</b>.
+              Complete the M-Pesa prompt sent to <b className="mono">{phone}</b> for{' '}
+              <b>{(quote?.kes ?? totalKes).toLocaleString()} KES</b>
+              {' · '}{quote ? `${quote.mlpts} MLPTS` : `${Math.max(0, amount) || 0} MLPTS`}.
             </div>
             {quoteId && <div className="wo-hash" style={{ marginTop: 12 }}>Quote {quoteId}</div>}
             <div className="wo-status-text" style={{ marginTop: 6, fontSize: 12, color: 'var(--txt-3)' }}>
@@ -357,7 +506,7 @@ export default function MallpointsPurchase({ navigate }: { navigate: (p: string)
               We did not get a payment from <b className="mono">{phone}</b>. The prompt may have expired or been missed — check the handset and start a new request.
             </div>
             {quoteId && <div className="wo-hash" style={{ marginTop: 12 }}>Quote {quoteId}</div>}
-            <button className="btn btn-primary" onClick={() => { setStep('form'); setQuoteId(null); }} style={{ marginTop: 20 }}>
+            <button className="btn btn-primary" onClick={backToForm} style={{ marginTop: 20 }}>
               Try again
             </button>
           </div>
@@ -391,7 +540,7 @@ export default function MallpointsPurchase({ navigate }: { navigate: (p: string)
             {quoteId && <div className="wo-hash" style={{ marginTop: 12 }}>Quote {quoteId}</div>}
             <button
               className="btn btn-primary"
-              onClick={() => { setStep('form'); setQuoteId(null); }}
+              onClick={backToForm}
               style={{ marginTop: 20 }}
             >
               New purchase

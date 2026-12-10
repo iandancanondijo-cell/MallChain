@@ -1,0 +1,243 @@
+/**
+ * The light/dark control and the animation it triggers.
+ *
+ * One button, mounted beside the Mallchain mark on every surface that has one
+ * (app rail, landing nav, the auth front door, the admin rail, the public
+ * folio and storefront headers). Placement lives here rather than in each
+ * feature stylesheet so the control stays the same object wherever it appears.
+ *
+ * The reveal uses the View Transitions API: the outgoing palette is captured as
+ * one snapshot and the incoming one is clipped to a circle centred on the
+ * button and grown to cover the viewport. themeMode.ts supplies --tt-x/--tt-y/
+ * --tt-r. Where the API is missing the same circle is played as a halo over an
+ * instant switch.
+ */
+
+.theme-toggle-wrap {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+
+.theme-toggle-clock {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  z-index: 1200;
+  display: grid;
+  grid-template-columns: auto auto;
+  align-items: baseline;
+  gap: 2px 8px;
+  min-width: 176px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-1);
+  color: var(--txt);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.18);
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-6px);
+  transition:
+    opacity var(--duration-fast) var(--ease),
+    transform var(--duration-fast) var(--ease),
+    visibility var(--duration-fast);
+}
+
+.theme-toggle-clock time {
+  font-size: 15px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.theme-toggle-clock small {
+  grid-column: 1 / -1;
+  color: var(--txt-3);
+  font-size: 10px;
+}
+
+.theme-toggle-wrap:hover .theme-toggle-clock,
+.theme-toggle-wrap:focus-within .theme-toggle-clock {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+}
+
+.theme-toggle {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-1);
+  color: var(--accent);
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background var(--duration-fast) var(--ease),
+    border-color var(--duration-fast) var(--ease),
+    color var(--duration-fast) var(--ease),
+    transform var(--duration-fast) var(--ease);
+}
+/* 34px of chrome, 46px of target: the mark reads as a small brand-row control
+   but still clears the touch floor on a phone. */
+.theme-toggle::before {
+  content: '';
+  position: absolute;
+  inset: -6px;
+}
+.theme-toggle:hover { background: var(--surface-2); border-color: var(--line-2); }
+.theme-toggle:active { transform: scale(0.93); }
+.theme-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.theme-toggle[disabled] { opacity: 0.55; cursor: default; }
+
+.theme-toggle .tt-icon { display: block; }
+.theme-toggle.is-spinning .tt-icon { animation: tt-turn 0.62s var(--ease-out) both; }
+.theme-toggle.is-spinning { box-shadow: 0 0 0 4px rgba(var(--accent-rgb), 0.16); }
+
+@keyframes tt-turn {
+  from { transform: rotate(0deg) scale(1); }
+  50% { transform: rotate(200deg) scale(1.16); }
+  to { transform: rotate(360deg) scale(1); }
+}
+
+/* ── where it sits, per brand row ── */
+
+/* app rail */
+.side-brand {
+  flex: none;
+  display: flex;
+  align-items: center;
+  background: var(--surface-0);
+  border-bottom: 1px solid var(--glass-border);
+  box-shadow: 0 10px 16px -14px rgba(28, 24, 16, 0.5);
+}
+:where(html[data-theme='dark']) .side-brand { box-shadow: 0 10px 16px -14px rgba(0, 0, 0, 0.9); }
+.side-brand .side-logo {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: none;
+  border-bottom: 0;
+  box-shadow: none;
+}
+.side-brand .side-logo .txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.side-brand .theme-toggle-wrap { margin: 0 18px; }
+
+/* landing nav */
+.landing-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.landing-brand .theme-toggle {
+  background: rgba(28, 24, 16, 0.04);
+  border-color: rgba(28, 24, 16, 0.12);
+}
+:where(html[data-theme='dark']) .landing-brand .theme-toggle {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+/* public folio + storefront header */
+.folio-brand-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  flex: none;
+}
+
+/* admin rail — pushed to the far edge of the brand block */
+.admin-rail__brand .theme-toggle-wrap { margin-left: auto; }
+
+@media (max-width: 767px) {
+  /* .side-close owns the top-right corner of the drawer (global.css), so the
+     mode control lines up to its left instead of under it. */
+  .side-brand .theme-toggle-wrap { margin: 0 58px 0 12px; }
+  .side-brand .side-logo { padding-right: 12px; }
+}
+@media (max-width: 480px) {
+  .folio-brand-row { gap: 10px; }
+  .landing-brand { gap: 8px; }
+}
+
+/* ── the reveal ── */
+
+/*
+ * Only the pressed button becomes a transition participant. The name cannot sit
+ * on plain `.theme-toggle`, because two controls can legitimately share a page
+ * (a storefront header under the app rail) and a duplicated
+ * `view-transition-name` cancels the transition outright — ThemeToggle.tsx adds
+ * this class to the button that was pressed, and only to that one.
+ */
+.theme-toggle--source { view-transition-name: tt-toggle; }
+
+@keyframes tt-spread {
+  from { clip-path: circle(0px at var(--tt-x, 50%) var(--tt-y, 0px)); }
+  to { clip-path: circle(var(--tt-r, 150vmax) at var(--tt-x, 50%) var(--tt-y, 0px)); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  ::view-transition-old(root) {
+    animation: none;
+    z-index: 1;
+  }
+  ::view-transition-new(root) {
+    animation: tt-spread 0.62s var(--ease-out) both;
+    z-index: 2;
+  }
+  /* The button rides above both snapshots so its own spin stays visible for
+     the whole sweep instead of being baked into the outgoing image. */
+  ::view-transition-group(tt-toggle) {
+    animation-duration: 0.62s;
+    z-index: 3;
+  }
+  ::view-transition-old(tt-toggle),
+  ::view-transition-new(tt-toggle) {
+    animation: tt-turn 0.62s var(--ease-out) both;
+    mix-blend-mode: normal;
+  }
+}
+
+/* No View Transitions: the palette changes at once and a halo grows out of the
+   button to carry the same direction. */
+.tt-wash {
+  position: fixed;
+  z-index: 2147483000;
+  top: var(--tt-y, 0px);
+  left: var(--tt-x, 50%);
+  width: calc(var(--tt-r, 60vmax) * 2);
+  height: calc(var(--tt-r, 60vmax) * 2);
+  margin: calc(var(--tt-r, 60vmax) * -1) 0 0 calc(var(--tt-r, 60vmax) * -1);
+  border-radius: 50%;
+  pointer-events: none;
+  background: radial-gradient(circle, rgba(255, 214, 110, 0.62) 0%, rgba(255, 214, 110, 0.22) 46%, rgba(255, 214, 110, 0) 70%);
+  animation: tt-wash 0.62s var(--ease-out) both;
+}
+:where(html[data-theme='dark']) .tt-wash {
+  background: radial-gradient(circle, rgba(140, 170, 255, 0.34) 0%, rgba(140, 170, 255, 0.12) 46%, rgba(140, 170, 255, 0) 70%);
+}
+@keyframes tt-wash {
+  from { transform: scale(0); opacity: 1; }
+  to { transform: scale(1); opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .theme-toggle-clock { transition: none; }
+  .theme-toggle.is-spinning .tt-icon { animation: none; }
+  .theme-toggle.is-spinning { box-shadow: none; }
+  .tt-wash { display: none; }
+}

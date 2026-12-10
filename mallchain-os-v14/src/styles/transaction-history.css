@@ -181,6 +181,67 @@
   font-family: 'Courier New', monospace;
 }
 
+/* The wallet's recorded balance either side of this row's block. It sits under
+   the counterparty line instead of in a column of its own because the pair, its
+   change and the block number need ~45 characters, which nothing in this table
+   has. Tabular figures so a column of them stays comparable. */
+.tx-balance {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--txt-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.tx-balance .bal-lbl {
+  font-size: 11px;
+  color: var(--txt-3);
+}
+
+.tx-balance .bal-pair {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.tx-balance .bal-arrow {
+  color: var(--txt-3);
+}
+
+.tx-balance .bal-unit {
+  color: var(--txt-3);
+}
+
+.tx-balance .bal-delta {
+  font-weight: 600;
+}
+
+.tx-balance .bal-delta.down {
+  color: var(--red-2);
+}
+
+.tx-balance .bal-delta.up {
+  color: var(--green-2);
+}
+
+.tx-balance .bal-delta.flat {
+  color: var(--txt-3);
+}
+
+.tx-balance .bal-first {
+  font-style: italic;
+  color: var(--txt-3);
+}
+
+.tx-balance .bal-block {
+  font-size: 11px;
+  color: var(--txt-3);
+}
+
 /* Transaction amount */
 .tx-amount {
   font-size: 14px;
@@ -325,7 +386,10 @@
     font-size: 14px;
   }
 
-  .tx-info {
+  /* The element also carries the .grow utility, which this file re-declares at
+     the bottom with the same specificity, so a bare .tx-info rule loses to it
+     and the row never stacks. One extra class in the selector settles it. */
+  .tx-row .tx-info {
     flex: 1;
     min-width: calc(100% - 38px);
   }
@@ -336,6 +400,16 @@
 
   .tx-detail {
     font-size: 11px;
+  }
+
+  .tx-balance {
+    font-size: 11px;
+    gap: 4px;
+  }
+
+  .tx-balance .bal-block,
+  .tx-balance .bal-lbl {
+    font-size: 10px;
   }
 
   .tx-amount,

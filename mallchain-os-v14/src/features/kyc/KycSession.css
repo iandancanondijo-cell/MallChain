@@ -96,11 +96,11 @@
 }
 
 .kyc-sum-empty {
-  color: #6b7a94;
+  color: var(--txt-3);
   font-style: normal;
 }
 
-/* ── loading state — dark section with drifting grey particles until the
+/* ── loading state — themed surface with drifting particles until the
    status/wizard content resolves ── */
 .kyc-session-loading {
   position: relative;
@@ -110,7 +110,7 @@
   min-height: 480px;
   border-radius: 22px;
   border: 1px solid var(--_line);
-  background: #060910;
+  background: var(--surface-0);
   overflow: hidden;
 }
 

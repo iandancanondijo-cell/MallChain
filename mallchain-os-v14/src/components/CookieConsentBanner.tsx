@@ -15,6 +15,7 @@
  */
 import { useEffect, useState } from 'react';
 import { store } from '../store/store';
+import { hasModalOrDrawer, subscribeToOverlays } from '../services/overlayStack';
 
 const ACK_KEY = 'mallchain_cookie_notice_ack_v1';
 
@@ -38,7 +39,10 @@ function acknowledge() {
 export function CookieConsentBanner() {
   const [dismissed, setDismissed] = useState(hasAcknowledged);
   const [expanded, setExpanded] = useState(false);
+  const [overlayOpen, setOverlayOpen] = useState(hasModalOrDrawer);
   const isAuthenticated = store.state.user.authed;
+
+  useEffect(() => subscribeToOverlays(() => setOverlayOpen(hasModalOrDrawer())), []);
 
   // Auto-dismiss for authenticated users after 3 seconds
   useEffect(() => {
@@ -52,7 +56,7 @@ export function CookieConsentBanner() {
   }, [dismissed, isAuthenticated]);
 
   // Don't show to authenticated users at all (they've already seen it)
-  if (isAuthenticated || dismissed) return null;
+  if (isAuthenticated || dismissed || overlayOpen) return null;
 
   return (
     <div className="cookie-notice" role="region" aria-label="Cookie and storage notice">

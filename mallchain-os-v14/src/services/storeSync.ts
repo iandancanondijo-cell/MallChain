@@ -20,14 +20,14 @@
  * into memory and notifies subscribers WITHOUT re-persisting (the snapshot is
  * already on disk — re-persisting would just be a redundant write).
  *
- * Merge semantics: whole-document last-write-wins. `store.commit()` always
- * persists the entire AppState on every mutation (no field-level diffing
- * exists anywhere in this app), so every `storage` event's `newValue` is
- * already a complete, internally-consistent snapshot as of the other tab's
- * most recent commit — the same last-write-wins behavior every slice already
- * implicitly has today (two tabs mutating the same slice already have the
- * second commit win). Not worth building conflict resolution for a
- * single-user wallet app.
+ * Merge semantics: whole-document last-write-wins, with one exception — a
+ * snapshot that claims a different signed-in account than this tab's verified
+ * identity is dropped rather than applied (see `claimsAnotherAccount`). Every
+ * `storage` event's `newValue` is already a complete, internally-consistent
+ * snapshot as of the other tab's most recent commit (`store.commit()` persists
+ * the entire AppState on every mutation; there is no field-level diffing
+ * anywhere in this app), so nothing is gained by building conflict resolution
+ * for a single-user wallet app.
  *
  * Implementation details:
  * - Listens to 'storage' event to detect changes in other tabs/windows
@@ -36,8 +36,8 @@
  *   event never fires in the tab that made the change
  */
 
-import { store, OS_KEY, type AppState } from '../store/store';
-import { authService, SESSION_KEY, DEFAULT_COOLDOWN_MINUTES } from './auth';
+import { store, OS_KEY, WALLET_DISCONNECT_STORAGE_KEY, type AppState } from '../store/store';
+import { authService, SESSION_KEY } from './auth';
 
 const SYNC_INTERVAL_MS = 3000; // Check session validity every 3 seconds
 
@@ -54,8 +54,11 @@ export class StoreSync {
       return;
     }
 
-    // Read session marker from localStorage on app startup
+    // Read session and wallet-disconnect policy from localStorage on app startup.
+    // The latter matters when this tab was open before another tab disconnected:
+    // its in-memory keys must go even if the OS_KEY event has not arrived yet.
     this.syncAuthStateFromSession();
+    store.syncWalletDisconnectPolicy();
 
     // Listen for external localStorage changes (other tabs, browser extensions, DevTools)
     window.addEventListener('storage', this.handleStorageChange);
@@ -92,15 +95,20 @@ export class StoreSync {
       // from here whenever <10 minutes remained) defeated that policy by
       // sliding the session forever, so it is REMOVED — the manual
       // authService.refreshSession() remains available for explicit use.
-      // When the local marker simply reaches its expiry while this tab still
-      // believes it is authed, that is the scheduled end of the session:
-      // mirror the server's cooldown client-side (the 423 the server returns
-      // if the user tries to sign in early is the authoritative correction).
-      const rawAuthedUntil = authService.getAuthedUntil();
-      if (rawAuthedUntil !== null && rawAuthedUntil * 1000 <= Date.now() && store.state.user.authed) {
-        authService.setCooldownUntil(Date.now() + DEFAULT_COOLDOWN_MINUTES * 60_000);
-      }
-
+      //
+      // This tick does NOT arm the client-side cooldown any more. It used to
+      // write a 15-minute `login_cooldown_until` the moment the marker passed
+      // its expiry while the store still believed it was authed, but the
+      // backend only puts an account in cooldown when a request actually
+      // arrives on the expired token (see
+      // backend/src/middleware/sessionCooldown.js). A tab that was closed over
+      // the expiry, or a background tab whose polling is paused, reaches this
+      // line with no server-side lockout at all — and AuthPage replaces the
+      // sign-in form with a countdown whenever that marker exists, so the
+      // guess turned into a 15-minute lockout the user was not under, with no
+      // way to sign in. The mirror is now written only from the server's own
+      // answers: the 401 `session_expired` (errorHandler.ts) and the 423 on an
+      // early sign-in (authApi.ts).
       const isAuth = authService.isAuthenticated();
 
       if (isAuth) {
@@ -137,12 +145,35 @@ export class StoreSync {
     try {
       const parsed = JSON.parse(newValue) as AppState;
       if (parsed && parsed.version === 14) {
+        if (this.claimsAnotherAccount(parsed)) {
+          console.warn('[StoreSync] Ignored a snapshot from another tab that is signed in as a different account.');
+          return;
+        }
         store.applyExternalState(parsed);
       }
     } catch (error) {
       console.warn('[StoreSync] Ignoring corrupted OS_KEY snapshot from another tab:', (error as Error).message);
     }
   };
+
+  /**
+   * A snapshot only describes the same session when it agrees about who is
+   * signed in. Any same-origin tab can write OS_KEY — an older published
+   * bundle under /downloads/node/, or a second account signed in side by side —
+   * and last-write-wins on the whole document would paste that session's
+   * identity, wallet and balances over a tab whose identity the server just
+   * confirmed. A signed-out snapshot (no id, not authed) is still allowed
+   * through: that is what another tab's logout looks like, and the session
+   * marker carries the expiry regardless.
+   */
+  private claimsAnotherAccount(snapshot: AppState): boolean {
+    const local = store.state.user;
+    if (!local.authed || !local.id) return false;
+    const incoming = snapshot.user;
+    if (!incoming) return false;
+    if (incoming.id === local.id) return false;
+    return !!incoming.authed || !!incoming.id;
+  }
 
   /**
    * Handle external localStorage changes (e.g., from another tab).
@@ -156,6 +187,15 @@ export class StoreSync {
     // both a token clear and an OS_KEY clear.
     if (event.key === null) {
       store.reset();
+      return;
+    }
+
+    if (event.key === WALLET_DISCONNECT_STORAGE_KEY) {
+      // The tombstone is written before OS_KEY during a disconnect. Enforce it
+      // immediately; the following whole-state event may still be an older
+      // connected snapshot. A null value only permits a later explicit connected
+      // snapshot to lift the local flag — removal alone never restores keys.
+      store.syncWalletDisconnectPolicy(event.newValue);
       return;
     }
 

@@ -43,10 +43,14 @@ export function setSessionDraft<T extends Record<string, unknown>>(
   }
 }
 
-export function clearSessionDraft(key: string): void {
+export function clearSessionDraft(key: string): boolean {
   try {
     sessionStorage.removeItem(PREFIX + key);
+    return true;
   } catch {
-    /* ignore */
+    // Most callers fire-and-forget. Security-sensitive cleanup (wallet
+    // disconnect) checks the return value so it cannot claim a mnemonic-bearing
+    // draft was removed when the browser refused the operation.
+    return false;
   }
 }

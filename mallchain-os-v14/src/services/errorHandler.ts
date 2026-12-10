@@ -19,6 +19,15 @@ export interface ErrorContext {
   action: string;  // e.g., "loading wallet data", "sending transaction"
   endpoint?: string;  // e.g., "/api/wallet/balances"
   originalError?: Error;  // Original error for logging
+  /**
+   * Set by the 401 call sites when the server's body said
+   * `{error:'session_expired'}` — i.e. requireAuth just armed this account's
+   * 15-minute sign-in cooldown in order to produce that response. Only then is
+   * the client allowed to mirror the lockout; see handle401Error.
+   */
+  sessionExpired?: boolean;
+  /** `cooldownMinutes` from the same response, so the countdown matches the server instead of a local default. */
+  cooldownMinutes?: number;
 }
 
 /**
@@ -144,6 +153,22 @@ export function handleRateLimitError(context: ErrorContext, retryAfterSeconds?: 
 }
 
 /**
+ * Where a dead session is sent. Mirrors `bootRedirectTarget` (router.tsx): a
+ * session that ended belongs on the sign-in screen — which is also where the
+ * cooldown countdown renders — not on the marketing landing page. The person
+ * arriving here was already signed in and is being asked to sign in again.
+ */
+const DEAD_SESSION_DESTINATION = '/auth?mode=login';
+
+/**
+ * The one scheduled forced logout. A dashboard mount fires a dozen requests, so
+ * a dead session produces a dozen 401s at once; without this each one would
+ * schedule its own logout, and a sign-in that completes inside the toast window
+ * would be cancelled by whichever stale timer fired last.
+ */
+let pendingForcedLogout: ReturnType<typeof setTimeout> | null = null;
+
+/**
  * Handles 401 unauthorized errors with redirect to login
  * 
  * @param context - Context about what operation failed
@@ -162,20 +187,39 @@ export function handle401Error(context: ErrorContext, onRedirect?: () => void): 
     return;
   }
 
-  // Session policy (2026-11): backend respond 401 {error:'session_expired',
-  // cooldownMinutes} when the 30-minute session lapses, and arms a 15-minute
-  // sign-in cooldown. api.ts (frozen) discards the 401 body before calling
-  // this — so instead of reading cooldownMinutes we detect the same event
-  // locally: a marker whose authedUntil has already passed means the session
-  // ended on schedule, i.e. exactly the condition the server just locked us
-  // out for. We then mirror the cooldown client-side (default 15 min; the
-  // server's 423 on any early sign-in is authoritative and corrects it) and
-  // land the user on /auth where the countdown card renders.
-  const authedUntil = authService.getAuthedUntil();
-  const endedByPolicy = authedUntil !== null && authedUntil * 1000 <= Date.now();
+  // Session policy (2026-11): the backend answers 401 {error:'session_expired',
+  // cooldownMinutes} when the 30-minute session lapses, and arming this
+  // account's 15-minute sign-in cooldown is exactly what produces that response
+  // (backend/src/middleware/sessionCooldown.js's handleExpiredToken). api.ts
+  // reads the 401 body and passes it through on ErrorContext, so the client
+  // mirror is written on the server's word instead of a local guess about
+  // whether a lockout happened — and the user lands on /auth, where the
+  // countdown renders.
+  //
+  // Any other 401 (revoked or banned token, bad signature, an endpoint that
+  // simply refuses) deliberately does NOT arm a countdown: there is no cooldown
+  // to wait out in that case, and showing one would block a sign-in that the
+  // server would accept.
+  const endedByPolicy = context.sessionExpired === true;
   if (endedByPolicy) {
-    authService.setCooldownUntil(Date.now() + DEFAULT_COOLDOWN_MINUTES * 60_000);
+    const reported = context.cooldownMinutes;
+    const minutes = typeof reported === 'number' && reported >= 1 && reported <= 480
+      ? reported
+      : DEFAULT_COOLDOWN_MINUTES;
+    authService.setCooldownUntil(Date.now() + minutes * 60_000);
   }
+
+  // Nothing to end. `missing_token` — what requireAuth answers when no session
+  // cookie arrived at all — is not by itself evidence that this browser ever had
+  // a session: a guest page, a stale tab, or a request the sign-in screen fired
+  // a moment earlier all elicit it. Treating any of them as a logout cleared the
+  // marker, toasted "Your session has expired" and navigated, which is how
+  // someone standing on the sign-in form ended up back on the landing page.
+  //
+  // `session_expired` is the exception because it is the server's own verdict
+  // about a session that existed: another tab may already have dropped the local
+  // marker, and that must not silence this tab's explanation and cooldown.
+  if (!endedByPolicy && !authService.isAuthenticated()) return;
 
   // Clear the local session marker immediately, synchronously — a 401 means
   // the session is already invalid, so the UI must not keep assuming it's
@@ -191,15 +235,19 @@ export function handle401Error(context: ErrorContext, onRedirect?: () => void): 
   // harmless no-op at this point — and best-effort revokes the (already
   // presumably dead) cookie server-side. `onRedirect` is an optional extra
   // hook for callers that need to react to the logout (e.g. tests).
-  setTimeout(() => {
-    if (endedByPolicy) {
-      // logout(navigate) is always invoked with '/landing' — ignore it and
-      // send a policy-locked session straight to the sign-in page, where
-      // the cooldown countdown renders.
-      authService.logout(() => { window.location.hash = '/auth'; });
-    } else {
-      authService.logout();
-    }
+  // One logout per burst, not one per 401 — a dashboard mount fires a dozen
+  // requests and a dead session answers 401 to every one of them. Rescheduling
+  // (rather than ignoring the later ones) keeps the toast visible from the
+  // newest failure and leaves no stale timer behind to fire in someone else's
+  // session.
+  if (pendingForcedLogout) clearTimeout(pendingForcedLogout);
+  pendingForcedLogout = setTimeout(() => {
+    pendingForcedLogout = null;
+    // Re-checked at fire time: a sign-in that completed while the toast was up
+    // is a live session, and tearing it down here is the other half of the
+    // reported bounce — logged in, then thrown out a second later.
+    if (authService.isAuthenticated()) return;
+    authService.logout(undefined, DEAD_SESSION_DESTINATION);
     onRedirect?.();
   }, 1000);
 }

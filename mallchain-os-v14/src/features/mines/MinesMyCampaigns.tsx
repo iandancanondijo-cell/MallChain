@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useStoreVersion, fmtNum, StatusChip, toast } from '../../components/ui';
 import { minesApi, type MinesCampaign, type MinesProfile, type RewardRatesTable } from '../../services/minesApi';
+import { blockedLinkTitle, pointsAtSpecificContent, resolveContentLink, specificContentWarning } from '../../services/proofLink';
 import { PlatformIcon, PlatformBadge, PLATFORM_BRAND, PLATFORM_ORDER } from './platformIcons';
 
 /**
@@ -75,18 +76,49 @@ export default function MinesMyCampaigns() {
         </div>
       )}
 
-      {(campaigns || []).map((c) => (
-        <div key={c._id} className="card card-glow bg-gradient-card mb">
-          <div className="row" style={{ alignItems: 'center', gap: 8 }}>
-            {c.platform && <PlatformIcon platform={c.platform} />}
-            <div className="grow"><b>{c.title}</b> <StatusChip status={c.status} /></div>
-            <span className="chip">{fmtNum(c.rate_per_task)} MLPTS/task · budget {fmtNum(c.budget_remaining)}</span>
-          </div>
-          {c.description && <div className="tiny mt" style={{ color: 'var(--txt-2)' }}>{c.description}</div>}
-          {c.directive && <div className="tiny mt" style={{ color: 'var(--txt-3)' }}>Directive: {c.directive}</div>}
-          <div className="tiny mt">{c.completions_count} completions so far</div>
-        </div>
-      ))}
+      {/* A grid, not a stack: campaigns are compared side by side — rate,
+          budget left, completions — and one column per row makes that
+          comparison a scroll instead of a glance. */}
+      <div className="c-grid">
+        {(campaigns || []).map((c) => {
+          const link = resolveContentLink(c.content_link);
+          return (
+            <div key={c._id} className="card card-glow bg-gradient-card camp-card">
+              <div className="row" style={{ alignItems: 'center', gap: 8 }}>
+                {c.platform && <PlatformIcon platform={c.platform} />}
+                <div className="grow"><b>{c.title}</b> <StatusChip status={c.status} /></div>
+              </div>
+              <div className="camp-card-stats">
+                <span className="chip">{fmtNum(c.rate_per_task)} MLPTS/task</span>
+                <span className="chip">budget {fmtNum(c.budget_remaining)}</span>
+                <span className="chip">{c.completions_count} done</span>
+              </div>
+              {c.description && <div className="tiny mt" style={{ color: 'var(--txt-2)' }}>{c.description}</div>}
+              {c.directive && <div className="tiny mt" style={{ color: 'var(--txt-3)' }}>Directive: {c.directive}</div>}
+              {link.kind === 'external' ? (
+                <div className="tiny mt">
+                  <a className="mc-link-open" href={link.href} target="_blank" rel="noopener noreferrer nofollow">🔗 Published task link · {link.label} <span aria-hidden>↗</span></a>
+                </div>
+              ) : c.content_link ? (
+                <div className="tiny mt mc-link-row--blocked" title={blockedLinkTitle(link)}>🔗 {link.display} — participants cannot open it</div>
+              ) : (
+                <div className="tiny mt" style={{ color: 'var(--txt-3)' }}>No task link was published with this campaign.</div>
+              )}
+              <div className="tiny mt">
+                {c.completions_count} completions so far
+                {c.performance?.expected_completions != null && ` of the ${c.performance.expected_completions} your budget funded`}
+                {c.performance?.spent_mlpts != null && ` · ${fmtNum(c.performance.spent_mlpts)} MLPTS paid out`}
+              </div>
+              {c.fundable === false && c.status === 'active' && (
+                <div className="tiny mt" style={{ color: 'var(--amber)' }}>
+                  ⚠ Out of budget — the remaining {fmtNum(c.budget_remaining)} MLPTS cannot cover one {fmtNum(c.rate_per_task)} MLPTS reward,
+                  so this campaign is no longer offered to participants.
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 }
@@ -199,11 +231,19 @@ function CampaignDetailsStep({
       return;
     }
     
-    // Validate content link is valid URL
-    try {
-      new URL(contentLink.trim());
-    } catch {
-      toast('Content link must be a valid URL', false);
+    // The scheme is checked here with the same allowlist the backend enforces
+    // on POST /campaigns (see utils/linkPolicy.js) — `new URL()` alone also
+    // accepts javascript:, data: and file:, and this address becomes the href
+    // every participant's task panel opens.
+    if (resolveContentLink(contentLink).kind !== 'external') {
+      toast('Content link must be a full http(s) address, e.g. https://x.com/…', false);
+      return;
+    }
+    // POST /campaigns/create also refuses an app home: the link is handed out
+    // once per participant as the whole task, so it has to name one piece of
+    // content. Catching it here saves the creator a failed publish.
+    if (!pointsAtSpecificContent(contentLink)) {
+      toast(specificContentWarning(contentLink) || 'Link the specific post, video or profile to open.', false);
       return;
     }
 
@@ -283,9 +323,16 @@ function CampaignDetailsStep({
             className="input"
             value={contentLink}
             onChange={(e) => setContentLink(e.target.value)}
-            placeholder="https://…"
+            placeholder="https://… the exact post, video or profile"
             disabled={busy}
           />
+          <div className="hint">
+            Participants get this address once each — the moment they open it, an attempt is spent. Publish the exact post, reel or
+            video, not the {platform} home page, or there is nothing for reviewers to check their screenshot against.
+          </div>
+          {specificContentWarning(contentLink) && (
+            <div className="hint" style={{ color: 'var(--red-2)' }}>⚠ {specificContentWarning(contentLink)}</div>
+          )}
         </div>
 
         <div className="field">
@@ -371,6 +418,14 @@ function CampaignDetailsStep({
           {directive.trim() && <div className="tiny mt" style={{ color: 'var(--txt-3)' }}>Directive: {directive.trim()}</div>}
           {contentLink.trim() && (
             <div className="tiny mt" style={{ color: 'var(--cyan)', wordBreak: 'break-all' }}>{contentLink.trim()}</div>
+          )}
+          {contentLink.trim() && resolveContentLink(contentLink).kind !== 'external' && (
+            <div className="tiny mt" style={{ color: 'var(--red-2)' }}>⚠ Participants need a full http(s) address before this can launch.</div>
+          )}
+          {resolveContentLink(contentLink).kind === 'external' && !specificContentWarning(contentLink) && (
+            <div className="tiny mt" style={{ color: 'var(--txt-3)' }}>
+              This opens once per participant. They then upload a screenshot, and {fmtNum(previewRate)} MLPTS move only if reviewers approve it.
+            </div>
           )}
         </div>
       </div>

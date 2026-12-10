@@ -25,6 +25,8 @@ import { store } from '../../store/store';
 import { useStoreVersion, toast } from '../../components/ui';
 import { api } from '../../services/api';
 import { kycApi } from '../../services/kycApi';
+import { useWalletGate, invalidateWalletGate } from '../wallet/walletGate';
+import WalletGateNotice from '../wallet/WalletGateNotice';
 import { authService } from '../../services/auth';
 import { handleApiError } from '../../services/errorHandler';
 import { socketManager } from '../../services/socket';
@@ -36,6 +38,8 @@ import {
 } from 'lucide-react';
 import { Button, Heading, Text, Badge } from '../../components/shared';
 import { AgeVerificationModal } from '../../components/ComplianceGates';
+import { PublicDocumentModal } from '../../components/PublicDocument';
+import { PRIVACY_DOCUMENT, TERMS_DOCUMENT } from '../../content/publicContent';
 import '../../components/ComplianceGates.css';
 import './EnhancedRegistrationFlow.css';
 
@@ -69,19 +73,34 @@ interface ComplianceConsent {
   allAccepted: boolean;
 }
 
+type CodeDelivery =
+  | { state: 'idle' }
+  | { state: 'sending' }
+  | { state: 'sent'; sentTo: string }
+  | { state: 'failed'; error: string }
+  | { state: 'already-verified' };
+
+const RESEND_COOLDOWN_MS = 60_000;
+
 // Step configuration
 const STEPS: Record<RegistrationStep, { index: number; title: string; icon: ComponentType<{ size?: number; className?: string; style?: CSSProperties }>; description: string }> = {
   welcome: { index: 1, title: 'Welcome', icon: Sparkles, description: 'Let\'s get started' },
   account: { index: 2, title: 'Account', icon: Mail, description: 'Create your account' },
   'email-verify': { index: 3, title: 'Verify Email', icon: CheckCircle, description: 'Confirm your email' },
   security: { index: 4, title: 'Security', icon: Shield, description: 'Secure your account' },
-  wallet: { index: 5, title: 'Wallet', icon: Wallet, description: 'Set up your wallet' },
-  kyc: { index: 6, title: 'Verification', icon: Globe, description: 'Complete verification' },
+  // Verification stays available in the wizard, but it is optional for wallet
+  // access and required for cash-outs and cross-account wallet links.
+  kyc: { index: 5, title: 'Verification', icon: Globe, description: 'Optional identity verification' },
+  wallet: { index: 6, title: 'Wallet', icon: Wallet, description: 'Set up your wallet' },
   completion: { index: 7, title: 'Complete', icon: Check, description: 'All done!' },
 };
 
+const REG_STEPS: RegistrationStep[] = ['welcome', 'account', 'email-verify', 'security', 'kyc', 'wallet', 'completion'];
+
 export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path: string) => void }) {
   useStoreVersion();
+  // Keep the verification step optional and independent from wallet access.
+  const { gate, refresh: refreshGate } = useWalletGate();
   const [state, setState] = useState<RegistrationState>(() => {
     // Try to resume from sessionStorage
     const saved = sessionStorage.getItem('mallchain_registration_draft');
@@ -119,12 +138,19 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [showAgeModal, setShowAgeModal] = useState(false);
+  const [legalDocument, setLegalDocument] = useState<'terms' | 'privacy' | null>(null);
+  const closeLegalDocument = useCallback(() => setLegalDocument(null), []);
   const [compliance, setCompliance] = useState<ComplianceConsent>({
     ageConfirmed: false,
     tosAccepted: false,
     privacyAccepted: false,
     allAccepted: false,
   });
+
+  // Email code delivery, reported by the server rather than assumed.
+  const [codeDelivery, setCodeDelivery] = useState<CodeDelivery>({ state: 'idle' });
+  const [resendAvailableAt, setResendAvailableAt] = useState(0);
+  const [resendNow, setResendNow] = useState(Date.now());
 
   // Auto-save draft
   useEffect(() => {
@@ -133,7 +159,7 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
 
   // Calculate progress
   useEffect(() => {
-    const steps: RegistrationStep[] = ['welcome', 'account', 'email-verify', 'security', 'wallet', 'kyc', 'completion'];
+    const steps = REG_STEPS;
     const currentStepIndex = steps.indexOf(state.step);
     const progress = ((currentStepIndex + 1) / steps.length) * 100;
     setState(prev => ({ ...prev, progress }));
@@ -166,7 +192,7 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
       if (!valid) return;
     }
 
-    const steps: RegistrationStep[] = ['welcome', 'account', 'email-verify', 'security', 'wallet', 'kyc', 'completion'];
+    const steps = REG_STEPS;
     const currentIndex = steps.indexOf(state.step);
     if (currentIndex < steps.length - 1) {
       goToStep(steps[currentIndex + 1]);
@@ -174,7 +200,7 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
   }, [state.step, goToStep]);
 
   const prevStep = useCallback(() => {
-    const steps: RegistrationStep[] = ['welcome', 'account', 'email-verify', 'security', 'wallet', 'kyc', 'completion'];
+    const steps = REG_STEPS;
     const currentIndex = steps.indexOf(state.step);
     if (currentIndex > 0) {
       goToStep(steps[currentIndex - 1]);
@@ -190,8 +216,8 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
     
     // Store compliance in localStorage
     localStorage.setItem('mallchain_age_verified', JSON.stringify({ timestamp: Date.now(), userConfirmed: true }));
-    localStorage.setItem('mallchain_tos_accepted', JSON.stringify({ v: '1.0', accepted: true }));
-    localStorage.setItem('mallchain_privacy_accepted', JSON.stringify({ v: '1.0', accepted: true }));
+    localStorage.setItem('mallchain_tos_accepted', JSON.stringify({ timestamp: Date.now(), version: TERMS_DOCUMENT.version }));
+    localStorage.setItem('mallchain_privacy_accepted', JSON.stringify({ timestamp: Date.now(), version: PRIVACY_DOCUMENT.version }));
     
     await nextStep();
   };
@@ -241,7 +267,8 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
         role: u?.role || 'user',
       };
       store.commit();
-      socketManager.reauth();
+      // App.tsx re-establishes the realtime connection on this session
+      // change; the intent recorded below is replayed on the new handshake.
       if (u?.id) socketManager.subscribeUser(u.id);
       
       setLoading(false);
@@ -254,7 +281,56 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
   };
 
   // Step 3: Email Verification
+  //
+  // The old version of this step printed "We sent a 6-digit code to …" and
+  // never sent anything: /verify-signup accepted any 6 characters. The server
+  // now issues a real code, so this step asks for one when it opens and
+  // reports what the server actually did about it.
+  const requestSignupCode = useCallback(async () => {
+    setCodeDelivery({ state: 'sending' });
+    const res = await api.post('/api/email-management/send-signup-code', {});
+
+    if (res.ok) {
+      const d = res.data as { alreadyVerified?: boolean; sentTo?: string } | undefined;
+      if (d?.alreadyVerified) {
+        // Nothing to answer: this address was proven earlier. Marking the gate
+        // satisfied lets Continue through instead of demanding a code.
+        setCodeDelivery({ state: 'already-verified' });
+        void refreshGate();
+        return true;
+      }
+      setCodeDelivery({ state: 'sent', sentTo: d?.sentTo || '' });
+      setResendAvailableAt(Date.now() + RESEND_COOLDOWN_MS);
+      return true;
+    }
+
+    setCodeDelivery({ state: 'failed', error: res.error || 'The code could not be sent' });
+    return false;
+  }, [refreshGate]);
+
+  useEffect(() => {
+    if (state.step !== 'email-verify') return;
+    if (codeDelivery.state !== 'idle') return;
+    void requestSignupCode();
+  }, [state.step, codeDelivery.state, requestSignupCode]);
+
+  useEffect(() => {
+    if (codeDelivery.state !== 'sent') return;
+    const tick = setInterval(() => setResendNow(Date.now()), 1000);
+    return () => clearInterval(tick);
+  }, [codeDelivery.state]);
+
+  const handleResendCode = async () => {
+    if (resendNow < resendAvailableAt) return;
+    await requestSignupCode();
+  };
+
   const handleVerifyEmail = async () => {
+    if (codeDelivery.state === 'already-verified') {
+      setError('');
+      return true;
+    }
+
     if (!state.emailVerificationCode || state.emailVerificationCode.length !== 6) {
       setError('Please enter a valid 6-digit code');
       return false;
@@ -263,19 +339,26 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
     setLoading(true);
     setError('');
 
-    // Call backend to verify email
     const res = await api.post('/api/email-management/verify-signup', {
       code: state.emailVerificationCode,
     });
 
     if (res.ok) {
       setLoading(false);
+      // The wallet step is gated on the server's view of this account, not on
+      // this response, so re-read it the moment the address is proven.
+      void refreshGate();
       return true;
-    } else {
-      setError(res.error || 'Invalid verification code');
-      setLoading(false);
-      return false;
     }
+
+    const remaining = (res.details as { attemptsRemaining?: number } | undefined)?.attemptsRemaining;
+    setError(
+      res.error && res.error !== `HTTP ${res.code}`
+        ? res.error + (remaining ? ` (${remaining} attempts left)` : '')
+        : 'That code is not correct' + (remaining ? ` - ${remaining} attempts left` : '')
+    );
+    setLoading(false);
+    return false;
   };
 
   // Step 4: Security Setup (skip-able)
@@ -287,14 +370,29 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
     await nextStep();
   };
 
-  // Step 5: Wallet Creation
+  // Step 6: Wallet Creation
   const handleCreateWallet = async () => {
+    // The wizard puts verification before this step, and the server refuses to
+    // attach a wallet to an account that has none — so a resumed draft (this
+    // flow persists in sessionStorage) cannot mint a key the account cannot
+    // keep. The wallet step's own notice carries the way forward.
+    if (!gate.allowed) {
+      setError(gate.state === 'checking'
+        ? 'Checking your verification status — hold on a moment.'
+        : gate.message);
+      return;
+    }
     setLoading(true);
     setError('');
 
     try {
       const mnemonic = generateNewMnemonic(24);
       const info = await deriveAddressFromMnemonic(mnemonic);
+      if (!store.beginWalletConnection()) {
+        setError(`This browser could not lift the previous wallet disconnect (${store.storageError || 'storage unavailable'}). Free up browser storage and try again.`);
+        setLoading(false);
+        return;
+      }
       
       store.state.wallet.address = info.address;
       store.state.wallet.accountId = info.address;
@@ -311,12 +409,17 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
     }
   };
 
-  // Step 6: KYC/AML - simplified starter form
+  // Step 5: KYC/AML.
+  // This step has never collected a document or sent a request — it only
+  // flipped a local flag, which used to be good enough because nothing
+  // downstream depended on it. The wallet step after it now does, and the
+  // server decides that step from the reviewer's record, not this flag. So the
+  // button hands off to the real verification container, and the draft this
+  // wizard keeps in sessionStorage is still here when the person comes back.
   const handleKYCSubmit = async () => {
-    // In a real scenario, this would start the full KYC wizard
-    // For now, we'll just advance to completion
     setState(prev => ({ ...prev, kycStarted: true }));
-    await nextStep();
+    invalidateWalletGate();
+    navigate('/kyc');
   };
 
   // Render step content
@@ -392,7 +495,7 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
                     I accept the{' '}
                     <button
                       type="button"
-                      onClick={() => toast('Terms of Service (full document)')}
+                      onClick={() => setLegalDocument('terms')}
                       className="compliance-check-label"
                     >
                       Terms of Service
@@ -421,7 +524,7 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
                     I accept the{' '}
                     <button
                       type="button"
-                      onClick={() => toast('Privacy Policy (full document)')}
+                      onClick={() => setLegalDocument('privacy')}
                       className="compliance-check-label"
                     >
                       Privacy Policy
@@ -458,6 +561,13 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
                   updated.allAccepted = updated.ageConfirmed && updated.tosAccepted && updated.privacyAccepted;
                   setCompliance(updated);
                 }}
+              />
+            )}
+
+            {legalDocument && (
+              <PublicDocumentModal
+                document={legalDocument === 'terms' ? TERMS_DOCUMENT : PRIVACY_DOCUMENT}
+                onClose={closeLegalDocument}
               />
             )}
           </motion.div>
@@ -635,52 +745,114 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
               <CheckCircle size={48} style={{ color: 'var(--gold)', marginBottom: 16 }} />
               <h2 style={{ fontSize: 24, fontWeight: 700, marginBottom: 8 }}>Verify Your Email</h2>
               <p style={{ color: 'var(--txt-3)', fontSize: 14 }}>
-                We sent a 6-digit code to {state.email}
+                {codeDelivery.state === 'sending' && `Sending a 6-digit code to ${state.email}…`}
+                {codeDelivery.state === 'idle' && `Preparing a code for ${state.email}…`}
+                {codeDelivery.state === 'sent' && (
+                  <>A one-time code is on its way to <strong>{codeDelivery.sentTo || state.email}</strong>.</>
+                )}
+                {codeDelivery.state === 'already-verified' && 'This address is already confirmed.'}
+                {codeDelivery.state === 'failed' && 'We could not deliver a code to this address.'}
               </p>
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-              <div>
-                <label htmlFor="reg-verify-code" style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8 }}>
-                  Verification Code
-                </label>
-                <input
-                  id="reg-verify-code"
-                  type="text"
-                  value={state.emailVerificationCode}
-                  onChange={(e) => setState(prev => ({ ...prev, emailVerificationCode: e.target.value.replace(/\D/g, '').slice(0, 6) }))}
-                  placeholder="000000"
-                  maxLength={6}
-                  inputMode="numeric"
+              {codeDelivery.state === 'failed' ? (
+                <>
+                  <div
+                    style={{
+                      padding: 12,
+                      background: 'var(--red-dim)',
+                      borderRadius: 8,
+                      color: 'var(--red)',
+                      fontSize: 13,
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                    }}
+                  >
+                    <AlertTriangle size={16} />
+                    {codeDelivery.error}
+                  </div>
+                  <button
+                    onClick={() => void requestSignupCode()}
+                    style={{
+                      background: 'var(--bg-2)',
+                      border: '1px solid var(--border)',
+                      color: 'var(--txt)',
+                      cursor: 'pointer',
+                      fontSize: 14,
+                      fontWeight: 600,
+                      padding: '12px 16px',
+                      borderRadius: 10,
+                    }}
+                  >
+                    Try sending again
+                  </button>
+                </>
+              ) : codeDelivery.state === 'already-verified' ? (
+                <div
                   style={{
-                    width: '100%',
-                    padding: '16px',
-                    background: 'var(--bg-2)',
-                    border: '1px solid var(--border)',
-                    borderRadius: 10,
-                    color: 'var(--txt)',
-                    fontSize: 24,
-                    fontWeight: 600,
-                    letterSpacing: 8,
-                    textAlign: 'center',
+                    padding: 12,
+                    background: 'var(--green-dim, rgba(16,185,129,0.12))',
+                    borderRadius: 8,
+                    color: 'var(--txt-2)',
+                    fontSize: 13,
                   }}
-                />
-              </div>
+                >
+                  Your email is confirmed on our side — continue to finish setting up the account.
+                </div>
+              ) : (
+                <>
+                  <div>
+                    <label htmlFor="reg-verify-code" style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 8 }}>
+                      Verification Code
+                    </label>
+                    <input
+                      id="reg-verify-code"
+                      type="text"
+                      value={state.emailVerificationCode}
+                      onChange={(e) => setState(prev => ({ ...prev, emailVerificationCode: e.target.value.replace(/\D/g, '').slice(0, 6) }))}
+                      placeholder="000000"
+                      maxLength={6}
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      disabled={codeDelivery.state === 'sending'}
+                      style={{
+                        width: '100%',
+                        padding: '16px',
+                        background: 'var(--bg-2)',
+                        border: '1px solid var(--border)',
+                        borderRadius: 10,
+                        color: 'var(--txt)',
+                        fontSize: 24,
+                        fontWeight: 600,
+                        letterSpacing: 8,
+                        textAlign: 'center',
+                      }}
+                    />
+                  </div>
 
-              <button
-                onClick={() => toast('Resending verification code...')}
-                style={{
-                  background: 'transparent',
-                  border: 'none',
-                  color: 'var(--gold)',
-                  cursor: 'pointer',
-                  fontSize: 13,
-                  fontWeight: 600,
-                  textDecoration: 'underline',
-                }}
-              >
-                Didn't receive the code? Resend
-              </button>
+                  <button
+                    onClick={() => void handleResendCode()}
+                    disabled={codeDelivery.state !== 'sent' || resendNow < resendAvailableAt}
+                    style={{
+                      background: 'transparent',
+                      border: 'none',
+                      color: resendNow < resendAvailableAt ? 'var(--txt-3)' : 'var(--gold)',
+                      cursor: resendNow < resendAvailableAt ? 'not-allowed' : 'pointer',
+                      fontSize: 13,
+                      fontWeight: 600,
+                      textDecoration: 'underline',
+                    }}
+                  >
+                    {codeDelivery.state !== 'sent'
+                      ? 'Didn’t receive the code? Resend'
+                      : resendNow < resendAvailableAt
+                        ? `Resend available in ${Math.ceil((resendAvailableAt - resendNow) / 1000)}s`
+                        : 'Didn’t receive the code? Resend'}
+                  </button>
+                </>
+              )}
 
               {error && (
                 <motion.div
@@ -778,11 +950,21 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
           >
             <div style={{ textAlign: 'center', marginBottom: 24 }}>
               <Wallet size={48} style={{ color: 'var(--gold)', marginBottom: 16 }} />
-              <h2 style={{ fontSize: 24, fontWeight: 700, marginBottom: 8 }}>Create Your Wallet</h2>
+              <h2 style={{ fontSize: 24, fontWeight: 700, marginBottom: 8 }}>
+                {gate.allowed ? 'Create Your Wallet' : 'Wallet access unavailable'}
+              </h2>
               <p style={{ color: 'var(--txt-3)', fontSize: 14 }}>
-                Your blockchain wallet for Mallchain transactions
+                {gate.allowed
+                  ? 'Your blockchain wallet for Mallchain transactions'
+                  : 'Sign in again to create or connect a wallet.'}
               </p>
             </div>
+
+            {!gate.allowed && (
+              <div style={{ marginBottom: 16 }}>
+                <WalletGateNotice gate={gate} onRetry={refreshGate} />
+              </div>
+            )}
 
             <div style={{
               padding: 16,
@@ -819,7 +1001,7 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
               <Globe size={48} style={{ color: 'var(--gold)', marginBottom: 16 }} />
               <h2 style={{ fontSize: 24, fontWeight: 700, marginBottom: 8 }}>Complete Verification</h2>
               <p style={{ color: 'var(--txt-3)', fontSize: 14 }}>
-                Final step: identity & compliance verification (KYC/AML)
+                Identity &amp; compliance verification (KYC/AML) — optional now, required for M-Pesa withdrawals and cross-account wallet links
               </p>
             </div>
 
@@ -871,7 +1053,8 @@ export default function EnhancedRegistrationFlow({ navigate }: { navigate: (path
               </div>
               <h2 style={{ fontSize: 28, fontWeight: 800, marginBottom: 8 }}>Welcome Aboard!</h2>
               <p style={{ color: 'var(--txt-3)', fontSize: 15, marginBottom: 32 }}>
-                Your Mallchain account is ready. You can now access the dashboard while your KYC verification is reviewed.
+                Your Mallchain account is ready. The dashboard is open while your documents are
+                reviewed; connecting a wallet is the part that waits for that approval.
               </p>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>

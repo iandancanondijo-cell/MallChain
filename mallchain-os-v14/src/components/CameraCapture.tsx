@@ -75,7 +75,7 @@ export default function CameraCapture({
   onClear,
   onUploadingChange,
 }: CameraCaptureProps) {
-  const [mode, setMode] = useState<CaptureMode>('idle');
+  const [mode, setMode] = useState<CaptureMode>(documentRef ? 'ready' : 'idle');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -289,7 +289,7 @@ export default function CameraCapture({
       return;
     }
     const validation = validateKycDocumentFile(file);
-    if (validation.error) {
+    if (!validation.file) {
       stopStream();
       setMode('idle');
       setStreamError(validation.error);
@@ -306,7 +306,7 @@ export default function CameraCapture({
   const handleFile = (file: File | null) => {
     if (!file || disabled || uploading) return;
     const validation = validateKycDocumentFile(file);
-    if (validation.error) {
+    if (!validation.file) {
       setUploadError(validation.error);
       return;
     }
@@ -332,7 +332,7 @@ export default function CameraCapture({
   const cancelCamera = () => {
     cameraAttemptRef.current += 1;
     stopStream();
-    setMode('idle');
+    setMode(documentRef || selectedFile ? 'ready' : 'idle');
     setStreamError(null);
   };
 
@@ -371,7 +371,7 @@ export default function CameraCapture({
         )}
 
         {mode !== 'streaming' && hasSelection && previewUrl && (
-          <img className="cam-cap-preview" src={previewUrl} alt={`${placeholderLabel.toLowerCase()} preview`} />
+          <img className="cam-cap-preview" src={previewUrl} alt={`${side} of ID preview`} />
         )}
 
         {mode !== 'streaming' && (showFileCard || (hasDocument && !hasSelection)) && (

@@ -21,7 +21,7 @@
  *                       used by wallet creation/import and Security Settings.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import type { ReactNode, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { secretGlyphs, SECRET_MIN_GLYPHS, SECRET_MAX_GLYPHS } from '../services/security';
 
 export const CIPHER_MIN = SECRET_MIN_GLYPHS; // 4
@@ -105,9 +105,22 @@ export interface CipherWallProps {
   locked?: boolean;
   /** Extra row rendered under the buttons (e.g. the legacy-PIN link). */
   footer?: ReactNode;
+  /**
+   * Keep the carved sequence in the slots after submit instead of clearing it.
+   * The enrollment confirm pass sets this so a mismatch leaves the attempt on
+   * screen to correct with Undo, rather than wiping it and forcing a full
+   * re-carve — the loop that made confirmation feel like it "lands nowhere".
+   */
+  keepPicksOnSubmit?: boolean;
+  /**
+   * Increment to clear the current picks (and any local error). The enrollment
+   * flow uses it when the user returns from the confirm pass to choose again,
+   * because the two passes share one wall instance.
+   */
+  resetSignal?: number;
 }
 
-export function CipherWall({ onSubmit, actionLabel = 'Confirm', subtitle, busy = false, error = null, locked = false, footer }: CipherWallProps) {
+export function CipherWall({ onSubmit, actionLabel = 'Confirm', subtitle, busy = false, error = null, locked = false, footer, keepPicksOnSubmit = false, resetSignal = 0 }: CipherWallProps) {
   const [wallVersion, setWallVersion] = useState(0);
   const tiles = useMemo(() => generateTiles(wallVersion), [wallVersion]);
   const [picks, setPicks] = useState<Pick[]>([]);
@@ -134,6 +147,13 @@ export function CipherWall({ onSubmit, actionLabel = 'Confirm', subtitle, busy =
   useEffect(() => {
     if (!locked) setLocalErr(null);
   }, [locked]);
+
+  // A reset request from the parent (e.g. "Choose again" between enrollment
+  // passes) empties the slots. Runs on mount too, which is a harmless no-op.
+  useEffect(() => {
+    setPicks([]);
+    setLocalErr(null);
+  }, [resetSignal]);
 
   // ── torch cursor lighting (direct DOM writes, rAF-throttled — as in the demo)
   useEffect(() => {
@@ -249,15 +269,26 @@ export function CipherWall({ onSubmit, actionLabel = 'Confirm', subtitle, busy =
 
   const onTileClick = (t: Tile) => {
     if (locked || busy) return;
+    // A second tap on a glyph you already chose removes it. This is the fastest
+    // correction there is: a slipped finger is undone where it happened, without
+    // hunting for Undo or starting the whole sequence over. (A tile can only sit
+    // in the sequence once, so "tap to un-carve" is never ambiguous.)
     if (pickedTileIds.has(t.id)) {
-      setLocalErr('That tile is already carved into your cipher — undo or pick another.');
+      setPicks((p) => p.filter((pick) => pick.tileId !== t.id));
+      setLocalErr(null);
       return;
     }
     if (full) {
-      setLocalErr(`Cipher is full (${CIPHER_MAX} glyphs) — undo or start over.`);
+      setLocalErr(`Cipher is full (${CIPHER_MAX} glyphs) — tap a chosen glyph to remove it, or start over.`);
       return;
     }
     setPicks((p) => [...p, { tileId: t.id, char: t.char }]);
+  };
+
+  const removeAt = (index: number) => {
+    if (locked || busy) return;
+    setPicks((p) => p.filter((_, i) => i !== index));
+    setLocalErr(null);
   };
 
   const undo = () => setPicks((p) => p.slice(0, -1));
@@ -277,7 +308,7 @@ export function CipherWall({ onSubmit, actionLabel = 'Confirm', subtitle, busy =
       setLocalErr('Cipher is too heavy for the gate (UTF-8 > 64 bytes) — swap some wide glyphs out.');
       return;
     }
-    setPicks([]);
+    if (!keepPicksOnSubmit) setPicks([]);
     setLocalErr(null);
     onSubmit(cipher);
   };
@@ -304,8 +335,22 @@ export function CipherWall({ onSubmit, actionLabel = 'Confirm', subtitle, busy =
         <div className={`cw-slots${picks.length ? '' : ' cw-slots-empty'}${shake}`}>
           {Array.from({ length: Math.max(CIPHER_MIN, picks.length) }).map((_, i) => {
             const p = picks[i];
+            const remove = p ? () => removeAt(i) : undefined;
             return (
-              <div key={i} className={`cw-slot${p ? ' cw-filled' : ''}`}>
+              <div
+                key={i}
+                className={`cw-slot${p ? ' cw-filled' : ''}`}
+                {...(p ? {
+                  role: 'button',
+                  tabIndex: 0,
+                  'aria-label': `Remove ${p.char} from slot ${i + 1}`,
+                  title: 'Tap to remove this glyph',
+                  onClick: remove,
+                  onKeyDown: (e: ReactKeyboardEvent) => {
+                    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); remove?.(); }
+                  },
+                } : {})}
+              >
                 {p ? p.char : ''}
               </div>
             );
@@ -313,6 +358,9 @@ export function CipherWall({ onSubmit, actionLabel = 'Confirm', subtitle, busy =
           {picks.length === 0 && Array.from({ length: CIPHER_MIN }).map((_, i) => <div key={`e${i}`} className="cw-slot" />)}
         </div>
         {subtitle && <div className="cw-subtitle">{subtitle}</div>}
+        {picks.length > 0 && (
+          <div className="cw-hint">Tip: tap a chosen glyph (or a filled slot) again to remove it.</div>
+        )}
       </div>
 
       <div className={`cw-scene${locked ? ' cw-locked' : ''}`} ref={sceneRef}>
@@ -389,46 +437,159 @@ export function CipherSetup({ onSubmit, busy = false, error = null }: { onSubmit
   const [phase, setPhase] = useState<'choose' | 'confirm'>('choose');
   const [target, setTarget] = useState('');
   const [mismatch, setMismatch] = useState<string | null>(null);
+  /** The sequence that failed the confirm pass — what the verdict row grades. */
+  const [lastAttempt, setLastAttempt] = useState('');
+  /** Bumped when returning to the choose pass so the shared wall clears its slots. */
+  const [resetSignal, setResetSignal] = useState(0);
 
   if (phase === 'choose') {
     return (
       <CipherWall
         actionLabel="Engrave cipher"
-        subtitle="Tap the glyphs in order — this exact sequence becomes the only key to your wallet. Take your time; it cannot be recovered if forgotten."
+        subtitle="Tap the glyphs in order — this exact sequence becomes an enrolled key to your wallet. Either enrolled method can unlock it; this sequence cannot be recovered if forgotten."
         onSubmit={(cipher) => {
           setTarget(cipher);
           setMismatch(null);
+          setLastAttempt('');
           setPhase('confirm');
         }}
         busy={busy}
         error={error}
+        resetSignal={resetSignal}
       />
     );
   }
 
+  // Slot-by-slot colours only mean something between two sequences of the
+  // same length; a short/long carve just gets told the count is wrong.
+  const verdicts = mismatch && [...target].length === [...lastAttempt].length
+    ? compareGlyphs(target, lastAttempt)
+    : null;
+
   return (
     <CipherWall
       actionLabel="Confirm cipher"
-      subtitle={`Carve the same sequence again to lock it in — ${CIPHER_MIN}-${CIPHER_MAX} glyphs, in order.`}
+      subtitle={
+        <>
+          {verdicts === null
+            ? `Carve the same sequence again to lock it in — ${CIPHER_MIN}-${CIPHER_MAX} glyphs, in order.`
+            : 'Fix the marked slots and carve it again.'}
+          {verdicts !== null && <GlyphVerdictRow attempt={lastAttempt} verdicts={verdicts} />}
+        </>
+      }
       onSubmit={(cipher) => {
         if (cipher === target) {
           onSubmit(target);
-        } else {
-          setMismatch('The two carvings did not match — choose your cipher again.');
-          setPhase('choose');
-          setTarget('');
+          return;
         }
+        // The carvings differ: stay in this phase and say *how*, instead of
+        // wiping the sequence and sending the user back to a blank wall. The
+        // attempt stays in the slots (keepPicksOnSubmit) so it can be corrected
+        // with Undo rather than re-carved from scratch.
+        setLastAttempt(cipher);
+        setMismatch('The two carvings did not match.');
       }}
       busy={busy}
       error={mismatch || error}
+      keepPicksOnSubmit
+      resetSignal={resetSignal}
       footer={
         <div className="cw-controls">
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setPhase('choose'); setTarget(''); setMismatch(null); }}>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setPhase('choose'); setTarget(''); setMismatch(null); setLastAttempt(''); setResetSignal((n) => n + 1); }}>
             ← Choose again
           </button>
         </div>
       }
     />
+  );
+}
+
+export type GlyphVerdict = 'exact' | 'transposed' | 'elsewhere' | 'absent';
+
+const VERDICT_WORDS: Record<GlyphVerdict, string> = {
+  exact: 'right glyph, right slot',
+  transposed: 'right glyph — carved one slot too early or too late',
+  elsewhere: 'in your cipher, just not here',
+  absent: 'not in your cipher',
+};
+
+/**
+ * Slot-by-slot comparison of a re-carved cipher against the sequence the user
+ * just chose — green where it matches, orange for a glyph that belongs one
+ * slot away, yellow for one that belongs somewhere else, red for a glyph that
+ * isn't in the cipher at all.
+ *
+ * Enrollment is the ONLY place this may be computed. The "answer" here is the
+ * sequence the user is holding in their own hands, a few seconds before it
+ * becomes anything. On the unlock wall the same four colours would be a
+ * decomposition oracle: every failed attempt would leak which glyphs the
+ * cipher contains and where they sit, so a 12-glyph secret would fall apart
+ * one confirmed glyph at a time instead of all-or-nothing. Unlock therefore
+ * answers with one bit — it opened, or it did not — and CipherWall never
+ * learns this function.
+ */
+export function compareGlyphs(target: string, attempt: string): GlyphVerdict[] {
+  const t = [...target];
+  const a = [...attempt];
+  // Different lengths make "same slot" meaningless; CipherSetup falls back to
+  // the plain mismatch message in that case.
+  if (t.length !== a.length) return a.map(() => 'absent');
+
+  const verdict: GlyphVerdict[] = a.map(() => 'absent');
+  const consumedTarget = t.map(() => false);
+
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] === t[i]) {
+      verdict[i] = 'exact';
+      consumedTarget[i] = true;
+    }
+  }
+
+  // A swapped pair is two adjacent slots that would be exact if traded.
+  for (let i = 0; i + 1 < a.length; i++) {
+    if (verdict[i] === 'exact' || verdict[i + 1] === 'exact') continue;
+    if (a[i] === t[i + 1] && a[i + 1] === t[i]) {
+      verdict[i] = 'transposed';
+      verdict[i + 1] = 'transposed';
+      consumedTarget[i] = true;
+      consumedTarget[i + 1] = true;
+    }
+  }
+
+  const spare = new Map<string, number>();
+  t.forEach((glyph, i) => {
+    if (!consumedTarget[i]) spare.set(glyph, (spare.get(glyph) || 0) + 1);
+  });
+  for (let i = 0; i < a.length; i++) {
+    if (verdict[i] !== 'absent') continue;
+    const left = spare.get(a[i]) || 0;
+    if (left > 0) {
+      verdict[i] = 'elsewhere';
+      spare.set(a[i], left - 1);
+    }
+  }
+  return verdict;
+}
+
+function GlyphVerdictRow({ attempt, verdicts }: { attempt: string; verdicts: GlyphVerdict[] }) {
+  const glyphs = [...attempt];
+  return (
+    <div className="gv-wrap" role="status">
+      <div className="gv-row">
+        {glyphs.map((glyph, i) => (
+          <span key={`${i}-${glyph}`} className={`gv-box gv-${verdicts[i]}`} title={VERDICT_WORDS[verdicts[i]]}>
+            {glyph}
+            <span className="sr-only">{`: ${VERDICT_WORDS[verdicts[i]]}`}</span>
+          </span>
+        ))}
+      </div>
+      <div className="gv-legend">
+        <span><i className="gv-swatch gv-exact" />{VERDICT_WORDS.exact}</span>
+        <span><i className="gv-swatch gv-transposed" />{VERDICT_WORDS.transposed}</span>
+        <span><i className="gv-swatch gv-elsewhere" />{VERDICT_WORDS.elsewhere}</span>
+        <span><i className="gv-swatch gv-absent" />{VERDICT_WORDS.absent}</span>
+      </div>
+    </div>
   );
 }
 
@@ -440,9 +601,26 @@ const CW_CSS = `
 .cw-slots{display:flex;gap:8px;flex-wrap:wrap;}
 .cw-slot{width:38px;height:46px;border:1.5px solid rgba(212,165,55,0.35);border-radius:6px;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:20px;background:rgba(0,0,0,0.35);color:#e9ddc2;font-family:'Noto Sans Egyptian Hieroglyphs','Segoe UI Historic','Antiqua',serif;}
 .cw-slot.cw-filled{border-color:#d4a537;background:rgba(212,165,55,0.16);box-shadow:0 0 10px rgba(212,165,55,0.25);}
+.cw-slot.cw-filled{cursor:pointer;transition:transform 0.12s ease,box-shadow 0.12s ease;}
+.cw-slot.cw-filled:hover{transform:translateY(-2px);box-shadow:0 0 16px rgba(212,165,55,0.45);}
+.cw-slot.cw-filled:focus-visible{outline:2px solid #e8c874;outline-offset:2px;}
+.cw-hint{font-size:11px;color:#a89878;margin-top:6px;}
 .cw-shake{animation:cwShake 0.5s ease;}
 .cw-shake .cw-slot{border-color:#e2823f !important;box-shadow:0 0 14px rgba(226,130,63,0.6);}
 @keyframes cwShake{0%,100%{transform:translateX(0);}20%{transform:translateX(-6px);}40%{transform:translateX(6px);}60%{transform:translateX(-4px);}80%{transform:translateX(4px);}}
+/* Enrollment confirm verdicts. Green = the slot is right, orange = right glyph
+   carved one slot early/late, yellow = glyph belongs elsewhere in the cipher,
+   red = glyph isn't in the cipher. Enrollment only — see compareGlyphs(). */
+.gv-wrap{display:flex;flex-direction:column;gap:8px;margin-top:10px;}
+.gv-row{display:flex;gap:6px;flex-wrap:wrap;}
+.gv-box{width:34px;height:40px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;font-size:18px;font-weight:700;color:#120c04;border:1px solid rgba(0,0,0,0.35);font-family:'Noto Sans Egyptian Hieroglyphs','Segoe UI Historic','Antiqua',serif;}
+.gv-exact{background:#3fbf6a;box-shadow:0 0 12px rgba(63,191,106,0.6);}
+.gv-transposed{background:#ff8a3d;box-shadow:0 0 10px rgba(255,138,61,0.45);}
+.gv-elsewhere{background:#f3ba2f;box-shadow:0 0 10px rgba(243,186,47,0.4);}
+.gv-absent{background:#6a6a72;color:#e9e6df;}
+.gv-legend{display:flex;flex-wrap:wrap;gap:10px;font-size:11px;color:var(--txt-3,#c9c2b4);}
+.gv-legend span{display:inline-flex;align-items:center;gap:5px;}
+.gv-swatch{width:10px;height:10px;border-radius:3px;display:inline-block;border:1px solid rgba(0,0,0,0.3);}
 .cw-scene{position:relative;width:100%;height:400px;border-radius:14px;overflow:hidden;border:1px solid rgba(212,165,55,0.2);box-shadow:0 20px 60px rgba(0,0,0,0.6);touch-action:pan-y;}
 .cw-scene.cw-locked{opacity:0.55;pointer-events:none;}
 .cw-stone{position:absolute;inset:0;background:
@@ -457,6 +635,7 @@ const CW_CSS = `
 .cw-dust{position:absolute;inset:0;pointer-events:none;}
 .cw-wall{position:absolute;inset:0;}
 .cw-glyph{position:absolute;transform:translate(-50%,-50%);user-select:none;line-height:1;cursor:pointer;font-family:'Noto Sans Egyptian Hieroglyphs','Segoe UI Historic','Antiqua',serif;}
+.cw-glyph:active .cw-g-inner{color:#f0d590 !important;text-shadow:0 0 16px rgba(255,197,110,0.95);}
 .cw-glyph .cw-g-inner{display:block;animation:cwBreathe 7s ease-in-out infinite;}
 @keyframes cwBreathe{0%,100%{transform:translateY(0);}50%{transform:translateY(-2px);}}
 .cw-glyph.cw-picked .cw-g-inner{color:#e8c874 !important;text-shadow:0 0 14px rgba(212,165,55,0.9);}
@@ -467,7 +646,7 @@ const CW_CSS = `
 .cw-error{color:#e2823f;font-size:13px;display:flex;align-items:center;gap:8px;}
 .cw-actions{display:flex;gap:10px;}
 .cw-actions .btn-primary{flex:1;}
-@media (max-width:600px){.cw-scene{height:320px;}.cw-slot{width:30px;height:38px;font-size:16px;}}
+@media (prefers-reduced-motion:reduce){.cw-glyph .cw-g-inner{animation:none !important;}}
 `;
 
 export default CipherWall;

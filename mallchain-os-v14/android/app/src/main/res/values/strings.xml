@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Mallchain</string>
+    <string name="title_activity_main">Mallchain</string>
+    <string name="package_name">network.mallchain.app</string>
+    <string name="custom_url_scheme">network.mallchain.app</string>
+</resources>

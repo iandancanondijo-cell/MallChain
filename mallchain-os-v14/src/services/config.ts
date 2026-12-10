@@ -21,6 +21,15 @@ export interface MallchainConfig {
   apiBaseUrl: string;
   network: 'mainnet' | 'testnet';
   sessionTtlMin: number;
+  /**
+   * Absolute origin of the marketplace main website — the storefront half of
+   * TMP, where shops are created and managed. Shops are never created in this
+   * app: the shop CTA redirects there, and both sites read the same backend
+   * catalog, so a shop or listing added on either side shows up on both.
+   * Empty when this deployment was not given the address (the CTA then says
+   * so instead of opening a page that does not exist).
+   */
+  marketplaceSiteUrl: string;
 }
 
 /**
@@ -69,13 +78,54 @@ function validateApiUrl(url: string): string {
   
   // Basic URL validation: try to parse as URL object
   // Catches invalid URLs like "http://invalid..url" (double dots)
+  let parsed: URL;
   try {
-    const urlObj = new URL(url);
-    // Valid URL
-    return url;
-  } catch (err) {
+    parsed = new URL(url);
+  } catch {
     throw new Error(`VITE_API_BASE_URL is not a valid URL: ${url}`);
   }
+
+  // A production bundle bakes this origin into every request, so building it
+  // against the loopback address silently produces a site that only works on
+  // the machine serving the backend — the classic static-hosting mistake.
+  // This runs at module load, so such a build fails loudly on first page load
+  // instead of shipping users' requests to a localhost that isn't there.
+  // VITE_ALLOW_LOCAL_API=1 is the opt-out for a deliberate local build
+  // (vite preview smoke tests, offline demos).
+  if (
+    import.meta.env.PROD &&
+    /^(localhost|127\.|0\.0\.0\.0|::1)/.test(parsed.hostname) &&
+    import.meta.env.VITE_ALLOW_LOCAL_API !== '1'
+  ) {
+    throw new Error(
+      `VITE_API_BASE_URL points at a loopback address (${url}) in a production build. ` +
+      'Set it to the API origin your deployed users can reach, or pass VITE_ALLOW_LOCAL_API=1 for a deliberate local build.'
+    );
+  }
+
+  return url;
+}
+
+/**
+ * Optional absolute http(s) URL — same rules as the API URL (no trailing
+ * slash, must parse) but unset is legal and yields ''. Used for origins this
+ * app links out to, where a deployment without the link must still boot.
+ */
+function validateOptionalUrl(raw: string | undefined, name: string): string {
+  const url = (raw || '').trim();
+  if (!url) return '';
+  if (!url.startsWith('http://') && !url.startsWith('https://')) {
+    throw new Error(`${name} must start with http:// or https://, got: ${url}`);
+  }
+  if (url.endsWith('/')) {
+    throw new Error(`${name} must not have a trailing slash, got: ${url}`);
+  }
+  try {
+    new URL(url);
+  } catch {
+    throw new Error(`${name} is not a valid URL: ${url}`);
+  }
+  return url;
 }
 
 // Read and validate API base URL from environment
@@ -96,12 +146,32 @@ export const config: MallchainConfig = {
   apiBaseUrl: validatedApiUrl,
 
   // Network: mainnet (production) or testnet (development)
-  // Controls which blockchain parameters are used
+  //
+  // This describes how the bundle was compiled, not which chain is producing
+  // blocks. Anything that shows a network to a user reads the node's own
+  // chainId through services/networkIdentity.ts instead; this value is only
+  // the fallback label used when the node has never answered, and the default
+  // for anything that keys behaviour off a build target.
   network: ((import.meta.env.VITE_NETWORK as string) || 'testnet') === 'mainnet' ? 'mainnet' : 'testnet',
 
-  // Session timeout in minutes
-  // After this time without activity, user is logged out
+  // Session timeout in minutes.
+  //
+  // Not consulted at runtime: the backend signs the JWT with its own
+  // SESSION_TTL_MIN and returns that expiry (`expiresAt` on login/me/refresh),
+  // which authService.setSession records and the session countdown reads.
+  // Kept because it is part of the published MALLCHAIN_CONFIG contract and the
+  // tests assert its shape — changing it here changes nothing about when a
+  // session actually ends.
   sessionTtlMin: parseInt(import.meta.env.VITE_SESSION_TTL as string, 10) || 120,
+
+  // Marketplace main website (VITE_MARKETPLACE_SITE_URL): shops are created
+  // and managed there, not in this app. Empty here means the CTA that used to
+  // open a shop form explains where shops live instead of redirecting into
+  // the void.
+  marketplaceSiteUrl: validateOptionalUrl(
+    import.meta.env.VITE_MARKETPLACE_SITE_URL as string | undefined,
+    'VITE_MARKETPLACE_SITE_URL'
+  ),
 };
 
 /**

@@ -7,19 +7,23 @@
 import { useEffect, useRef } from 'react';
 
 interface PINInputProps {
+  id?: string;
   value: string;
   onChange: (value: string) => void;
   error?: boolean;
   maxLength?: number;
   autoFocus?: boolean;
+  ariaLabel?: string;
 }
 
 export default function PINInput({
+  id,
   value,
   onChange,
   error = false,
   maxLength = 8,
   autoFocus = true,
+  ariaLabel = 'PIN entry',
 }: PINInputProps) {
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -73,6 +77,7 @@ export default function PINInput({
     <div style={{ position: 'relative' }}>
       {/* Hidden input for actual value */}
       <input
+        id={id}
         ref={inputRef}
         type="password"
         value={value}
@@ -93,7 +98,7 @@ export default function PINInput({
           textAlign: 'center',
           paddingRight: 60,
         }}
-        aria-label="PIN entry"
+        aria-label={ariaLabel}
       />
 
       {/* Length indicator */}

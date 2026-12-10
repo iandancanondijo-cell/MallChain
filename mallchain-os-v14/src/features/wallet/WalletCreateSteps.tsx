@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { motion } from 'framer-motion';
 import { Shield, Lock, Download, Eye, EyeOff, RefreshCw, Check, AlertTriangle, ArrowLeft } from 'lucide-react';
 import type { VaultEntry } from './walletCrypto';
+import { isColdWalletDriveSupported } from './coldWalletDrive';
 
 const animProps = { initial: { opacity: 0, y: 20 }, animate: { opacity: 1, y: 0 }, exit: { opacity: 0, y: -20 } };
 
@@ -268,6 +269,7 @@ export function CreateSecureStep({
   onStoreEncrypted: () => void; onDownloadBackup: () => void; onContinue: () => void;
 }) {
   const anySecured = securedMethod.stored || securedMethod.downloaded || securedMethod.cold;
+  const coldSupported = isColdWalletDriveSupported();
 
   return (
     <motion.div {...animProps}>
@@ -278,7 +280,7 @@ export function CreateSecureStep({
       </p>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div style={{ padding: 18, background: 'var(--bg-2)', border: `1px solid ${securedMethod.stored ? 'var(--green)' : 'var(--border)'}`, borderRadius: 14, transition: 'border-color 0.2s' }}>
+        <div style={{ padding: 18, background: 'var(--bg-2)', border: `1px solid ${securedMethod.stored && !securedMethod.cold ? 'var(--green)' : 'var(--border)'}`, borderRadius: 14, opacity: securedMethod.cold ? 0.55 : 1, transition: 'border-color 0.2s, opacity 0.2s' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 10 }}>
             <div style={{ width: 40, height: 40, borderRadius: 10, background: 'var(--gold-dim)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
               <Lock size={20} style={{ color: 'var(--gold)' }} />
@@ -288,13 +290,13 @@ export function CreateSecureStep({
           <p style={{ fontSize: 13, color: 'var(--txt-3)', lineHeight: 1.5, marginBottom: 12 }}>
             Locked with the wallet password you just created. You can unlock it later on this browser by entering that password again.
           </p>
-          <button onClick={onStoreEncrypted} disabled={securedMethod.stored} style={{ width: '100%', padding: 10, background: 'var(--bg)', border: '1px solid var(--border)', borderRadius: 10, color: securedMethod.stored ? 'var(--green)' : 'var(--txt)', fontSize: 13, fontWeight: 700, cursor: securedMethod.stored ? 'default' : 'pointer' }}>
+          <button onClick={onStoreEncrypted} disabled={securedMethod.stored || securedMethod.cold} style={{ width: '100%', padding: 10, background: 'var(--bg)', border: '1px solid var(--border)', borderRadius: 10, color: securedMethod.stored && !securedMethod.cold ? 'var(--green)' : 'var(--txt)', fontSize: 13, fontWeight: 700, cursor: securedMethod.stored || securedMethod.cold ? 'default' : 'pointer' }}>
             {securedMethod.stored ? <Check size={16} style={{ display: 'inline', verticalAlign: 'middle', marginRight: 6 }} /> : null}
             {securedMethod.stored ? 'Stored ✓' : 'Encrypt & store'}
           </button>
         </div>
 
-        <div style={{ padding: 18, background: 'var(--bg-2)', border: `1px solid ${securedMethod.downloaded ? 'var(--green)' : 'var(--border)'}`, borderRadius: 14, transition: 'border-color 0.2s' }}>
+        <div style={{ padding: 18, background: 'var(--bg-2)', border: `1px solid ${securedMethod.downloaded && !securedMethod.cold ? 'var(--green)' : 'var(--border)'}`, borderRadius: 14, opacity: securedMethod.cold ? 0.55 : 1, transition: 'border-color 0.2s, opacity 0.2s' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 10 }}>
             <div style={{ width: 40, height: 40, borderRadius: 10, background: 'var(--blue-dim)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
               <Download size={20} style={{ color: 'var(--blue)' }} />
@@ -304,7 +306,7 @@ export function CreateSecureStep({
           <p style={{ fontSize: 13, color: 'var(--txt-3)', lineHeight: 1.5, marginBottom: 12 }}>
             Save a plain-text copy to this device or a USB drive. Anyone with this file can access your funds — keep it private.
           </p>
-          <button onClick={onDownloadBackup} disabled={securedMethod.downloaded} style={{ width: '100%', padding: 10, background: 'var(--bg)', border: '1px solid var(--border)', borderRadius: 10, color: securedMethod.downloaded ? 'var(--green)' : 'var(--txt)', fontSize: 13, fontWeight: 700, cursor: securedMethod.downloaded ? 'default' : 'pointer' }}>
+          <button onClick={onDownloadBackup} disabled={securedMethod.downloaded || securedMethod.cold} style={{ width: '100%', padding: 10, background: 'var(--bg)', border: '1px solid var(--border)', borderRadius: 10, color: securedMethod.downloaded && !securedMethod.cold ? 'var(--green)' : 'var(--txt)', fontSize: 13, fontWeight: 700, cursor: securedMethod.downloaded || securedMethod.cold ? 'default' : 'pointer' }}>
             {securedMethod.downloaded ? <Check size={16} style={{ display: 'inline', verticalAlign: 'middle', marginRight: 6 }} /> : null}
             {securedMethod.downloaded ? 'Downloaded ✓' : 'Download .txt'}
           </button>
@@ -315,15 +317,34 @@ export function CreateSecureStep({
             <div style={{ width: 40, height: 40, borderRadius: 10, background: 'var(--purple-dim)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
               <Shield size={20} style={{ color: 'var(--purple)' }} />
             </div>
-            <div style={{ fontWeight: 700, fontSize: 14 }}>I'll use cold storage</div>
+            <div style={{ fontWeight: 700, fontSize: 14 }}>Keep the key on a removable drive</div>
           </div>
           <p style={{ fontSize: 13, color: 'var(--txt-3)', lineHeight: 1.5, marginBottom: 12 }}>
-            I've already written this phrase on paper or a hardware device kept fully offline.
+            On the next step you'll plug in a USB drive and choose it. We write a signed copy of this
+            wallet to the drive — its address, a signature made with its key, and the phrase
+            encrypted under your cipher — then remove the signing copy from this browser. Unplugged,
+            this wallet cannot sign: you reconnect the drive to unlock it again.
           </p>
-          <label style={{ display: 'flex', alignItems: 'flex-start', gap: 10, fontSize: 13, color: 'var(--txt-3)', lineHeight: 1.5 }}>
-            <input type="checkbox" checked={securedMethod.cold} onChange={(e) => setSecuredMethod({ ...securedMethod, cold: e.target.checked })} style={{ marginTop: 2, accentColor: 'var(--gold)' }} />
-            <span>Confirmed — I'm storing this myself, offline.</span>
+          <label style={{ display: 'flex', alignItems: 'flex-start', gap: 10, fontSize: 13, color: 'var(--txt-3)', lineHeight: 1.5, opacity: coldSupported ? 1 : 0.6 }}>
+            <input
+              type="checkbox"
+              checked={securedMethod.cold}
+              disabled={!coldSupported}
+              onChange={(e) => setSecuredMethod(e.target.checked
+                ? { stored: false, downloaded: false, cold: true }
+                : { ...securedMethod, cold: false })}
+              style={{ marginTop: 2, accentColor: 'var(--gold)' }}
+            />
+            <span>
+              {coldSupported
+                ? "I have a drive connected and my 24-word phrase written down."
+                : 'Cold storage needs Chrome or Edge on a desktop with a drive connected.'}
+            </span>
           </label>
+          <p style={{ fontSize: 12, color: 'var(--txt-3)', lineHeight: 1.5, margin: '8px 0 0' }}>
+            Write the 24-word phrase down as well. The drive is not the only copy — if it is lost,
+            the phrase is the only way back — and the drive alone cannot be opened without your cipher.
+          </p>
         </div>
       </div>
 

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Brand tokens mirrored from src/styles/global.css so native chrome
+         (status bar, splash, system dialogs) matches the app instead of the
+         template's default blue. -->
+    <color name="colorPrimary">#8a5a06</color>
+    <color name="colorPrimaryDark">#f6f3ec</color>
+    <color name="colorAccent">#b26a05</color>
+    <color name="mallchainBackground">#f6f3ec</color>
+</resources>

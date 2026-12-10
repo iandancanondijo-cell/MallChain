@@ -1,0 +1,12 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "network.mallchain.app",
+      "sha256_cert_fingerprints": [
+        "64:30:B0:94:36:97:B0:09:52:63:7A:C9:F9:79:ED:9D:6D:50:C3:4C:7A:0E:87:95:2B:EC:8C:2E:06:5E:D3:2A"
+      ]
+    }
+  }
+]

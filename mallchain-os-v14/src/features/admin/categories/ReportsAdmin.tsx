@@ -26,14 +26,16 @@ import { adminApi } from '../../../services/adminApi';
 import type { PresenceState, ReportRecord } from '../../../services/adminApi';
 import { Modal, toast } from '../../../components/ui';
 import { store } from '../../../store/store';
+import { useAdminPoller, AdminErrorBanner, collectErrors } from '../adminShared';
 
-type Color = 'grey' | 'orange' | 'blue' | 'green';
+type Color = 'grey' | 'orange' | 'blue' | 'green' | 'unknown';
 
 const PRESENCE_POLL_MS = 20_000;
 
-function classify(rep: ReportRecord, presence: PresenceState | null): Color {
+function classify(rep: ReportRecord, presence: PresenceState | null, presenceUnavailable: boolean): Color {
   if (rep.status === 'actioned') return 'green';
   if (rep.status === 'read') return 'blue';
+  if (presenceUnavailable) return 'unknown';
   if (!presence?.superadminOnline) return 'grey';
   return 'orange';
 }
@@ -43,6 +45,7 @@ const COLOR_STYLE: Record<Color, { label: string; bg: string; fg: string }> = {
   orange: { label: 'orange · online, awaiting read',     bg: 'rgba(245, 158, 11, 0.20)',   fg: '#fb923c' },
   blue:   { label: 'blue · read',                        bg: 'rgba(59, 130, 246, 0.22)',   fg: '#60a5fa' },
   green:  { label: 'green · marked to be acted upon',    bg: 'rgba(34, 197, 94, 0.22)',    fg: '#4ade80' },
+  unknown:{ label: 'grey · presence unavailable',        bg: 'rgba(120, 120, 130, 0.18)', fg: '#9aa0a6' },
 };
 
 function timeAgo(iso?: string): string {
@@ -60,6 +63,8 @@ export default function ReportsAdmin() {
 
   const [reports, setReports] = useState<ReportRecord[]>([]);
   const [presence, setPresence] = useState<PresenceState | null>(null);
+  const [presenceError, setPresenceError] = useState<string | null>(null);
+  const [errors, setErrors] = useState<ReturnType<typeof collectErrors>>([]);
   const [loading, setLoading] = useState(true);
   const [showCompose, setShowCompose] = useState(false);
   const [subject, setSubject] = useState('');
@@ -76,12 +81,22 @@ export default function ReportsAdmin() {
     const seq = ++loadSeq.current;
     const r = await adminApi.listReports();
     if (seq !== loadSeq.current) return; // newer load already in flight
-    if (r.ok && r.data) setReports(r.data.reports);
+    if (r.ok && r.data) {
+      setReports(r.data.reports);
+      setErrors([]);
+    } else {
+      setErrors(collectErrors([['reports', r]]));
+    }
   }, []);
 
   const loadPresence = useCallback(async () => {
     const r = await adminApi.getPresence();
-    if (r.ok && r.data) setPresence(r.data);
+    if (r.ok && r.data) {
+      setPresence(r.data);
+      setPresenceError(null);
+    } else {
+      setPresenceError(r.error || 'Presence could not be loaded');
+    }
   }, []);
 
   // Initial: reports + presence. Polls:
@@ -90,19 +105,21 @@ export default function ReportsAdmin() {
   //     marks them — without polling the sender's pills wouldn't update
   //     until they navigated away)
   useEffect(() => {
+    let cancelled = false;
     (async () => {
       setLoading(true);
       await Promise.all([loadReports(), loadPresence()]);
-      setLoading(false);
+      if (!cancelled) setLoading(false);
     })();
-
-    const presenceId = setInterval(() => void loadPresence(), PRESENCE_POLL_MS);
-    const reportsId = setInterval(() => void loadReports(), PRESENCE_POLL_MS + 5000);
-    return () => {
-      clearInterval(presenceId);
-      clearInterval(reportsId);
-    };
+    return () => { cancelled = true; };
   }, [loadReports, loadPresence]);
+
+  // Same two cadences as before, through the shared poller: skipped while the
+  // tab is hidden, never overlapping a request that has not returned, and
+  // refreshed the moment the admin comes back to the tab. skipInitial because
+  // the mount effect above already did the first read.
+  useAdminPoller(() => void loadPresence(), PRESENCE_POLL_MS, [loadPresence], { skipInitial: true });
+  useAdminPoller(() => void loadReports(), PRESENCE_POLL_MS + 5000, [loadReports], { skipInitial: true });
 
   const submit = async () => {
     if (!subject.trim() || !body.trim()) {
@@ -151,7 +168,8 @@ export default function ReportsAdmin() {
     <div style={{ padding: '0 0 32px' }}>
       {/* Presence strip — visible to both sides. Same data drives the
           sender-side colour classification. */}
-      <PresenceStrip presence={presence} />
+      <PresenceStrip presence={presence} error={presenceError} />
+      <AdminErrorBanner errors={errors} onRetry={() => void loadReports()} />
 
       {/* Sender / receiver switch is implicit on role: superadmin sees
           the inbox; category admins see compose + their own list. */}
@@ -159,6 +177,8 @@ export default function ReportsAdmin() {
         <SuperadminInbox
           reports={reports}
           presence={presence}
+          presenceUnavailable={!!presenceError}
+          loadFailed={errors.length > 0}
           loading={loading}
           onMarkRead={(id) => void markRead(id)}
           onMarkActioned={(r) => {
@@ -171,6 +191,8 @@ export default function ReportsAdmin() {
         <SenderView
           reports={reports}
           presence={presence}
+          presenceUnavailable={!!presenceError}
+          loadFailed={errors.length > 0}
           loading={loading}
           onCompose={() => setShowCompose(true)}
           onMarkRead={(id) => void markRead(id)}
@@ -243,10 +265,10 @@ export default function ReportsAdmin() {
   );
 }
 
-function PresenceStrip({ presence }: { presence: PresenceState | null }) {
+function PresenceStrip({ presence, error }: { presence: PresenceState | null; error: string | null }) {
   return (
     <div className="card" style={{ marginTop: 0 }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
         <span
           aria-hidden
           style={{
@@ -254,21 +276,25 @@ function PresenceStrip({ presence }: { presence: PresenceState | null }) {
             width: 10,
             height: 10,
             borderRadius: 999,
-            background: presence?.superadminOnline ? '#4ade80' : '#6b7280',
-            boxShadow: presence?.superadminOnline
+            background: !error && presence?.superadminOnline ? '#4ade80' : '#6b7280',
+            boxShadow: !error && presence?.superadminOnline
               ? '0 0 8px rgba(74, 222, 128, 0.8)'
               : 'none',
           }}
         />
         <span style={{ fontWeight: 600 }}>
-          {presence?.superadminOnline ? 'Super admin online' : 'Super admin offline'}
+          {error
+            ? 'Super admin presence unavailable'
+            : presence?.superadminOnline ? 'Super admin online' : 'Super admin offline'}
         </span>
         <span className="tiny" style={{ color: 'var(--txt-3)' }}>
-          {presence?.superadminOnline
-            ? `last activity ${timeAgo(presence.lastSeenAt || undefined)}`
-            : presence?.lastSeenAt
-              ? `last seen ${timeAgo(presence.lastSeenAt)} by ${presence.lastSeenEmail || 'unknown'}`
-              : 'no super admin has signed in yet'}
+          {error
+            ? error
+            : presence?.superadminOnline
+              ? `last activity ${timeAgo(presence.lastSeenAt || undefined)}`
+              : presence?.lastSeenAt
+                ? `last seen ${timeAgo(presence.lastSeenAt)} by ${presence.lastSeenEmail || 'unknown'}`
+                : 'no super admin has signed in yet'}
         </span>
       </div>
     </div>
@@ -313,6 +339,7 @@ function StatusPill({ color, custom }: { color: Color; custom?: string }) {
 function ReportCard({
   r,
   color,
+  presenceUnavailable,
   isSuper,
   onMarkRead,
   onMarkActioned,
@@ -320,6 +347,7 @@ function ReportCard({
 }: {
   r: ReportRecord;
   color: Color;
+  presenceUnavailable: boolean;
   isSuper: boolean;
   onMarkRead: (id: string) => void;
   onMarkActioned: (r: ReportRecord) => void;
@@ -347,7 +375,7 @@ function ReportCard({
             </div>
           )}
         </div>
-        <StatusPill color={color} />
+        <StatusPill color={color} custom={presenceUnavailable && color === 'unknown' ? 'grey · presence unavailable' : undefined} />
       </div>
 
       {isSuper && (
@@ -379,6 +407,8 @@ function ReportCard({
 function SuperadminInbox({
   reports,
   presence,
+  presenceUnavailable,
+  loadFailed,
   loading,
   onMarkRead,
   onMarkActioned,
@@ -386,6 +416,8 @@ function SuperadminInbox({
 }: {
   reports: ReportRecord[];
   presence: PresenceState | null;
+  presenceUnavailable: boolean;
+  loadFailed: boolean;
   loading: boolean;
   onMarkRead: (id: string) => void;
   onMarkActioned: (r: ReportRecord) => void;
@@ -397,8 +429,13 @@ function SuperadminInbox({
         <h2>All reports</h2>
         <span className="sub">{reports.length} reports · every category admin</span>
       </div>
-      {loading && <div className="empty" style={{ color: 'var(--txt-3)', padding: 20 }}>loading.........</div>}
-      {!loading && reports.length === 0 && (
+      {loading && (
+        <div className="admin-state admin-state--loading" role="status">
+          <span className="admin-state__mark" aria-hidden="true" />
+          <strong>Loading reports…</strong>
+        </div>
+      )}
+      {!loading && !loadFailed && reports.length === 0 && (
         <div className="empty" style={{ color: 'var(--txt-3)', padding: 20 }}>
           No reports yet. When a category admin sends one, it will appear here.
         </div>
@@ -407,7 +444,8 @@ function SuperadminInbox({
         <ReportCard
           key={r._id}
           r={r}
-          color={classify(r, presence)}
+          color={classify(r, presence, presenceUnavailable)}
+          presenceUnavailable={presenceUnavailable}
           isSuper
           onMarkRead={onMarkRead}
           onMarkActioned={onMarkActioned}
@@ -421,6 +459,8 @@ function SuperadminInbox({
 function SenderView({
   reports,
   presence,
+  presenceUnavailable,
+  loadFailed,
   loading,
   onCompose,
   onMarkRead,
@@ -429,6 +469,8 @@ function SenderView({
 }: {
   reports: ReportRecord[];
   presence: PresenceState | null;
+  presenceUnavailable: boolean;
+  loadFailed: boolean;
   loading: boolean;
   onCompose: () => void;
   onMarkRead: (id: string) => void;
@@ -452,8 +494,13 @@ function SenderView({
       </div>
 
       <div className="card mt">
-        {loading && <div className="empty" style={{ color: 'var(--txt-3)', padding: 20 }}>loading.........</div>}
-        {!loading && reports.length === 0 && (
+        {loading && (
+          <div className="admin-state admin-state--loading" role="status">
+            <span className="admin-state__mark" aria-hidden="true" />
+            <strong>Loading reports…</strong>
+          </div>
+        )}
+        {!loading && !loadFailed && reports.length === 0 && (
           <div className="empty" style={{ color: 'var(--txt-3)', padding: 20 }}>
             No reports sent yet. Use "New report" to send your first.
           </div>
@@ -462,7 +509,8 @@ function SenderView({
           <ReportCard
             key={r._id}
             r={r}
-            color={classify(r, presence)}
+            color={classify(r, presence, presenceUnavailable)}
+            presenceUnavailable={presenceUnavailable}
             isSuper={false}
             onMarkRead={onMarkRead}
             onMarkActioned={onMarkActioned}
@@ -484,6 +532,7 @@ function Legend() {
       <StatusPill color="orange" custom="orange · online, unread" />
       <StatusPill color="blue" custom="blue · read" />
       <StatusPill color="green" custom="green · marked for action" />
+      <StatusPill color="unknown" custom="grey · presence unavailable" />
     </div>
   );
 }

@@ -7,6 +7,49 @@ option go_package = "marketplace/x/marketplace/types";
 import "gogoproto/gogo.proto";
 import "cosmos/msg/v1/msg.proto";
 
+// ListingKind separates the two things a seller can offer on Mallchain: a
+// physical product that has to be delivered, and a service that has to be
+// performed. The distinction is not cosmetic — it decides what "fulfilled"
+// means before the chain will move money.
+enum ListingKind {
+  LISTING_KIND_UNSPECIFIED = 0;
+  LISTING_KIND_PRODUCT = 1;
+  LISTING_KIND_SERVICE = 2;
+}
+
+// ListingState is the chain-side lifecycle of a listing. Retired listings keep
+// their code reserved forever: a code that was once issued for a real product
+// is never handed to a different one.
+enum ListingState {
+  LISTING_STATE_UNSPECIFIED = 0;
+  LISTING_STATE_ACTIVE = 1;
+  LISTING_STATE_RETIRED = 2;
+}
+
+// Listing is the chain's authoritative identity record for something sold on
+// Mallchain. Catalog copy (title, photos, price, stock) lives off-chain where
+// it can change freely; what the chain owns is the *code* — one per listing,
+// minted by a monotonic sequence, so no two products or services on the
+// platform can ever carry the same identifier — plus a content hash the seller
+// anchors so anyone can prove which version of the catalog copy they were
+// shown.
+message Listing {
+  // id is the primary code: MLCL-000042-7Q (MLCL, sequence, check characters).
+  string id = 1;
+  // sku is the human-facing code: MLCP-FOO-000042-XK for a product,
+  // MLCS-CLE-000007-QR for a service (kind letter, category, same sequence).
+  string sku = 2;
+  ListingKind kind = 3;
+  string category = 4;
+  string seller = 5;
+  string title = 6;
+  string content_hash = 7 [(gogoproto.jsontag) = "content_hash"];
+  ListingState state = 8;
+  int64 created_at = 9 [(gogoproto.jsontag) = "created_at"];
+  int64 updated_at = 10 [(gogoproto.jsontag) = "updated_at"];
+  int64 retired_at = 11 [(gogoproto.jsontag) = "retired_at"];
+}
+
 // Escrow represents a buyer/seller escrow holding locked funds.
 message Escrow {
   string id = 1;
@@ -20,29 +63,114 @@ message Escrow {
   int64 created_at = 9 [(gogoproto.jsontag) = "created_at"];
   int64 release_time = 10 [(gogoproto.jsontag) = "release_time"];
   int64 dispute_window = 11 [(gogoproto.jsontag) = "dispute_window"];
+
+  // listing_id ties the payment to a chain-minted listing, so a receipt says
+  // *what* was bought and not just who was paid.
+  string listing_id = 12;
+  bool require_fulfillment = 13 [(gogoproto.jsontag) = "require_fulfillment"];
+  // fulfilled_at is 0 until the seller records delivery (product) or
+  // completion (service). While it is 0 the chain refuses to pay the seller.
+  int64 fulfilled_at = 14 [(gogoproto.jsontag) = "fulfilled_at"];
+  string fulfillment_note = 15 [(gogoproto.jsontag) = "fulfillment_note"];
+  // confirm_deadline is the unix second the buyer has until to dispute a
+  // recorded delivery. Once it passes with no dispute, the seller may collect.
+  int64 confirm_deadline = 16 [(gogoproto.jsontag) = "confirm_deadline"];
+  int64 confirm_window_seconds = 17 [(gogoproto.jsontag) = "confirm_window_seconds"];
+  // refund_after is the unix second after which the buyer may reclaim the
+  // funds themselves if the seller never delivers and never refunds, so a
+  // silent counterparty cannot hold money open forever.
+  int64 refund_after = 18 [(gogoproto.jsontag) = "refund_after"];
 }
 
 // Msg defines the marketplace Msg service.
 service Msg {
   option (cosmos.msg.v1.service) = true;
 
+  // RegisterListing asks the chain to mint the listing's id and sku. The
+  // caller cannot supply either code — that is the whole point.
+  rpc RegisterListing(MsgRegisterListing) returns (MsgRegisterListingResponse);
+
+  // UpdateListing re-anchors catalog copy for a listing. The codes never
+  // change; only the seller named on the record may update it.
+  rpc UpdateListing(MsgUpdateListing) returns (MsgUpdateListingResponse);
+
+  // RetireListing marks a listing retired. The code stays reserved.
+  rpc RetireListing(MsgRetireListing) returns (MsgRetireListingResponse);
+
   // CreateEscrow locks buyer funds into a new escrow held by the module.
   rpc CreateEscrow(MsgCreateEscrow) returns (MsgCreateEscrowResponse);
 
+  // MarkFulfilled is the seller recording that goods were delivered or the
+  // service was performed. Payment cannot be released before this.
+  rpc MarkFulfilled(MsgMarkFulfilled) returns (MsgMarkFulfilledResponse);
+
   // ReleaseFunds releases a held escrow's funds to the seller. Must be
-  // signed by the escrow's buyer.
+  // signed by the escrow's buyer, and only after fulfillment is recorded.
   rpc ReleaseFunds(MsgReleaseFunds) returns (MsgReleaseFundsResponse);
+
+  // CollectAfterWindow lets the seller take payment when the buyer's
+  // confirmation window has closed without a dispute.
+  rpc CollectAfterWindow(MsgCollectAfterWindow) returns (MsgCollectAfterWindowResponse);
 
   // RefundBuyer returns a held escrow's funds to the buyer. Must be signed
   // by the escrow's seller (the counterparty giving up their claim).
   rpc RefundBuyer(MsgRefundBuyer) returns (MsgRefundBuyerResponse);
+
+  // ClaimRefund lets the buyer reclaim locked funds when the seller neither
+  // delivered nor refunded before the refund window expired.
+  rpc ClaimRefund(MsgClaimRefund) returns (MsgClaimRefundResponse);
 
   // OpenDispute opens a dispute window on a held escrow. Must be signed by
   // the escrow's buyer.
   rpc OpenDispute(MsgOpenDispute) returns (MsgOpenDisputeResponse);
 }
 
+// MsgRegisterListing registers a product or service and returns the codes the
+// chain minted for it.
+message MsgRegisterListing {
+  option (cosmos.msg.v1.signer) = "seller";
+
+  string seller = 1;
+  ListingKind kind = 2;
+  string category = 3;
+  string title = 4;
+  string content_hash = 5;
+}
+
+message MsgRegisterListingResponse {
+  string listing_id = 1;
+  string sku = 2;
+}
+
+// MsgUpdateListing replaces the anchored catalog copy for a listing.
+message MsgUpdateListing {
+  option (cosmos.msg.v1.signer) = "updater";
+
+  string updater = 1;
+  string listing_id = 2;
+  string title = 3;
+  string content_hash = 4;
+}
+
+message MsgUpdateListingResponse {}
+
+// MsgRetireListing withdraws a listing from sale.
+message MsgRetireListing {
+  option (cosmos.msg.v1.signer) = "signer";
+
+  string signer = 1;
+  string listing_id = 2;
+}
+
+message MsgRetireListingResponse {}
+
 // MsgCreateEscrow creates a new escrow, locking amount/denom from buyer.
+//
+// require_fulfillment (default true when a listing_id is given) decides
+// whether the chain withholds payment until the seller records delivery or
+// completion. confirm_window_seconds is how long the buyer then has to
+// dispute; refund_window_seconds is how long the seller has to deliver at all
+// before the buyer may reclaim the funds. Zero selects the module default.
 message MsgCreateEscrow {
   option (cosmos.msg.v1.signer) = "buyer";
 
@@ -52,14 +180,34 @@ message MsgCreateEscrow {
   string denom = 4;
   string description = 5;
   uint64 dispute_window_seconds = 6;
+  string listing_id = 7;
+  uint64 confirm_window_seconds = 8;
+  uint64 refund_window_seconds = 9;
+  bool require_fulfillment = 10;
 }
 
 message MsgCreateEscrowResponse {
   string escrow_id = 1;
 }
 
+// MsgMarkFulfilled is the seller's delivery/completion record. The note is
+// free text bounded by the keeper (tracking number, job summary, handover
+// detail) and becomes part of the permanent receipt.
+message MsgMarkFulfilled {
+  option (cosmos.msg.v1.signer) = "seller";
+
+  string escrow_id = 1;
+  string seller = 2;
+  string note = 3;
+}
+
+message MsgMarkFulfilledResponse {
+  int64 confirm_deadline = 1 [(gogoproto.jsontag) = "confirm_deadline"];
+}
+
 // MsgReleaseFunds releases escrow funds to the seller. release_by must be
-// the escrow's buyer (enforced by the keeper, not just by who signs).
+// the escrow's buyer (enforced by the keeper, not just by who signs), and
+// fulfillment must already be recorded on a gated escrow.
 message MsgReleaseFunds {
   option (cosmos.msg.v1.signer) = "release_by";
 
@@ -68,6 +216,17 @@ message MsgReleaseFunds {
 }
 
 message MsgReleaseFundsResponse {}
+
+// MsgCollectAfterWindow is signed by the seller and only succeeds once the
+// buyer's confirmation window has elapsed with no dispute opened.
+message MsgCollectAfterWindow {
+  option (cosmos.msg.v1.signer) = "seller";
+
+  string escrow_id = 1;
+  string seller = 2;
+}
+
+message MsgCollectAfterWindowResponse {}
 
 // MsgRefundBuyer returns escrow funds to the buyer. requested_by must be
 // the escrow's seller (enforced by the keeper, not just by who signs).
@@ -79,6 +238,17 @@ message MsgRefundBuyer {
 }
 
 message MsgRefundBuyerResponse {}
+
+// MsgClaimRefund returns escrow funds to the buyer without the seller's
+// agreement, and only when the seller let the delivery deadline pass.
+message MsgClaimRefund {
+  option (cosmos.msg.v1.signer) = "buyer";
+
+  string escrow_id = 1;
+  string buyer = 2;
+}
+
+message MsgClaimRefundResponse {}
 
 // MsgOpenDispute opens a dispute on a held escrow. opener must be the
 // escrow's buyer.

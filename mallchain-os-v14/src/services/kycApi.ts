@@ -1,15 +1,19 @@
 /**
  * KYC API contract. Multipart uploads deliberately go through the shared API
- * client so cookie auth, CSRF attachment/refresh-and-retry, 401 handling, and
- * FormData boundary behavior stay identical to every other mutating request.
+ * client so cookie auth, CSRF refresh-and-retry, 401 handling, and FormData
+ * boundary behavior stay identical to every other mutating request.
  */
 import { config } from './config';
 import { api, type ApiResult } from './api';
+import type { KycServerVerdict } from './kycVerdict';
 
 export const KYC_DOCUMENT_MAX_BYTES = 10 * 1024 * 1024;
+/** Types the server accepts directly. */
 export const KYC_DOCUMENT_TYPES = ['image/png', 'image/jpeg', 'application/pdf'] as const;
 export type KycDocumentType = (typeof KYC_DOCUMENT_TYPES)[number];
-export const KYC_DOCUMENT_ACCEPT = KYC_DOCUMENT_TYPES.join(',');
+/** Phone-camera formats we decode and re-encode to JPEG on this device. */
+export const KYC_CONVERTIBLE_TYPES = ['image/webp', 'image/heic', 'image/heif'] as const;
+export const KYC_DOCUMENT_ACCEPT = [...KYC_DOCUMENT_TYPES, ...KYC_CONVERTIBLE_TYPES].join(',');
 export type KycDocumentSide = 'front' | 'back' | 'document';
 
 export interface UploadDocumentResponse {
@@ -17,60 +21,16 @@ export interface UploadDocumentResponse {
   documentRef: string;
 }
 
-export interface KycStatusResponse {
-  /** 'draft' = only wizard progress saved via PATCH /kyc/draft, nothing submitted yet */
-  status: 'not_submitted' | 'draft' | 'pending' | 'approved' | 'rejected' | 'review';
-  kycId?: string;
-  riskLevel?: 'low' | 'medium' | 'high';
-  submittedAt?: string;
-  reviewedAt?: string | null;
-  notes?: string;
-  /** Legacy single-document submissions (deprecated schema) — usually false now. */
-  hasDocument?: boolean;
-  /** Front of the ID (new dual-side submissions — what new users upload). */
-  hasFrontDocument?: boolean;
-  /** Back of the ID. */
-  hasBackDocument?: boolean;
-  personal?: { firstName: string; lastName: string; dateOfBirth: string; nationality: string };
-  address?: { address: string; city: string; country: string; postalCode: string; phoneNumber: string };
-  identity?: { idType: string; idNumber: string; idExpiry: string };
-  financial?: { occupation: string; sourceOfFunds: string; annualIncome: string; politicalExposure: boolean };
-}
-
-export interface KycSubmissionPayload {
-  firstName: string;
-  lastName: string;
-  dateOfBirth: string;
-  nationality: string;
-  address: string;
-  city: string;
-  country: string;
-  postalCode: string;
-  phoneNumber: string;
-  idType: string;
-  idNumber: string;
-  idExpiry: string;
-  idDocumentUrl?: string;
-  idFrontUrl?: string;
-  idBackUrl?: string;
-  occupation: string;
-  sourceOfFunds: string;
-  annualIncome: string;
-  politicalExposure: boolean;
-}
-
-/** Accept both wizard shapes without ever forwarding account/auth fields. */
-export type KycSubmissionFields = Omit<KycSubmissionPayload, 'idDocumentUrl' | 'idFrontUrl' | 'idBackUrl'> &
-  Partial<Pick<KycSubmissionPayload, 'idDocumentUrl' | 'idFrontUrl' | 'idBackUrl'>>;
-
 export interface SubmitKycResponse {
-  ok: boolean;
   success: boolean;
   kycId: string;
-  riskLevel: 'low' | 'medium' | 'high';
   status: 'pending';
-  checks?: Record<string, unknown>;
+  riskLevel: 'low' | 'medium' | 'high';
 }
+
+export type KycDocumentValidation =
+  | { file: File; error?: never }
+  | { file?: never; error: string };
 
 const MIME_ALIASES: Record<string, KycDocumentType> = {
   'image/jpg': 'image/jpeg',
@@ -78,31 +38,52 @@ const MIME_ALIASES: Record<string, KycDocumentType> = {
   'application/x-pdf': 'application/pdf',
 };
 
-const EXTENSION_TYPES: Record<string, KycDocumentType> = {
+const EXTENSION_TYPES: Record<string, string> = {
   png: 'image/png',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   pdf: 'application/pdf',
+  webp: 'image/webp',
+  heic: 'image/heic',
+  heif: 'image/heif',
 };
 
-export type KycDocumentValidation =
-  | { file: File; error?: never }
-  | { file?: never; error: string };
+// Some Android/iOS pickers report a generic or empty type instead of the real
+// one. Only for these ambiguous values is the filename extension trusted.
+const GENERIC_MIME_TYPES = new Set([
+  '',
+  'application/octet-stream',
+  'binary/octet-stream',
+  'application/x-octet-stream',
+  'application/unknown',
+  'application/x-unknown',
+]);
+
+function isAcceptedType(type: string): boolean {
+  return (KYC_DOCUMENT_TYPES as readonly string[]).includes(type);
+}
+
+function isConvertibleType(type: string): boolean {
+  return (KYC_CONVERTIBLE_TYPES as readonly string[]).includes(type);
+}
 
 /**
  * Client-side guard for fast, specific feedback. This is not a security
  * boundary: the server repeats size/MIME checks and validates byte signatures.
  */
 export function validateKycDocumentFile(file: File): KycDocumentValidation {
-  const declared = file.type.toLowerCase();
+  const declared = (file.type || '').toLowerCase();
   const extension = file.name.includes('.') ? file.name.split('.').pop()?.toLowerCase() : undefined;
-  // Some mobile pickers omit MIME or use legacy aliases. Normalize only when
-  // the filename supplies an unambiguous supported extension.
-  const normalized = declared
-    ? MIME_ALIASES[declared] || declared
-    : extension ? EXTENSION_TYPES[extension] : undefined;
 
-  if (!normalized || !KYC_DOCUMENT_TYPES.includes(normalized as KycDocumentType)) {
+  let normalized: string | undefined;
+  const aliased = declared ? MIME_ALIASES[declared] || declared : undefined;
+  if (aliased && (isAcceptedType(aliased) || isConvertibleType(aliased))) {
+    normalized = aliased;
+  } else if ((!declared || GENERIC_MIME_TYPES.has(declared)) && extension && EXTENSION_TYPES[extension]) {
+    normalized = EXTENSION_TYPES[extension];
+  }
+
+  if (!normalized) {
     return { error: 'Unsupported format. Choose a PNG, JPG, or PDF file.' };
   }
   if (file.size === 0) {
@@ -123,46 +104,112 @@ export function validateKycDocumentFile(file: File): KycDocumentValidation {
 }
 
 /**
- * Build an explicit KYC-only submission payload. Passwords, OTPs, referral
- * codes, selfie data, and display-only filenames must never reach this API.
- * Passports have no meaningful back side, so they retain the legacy single-
- * document field while also exposing the photo page through idFrontUrl.
+ * Decodes an image the browser supports (WebP everywhere, HEIC on Safari) and
+ * re-encodes it to JPEG so the server receives an accepted byte signature.
  */
-export function buildKycSubmissionPayload(data: KycSubmissionFields): KycSubmissionPayload {
-  const payload: KycSubmissionPayload = {
-    firstName: data.firstName.trim(),
-    lastName: data.lastName.trim(),
-    dateOfBirth: data.dateOfBirth,
-    nationality: data.nationality,
-    address: data.address.trim(),
-    city: data.city.trim(),
-    country: data.country,
-    postalCode: data.postalCode.trim(),
-    phoneNumber: data.phoneNumber.trim(),
-    idType: data.idType,
-    idNumber: data.idNumber.trim(),
-    idExpiry: data.idExpiry,
-    occupation: data.occupation.trim(),
-    sourceOfFunds: data.sourceOfFunds,
-    annualIncome: data.annualIncome,
-    politicalExposure: data.politicalExposure,
-  };
-
-  if (data.idType === 'passport') {
-    const photoPage = data.idDocumentUrl || data.idFrontUrl;
-    if (photoPage) {
-      payload.idDocumentUrl = photoPage;
-      payload.idFrontUrl = photoPage;
+async function convertImageToJpeg(file: File): Promise<File | null> {
+  let source: CanvasImageSource | null = null;
+  let width = 0;
+  let height = 0;
+  try {
+    if (typeof createImageBitmap === 'function') {
+      const bitmap = await createImageBitmap(file);
+      source = bitmap;
+      width = bitmap.width;
+      height = bitmap.height;
+    } else {
+      const url = URL.createObjectURL(file);
+      try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => reject(new Error('image decode failed'));
+          el.src = url;
+        });
+        source = img;
+        width = img.naturalWidth;
+        height = img.naturalHeight;
+      } finally {
+        URL.revokeObjectURL(url);
+      }
     }
-  } else if (data.idFrontUrl || data.idBackUrl) {
-    if (data.idFrontUrl) payload.idFrontUrl = data.idFrontUrl;
-    if (data.idBackUrl) payload.idBackUrl = data.idBackUrl;
-  } else if (data.idDocumentUrl) {
-    // Backwards compatibility for a resumed legacy draft.
-    payload.idDocumentUrl = data.idDocumentUrl;
-  }
 
-  return payload;
+    if (!source || !width || !height) return null;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(source, 0, 0, width, height);
+
+    const blob = await new Promise<Blob | null>((resolve) => {
+      try {
+        canvas.toBlob((result) => resolve(result), 'image/jpeg', 0.92);
+      } catch {
+        resolve(null);
+      }
+    });
+    if (!blob) return null;
+
+    const base = file.name.replace(/\.[^.]+$/, '') || 'kyc-document';
+    return new File([blob], `${base}.jpg`, { type: 'image/jpeg', lastModified: file.lastModified });
+  } catch {
+    return null;
+  } finally {
+    if (source && typeof ImageBitmap !== 'undefined' && source instanceof ImageBitmap) {
+      source.close();
+    }
+  }
+}
+
+/**
+ * Validates a picked file and, when it is a phone-camera format the server does
+ * not take directly, returns the JPEG the browser re-encoded it to.
+ */
+export async function normalizeKycDocumentForUpload(file: File): Promise<KycDocumentValidation> {
+  const validation = validateKycDocumentFile(file);
+  if (!validation.file) return validation;
+  const candidate = validation.file;
+  if (isAcceptedType(candidate.type)) return { file: candidate };
+  if (!isConvertibleType(candidate.type)) {
+    return { error: 'Unsupported format. Choose a PNG, JPG, or PDF file.' };
+  }
+  const jpeg = await convertImageToJpeg(candidate);
+  if (!jpeg) {
+    return {
+      error: 'That photo format could not be prepared for upload. Choose a JPG or PNG image, or a PDF.',
+    };
+  }
+  return { file: jpeg };
+}
+
+export interface KycStatusResponse {
+  /** 'draft' = only wizard progress saved via PATCH /kyc/draft, nothing submitted yet */
+  status: 'not_submitted' | 'draft' | 'pending' | 'approved' | 'rejected' | 'review';
+  /**
+   * The account's verification verdict, published by the server
+   * (backend/src/middleware/requireKyc.js) — see services/kycVerdict.ts. This
+   * is what decides whether a wallet may be linked, so nothing in the client
+   * should re-derive it from `status` + `kycLevel` + `reviewedAt`; `status`
+   * stays for the KYC wizard, which shows the document's own state.
+   */
+  verdict?: KycServerVerdict;
+  kycId?: string;
+  riskLevel?: 'low' | 'medium' | 'high';
+  submittedAt?: string;
+  reviewedAt?: string | null;
+  notes?: string;
+  /** Legacy single-document submissions (deprecated schema) — usually false now. */
+  hasDocument?: boolean;
+  /** Front of the ID (new dual-side submissions — what new users upload). */
+  hasFrontDocument?: boolean;
+  /** Back of the ID. */
+  hasBackDocument?: boolean;
+  personal?: { firstName: string; lastName: string; dateOfBirth: string; nationality: string };
+  address?: { address: string; city: string; country: string; postalCode: string; phoneNumber: string };
+  identity?: { idType: string; idNumber: string; idExpiry: string };
+  financial?: { occupation: string; sourceOfFunds: string; annualIncome: string; politicalExposure: boolean };
 }
 
 const FIELD_LABELS: Record<string, string> = {
@@ -208,11 +255,11 @@ export const kycApi = {
 
   /** Upload one ID side. The returned ref is an opaque on-disk filename. */
   async uploadDocument(file: File, side: KycDocumentSide = 'document'): Promise<ApiResult<UploadDocumentResponse>> {
-    const validation = validateKycDocumentFile(file);
-    if (validation.error) return { ok: false, error: validation.error };
+    const normalized = await normalizeKycDocumentForUpload(file);
+    if (!normalized.file) return { ok: false, error: normalized.error };
 
     const form = new FormData();
-    form.append('document', validation.file);
+    form.append('document', normalized.file);
     form.append('side', side);
     const result = await api.upload<UploadDocumentResponse>('/api/kyc/document', form);
     if (!result.ok) {
@@ -224,8 +271,9 @@ export const kycApi = {
     return result;
   },
 
-  /** Fetch an uploaded document as a blob URL for authenticated display. */
-  async fetchDocumentBlobUrl(kycId: string, side: KycDocumentSide = 'front', reason?: string): Promise<ApiResult<string>> {
+  /** Fetches an uploaded document as a blob URL for display (auth-gated, not a public link).
+   *  side defaults to 'front'. Pass 'back' / 'document' for the other side. */
+  async fetchDocumentBlobUrl(kycId: string, side: 'front' | 'back' | 'document' = 'front', reason?: string): Promise<ApiResult<string>> {
     const base = config.apiBaseUrl.replace(/\/$/, '');
     const params = new URLSearchParams();
     params.set('side', side);
@@ -235,8 +283,9 @@ export const kycApi = {
       const res = await fetch(`${base}/api/kyc/document/${kycId}${qs}`, { credentials: 'include' });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
+        // Backend returns AppError as {error: {code, message, statusCode, ...}} or flat {error: "message"}
         const rawError = data?.error;
-        const result: ApiResult = {
+        const result: ApiResult<string> = {
           ok: false,
           code: res.status,
           error: typeof rawError === 'string' ? rawError : rawError?.message,
@@ -246,12 +295,12 @@ export const kycApi = {
       const blob = await res.blob();
       return { ok: true, data: URL.createObjectURL(blob) };
     } catch (e) {
-      const result: ApiResult = { ok: false, error: (e as Error).message || 'Failed to load document' };
+      const result: ApiResult<string> = { ok: false, error: (e as Error).message || 'Failed to load document' };
       return { ...result, error: formatKycError(result, 'Failed to load document') };
     }
   },
 
-  async submit(data: KycSubmissionPayload): Promise<ApiResult<SubmitKycResponse>> {
+  async submit(data: Record<string, unknown>): Promise<ApiResult<SubmitKycResponse>> {
     const result = await api.post<SubmitKycResponse>('/api/kyc/submit', data);
     if (result.ok) return result;
     return { ...result, error: formatKycError(result, 'KYC submission failed. Please try again.') };

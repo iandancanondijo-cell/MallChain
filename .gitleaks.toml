@@ -36,4 +36,10 @@ regexes = [
   # there is nothing to steal; matched on the exact string rather than the
   # file path so future findings in that script still surface.
   '''dGhlIHNhbXBsZSBub25jZQ==''',
+  # localStorage bucket names are public by nature (anyone with the browser
+  # can read them) and renames would orphan every user's persisted state, so
+  # they are pinned constants, not credentials. The name is matched exactly —
+  # new storage keys still surface.
+  '''mallchain\.wallet-protection\.v1''',
+  '''mallchain_os_v1_v14''',
 ]

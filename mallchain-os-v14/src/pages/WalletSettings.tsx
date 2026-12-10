@@ -8,7 +8,10 @@ import QRCode from 'qrcode';
 import { store } from '../store/store';
 import { useStoreVersion, toast } from '../components/ui';
 import { formatAddressForDisplay } from '../services/wallet';
+import { appLink } from '../services/appLinks';
 import { requestMnemonic } from '../services/mnemonicAccess';
+import { DisconnectWalletButton } from '../features/wallet/DisconnectWalletButton';
+import { ColdWalletPanel } from '../features/wallet/ColdWalletPanel';
 import '../styles/wallet-settings.css';
 
 export function WalletSettings() {
@@ -18,10 +21,15 @@ export function WalletSettings() {
   const walletAddress = store.state.wallet?.address || '';
   const requests = store.state.wallet?.requests || [];
 
+  // A bare `mall1…` string scans into a phone that has no idea what to do with
+  // it, so this code carries the app's own send link instead: any camera opens
+  // a browser on the pay-this-wallet screen. Unlike the Receive page's code it
+  // is deliberately reusable — it is the account's standing address, printed
+  // with no one-time token and no stated amount.
   useEffect(() => {
     if (!walletAddress) { setQrDataUrl(null); return; }
     let cancelled = false;
-    QRCode.toDataURL(walletAddress, { width: 140, margin: 1 })
+    QRCode.toDataURL(appLink('wallet/send', { to: walletAddress }), { width: 140, margin: 1 })
       .then((url) => { if (!cancelled) setQrDataUrl(url); })
       .catch((err) => console.error('[WalletSettings] Failed to generate QR code:', err));
     return () => { cancelled = true; };
@@ -42,7 +50,7 @@ export function WalletSettings() {
     `Mallchain Wallet Backup\nAddress: ${walletAddress}\nRecovery phrase:\n${mnemonic}\n\nKeep this file private. Anyone with this phrase can access your wallet.`;
 
   const handleDownloadBackup = async () => {
-    if (!store.state.wallet.pinEncryptedMnemonic) { toast('No recovery phrase available for this wallet', false); return; }
+    if (!store.hasLocalWalletKeys()) { toast('Connect your cold-storage drive to export the phrase', false); return; }
     const mnemonic = await requestMnemonic();
     if (!mnemonic) return;
     const content = buildBackupContent(mnemonic);
@@ -59,7 +67,7 @@ export function WalletSettings() {
   };
 
   const handlePrintBackup = async () => {
-    if (!store.state.wallet.pinEncryptedMnemonic) { toast('No recovery phrase available for this wallet', false); return; }
+    if (!store.hasLocalWalletKeys()) { toast('Connect your cold-storage drive to print the phrase', false); return; }
     const mnemonic = await requestMnemonic();
     if (!mnemonic) return;
     const win = window.open('', '_blank', 'width=600,height=600');
@@ -87,11 +95,16 @@ export function WalletSettings() {
             {/* Task 7.3: QR Code Display */}
             <div className="qr-section">
               {qrDataUrl ? (
-                <img src={qrDataUrl} alt="Wallet address QR code" width={140} height={140} />
+                <img
+                  src={qrDataUrl}
+                  alt="Wallet payment QR code — opens Mallchain in a browser with this wallet as the recipient"
+                  width={140}
+                  height={140}
+                />
               ) : (
                 <div className="qr-placeholder" />
               )}
-              <p className="qr-label">Scan to receive funds</p>
+              <p className="qr-label">Scan to open Mallchain and pay this wallet</p>
             </div>
 
             {/* Task 7.4: Address Display & Copy Button */}
@@ -137,8 +150,18 @@ export function WalletSettings() {
                   Print Backup
                 </button>
               </div>
+
+              <ColdWalletPanel />
             </div>
           </div>
+        </div>
+      )}
+
+      {(walletAddress || store.state.wallet.deviceDisconnected) && (
+        <div className="disconnect-wallet-section">
+          <h2>Disconnect wallet</h2>
+          <p>Remove this browser’s wallet keys while keeping your Mallchain account signed in.</p>
+          <DisconnectWalletButton className="btn btn-danger" />
         </div>
       )}
 

@@ -25,16 +25,20 @@ export interface BlockData {
 export interface TransactionData {
   hash: string;
   height: number;
-  /** Not every tx source reports gas (the mlcoin transfer feed doesn't) — render "—" when absent, don't assume 0. */
+  /** Not every tx source reports gas (transactions recorded before the indexer tracked it don't) — render "—" when absent, don't assume 0. */
   gasUsed?: number;
   gasWanted?: number;
   status: 'success' | 'failed';
   timestamp: number;
   logs: string;
-  /** Only present on the recent-transactions list (GET /api/blockchain/transactions, the real mlcoin transfer feed) — a single-tx lookup by hash doesn't carry these. */
+  /** Only present on the indexed list (GET /api/explorer/transactions) — a single-tx lookup by hash doesn't carry these. */
   from?: string;
   to?: string;
   amount?: string;
+  /** Denomination `amount` is expressed in (`MALL`, `stake`, …). Never assume MALL. */
+  denom?: string;
+  fee?: number;
+  feeDenom?: string;
   memo?: string;
   txType?: string;
 }
@@ -73,6 +77,25 @@ interface RawTxEnvelope {
     gasWanted?: string | number;
     rawLog?: string;
   };
+}
+
+/** One row of the explorer's Postgres transaction index (snake_case, as queried). */
+interface RawIndexedTx {
+  hash: string;
+  block_height: string | number;
+  sender: string | null;
+  receiver: string | null;
+  amount: string | number | null;
+  denom: string | null;
+  fee: string | number | null;
+  fee_denom: string | null;
+  status: string | null;
+  tx_type: string | null;
+  memo: string | null;
+  gas_used: string | number | null;
+  gas_wanted: string | number | null;
+  raw_log: string | null;
+  timestamp: string | null;
 }
 
 /**
@@ -153,11 +176,43 @@ export async function getBlockchainHealth(): Promise<unknown> {
 
 /**
  * Get recent transactions
+ *
+ * Reads the explorer's Postgres transaction index, which is built from block
+ * data: one row per transaction actually included in a block, keyed by its
+ * sha256 hash. `/api/blockchain/transactions` is not used here — it serves the
+ * mlcoin module's internal transfer log, whose ids (`TX-80`) aren't tx hashes
+ * and whose heights run past the chain's tip, so nothing on that list could be
+ * opened or matched to a block.
  */
+function toTransactionData(row: RawIndexedTx): TransactionData {
+  return {
+    hash: row.hash,
+    height: Number(row.block_height) || 0,
+    gasUsed: row.gas_used != null ? Number(row.gas_used) : undefined,
+    gasWanted: row.gas_wanted != null ? Number(row.gas_wanted) : undefined,
+    status: row.status === 'failed' ? 'failed' : 'success',
+    timestamp: row.timestamp ? Math.floor(new Date(row.timestamp).getTime() / 1000) : 0,
+    logs: row.raw_log || '',
+    from: row.sender || undefined,
+    to: row.receiver || undefined,
+    amount: row.amount != null ? String(row.amount) : undefined,
+    denom: row.denom || undefined,
+    fee: row.fee != null ? Number(row.fee) : undefined,
+    feeDenom: row.fee_denom || undefined,
+    memo: row.memo || undefined,
+    txType: row.tx_type || undefined,
+  };
+}
+
 export async function getRecentTransactions(limit = 20): Promise<TransactionData[]> {
-  const res = await api.get<TransactionData[] | { transactions: TransactionData[] }>('/api/blockchain/transactions', { limit });
-  if (!res.ok) throw new Error(res.error || 'Failed to fetch recent transactions');
-  const data = res.data;
-  // Handle both array and object with transactions property
-  return Array.isArray(data) ? data : (data?.transactions || []);
+  const res = await api.get<{ data: RawIndexedTx[] }>('/api/explorer/transactions', { limit });
+  if (!res.ok || !res.data) throw new Error(res.error || 'Failed to fetch recent transactions');
+  return (res.data.data || []).map(toTransactionData);
+}
+
+/** The transactions a specific block carries, in the order they appear in it. */
+export async function getBlockTransactions(height: number): Promise<TransactionData[]> {
+  const res = await api.get<{ data: RawIndexedTx[] }>(`/api/explorer/blocks/${height}/transactions`);
+  if (!res.ok || !res.data) throw new Error(res.error || `Failed to fetch transactions in block ${height}`);
+  return (res.data.data || []).map(toTransactionData);
 }

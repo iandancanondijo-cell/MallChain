@@ -19,6 +19,25 @@ service Query {
   rpc Escrows(QueryEscrowsRequest) returns (QueryEscrowsResponse) {
     option (google.api.http).get = "/marketplace/marketplace/v1/escrow";
   }
+
+  // Listing resolves a listing by either code — the primary id (MLCL-…) or the
+  // sku (MLCP-…/MLCS-…) — so a buyer can paste whichever they were shown.
+  rpc Listing(QueryListingRequest) returns (QueryListingResponse) {
+    option (google.api.http).get = "/marketplace/marketplace/v1/listing/{code}";
+  }
+
+  // Listings pages through registered listings, optionally filtered by seller
+  // and kind.
+  rpc Listings(QueryListingsRequest) returns (QueryListingsResponse) {
+    option (google.api.http).get = "/marketplace/marketplace/v1/listing";
+  }
+
+  // ListingSeq reports how many codes the chain has minted, which is the
+  // only way to tell "no listings yet" apart from "the module is not
+  // answering".
+  rpc ListingSeq(QueryListingSeqRequest) returns (QueryListingSeqResponse) {
+    option (google.api.http).get = "/marketplace/marketplace/v1/listing_seq";
+  }
 }
 
 message QueryEscrowRequest {
@@ -33,4 +52,33 @@ message QueryEscrowsRequest {}
 
 message QueryEscrowsResponse {
   repeated Escrow escrows = 1 [(gogoproto.nullable) = false];
+}
+
+message QueryListingRequest {
+  string code = 1;
+}
+
+message QueryListingResponse {
+  Listing listing = 1 [(gogoproto.nullable) = false];
+}
+
+message QueryListingsRequest {
+  string seller = 1;
+  ListingKind kind = 2;
+  uint64 limit = 3;
+  uint64 offset = 4;
+  // include_retired lets a receipt look up a listing the seller has since
+  // withdrawn; without it, retired listings are hidden from browse queries.
+  bool include_retired = 5;
+}
+
+message QueryListingsResponse {
+  repeated Listing listings = 1 [(gogoproto.nullable) = false];
+  uint64 total = 2;
+}
+
+message QueryListingSeqRequest {}
+
+message QueryListingSeqResponse {
+  uint64 seq = 1;
 }

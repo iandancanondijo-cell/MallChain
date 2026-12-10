@@ -794,6 +794,11 @@ describe('Task 6: Integrated Error Handling with withErrorHandling', () => {
   });
 
   it('should handle 401 errors with redirect', async () => {
+    // A 401 only announces itself when this browser believed it had a session;
+    // handle401Error stays silent for a guest-timeout `missing_token` so the
+    // sign-in screen is not thrown back to the landing page. Establish the
+    // marker the test's name implies.
+    authService.setSession(Math.floor(Date.now() / 1000) + 3600);
     const result: ApiResult = { ok: false, code: 401, error: 'Unauthorized' };
     const fn = vi.fn().mockResolvedValue(result);
 
@@ -802,5 +807,7 @@ describe('Task 6: Integrated Error Handling with withErrorHandling', () => {
     expect(response.ok).toBe(false);
     expect(response.code).toBe(401);
     expect(toast).toHaveBeenCalled();
+
+    localStorage.clear();
   });
 });

@@ -1,5 +1,4 @@
 syntax = "proto3";
-
 package marketplace.crosschain.v1;
 
 import "gogoproto/gogo.proto";
@@ -20,6 +19,10 @@ message ChainRouteEntry {
   string chain_id = 2;
   string channel_id = 3;
   string port_id = 4;
+  string connection_id = 5;
+  string client_id = 6;
+  string counterparty_port_id = 7;
+  string counterparty_channel_id = 8;
 }
 
 // TransferMetaEntry pairs a transfer ID with its block-level metadata for genesis export.
@@ -31,14 +34,26 @@ message TransferMetaEntry {
   uint64 timeout_timestamp = 5;
   string port_id = 6;
   string channel_id = 7;
+  string custody = 8;
+  string connection_id = 9;
+  string client_id = 10;
+  string destination_port_id = 11;
+  string destination_channel_id = 12;
+  string sender = 13;
+  string receiver = 14;
+  string amount = 15;
+  string denom = 16;
+  string memo = 17;
+  uint64 timeout_height_revision_number = 18;
+  uint64 timeout_height_revision_height = 19;
 }
 
-// GenesisState defines the crosschain module's genesis state.
+// GenesisState defines the genesis state for the crosschain module.
 message GenesisState {
-  // params defines the parameters of the module.
+  // params defines the parameters for the module.
   Params params = 1 [(gogoproto.nullable) = false];
 
-  // bridge_state defines the bridge state at genesis.
+  // bridge_state defines the state of bridge operations at genesis.
   BridgeState bridge_state = 2 [(gogoproto.nullable) = false];
 
   // bridge_transfers holds all pending/in-flight bridge transfers.

@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Building2, Phone, Coins, CheckCircle2, Loader2, Shield, FileText, AlertTriangle, ArrowRight, Flame, Landmark, Clock, Upload, Lock } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Building2, Phone, Coins, CheckCircle2, Loader2, Shield, FileText, AlertTriangle, ArrowRight, Flame, Landmark, Clock, Upload } from 'lucide-react';
 import { store } from '../../store/store';
-import { useStoreVersion, toast } from '../../components/ui';
-import { buyApi, type BuyConfig, type SellQuote, type SellResult, type SellStatus, type WalletCapacity } from '../../services/buyApi';
+import { useStoreVersion, toast, toastKind, fmtMoney } from '../../components/ui';
+import { buyApi, type BuyConfig, type SellPreview, type SellResult, type SellStatus } from '../../services/buyApi';
+import { normalizeSellPriceKes } from '../../services/marketPrice';
 import { withdrawalAmlApi, NATIVE_EARNINGS_SOURCES, type FundsSource } from '../../services/withdrawalAmlApi';
 import { buildSignedTxBytes, MallcoinTxError } from '../../services/mallcoinTx';
 import { requestMnemonic } from '../../services/mnemonicAccess';
@@ -10,15 +11,6 @@ import { Tooltip } from '../../components/Tooltip';
 import { useLivePrice } from '../../hooks/useLivePrice';
 
 type Step = 'form' | 'aml-declare' | 'confirm' | 'processing' | 'done';
-
-/**
- * Any valid amount works for reading the wallet's cash-out capacity: the
- * `wallet` block of a breakdown (balance / locked / max sellable) is derived
- * from chain state alone, not from the amount requested. The read-only preview
- * route is used rather than the quote route so this doesn't mint a throwaway
- * quote or get refused for sitting under the minimum.
- */
-const CAPACITY_PROBE_MLCNS = 1;
 
 const STEP_META: { label: string; icon: typeof Building2 }[] = [
   { label: 'Amount', icon: Coins },
@@ -29,6 +21,25 @@ const STEP_META: { label: string; icon: typeof Building2 }[] = [
 ];
 
 const STEP_INDEX: Record<Step, number> = { form: 0, 'aml-declare': 1, confirm: 2, processing: 3, done: 4 };
+
+/**
+ * Settlement polling, bounded. The backend's per-IP limiter is 300 requests per
+ * 15 minutes, so an open tab polling every few seconds used to be able to rate
+ * limit the whole session out of every other API. Five seconds for ten minutes
+ * keeps the wait observable without eating a tenth of that budget.
+ */
+const POLL_INTERVAL_MS = 5000;
+const POLL_WINDOW_MS = 10 * 60 * 1000;
+
+/** Round to a fixed number of decimals without dragging float noise into the form. */
+const roundTo = (n: number, decimals: number) => {
+  const f = 10 ** decimals;
+  return Math.round(n * f) / f;
+};
+
+/** MLCNS carries up to six decimals; two would hide what the chain will move. */
+const fmtMall = (n: number) =>
+  `${roundTo(n, 6).toLocaleString(undefined, { maximumFractionDigits: 6 })} MALL`;
 
 const FUNDS_SOURCE_OPTIONS: { value: FundsSource; label: string }[] = [
   { value: 'mining_staking_rewards', label: 'Mining / Staking rewards' },
@@ -41,6 +52,70 @@ const FUNDS_SOURCE_OPTIONS: { value: FundsSource; label: string }[] = [
   { value: 'other', label: 'Other' },
 ];
 
+/**
+ * What a submitted cash-out actually did, as opposed to what was asked for.
+ *
+ * A cash-out is two independent legs — the on-chain sell that moves the MALL,
+ * and the M-Pesa B2C payment that moves the KES — and only the second one is
+ * money arriving. The old panel collapsed both into "Cash-out submitted", which
+ * is the reported bug: the wallet said it was done while no payout had been
+ * sent. Every state below has its own wording, and only `paid` reads as success.
+ */
+type PayoutOutcome = 'paid' | 'initiated' | 'sent_pending' | 'on_hold' | 'refused' | 'queued' | 'resign' | 'closed' | 'refunding' | 'refunded';
+
+const OUTCOME_META: Record<PayoutOutcome, { title: string; body: (ctx: { phone: string; deadline: string | null; hours: number }) => string; tone: 'ok' | 'wait' | 'warn' | 'bad' }> = {
+  paid: {
+    title: 'Paid to your phone',
+    body: ({ phone }) => `Safaricom confirmed the money reached ${phone}.`,
+    tone: 'ok',
+  },
+  initiated: {
+    title: 'Payout started',
+    body: () => 'Safaricom has accepted the payment and is processing it. This usually takes a few minutes — we will notify you the moment it lands.',
+    tone: 'wait',
+  },
+  sent_pending: {
+    title: 'Sold — payout not sent yet',
+    body: ({ deadline }) => `Your MALL left your wallet and was converted, but no M-Pesa payment has gone out yet. It is being arranged${deadline ? ` and will be paid or returned by ${deadline}` : ''}. Do not submit this cash-out again — the coins are already with us.`,
+    tone: 'warn',
+  },
+  on_hold: {
+    title: 'Sold — payment queued for retry',
+    body: ({ deadline }) => `The M-Pesa payment could not be started, so it is queued for retry${deadline ? ` and will be paid or returned to you by ${deadline}` : ''}. Nothing further is needed from you, and submitting this cash-out again would only put a second one through for coins you no longer hold.`,
+    tone: 'warn',
+  },
+  refused: {
+    title: 'Sold — M-Pesa refused the payment',
+    body: ({ deadline }) => `The sell went through on-chain and Safaricom then refused to pay out. Your MALL has already been converted and is held on your behalf${deadline ? `; the payment is retried or returned by ${deadline}` : ''}. Our team has been alerted. Do not submit the same cash-out again.`,
+    tone: 'bad',
+  },
+  queued: {
+    title: 'Withdrawal queued',
+    body: ({ deadline, hours }) => `Pool liquidity is temporarily insufficient, so this will process automatically once it recovers. No action is needed, and it will not be left waiting past ${deadline || `the ${hours}-hour limit`}, when it is either paid, pushed again, or closed with your MALL still in your wallet.`,
+    tone: 'warn',
+  },
+  resign: {
+    title: 'Needs your signature again',
+    body: () => 'Your account made another transaction while this was queued, so the held signature is now stale. Nothing has been taken from your wallet — re-sign to continue.',
+    tone: 'warn',
+  },
+  closed: {
+    title: 'Cash-out closed',
+    body: () => 'This cash-out was closed without paying out. If your MALL balance did not come back, contact support with the references below.',
+    tone: 'bad',
+  },
+  refunding: {
+    title: 'Returning your MALL',
+    body: () => 'The M-Pesa payment could not be completed, so the MALL you sold is being sent back to your wallet on-chain. Nothing is required from you — the refund transaction appears below once it is confirmed, and we will email you when it lands.',
+    tone: 'wait',
+  },
+  refunded: {
+    title: 'MALL returned to your wallet',
+    body: () => 'The M-Pesa payment for this cash-out could not be completed, so the full amount you sold was sent back to your wallet on-chain. It may take a few seconds to show in your balance. You can cash out again whenever the payout channel is available.',
+    tone: 'ok',
+  },
+};
+
 /** Withdraw (cash-out) — sell MLCNS on-chain for M-Pesa KES: amount+phone → fee/payout preview → sign & broadcast → poll settlement. */
 export default function WalletWithdraw() {
   useStoreVersion();
@@ -50,19 +125,28 @@ export default function WalletWithdraw() {
 
   const [config, setConfig] = useState<BuyConfig | null>(null);
   const [amount, setAmount] = useState('');
+  /**
+   * The cash-out is priced in MALL on-chain, but people think in shillings.
+   * Either unit is an entry point; the other side is computed from the SAME
+   * verified sell rate that /sell/preview will quote, so switching the unit
+   * never changes what the withdrawal is worth. Nothing is converted while
+   * the rate is unverified — the form stays closed rather than inventing one.
+   */
+  const [unit, setUnit] = useState<'MALL' | 'KES'>('MALL');
   const [phone, setPhone] = useState('');
   const [step, setStep] = useState<Step>('form');
-  const [preview, setPreview] = useState<SellQuote | null>(null);
-  const [capacity, setCapacity] = useState<WalletCapacity | null>(null);
-  /** The user must tick this on the review screen before the sign button opens — the whole point of showing the arithmetic. */
-  const [reviewed, setReviewed] = useState(false);
-  /** Seconds left on `preview.quoteId`; hits 0 → the numbers must be recomputed. */
-  const [quoteSecondsLeft, setQuoteSecondsLeft] = useState(0);
+  const [preview, setPreview] = useState<SellPreview | null>(null);
   const [result, setResult] = useState<SellResult | null>(null);
   const [status, setStatus] = useState<SellStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const pollRef = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
+  /**
+   * Whether this page is still auto-checking the payout. Polling stops on a
+   * terminal state or after POLL_WINDOW_MS, and the panel says so instead of
+   * spinning forever under "processing" — the payment outlives the tab.
+   */
+  const [watching, setWatching] = useState(true);
 
   const [amlReviewStatus, setAmlReviewStatus] = useState<'none' | 'pending' | 'approved' | 'rejected'>('none');
   const [fundsSource, setFundsSource] = useState<FundsSource>('mining_staking_rewards');
@@ -71,14 +155,55 @@ export default function WalletWithdraw() {
   const [declareBusy, setDeclareBusy] = useState(false);
   const isNativeEarnings = NATIVE_EARNINGS_SOURCES.includes(fundsSource);
 
-  const { sellKes } = useLivePrice();
-  // Display-only rate on the amount step. The number a cash-out is actually
-  // priced at comes from the server breakdown (preview.sellPriceKes), read from
-  // the chain, so this can disagree harmlessly — it's labelled an estimate.
-  const sellRateKes = config?.rates?.sellPriceKes ?? sellKes ?? 0;
+  const { sellKes, loading: priceLoading, error: priceError, estimating: priceEstimating } = useLivePrice();
+  // The form rate is only a preview. The cash-out itself is authorized by the
+  // fresh /sell/preview quote, which carries explicit on-chain provenance and
+  // is re-checked by POST /sell. Never turn a missing live quote into a floor
+  // rate that looks measurable.
+  const configuredSellRateKes = config?.rates && !config.rates.fallback && config.rates.source === 'onchain'
+    ? normalizeSellPriceKes(config.rates.sellPriceKes)
+    : null;
+  const liveSellRateKes = !priceLoading && !priceError && !priceEstimating ? sellKes : null;
+  const sellRateKes = configuredSellRateKes ?? liveSellRateKes;
   const payoutConfigured = config?.configured?.b2cPayout ?? false;
-  /** Locked wallet: the mlcoin module refuses every transfer out, so cash-out is genuinely unavailable, not just inconvenient. */
-  const walletLocked = capacity ? capacity.transferable === false : false;
+
+  // One typed figure, two units. The MALL side is what the chain moves and
+  // what /sell quotes; the KES side is the same figure at the verified sell
+  // rate. Both are null until there is a number to convert.
+  const typed = parseFloat(amount);
+  const typedValid = Number.isFinite(typed) && typed > 0;
+  const mlcnsAmount: number | null = !typedValid
+    ? null
+    : unit === 'MALL'
+      ? typed
+      : sellRateKes === null ? null : roundTo(typed / sellRateKes, 6);
+  const kesAmount: number | null = !typedValid
+    ? null
+    : unit === 'KES'
+      ? typed
+      : sellRateKes === null ? null : roundTo(typed * sellRateKes, 2);
+
+  const rateLine = sellRateKes === null
+    ? 'Live rate unavailable'
+    : unit === 'KES' && typedValid && mlcnsAmount !== null
+      ? `≈ ${fmtMall(mlcnsAmount)} at ${sellRateKes.toFixed(2)} KES / MALL (estimate, confirmed on next step)`
+      : unit === 'MALL' && typedValid && kesAmount !== null
+        ? `≈ ${fmtMoney(kesAmount, 'KES')} at ${sellRateKes.toFixed(2)} KES / MALL (estimate, confirmed on next step)`
+        : `Rate ≈ ${sellRateKes.toFixed(2)} KES / MALL (estimate, confirmed on next step)`;
+
+  /** Carry the typed figure across so switching units keeps the same cash-out. */
+  const switchUnit = (next: 'MALL' | 'KES') => {
+    if (next === unit) return;
+    if (sellRateKes !== null && typedValid) {
+      const moved = next === 'KES' ? typed * sellRateKes : typed / sellRateKes;
+      setAmount(next === 'KES' ? roundTo(moved, 2).toFixed(2) : String(roundTo(moved, 6)));
+    } else {
+      // No verified rate to convert at, or nothing typed — start clean rather
+      // than leave a number that means a different amount in the other unit.
+      setAmount('');
+    }
+    setUnit(next);
+  };
 
   useEffect(() => {
     buyApi.getConfig().then((r) => {
@@ -89,67 +214,64 @@ export default function WalletWithdraw() {
     };
   }, []);
 
-  // Read the wallet's cash-out capacity: this is what powers the "Max" button
-  // and the locked-funds warning, and it has to come from the chain (the
-  // client store keeps a balance, but not the vesting/locked state the module
-  // enforces on every transfer).
-  const refreshCapacity = useCallback(async () => {
-    if (!address) return;
-    const r = await buyApi.sellPreview(CAPACITY_PROBE_MLCNS, address);
-    if (r.ok && r.data?.wallet) setCapacity(r.data.wallet);
-  }, [address]);
-
-  useEffect(() => {
-    void refreshCapacity();
-  }, [refreshCapacity]);
-
-  // Tick the quote down so the review screen can say out loud when its numbers
-  // stop being valid, instead of letting the submit fail with a 409. The
-  // countdown itself is seeded wherever a quote is stored (goToConfirm/requote)
-  // — doing it here too would mean one render where fresh numbers look expired.
-  useEffect(() => {
-    if (!preview?.quoteId) return;
-    const id = setInterval(() => setQuoteSecondsLeft((s) => (s > 0 ? s - 1 : 0)), 1000);
-    return () => clearInterval(id);
-  }, [preview]);
-
   const goToConfirm = async () => {
     setErr('');
-    const mlcns = parseFloat(amount);
-    if (!mlcns || mlcns <= 0) { toast('Enter a valid MLCNS amount', false); return; }
-    if (mlcns > balance) { toast(`Insufficient balance — you have ${balance.toFixed(2)} MALL.`, false); return; }
+    if (mlcnsAmount === null || mlcnsAmount <= 0) {
+      toast(unit === 'KES' ? 'Enter a KES amount above zero' : 'Enter a valid MALL amount', false);
+      return;
+    }
+    if (mlcnsAmount > balance) {
+      toast(unit === 'KES'
+        ? `That is ${fmtMall(mlcnsAmount)} — you have ${fmtMall(balance)}.`
+        : `Insufficient balance — you have ${balance.toFixed(2)} MALL.`, false);
+      return;
+    }
     if (!/^254\d{9}$/.test(phone)) { toast('Enter phone as 254XXXXXXXXX', false); return; }
     if (!payoutConfigured) { toast('M-Pesa payouts are not configured in this environment — cash-out is unavailable.', false); return; }
     if (!config?.chainSettlement?.cashoutReceiverAddress) { toast('Cash-out receiving address is not configured — try again later.', false); return; }
 
     setBusy(true);
-    const res = await buyApi.sellQuote(mlcns, address);
+    // A KES entry is converted by the server against its own verified quote;
+    // the local figure is only the form's estimate.
+    const res = await buyApi.sellPreview(mlcnsAmount, address, unit === 'KES' ? typed : undefined);
     setBusy(false);
-    if (!res.ok || !res.data) {
-      // The two arithmetic rejections are worth more than a toast: they say
-      // exactly what the chain would have rejected after the user signed, and
-      // the "over-balance" one carries the real maximum (amount + its fee
-      // transfer fee must both fit).
-      if (res.serverCode === 'wallet_locked') {
-        const w = res.details as WalletCapacity | undefined;
-        if (w) setCapacity(w);
-        setErr(w?.transferable === false
-          ? `This wallet holds ${w.lockedMlcns.toFixed(2)} MLCNS under vesting, and the chain refuses every transfer out of a locked wallet until ${w.unlockTime ? new Date(w.unlockTime).toLocaleString() : 'the unlock passes'}.`
-          : res.error || 'This wallet cannot send right now.');
-        return;
-      }
-      if (res.serverCode === 'exceeds_available_balance') {
-        const w = res.details as WalletCapacity | undefined;
-        if (w) setCapacity(w);
-        setErr(`${res.error}${w ? ` Enter ${w.maxSellableMlcns.toFixed(6)} or less, or tap Max.` : ''}`);
-        return;
-      }
-      setErr(res.error || 'Failed to calculate this cash-out');
+    if (!res.ok || !res.data) { toast(res.error || 'Failed to preview this cash-out', false); return; }
+    const p = res.data;
+    if (p.fallback || p.source !== 'onchain') {
+      toast('Live sell rate unavailable — wait for a verified chain quote before reviewing a cash-out.', false);
       return;
     }
-    const p = res.data;
+    // The server's re-quote is what will be signed. If it moved above the
+    // balance (a fresher rate than the hint used), stop here rather than let
+    // the signature fail on-chain.
+    if (p.amount > balance) {
+      toast(`This cash-out settles at ${fmtMall(p.amount)} on the current rate — you have ${fmtMall(balance)}.`, false);
+      return;
+    }
 
     if (!p.minimum.ok) { toast(`Minimum withdrawal is ${p.minimum.minimumKes} KES-equivalent — you're short by ${p.minimum.shortfallKes} KES.`, false); return; }
+    // The 29-day wallet-age cash-out rule is decided server-side
+    // (backend/src/services/walletAgeService.js) and re-checked on POST /sell,
+    // so this can't be talked around. It is shown with the exact date it
+    // lifts — "not yet" without a date is the kind of message people
+    // screenshot — and it says what still works, because everything except
+    // cashing out still does.
+    if (p.walletAge && !p.walletAge.ok) {
+      const when = p.walletAge.unlockAt
+        ? new Date(p.walletAge.unlockAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })
+        : null;
+      // One branch per server code — the three verdicts need three different
+      // asks, and quoting an age the server could not measure would be the
+      // same lie the old "Wallet age: Unknown" panel was.
+      const ageText = p.walletAge.code === 'wallet_not_linked'
+        ? 'Cash-out needs a wallet the platform can date. Link this wallet to your verified account first (Settings → Security), then try again.'
+        : p.walletAge.code === 'wallet_age_unverifiable'
+          ? 'Mallchain could not confirm how long this wallet has been on the platform, so cash-outs are closed for it until that can be verified. Everything else still works — contact support if this is unexpected.'
+          : `Cash-outs open ${p.walletAge.minimumDays} days after a wallet joins Mallchain. This wallet is ${p.walletAge.ageDays} day(s) old${when ? ` — available from ${when}` : ''}. Your MALL stays in your wallet, and sending, staking, Mines and buying all work as usual.`;
+      setErr(ageText);
+      return;
+    }
+    setErr('');
     if (!p.rateLimit.ok) {
       const when = p.rateLimit.nextAvailableAt ? new Date(p.rateLimit.nextAvailableAt).toLocaleString() : 'later this week';
       toast(`You've reached the limit of ${p.rateLimit.limit} withdrawals this week. Next one available ${when}.`, false);
@@ -157,9 +279,6 @@ export default function WalletWithdraw() {
     }
 
     setPreview(p);
-    setQuoteSecondsLeft(p.quoteId ? (p.quoteExpiresInSeconds ?? 0) : 0);
-    if (p.wallet) setCapacity(p.wallet);
-    setReviewed(false);
 
     if (p.aml.required && p.aml.reviewStatus !== 'approved') {
       if (!p.aml.walletLinked) {
@@ -172,24 +291,6 @@ export default function WalletWithdraw() {
     }
 
     setStep('confirm');
-  };
-
-  /**
-   * The on-chain price ticks every 100 blocks and the pool moves with it, so a
-   * reviewed quote can go stale while the user reads the screen. Rather than
-   * letting that surface as a rejection after signing, recompute and put the
-   * fresh numbers back in front of them with the acknowledgment cleared.
-   */
-  const requote = async (opts: { note?: string } = {}) => {
-    if (!preview) return;
-    setBusy(true);
-    const res = await buyApi.sellQuote(preview.amount, address);
-    setBusy(false);
-    if (!res.ok || !res.data) { toast(res.error || 'Failed to recalculate this cash-out', false); return; }
-    setPreview(res.data);
-    setQuoteSecondsLeft(res.data.quoteId ? (res.data.quoteExpiresInSeconds ?? 0) : 0);
-    setReviewed(false);
-    if (opts.note) toast(opts.note);
   };
 
   const submitAmlDeclaration = async () => {
@@ -228,15 +329,36 @@ export default function WalletWithdraw() {
     else if (res.data.reviewStatus === 'rejected') { toast(res.data.reviewNotes || 'Verification was not approved. You can submit again with more detail.', false); }
   };
 
+  /**
+   * Follow a submitted cash-out until the money moves or the wait is over.
+   *
+   * `completed` and `failed` are the only states that end the watch on their
+   * own; `payout_initiated`/`payout_pending` keep polling because that is
+   * precisely where the callback changes the answer.
+   */
+  const watchSale = (saleId: string) => {
+    if (pollRef.current) clearInterval(pollRef.current);
+    const until = Date.now() + POLL_WINDOW_MS;
+    setWatching(true);
+    pollRef.current = setInterval(async () => {
+      const st2 = await buyApi.getSellStatus(saleId);
+      if (st2.ok && st2.data) {
+        setStatus(st2.data);
+        if (['completed', 'failed', 'resign_required', 'aml_rejected'].includes(st2.data.overallStatus)) {
+          if (pollRef.current) clearInterval(pollRef.current);
+          setWatching(false);
+          return;
+        }
+      }
+      if (Date.now() >= until) {
+        if (pollRef.current) clearInterval(pollRef.current);
+        setWatching(false);
+      }
+    }, POLL_INTERVAL_MS);
+  };
+
   const confirmAndSell = async () => {
     if (!preview || !config?.chainSettlement?.cashoutReceiverAddress) return;
-    // Belt and braces over the disabled button: the numbers on screen are only
-    // an accepted quote while the server still holds them.
-    if (!reviewed) { toast('Tick the box to confirm you\'ve reviewed the calculation above.', false); return; }
-    if (preview.quoteId && quoteSecondsLeft <= 0) {
-      await requote({ note: 'That calculation expired — review the fresh numbers and sign again.' });
-      return;
-    }
     setBusy(true);
     setErr('');
     try {
@@ -250,41 +372,52 @@ export default function WalletWithdraw() {
 
       setStep('processing');
 
-      const sellRes = await buyApi.sell({
-        sellerAddress: address, amount: preview.amount, txBytes, phone,
-        // Binds this submission to the exact arithmetic that was just reviewed.
-        quoteId: preview.quoteId,
-      });
+      const sellRes = await buyApi.sell({ sellerAddress: address, amount: preview.amount, txBytes, phone });
 
-      if (!sellRes.ok || !sellRes.data) {
-        // A moved price/moved pool is recoverable — show the new numbers
-        // instead of dropping the user back on a stale screen.
-        if (sellRes.serverCode === 'quote_stale' || sellRes.serverCode === 'quote_expired') {
-          setStep('confirm');
-          setBusy(false);
-          await requote({ note: 'The on-chain price or pool moved — review the new calculation before signing.' });
-          return;
-        }
+      // A 502 `payout_refused` is NOT "the cash-out failed": the sell broadcast
+      // and the burn already ran, so returning to the review step invites a
+      // second cash-out for coins the user no longer holds. The server mirrors
+      // the whole outcome into `details` for exactly this case, because the
+      // fetch layer only surfaces error/code/message/details for a non-2xx body.
+      const refusal = sellRes.serverCode === 'payout_refused'
+        ? (sellRes.details as Partial<SellResult> | undefined)
+        : undefined;
+
+      if (!sellRes.data && !refusal) {
         toast(sellRes.error || 'Cash-out failed', false);
         setStep('confirm');
         setBusy(false);
         return;
       }
 
-      setResult(sellRes.data);
+      const submitted: SellResult = {
+        saleId: '', withdrawalId: '',
+        ...(refusal || {}),
+        ...(sellRes.data || {}),
+      };
+
+      setResult(submitted);
       setStep('done');
       setBusy(false);
-      toast(sellRes.data.queued ? 'Withdrawal queued — waiting for pool liquidity' : 'Cash-out submitted — payout is being processed');
 
-      pollRef.current = setInterval(async () => {
-        const st2 = await buyApi.getSellStatus(sellRes.data!.saleId);
-        if (st2.ok && st2.data) {
-          setStatus(st2.data);
-          if (['completed', 'failed', 'resign_required', 'aml_rejected'].includes(st2.data.overallStatus)) {
-            if (pollRef.current) clearInterval(pollRef.current);
-          }
-        }
-      }, 3000);
+      // The toast must not be the one place that still claims success. `moneySent`
+      // is only true once the payout callback confirms delivery, which by
+      // definition has not happened this early, so the tone is chosen from the
+      // payout state rather than from `success`.
+      if (submitted.code === 'payout_refused') {
+        toastKind('MALL sold, but M-Pesa refused the payment — it is queued for retry, not lost', 'warning');
+      } else if (submitted.code === 'payout_on_hold' || submitted.queued) {
+        toastKind(
+          submitted.queued
+            ? 'Withdrawal queued — waiting for pool liquidity'
+            : 'MALL sold — the M-Pesa payment is queued for retry',
+          'warning',
+        );
+      } else {
+        toast('M-Pesa payout started — we will notify you when it lands');
+      }
+
+      watchSale(submitted.saleId);
     } catch (e) {
       setErr(e instanceof MallcoinTxError || e instanceof Error ? e.message : 'Cash-out failed');
       setStep('confirm');
@@ -306,15 +439,8 @@ export default function WalletWithdraw() {
       setBusy(false);
       if (!res.ok) { toast(res.error || 'Re-sign failed', false); return; }
       toast('Re-signed — back in the queue.');
-      pollRef.current = setInterval(async () => {
-        const st2 = await buyApi.getSellStatus(result.saleId);
-        if (st2.ok && st2.data) {
-          setStatus(st2.data);
-          if (['completed', 'failed', 'resign_required'].includes(st2.data.overallStatus)) {
-            if (pollRef.current) clearInterval(pollRef.current);
-          }
-        }
-      }, 3000);
+      setStatus(null);
+      watchSale(result.saleId);
     } catch (e) {
       setBusy(false);
       toast(e instanceof MallcoinTxError || e instanceof Error ? e.message : 'Re-sign failed', false);
@@ -324,18 +450,43 @@ export default function WalletWithdraw() {
   const reset = () => {
     if (pollRef.current) clearInterval(pollRef.current);
     setAmount(''); setPhone(''); setPreview(null); setResult(null); setStatus(null);
-    setReviewed(false); setQuoteSecondsLeft(0);
-    setErr(''); setNarrative(''); setDocumentFile(null); setAmlReviewStatus('none'); setStep('form');
-    void refreshCapacity();
+    setErr(''); setNarrative(''); setDocumentFile(null); setAmlReviewStatus('none');
+    setWatching(true); setStep('form');
   };
 
-  /** Fill the amount with the largest cash-out the chain can actually execute. */
-  const useMax = () => {
-    if (!capacity) { toast('Still reading this wallet\'s capacity from the chain…', false); return; }
-    if (capacity.maxSellableMlcns <= 0) { toast('This wallet has no MLCNS it can send right now.', false); return; }
-    setAmount(String(capacity.maxSellableMlcns));
-    setErr('');
-  };
+  /**
+   * The single place the panel decides what to claim. The polled status wins
+   * once it arrives (it reads the payout row and the withdrawal together);
+   * before that the submit response is all there is, and `code`/`moneySent`
+   * say the same thing it does.
+   */
+  const outcome: PayoutOutcome = (() => {
+    if (status) {
+      if (status.overallStatus === 'completed' || status.moneySent === true) return 'paid';
+      if (status.overallStatus === 'resign_required') return 'resign';
+      // A refused payout is only a loss until the sold MALL is signed back; once
+      // the refund exists, 'failed' describes the payment leg and nothing else.
+      if (status.refund?.state === 'credited') return 'refunded';
+      if (status.refund?.state === 'pending' || status.refund?.state === 'broadcast') return 'refunding';
+      if (status.overallStatus === 'failed' || status.overallStatus === 'aml_rejected') return 'closed';
+      if (status.overallStatus === 'queued_liquidity') return 'queued';
+      if (status.overallStatus === 'payout_initiated' || status.payoutStatus === 'initiated') return 'initiated';
+      return 'sent_pending';
+    }
+    if (result?.queued) return 'queued';
+    if (result?.code === 'payout_on_hold') return 'on_hold';
+    if (result?.code === 'payout_refused') return 'refused';
+    if (result?.payoutStatus === 'held') return 'on_hold';
+    if (result?.payoutStatus === 'refused') return 'refused';
+    return 'initiated';
+  })();
+
+  const deadlineLabel = (() => {
+    const raw = status?.resolveBy || result?.resolveBy;
+    if (raw) return new Date(raw).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+    const hours = result?.maxDelayHours ?? 72;
+    return preview && !result?.queued ? `${hours}-hour limit` : null;
+  })();
 
   if (!address) {
     return (
@@ -346,7 +497,7 @@ export default function WalletWithdraw() {
           </div>
           <div className="wo-hero-body">
             <div className="wo-hero-title text-gradient">Withdraw</div>
-            <div className="wo-hero-sub">Sell MLCNS on-chain — paid out via M-Pesa</div>
+            <div className="wo-hero-sub">Sell MALL on-chain — paid out via M-Pesa</div>
           </div>
         </div>
         <div className="wo-card" style={{ maxWidth: 520 }}>
@@ -371,7 +522,7 @@ export default function WalletWithdraw() {
         </div>
         <div className="wo-hero-body">
           <div className="wo-hero-title text-gradient">Withdraw</div>
-          <div className="wo-hero-sub">Sell MLCNS on-chain — paid out via M-Pesa to your phone</div>
+          <div className="wo-hero-sub">Sell MALL on-chain — paid out via M-Pesa to your phone</div>
         </div>
       </div>
 
@@ -402,51 +553,40 @@ export default function WalletWithdraw() {
         </div>
       )}
 
-      {/* ── locked-funds warning: a vesting wallet can't send at all ── */}
-      {walletLocked && capacity && (
-        <div className="wo-card wo-info--warning" style={{ maxWidth: 520, marginBottom: 12 }}>
-          <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
-            <Lock size={16} style={{ color: 'var(--gold)', flexShrink: 0, marginTop: 1 }} />
-            <div style={{ fontSize: 12.5, color: 'var(--txt-2)', lineHeight: 1.5 }}>
-              This wallet holds <b>{capacity.lockedMlcns.toFixed(2)} MLCNS</b> under a vesting schedule, and the mlcoin
-              module refuses <b>every</b> transfer out of a wallet with any locked balance — not just the locked part.
-              Cash-out unlocks {capacity.unlockTime ? new Date(capacity.unlockTime).toLocaleString() : 'when the schedule releases'}
-              {capacity.availableMlcns > 0 ? ` — ${capacity.availableMlcns.toFixed(2)} MLCNS is otherwise free to move.` : '.'}
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* ── main card ── */}
       <div className="wo-card card-glow bg-gradient-card" style={{ maxWidth: 520 }}>
         {/* ── Step: form ── */}
         {step === 'form' && (
           <>
             <div className="field mb">
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Coins size={13} style={{ color: 'var(--gold)' }} /> Amount (MLCNS)
-                <span className="tiny muted" style={{ marginLeft: 'auto', fontWeight: 400 }}>Balance: {balance.toFixed(2)}</span>
+              <label htmlFor="withdraw-amount" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <Coins size={13} style={{ color: 'var(--gold)' }} /> Amount ({unit === 'MALL' ? 'MALL' : 'KES'})
+                <span className="tiny muted" style={{ marginLeft: 'auto', fontWeight: 400 }}>Balance: {fmtMall(balance)}</span>
               </label>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <input className="input" inputMode="decimal" placeholder="0.00" value={amount} onChange={(e) => setAmount(e.target.value)} disabled={busy} />
+              <div role="group" aria-label="Amount unit" style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
                 <button
                   type="button"
-                  className="btn btn-secondary"
-                  onClick={useMax}
-                  disabled={busy || !capacity || capacity.maxSellableMlcns <= 0}
-                  style={{ flexShrink: 0, padding: '0 14px', fontSize: 12 }}
-                  title={capacity ? `Largest amount whose value plus the on-chain transfer fee still fits in this wallet: ${capacity.maxSellableMlcns.toFixed(6)} MLCNS` : 'Reading this wallet from the chain…'}
+                  className={`btn btn-sm ${unit === 'MALL' ? 'btn-primary' : 'btn-ghost'}`}
+                  aria-pressed={unit === 'MALL'}
+                  onClick={() => switchUnit('MALL')}
+                  disabled={busy}
                 >
-                  Max
+                  MALL
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${unit === 'KES' ? 'btn-primary' : 'btn-ghost'}`}
+                  aria-pressed={unit === 'KES'}
+                  onClick={() => switchUnit('KES')}
+                  disabled={busy || sellRateKes === null}
+                  title={sellRateKes === null ? 'KES entry needs a verified sell rate to convert at' : undefined}
+                >
+                  KES
                 </button>
               </div>
+              <input id="withdraw-amount" className="input" inputMode="decimal" placeholder="0.00" value={amount} onChange={(e) => setAmount(e.target.value)} disabled={busy} />
               <div className="hint" style={{ fontSize: 11.5, color: 'var(--txt-3)', marginTop: 4 }}>
-                Rate ≈ {sellRateKes.toFixed(2)} KES / MLCNS — the exact arithmetic, including the chain's transfer fee, is shown before you sign.
-                {capacity && capacity.maxSellableMlcns > 0 && capacity.maxSellableMlcns < capacity.balanceMlcns && (
-                  <span style={{ display: 'block', marginTop: 2 }}>
-                    This wallet can send up to {capacity.maxSellableMlcns.toFixed(6)} MLCNS{capacity.lockedMlcns > 0 ? ` (${capacity.lockedMlcns.toFixed(2)} is vesting-locked)` : ''}.
-                  </span>
-                )}
+                {rateLine}
               </div>
             </div>
 
@@ -459,12 +599,20 @@ export default function WalletWithdraw() {
 
             {err && <div className="wo-card wo-card--error" style={{ padding: 12, marginBottom: 12 }}>{err}</div>}
 
-            <button className="btn btn-primary btn-block" onClick={goToConfirm} disabled={busy || walletLocked} style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
-              {busy ? <><span className="wo-spinner" /> Calculating…</> : <><ArrowRight size={14} /> Calculate cash-out</>}
+            {sellRateKes === null && (
+              <div className="wo-card wo-info--warning" style={{ padding: 12, marginBottom: 12 }}>
+                <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
+                  <AlertTriangle size={16} style={{ color: 'var(--gold)', flexShrink: 0, marginTop: 1 }} />
+                  <div style={{ fontSize: 12.5, color: 'var(--txt-2)', lineHeight: 1.5 }}>
+                    Live sell rate unavailable. A cash-out can be reviewed only after the current chain quote is verified.
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <button className="btn btn-primary btn-block" onClick={goToConfirm} disabled={busy || sellRateKes === null} style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+              {busy ? <><span className="wo-spinner" /> Processing…</> : <><ArrowRight size={14} /> Review cash-out</>}
             </button>
-            <div className="hint" style={{ fontSize: 11, color: 'var(--txt-3)', marginTop: 8, textAlign: 'center' }}>
-              Nothing is signed or sent on this step — the next screen shows the full arithmetic for you to confirm.
-            </div>
           </>
         )}
 
@@ -560,49 +708,47 @@ export default function WalletWithdraw() {
           </>
         )}
 
-        {/* ── Step: confirm — the full arithmetic, then an explicit acknowledgment ── */}
+        {/* ── Step: confirm ── */}
         {step === 'confirm' && preview && (
           <>
             <div className="wo-amount-display" style={{ marginBottom: 16 }}>
-              <div className="wo-amount-label">You sell</div>
+              <div className="wo-amount-label">You send</div>
               <div className="wo-amount-num" style={{ color: 'var(--purple)' }}>{preview.amount}</div>
-              <div className="wo-amount-unit">MLCNS → {preview.netKes.toFixed(2)} KES</div>
+              <div className="wo-amount-unit">MALL</div>
             </div>
 
-            {/*
-              Rows come straight from withdrawalQuoteService.js, so the numbers
-              on this screen are the numbers POST /sell re-checks against the
-              quote — including the on-chain transfer fee, which is charged on
-              TOP of the amount and used to be invisible until the tx failed.
-            */}
-            <div className="wo-summary" style={{ marginBottom: 12 }}>
-              {preview.breakdown.map((row) => (
-                <div key={row.key} className={`wo-summary-row${row.emphasise ? ' total' : ''}`}>
-                  <span className="wo-summary-label">
-                    {row.key === 'net' ? <Landmark size={11} style={{ marginRight: 4, verticalAlign: -1 }} /> : null}
-                    {row.key === 'burn' ? <Flame size={11} style={{ marginRight: 4, verticalAlign: -1, color: 'var(--red-2)' }} /> : null}
-                    {row.label}
-                    {row.note ? <Tooltip text={row.note} /> : null}
-                  </span>
-                  <span
-                    className={`wo-summary-value${row.key === 'net' || row.key === 'debited' ? '' : ' mono'}`}
-                    style={row.key === 'net' ? { color: 'var(--green-2)', fontWeight: 700 } : row.key === 'debited' ? { fontWeight: 700 } : undefined}
-                  >
-                    {row.value}
-                  </span>
+            <div className="wo-summary" style={{ marginBottom: 16 }}>
+              <div className="wo-summary-row total">
+                <span className="wo-summary-label">You receive (est.)</span>
+                <span className="wo-summary-value" style={{ color: 'var(--green-2)', fontWeight: 700 }}>{preview.estimatedKes.toFixed(2)} KES</span>
+              </div>
+              <div className="wo-summary-row">
+                <span className="wo-summary-label"><Phone size={11} style={{ marginRight: 4, verticalAlign: -1 }} /> To</span>
+                <span className="wo-summary-value mono">{phone}</span>
+              </div>
+              <div className="wo-summary-row">
+                <span className="wo-summary-label">Rate</span>
+                <span className="wo-summary-value">{preview.sellPriceKes.toFixed(2)} KES / MALL</span>
+              </div>
+            </div>
+
+            {/* Burn / treasury detail */}
+            <div className="wo-card" style={{ padding: 12, marginBottom: 12, background: 'var(--bg-2)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+                <span style={{ fontSize: 11, color: 'var(--txt-3)' }}>Network detail</span>
+                <Tooltip text="Mallchain's tokenomics burn a share of every MALL sold for cash (deflationary) and route the rest to the protocol treasury. This is separate from — and doesn't reduce — the KES you receive." />
+                <span style={{ fontSize: 11, color: 'var(--txt-3)' }}>— doesn't reduce your payout</span>
+              </div>
+              <div style={{ display: 'flex', gap: 16, fontSize: 12 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                  <Flame size={12} style={{ color: 'var(--red-2)' }} />
+                  <span style={{ color: 'var(--txt-2)' }}>{preview.burnPercentage}% ({preview.burnAmount}) burned</span>
                 </div>
-              ))}
-            </div>
-
-            <div className="wo-summary-row" style={{ marginBottom: 12, fontSize: 11.5, color: 'var(--txt-3)', display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-              <span>Paid to <span className="mono">{phone}</span></span>
-              <span style={{ whiteSpace: 'nowrap' }}>
-                {preview.quoteId
-                  ? quoteSecondsLeft > 0
-                    ? <>Numbers held for <b style={{ color: quoteSecondsLeft <= 30 ? 'var(--gold)' : 'var(--txt-2)' }}>{Math.floor(quoteSecondsLeft / 60)}:{String(quoteSecondsLeft % 60).padStart(2, '0')}</b></>
-                    : <span style={{ color: 'var(--gold)' }}>This calculation has expired</span>
-                  : 'Quote unavailable — numbers are re-checked at submission'}
-              </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                  <Landmark size={12} style={{ color: 'var(--purple)' }} />
+                  <span style={{ color: 'var(--txt-2)' }}>{preview.treasuryAmount} to treasury</span>
+                </div>
+              </div>
             </div>
 
             {preview.liquidity.wouldQueue && (
@@ -610,9 +756,18 @@ export default function WalletWithdraw() {
                 <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
                   <Clock size={14} style={{ color: 'var(--gold)', flexShrink: 0, marginTop: 1 }} />
                   <div style={{ fontSize: 12, color: 'var(--txt-2)', lineHeight: 1.5 }}>
-                    <b>{preview.settlement.label}.</b> The pool holds {preview.liquidity.reserveKes ?? 0} KES against a{' '}
-                    {preview.netKes.toFixed(2)} KES payout, so this withdrawal will be queued and processed automatically
-                    once it recovers. Your MLCNS stays in your wallet until then.
+                    This cash-out is larger than the share of the liquidity pool that may safely be
+                    paid out right now
+                    {typeof preview.liquidity.drawableKes === 'number' && (
+                      <> — {fmtMoney(preview.liquidity.drawableKes, 'KES')}
+                        ({preview.liquidity.drawablePct ?? 0}% of the pool) is drawable</>
+                    )}
+                    {typeof preview.liquidity.reserveFloorPct === 'number' && (
+                      <>; its {preview.liquidity.reserveFloorPct}% reserve floor is never drawn</>
+                    )}
+                    . It will be queued and processed automatically as buys build the pool back up,
+                    and never held longer than 72 hours — at that point it is paid, re-pushed, or
+                    closed with your MALL still in your wallet. Your MALL stays in your wallet until then.
                   </div>
                 </div>
               </div>
@@ -620,32 +775,11 @@ export default function WalletWithdraw() {
 
             {err && <div className="wo-card wo-card--error" style={{ padding: 12, marginBottom: 12 }}>{err}</div>}
 
-            <label className="field mb" style={{ display: 'flex', gap: 8, alignItems: 'flex-start', cursor: 'pointer', fontSize: 12, color: 'var(--txt-2)', lineHeight: 1.5 }}>
-              <input
-                type="checkbox"
-                checked={reviewed}
-                onChange={(e) => setReviewed(e.target.checked)}
-                disabled={busy || !preview.quoteId || quoteSecondsLeft <= 0}
-                style={{ marginTop: 2, flexShrink: 0 }}
-              />
-              <span>
-                I've checked the figures above — sending <b>{preview.totalMlcnsDebited.toFixed(6)} MLCNS</b> from my wallet
-                ({preview.amount} sold plus {preview.transferFeeMlcns.toFixed(6)} transfer fee) pays me{' '}
-                <b>{preview.netKes.toFixed(2)} KES</b> at {preview.sellPriceKes.toFixed(2)} KES / MLCNS.
-              </span>
-            </label>
-
             <div style={{ display: 'flex', gap: 8 }}>
               <button className="btn btn-secondary" onClick={() => setStep('form')} disabled={busy}>Back</button>
-              {(!preview.quoteId || quoteSecondsLeft <= 0) ? (
-                <button className="btn btn-primary btn-block" onClick={() => void requote()} disabled={busy} style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
-                  {busy ? <><span className="wo-spinner" /> Recalculating…</> : <><ArrowRight size={14} /> Recalculate</>}
-                </button>
-              ) : (
-                <button className="btn btn-primary btn-block" onClick={confirmAndSell} disabled={busy || !reviewed} style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
-                  {busy ? <><span className="wo-spinner" /> Signing…</> : <><Shield size={14} /> Sign & submit cash-out</>}
-                </button>
-              )}
+              <button className="btn btn-primary btn-block" onClick={confirmAndSell} disabled={busy} style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+                {busy ? <><span className="wo-spinner" /> Signing…</> : <><Shield size={14} /> Sign & submit cash-out</>}
+              </button>
             </div>
           </>
         )}
@@ -663,40 +797,59 @@ export default function WalletWithdraw() {
           </div>
         )}
 
-        {/* ── Step: done ── */}
+        {/* ── Step: done — reports the payout, not the request ── */}
         {step === 'done' && result && (
           <div style={{ textAlign: 'center', padding: '24px 16px' }}>
             <div style={{
               width: 56, height: 56, borderRadius: '50%',
-              background: status?.overallStatus === 'resign_required' ? 'rgba(251, 191, 36, 0.1)' : status?.payoutStatus === 'succeeded' ? 'rgba(34, 197, 94, 0.1)' : 'rgba(167, 139, 250, 0.1)',
+              background: {
+                ok: 'rgba(34, 197, 94, 0.1)',
+                wait: 'rgba(167, 139, 250, 0.1)',
+                warn: 'rgba(251, 191, 36, 0.1)',
+                bad: 'rgba(239, 68, 68, 0.1)',
+              }[OUTCOME_META[outcome].tone],
               display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginBottom: 16,
             }}>
-              {status?.overallStatus === 'resign_required' ? <AlertTriangle size={24} style={{ color: 'var(--warning)' }} /> :
-               status?.payoutStatus === 'succeeded' ? <CheckCircle2 size={24} style={{ color: 'var(--green)' }} /> :
-               <Loader2 size={24} style={{ color: 'var(--purple)' }} />}
+              {OUTCOME_META[outcome].tone === 'ok' ? <CheckCircle2 size={24} style={{ color: 'var(--green)' }} />
+                : OUTCOME_META[outcome].tone === 'wait' ? <Loader2 size={24} className="wo-spinner" style={{ color: 'var(--purple)' }} />
+                : <AlertTriangle size={24} style={{ color: OUTCOME_META[outcome].tone === 'bad' ? 'var(--red-2)' : 'var(--warning)' }} />}
             </div>
 
-            <div className="wo-status-title">
-              {status ? `Status: ${status.overallStatus}` : result.queued ? 'Withdrawal queued' : 'Cash-out submitted'}
-            </div>
-            <div className="wo-status-text" style={{ maxWidth: 360, margin: '8px auto 0' }}>
-              {status?.overallStatus === 'resign_required'
-                ? 'Your account made another transaction while this was queued, so the held signature is now stale — please re-sign to continue.'
-                : status?.payoutStatus === 'succeeded'
-                  ? 'M-Pesa payout completed.'
-                  : status?.overallStatus === 'queued_liquidity' || (result.queued && !status)
-                    ? 'Pool liquidity is temporarily insufficient — this will process automatically once it recovers. No action needed.'
-                    : 'Your M-Pesa payout is being processed — this can take a few minutes.'}
+            <div className="wo-status-title">{OUTCOME_META[outcome].title}</div>
+            <div className="wo-status-text" style={{ maxWidth: 380, margin: '8px auto 0' }}>
+              {OUTCOME_META[outcome].body({ phone, deadline: deadlineLabel, hours: result.maxDelayHours ?? 72 })}
             </div>
 
-            {result.txHash && <div className="wo-hash" style={{ marginTop: 12 }}>tx {result.txHash}</div>}
-            {result.saleId && <div className="wo-hash">sale {result.saleId}</div>}
-
-            {status?.overallStatus === 'resign_required' && (
+            {outcome === 'resign' && (
               <button className="btn btn-primary" onClick={resignAndResubmit} disabled={busy} style={{ marginTop: 16, gap: 6, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
                 {busy ? <span className="wo-spinner" /> : <><Shield size={13} /> Re-sign</>}
               </button>
             )}
+
+            {/* What the platform can be held to: the references, and whether
+                this page is still watching. An unpaid cash-out with no visible
+                id and no deadline is indistinguishable from a lost one. */}
+            <div style={{ marginTop: 16, display: 'grid', gap: 4, justifyItems: 'center' }}>
+              {result.txHash && <div className="wo-hash">tx {result.txHash}</div>}
+              {result.saleId && <div className="wo-hash">sale {result.saleId}</div>}
+              {(result.withdrawalId || status?.withdrawalId) && (
+                <div className="wo-hash">withdrawal {result.withdrawalId || status?.withdrawalId}</div>
+              )}
+              {(result.payoutRef || status?.payoutRef) && (
+                <div className="wo-hash">payout {result.payoutRef || status?.payoutRef}</div>
+              )}
+              {status?.withdrawalStatus && (
+                <div className="wo-hash">withdrawal state {status.withdrawalStatus}</div>
+              )}
+              {status?.refund?.txHash && (
+                <div className="wo-hash">refund tx {status.refund.txHash}</div>
+              )}
+              {outcome !== 'paid' && outcome !== 'refunded' && (
+                <div className="tiny muted" style={{ marginTop: 6 }}>
+                  {watching ? 'Checking every few seconds…' : 'This page has stopped auto-checking — the payout continues either way, and we will notify you when it lands.'}
+                </div>
+              )}
+            </div>
 
             <button className="btn btn-ghost" onClick={reset} style={{ marginTop: 12 }}>New withdrawal</button>
           </div>

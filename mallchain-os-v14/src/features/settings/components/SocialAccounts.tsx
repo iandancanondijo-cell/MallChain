@@ -48,6 +48,10 @@ const SOCIAL_PLATFORMS = [
 
 export function SocialAccounts({ onUpdate }: SocialAccountsProps) {
   const [accounts, setAccounts] = useState<SocialAccount[]>([]);
+  // Only the first read may blank the grid out. A re-read after a save used to
+  // swap ten cards for "Loading…" on every keystroke-then-Save, which read as
+  // though the handle had been lost even when the server had already kept it.
+  const [firstRead, setFirstRead] = useState(true);
   const [loading, setLoading] = useState(true);
   const [connecting, setConnecting] = useState<string | null>(null);
   const [editingPlatform, setEditingPlatform] = useState<string | null>(null);
@@ -58,16 +62,22 @@ export function SocialAccounts({ onUpdate }: SocialAccountsProps) {
   }, []);
 
   const loadAccounts = async () => {
-    setLoading(true);
+    if (firstRead) setLoading(true);
     try {
       const res = await settingsApi.getSocialAccounts();
-      if (res.ok && res.data) {
+      // `/api/settings/social` answers an array, and every card below looks
+      // itself up with accounts.find(). Anything else would throw during
+      // render, so it is refused here and said out loud instead.
+      if (res.ok && Array.isArray(res.data)) {
         setAccounts(res.data);
+      } else {
+        toast(res.ok ? 'Saved social handles could not be loaded.' : (res.error || 'Saved social handles could not be loaded.'), false);
       }
-    } catch (error) {
-      console.error('Failed to load social accounts:', error);
+    } catch {
+      toast('Saved social handles could not be loaded.', false);
     }
     setLoading(false);
+    setFirstRead(false);
   };
 
   const handleConnect = async (platformId: string) => {
@@ -91,7 +101,7 @@ export function SocialAccounts({ onUpdate }: SocialAccountsProps) {
     try {
       const res = await settingsApi.updateSocialAccount(platformId, editHandle.trim());
       if (res.ok) {
-        toast(`${getPlatformName(platformId)} account linked`);
+        toast(`${getPlatformName(platformId)} handle saved`);
         setEditingPlatform(null);
         setEditHandle('');
         await loadAccounts();
@@ -133,7 +143,7 @@ export function SocialAccounts({ onUpdate }: SocialAccountsProps) {
     <div className="social-accounts">
       <div className="sec-title">
         <h2>Social Accounts</h2>
-        <span className="tiny">Link your social media profiles for content creation and publishing</span>
+        <span className="tiny">Saved handles for your storefront links — nothing here is verified with the platform</span>
       </div>
 
       {loading ? (
@@ -159,11 +169,11 @@ export function SocialAccounts({ onUpdate }: SocialAccountsProps) {
                     <div className="social-name">{platform.name}</div>
                     <div className="social-status">
                       {connected ? (
-                        <span className="connected-badge">
-                          ✓ Connected
+                        <span className="connected-badge" title="Stored on your profile. Mallchain has not signed in to this platform to check the handle exists.">
+                          Saved
                         </span>
                       ) : (
-                        <span className="disconnected-badge">Not connected</span>
+                        <span className="disconnected-badge">Not saved</span>
                       )}
                     </div>
                   </div>
@@ -232,7 +242,7 @@ export function SocialAccounts({ onUpdate }: SocialAccountsProps) {
                           onClick={() => handleConnect(platform.id)}
                           disabled={connecting === platform.id}
                         >
-                          {connecting === platform.id ? 'Connecting...' : 'Connect'}
+                          {connecting === platform.id ? 'Opening…' : 'Add handle'}
                         </button>
                       )}
                     </>

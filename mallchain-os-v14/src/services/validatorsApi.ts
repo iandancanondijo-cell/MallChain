@@ -14,7 +14,9 @@ export interface ChainValidator {
   commission: number;
   apr: number;
   totalStaked: number;
-  uptime: number;
+  /** null when the chain's /cosmos/slashing signing record for this validator
+   * could not be read — "unknown", not 100 and not 0. */
+  uptime: number | null;
   logo: string;
   status: string;
 }
@@ -29,11 +31,16 @@ export interface ValidatorLeaderboardEntry {
   totalStaked: number;
   votingPower: number;
   status: string;
-  uptime: number;
-  missedBlocks: number;
+  /** null = no signing record readable for this validator, so uptime is
+   * unknown rather than perfect. */
+  uptime: number | null;
+  missedBlocks: number | null;
   jailed: boolean;
   tokens: number;
   reputationScore: number;
+  /** Which terms reputationScore was computed from — says so when uptime was
+   * missing instead of letting a 55%-uptime score read as if it counted it. */
+  reputationBasis: string;
 }
 
 export interface ValidatorApplication {
@@ -64,11 +71,19 @@ export interface ApplyPayload {
 }
 
 class ValidatorsApi {
-  async list(): Promise<ApiResult<{ validators: ChainValidator[] }>> {
+  async list(): Promise<ApiResult<{ validators: ChainValidator[]; partial?: boolean; partialReasons?: string[] }>> {
     return api.get('/api/validators/list');
   }
 
-  async leaderboard(): Promise<ApiResult<{ validators: ValidatorLeaderboardEntry[] }>> {
+  /**
+   * `partial` is the completeness of the chain reads this ranking was built
+   * from: the bonded validator set, the slashing signing records and the
+   * bonded pool are three separate paged reads, and if any of them stopped
+   * early or failed, some of the terms in every reputation score are missing
+   * from it. A ranking is not the whole truth in that case, and the page has
+   * to say so rather than rendering the rows as if nothing had.
+   */
+  async leaderboard(): Promise<ApiResult<{ validators: ValidatorLeaderboardEntry[]; partial?: boolean; partialReasons?: string[] }>> {
     return api.get('/api/validators/leaderboard');
   }
 

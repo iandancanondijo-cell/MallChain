@@ -32,21 +32,79 @@ import { authService } from './auth';
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
+/**
+ * Not every 401 means the session is gone.
+ *
+ * requireAuth answers 401 with one of `SESSION_401_CODES` when the token is
+ * missing, invalid, revoked, unknown or expired — that ends the session. But a
+ * number of *domain* handlers also answer 401 while the session is perfectly
+ * healthy, because 401 is the natural status for "the proof you supplied is
+ * wrong": a mistyped email verification code (`invalid_code`), a rejected
+ * wallet secret (`invalid_secret`, handled separately below), a wrong current
+ * password on Settings/GDPR, or a bad/expired/replayed wallet signature on the
+ * link-wallet, Mallpoints-convert and payment routes.
+ *
+ * Before this list existed, api.ts ran handle401Error() for every 401 that was
+ * not a wallet `invalid_secret`. Typing one wrong digit in an email change code
+ * therefore cleared the session and redirected the user to /auth mid-flow with
+ * "Your session has expired" — the reported bug. A domain refusal must be
+ * handed back to its caller verbatim; only a real token failure may log out.
+ */
+const SESSION_401_CODES = new Set([
+  'session_expired',
+  'missing_token',
+  'invalid_token',
+  'token_revoked',
+  'unknown_user',
+  'malformed_auth_header',
+]);
+
+/** 401 codes emitted by domain handlers whose session is not in question. */
+const DOMAIN_401_CODES = new Set(['invalid_code', 'invalid_secret']);
+
+/**
+ * Older domain handlers answer with prose only (no `code` field). These are
+ * the exact messages those routes send; matching is case-insensitive and on
+ * the trimmed string. Anything NOT listed here is still treated as a session
+ * failure, so a future requireAuth prose change keeps logging people out
+ * rather than silently stranding them.
+ */
+const DOMAIN_401_PROSE = new Set([
+  'incorrect password',
+  'current password is incorrect',
+  'a wallet signature is required to link this address',
+  'signature expired — please try again',
+  'signature already used — please sign a fresh message',
+  'invalid signature — unable to verify you control this wallet',
+  'a wallet signature is required to convert mallpoints for this address',
+  'invalid signature',
+]);
+
+/**
+ * True when a 401 is a refusal of the request's own proof rather than of the
+ * session. A code may arrive top-level (requireAuth, wallet pin) or inside
+ * `details.code` (emailManagement's `refuse()` helper). Legacy prose-only
+ * handlers are judged by exact message.
+ */
+function isDomain401(body: { code?: string; error?: string; details?: unknown } | null): boolean {
+  const details = body?.details as { code?: string } | undefined;
+  const code = body?.code || details?.code;
+  if (code) return DOMAIN_401_CODES.has(code) && !SESSION_401_CODES.has(code);
+  if (!body?.error) return false;
+  return DOMAIN_401_PROSE.has(body.error.trim().toLowerCase());
+}
+
 export interface ApiResult<T = unknown> {
   ok: boolean;
   data?: T;
   error?: string;
   code?: number;
-  /**
-   * The backend's own machine-readable error code (`{code: 'quote_stale'}`,
-   * `'wallet_locked'`, `'queued_liquidity'`, …) when a response carries one.
-   * `code` above is the HTTP status, which cannot tell two 409s apart —
-   * callers branching on a rejection reason need this instead of matching on
-   * message text.
-   */
-  serverCode?: string;
   /** Structured extra context on an error response (e.g. rule-specific fields on a 4xx) — see performRequest's errorResult below. */
   details?: unknown;
+  /** Machine-readable backend error code, kept separate from the HTTP status in `code`. */
+  serverCode?: string;
+  /** Human-readable prose for routes that answer with a machine code in `error` plus a display message (e.g. the receive-code refusals). */
+  serverMessage?: string;
   /** Present when the server answered 429 — the parsed Retry-After header (seconds) plus the failure message, so callers can surface a real countdown instead of a generic error. Requires the backend CORS `exposedHeaders` to include Retry-After. */
   rateLimit?: RateLimitInfo;
 }
@@ -100,8 +158,9 @@ class Api {
    * Problem: User clicks "Send" button twice → two identical requests sent
    * Solution: Track pending requests by cache key
    * 
-   * Maps path+method to pending promise
-   * When duplicate request comes in, returns same promise instead of making new request
+   * Maps method + path + JSON body identity to pending promise.
+   * When a duplicate request comes in, returns the same promise.
+   * Non-JSON uploads are excluded because their body cannot be compared safely.
    * 
    * Example:
    * - User clicks "Get Balance" at t=0ms
@@ -115,11 +174,16 @@ class Api {
   /**
    * Generate cache key from path and request init (for deduplication)
    * 
-   * Format: "METHOD:path"
-   * Examples: "GET:/api/wallets", "POST:/api/tx"
+   * Format: "METHOD:path[:JSON-body]"
+   * Examples: "GET:/api/wallets", "POST:/api/tx:{...}"
    */
   private getCacheKey(path: string, init?: RequestInit): string {
-    return `${init?.method || 'GET'}:${path}`;
+    const method = (init?.method || 'GET').toUpperCase();
+    // GET identity is METHOD:path. For JSON writes the body is part of the
+    // operation identity too: two credential rotations to the same endpoint
+    // are not interchangeable merely because both are POST /rotate.
+    const bodyIdentity = typeof init?.body === 'string' ? init.body : '';
+    return `${method}:${path}:${bodyIdentity}`;
   }
 
   /**
@@ -135,18 +199,21 @@ class Api {
    * - Success responses (2xx)
    */
   private async request<T>(path: string, init?: RequestInit): Promise<ApiResult<T>> {
-    // Multipart uploads must never be deduplicated: two concurrent KYC sides
-    // (or two replacements) share a path but carry different files. Returning
-    // the first promise would upload one document twice and give both slots the
-    // same reference.
-    const isFormData = typeof FormData !== 'undefined' && init?.body instanceof FormData;
+    // Task 2.5: Check if this request is already in flight (deduplication)
+    //
+    // FormData bodies are excluded from this, and they must be. The key is
+    // METHOD:path, which is a fine identity for a JSON read but a wrong one for
+    // an upload: two different files posted to the same endpoint — a user
+    // replacing their picture again while the first attempt is still in flight,
+    // or an admin picking a second proof shot — are two different requests.
+    // Collapsing them hands the second caller the *first* file's result, so the
+    // UI confirms and displays a picture it never sent.
+    const isUpload = init?.body instanceof FormData;
     const cacheKey = this.getCacheKey(path, init);
-    if (!isFormData) {
-      const pending = this.pendingRequests.get(cacheKey) as Promise<ApiResult<T>> | undefined;
-      if (pending) {
-        // Return existing promise instead of making duplicate request
-        return pending;
-      }
+    const pending = isUpload ? undefined : (this.pendingRequests.get(cacheKey) as Promise<ApiResult<T>> | undefined);
+    if (pending) {
+      // Return existing promise instead of making duplicate request
+      return pending;
     }
 
     const base = config.apiBaseUrl.replace(/\/$/, '');
@@ -154,15 +221,13 @@ class Api {
     // Create the promise and store it before awaiting
     // This ensures the promise is in the map before it resolves
     const promise = this.performRequest<T>(path, base, init);
-    if (!isFormData) this.pendingRequests.set(cacheKey, promise);
+    if (!isUpload) this.pendingRequests.set(cacheKey, promise);
 
     // Remove from cache when done (success or error)
     // This allows new requests after this one completes
-    if (!isFormData) {
-      promise.finally(() => {
-        this.pendingRequests.delete(cacheKey);
-      });
-    }
+    promise.finally(() => {
+      this.pendingRequests.delete(cacheKey);
+    });
 
     return promise;
   }
@@ -248,12 +313,55 @@ class Api {
       // Task 2.3: Handle 401 — handle401Error() clears the token, fully resets
       // the store, and navigates via the app's hash router (see errorHandler.ts).
       if (res.status === 401) {
-        handle401Error({
-          action: `accessing ${path}`,
-          endpoint: path,
-        });
+        // The body separates the kinds of 401 by its `code` field — the
+        // machine-readable half of the contract added in
+        // backend/src/middleware/requireAuth.js (handoff §4):
+        // 'session_expired' means requireAuth just armed this account's
+        // 15-minute sign-in cooldown, every other code (invalid_token,
+        // token_revoked, unknown_user, missing_token) means no cooldown
+        // exists. handle401Error mirrors the countdown only for the former.
+        //
+        // The legacy `error === 'session_expired'` string is accepted as well,
+        // and the two are the same answer because requireAuth emits both
+        // fields in that one response. Code is what a client should read — a
+        // reworded message must not silently turn cooldown mirroring off — but
+        // matching on code alone would make this bundle depend on a backend
+        // redeploy: the live API can still be the build that answers with
+        // prose only, and a user past their 30-minute session would get a
+        // login form that a too-early attempt then 423s. Prefer the code, fall
+        // back to the message, never invent a countdown.
+        const body = json as unknown as { code?: string; error?: string; cooldownMinutes?: number; details?: unknown } | null;
+        const expired = body?.code === 'session_expired'
+          || (body?.code === undefined && body?.error === 'session_expired');
+        // A wrong wallet secret, a mistyped email code, a bad password or a
+        // replayed signature is a valid 401 from a domain handler, not an
+        // expired login. Hand it back to the caller so the flow can consume its
+        // strike and show the specific error; clearing the session here would
+        // punish the user twice — and log them out mid-flow.
+        const domainRefusal = isDomain401(body);
+        if (!domainRefusal) {
+          handle401Error({
+            action: `accessing ${path}`,
+            endpoint: path,
+            sessionExpired: expired,
+            cooldownMinutes: body?.cooldownMinutes,
+          });
+        }
 
-        return { ok: false, code: 401, error: 'Session expired. Please log in again.' };
+        const serverCode = body?.code
+          || (body?.details as { code?: string } | undefined)?.code;
+        return {
+          ok: false,
+          code: 401,
+          // Session failures keep the friendly generic text (the user is being
+          // sent back to sign in anyway); a domain refusal keeps the server's
+          // own sentence, which is the one the user can act on.
+          error: domainRefusal
+            ? (body?.error || 'This request was refused.')
+            : 'Session expired. Please log in again.',
+          ...(serverCode ? { serverCode } : {}),
+          ...(body?.details !== undefined ? { details: body.details } : {}),
+        };
       }
 
       // A 403 specifically caused by a stale/missing CSRF token (rather than
@@ -284,7 +392,6 @@ class Api {
         // confirmed live on a Send broadcast failure.
         const rawError = (json as { error?: string | { message?: string } } | null)?.error;
         const errorMessage = typeof rawError === 'string' ? rawError : rawError?.message;
-        const serverCode = (json as { code?: unknown } | null)?.code;
         // 429: parse Retry-After (seconds form) so callers get the real
         // cool-down window instead of a failure-flavoured blob. The backend's
         // CORS config exposes the header (index.js exposedHeaders); when a
@@ -307,8 +414,13 @@ class Api {
           ok: false,
           code: res.status,
           error: errorMessage || `HTTP ${res.status}`,
-          ...(typeof serverCode === 'string' ? { serverCode } : {}),
           details: (json as { details?: unknown } | null)?.details,
+          ...(typeof (json as { message?: unknown } | null)?.message === 'string'
+            ? { serverMessage: (json as { message: string }).message }
+            : {}),
+          ...((json as { code?: unknown } | null)?.code && typeof (json as { code?: unknown }).code === 'string'
+            ? { serverCode: (json as { code: string }).code }
+            : {}),
           ...(rateLimit ? { rateLimit } : {}),
         };
         
@@ -316,7 +428,6 @@ class Api {
         console.warn(`[API Error] ${init?.method || 'GET'} ${path}`, {
           status: res.status,
           error: errorResult.error,
-          serverCode,
           details: errorResult.details,
         });
         
@@ -371,14 +482,19 @@ class Api {
     return this.request<T>(path, { method: 'PATCH', body: JSON.stringify(body ?? {}) });
   }
 
-  /** DELETE request helper — same contract as post(), for REST endpoints that expect DELETE. */
-  del<T = unknown>(path: string): Promise<ApiResult<T>> {
-    return this.request<T>(path, { method: 'DELETE' });
+  /**
+   * DELETE request helper — same contract as post(), for REST endpoints that
+   * expect DELETE. `body` is optional and only sent when given: express.json()
+   * parses a DELETE body fine, and endpoints like DELETE /api/community/posts/:id
+   * carry a moderation reason that has nowhere else to go.
+   */
+  del<T = unknown>(path: string, body?: unknown): Promise<ApiResult<T>> {
+    return this.request<T>(path, { method: 'DELETE', body: body === undefined ? undefined : JSON.stringify(body) });
   }
 
   /** DELETE alias — some callers prefer the full name; delegates to del(). */
-  delete<T = unknown>(path: string): Promise<ApiResult<T>> {
-    return this.del<T>(path);
+  delete<T = unknown>(path: string, body?: unknown): Promise<ApiResult<T>> {
+    return this.del<T>(path, body);
   }
 
   /**

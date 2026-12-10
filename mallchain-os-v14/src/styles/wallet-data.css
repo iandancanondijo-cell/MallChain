@@ -29,8 +29,8 @@
   overflow-y: auto;
   position: relative;
   animation: wd-slide-up 0.35s var(--ease, ease);
-  border: 1px solid var(--glass-border, rgba(255,255,255,0.08));
-  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255,255,255,0.03) inset;
+  border: 1px solid var(--glass-border, rgba(28, 24, 16, 0.10));
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(28, 24, 16, 0.045) inset;
 }
 
 @keyframes wd-fade-in {
@@ -121,10 +121,10 @@
   align-items: center;
   gap: 8px;
   padding: 16px;
-  background: var(--glass-bg, rgba(255,255,255,0.03));
+  background: var(--glass-bg, rgba(28, 24, 16, 0.045));
   backdrop-filter: blur(var(--glass-blur, 12px));
   -webkit-backdrop-filter: blur(var(--glass-blur, 12px));
-  border: 1px solid var(--glass-border, rgba(255,255,255,0.06));
+  border: 1px solid var(--glass-border, rgba(28, 24, 16, 0.075));
   border-radius: var(--radius, 10px);
   margin-top: 16px;
 }
@@ -216,7 +216,7 @@
 
 /* ========== Dark Theme Adjustments ========== */
 :root {
-  --wallet-loading-bg: var(--bg-2, rgba(255, 255, 255, 0.05));
+  --wallet-loading-bg: var(--bg-2, rgba(28, 24, 16, 0.065));
   --wallet-error-bg: rgba(var(--red-rgb, 239, 68, 68), 0.08);
   --wallet-success-bg: rgba(var(--green-rgb, 34, 197, 94), 0.08);
 }

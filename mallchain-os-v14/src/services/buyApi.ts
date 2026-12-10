@@ -5,13 +5,20 @@
  */
 import { api } from './api';
 import { type ApiResult } from './api';
+import { normalizeMarketPrices, normalizeSellPriceKes } from './marketPrice';
 
 export interface BuyConfig {
   ok: boolean;
   provider: string;
   providerMode: 'live' | 'unconfigured';
   configured: { stkPush: boolean; b2cPayout: boolean };
-  rates: { buyPriceKes: number; sellPriceKes: number };
+  rates: {
+    buyPriceKes: number;
+    sellPriceKes: number;
+    fallback: boolean;
+    /** Only 'onchain' is verified; missing or unknown provenance fails closed. */
+    source: string;
+  };
   directBuy: { locked: boolean; thresholdKes: number; reserveKes: number | null };
   chainSettlement: {
     buyCreditRoute: string;
@@ -20,88 +27,67 @@ export interface BuyConfig {
   };
 }
 
-/**
- * One line of the cash-out arithmetic, computed by the backend
- * (withdrawalQuoteService.js) and rendered verbatim. Rows live server-side on
- * purpose: the screen the user reviews and the numbers the submission is
- * checked against can then never drift apart.
- */
-export interface BreakdownRow {
-  key: string;
-  label: string;
-  value: string;
-  note?: string;
-  emphasise?: boolean;
-}
-
-/** The wallet's real capacity to fund a cash-out, straight from chain state. */
-export interface WalletCapacity {
-  address: string;
-  balanceMlcns: number;
-  lockedMlcns: number;
-  availableMlcns: number;
-  /** Largest amount whose `amount + transfer fee` still fits — the true "Max". */
-  maxSellableMlcns: number;
-  /** False while any MLCNS is vesting-locked: the module refuses every transfer out. */
-  transferable: boolean;
-  unlockTime: string | null;
-}
-
-/** Everything `buildWithdrawalBreakdown` returns — shared by preview and quote. */
-export interface WithdrawalBreakdown {
+export interface SellPreview {
   ok: boolean;
   amount: number;
+  estimatedKes: number;
   sellPriceKes: number;
-  grossKes: number;
-
-  transferFeeMlcns: number;
-  transferFeeUnits: string;
-  transferFeePercent: string;
-  totalMlcnsDebited: number;
-  gasFeeStake: string;
-
-  providerFeeKes: number;
-  netKes: number;
-  settlementCurrency: string;
-
-  wallet: WalletCapacity | null;
-  exceedsBalance: boolean;
+  fallback: boolean;
+  source: string;
+  burnPercentage: number;
+  burnAmount: number;
+  treasuryAmount: number;
+  payoutConfigured: boolean;
+  note: string;
   minimum: { ok: boolean; minimumKes: number; shortfallKes: number | null };
   rateLimit: { ok: boolean; count: number; limit: number; nextAvailableAt: string | null };
   aml: {
     required: boolean;
     thresholdKes: number;
-    /** False when this address isn't linked to a registered account — no verification is possible until it is. */
-    walletLinked: boolean | null;
+    walletLinked: boolean;
     reviewStatus: 'none' | 'pending' | 'approved' | 'rejected';
-    reviewId?: string | null;
-    ok?: boolean;
   };
-  burn: { burnPercentage: number; burnAmount: number; treasuryAmount: number; source: string };
-  burnPercentage: number;
-  burnAmount: number;
-  treasuryAmount: number;
-  liquidity: { ok: boolean; reserveKes: number | null; error: string | null; wouldQueue: boolean };
-  settlement: { mode: 'instant' | 'queued_liquidity'; label: string };
-  breakdown: BreakdownRow[];
-  fingerprint: string;
-  generatedAt: string;
-}
-
-export interface SellPreview extends WithdrawalBreakdown {
-  estimatedKes: number;
-  payoutConfigured: boolean;
-  note: string;
+  /**
+   * The pool check, in percentages. `reserveKes` is kept as a field name but
+   * no longer means the pool's size: it is the DRAWABLE amount — what is
+   * present, not already promised, and above the pool's percentage reserve
+   * floor (backend services/poolReserveService.js). Badge money is never in
+   * these figures.
+   */
+  liquidity: {
+    ok: boolean;
+    reserveKes: number | null;
+    drawableKes?: number | null;
+    drawablePct?: number | null;
+    availableKes?: number | null;
+    inflowKes?: number | null;
+    reserveFloorPct?: number | null;
+    reserveFloorKes?: number | null;
+    requestedPctOfPool?: number | null;
+    utilizationPercent?: number | null;
+    resultingFloorPct?: number | null;
+    error: string | null;
+    wouldQueue: boolean;
+  };
+  /**
+   * The 29-day wallet-age cash-out rule, decided server-side
+   * (backend/src/services/walletAgeService.js) from the moment this address
+   * was first linked to an account. Balance plays no part in it.
+   */
+  walletAge: {
+    ok: boolean;
+    code: 'wallet_age_not_met' | 'wallet_not_linked' | 'wallet_age_unverifiable' | null;
+    minimumDays: number;
+    ageDays: number | null;
+    reference: 'walletLinkedAt' | 'accountCreatedAt' | null;
+    referenceAt: string | null;
+    unlockAt: string | null;
+    walletLinked: boolean;
+  };
   /** @deprecated use liquidity.ok — kept for one release since this was read directly before the `liquidity` object existed. */
   liquidityOk: boolean;
   /** @deprecated use liquidity.error */
   liquidityError: string | null;
-}
-
-/** `POST /sell/quote` — a breakdown bound to a short-lived id that `/sell` re-verifies. */
-export interface SellQuote extends SellPreview {
-  quoteId: string | null;
-  quoteExpiresInSeconds: number | null;
 }
 
 export interface SellResult {
@@ -115,15 +101,46 @@ export interface SellResult {
   burnPercentage?: number;
   burnTxHash?: string | null;
   providerMode?: string;
-  /** Present when the withdrawal was held instead of settled immediately — see `code`. */
+  /**
+   * The two halves of a cash-out, reported separately because they fail
+   * separately: `fundsMoved` is the on-chain leg (the MALL left the wallet),
+   * `moneySent` is the KES leg (Safaricom paid the phone). After the sell
+   * broadcasts, `fundsMoved` is always true and `moneySent` is only true once
+   * the payout callback confirms delivery — so a response can honestly say
+   * "sold, not paid".
+   */
+  fundsMoved?: boolean;
+  moneySent?: boolean;
+  /** What happened to the payout: see backend/src/services/sellExecutionService.js. */
+  payoutStatus?: 'initiated' | 'held' | 'refused';
+  payoutPending?: boolean;
+  error?: string;
+  /** Present when the payout did not go out immediately — see `code`. */
   queued?: boolean;
-  code?: 'queued_liquidity';
+  code?: 'queued_liquidity' | 'payout_on_hold' | 'payout_refused';
   message?: string;
+  /**
+   * The 72-hour payment ceiling, from backend services/withdrawalSlaService.js:
+   * the instant by which a held payout is paid, re-pushed, or closed with the
+   * MLCNS still in the wallet. Nothing the platform is holding may wait past it.
+   */
+  resolveBy?: string | null;
+  maxDelayHours?: number;
+  liquidity?: {
+    drawableKes?: number | null;
+    drawablePct?: number | null;
+    availableKes?: number | null;
+    inflowKes?: number | null;
+    reserveFloorPct?: number | null;
+    reserveFloorKes?: number | null;
+    requestedPctOfPool?: number | null;
+  };
 }
 
 export interface SellStatus {
   saleId: string;
-  sellerAddress: string;
+  // null unless the caller's session owns the sale — see PaymentStatus above.
+  sellerAddress: string | null;
   amountMlcns: number;
   phone: string | null;
   status: string;
@@ -139,6 +156,28 @@ export interface SellStatus {
   payoutAmountKes: number | null;
   providerMode: string;
   createdAt: string;
+  /** The sell leg (MALL left the wallet) and the payment leg (KES arrived). */
+  sold?: boolean;
+  moneySent?: boolean;
+  withdrawalId?: string | null;
+  /**
+   * The WithdrawalRequest state, which is where the answer lives when there is
+   * no B2CPayout row yet — a payout that never started has no reference to
+   * report, and only the withdrawal says whether it is still owed.
+   */
+  withdrawalStatus?: string | null;
+  resolveBy?: string | null;
+  /**
+   * What became of the MLCNS after a payout died. `overallStatus: 'failed'` says
+   * the KES never arrived; this says whether the sold coins were signed back, so
+   * the panel can report a refund instead of a loss.
+   */
+  refund?: {
+    state: 'pending' | 'broadcast' | 'credited' | 'abandoned';
+    amountMlcns: number | null;
+    txHash: string | null;
+    refundedAt: string | null;
+  } | null;
 }
 
 export interface BuyQuote {
@@ -154,6 +193,16 @@ export interface BuyQuote {
   txHash: string | null;
   providerMode: string;
 }
+
+/**
+ * GET /status/{paymentId} is an address-keyed relay route: it answers without a
+ * session, and only returns walletAddress/phone to a caller whose linked wallet
+ * or phone matches the record. Everything else comes back null.
+ */
+export type PaymentStatus = Omit<BuyQuote, 'walletAddress' | 'phone'> & {
+  walletAddress: string | null;
+  phone: string | null;
+};
 
 export interface ReserveResult {
   ok: boolean;
@@ -183,7 +232,22 @@ export interface CreditResult {
 
 class BuyApi {
   async getConfig(): Promise<ApiResult<BuyConfig>> {
-    return api.get<BuyConfig>('/api/buy/config');
+    const res = await api.get<BuyConfig>('/api/buy/config');
+    if (!res.ok || !res.data) return res;
+    const market = normalizeMarketPrices(res.data.rates);
+    const fallback = res.data.rates?.fallback === true;
+    return {
+      ...res,
+      data: {
+        ...res.data,
+        rates: {
+          buyPriceKes: market.buyPriceKes,
+          sellPriceKes: market.sellPriceKes,
+          fallback,
+          source: typeof res.data.rates?.source === 'string' ? res.data.rates.source : 'unknown',
+        },
+      },
+    };
   }
 
   /**
@@ -213,8 +277,8 @@ class BuyApi {
     return api.post<MpesaInitiateResult>('/api/buy/mpesa', params, { 'Idempotency-Key': crypto.randomUUID() });
   }
 
-  async getStatus(paymentId: string): Promise<ApiResult<BuyQuote>> {
-    return api.get<BuyQuote>(`/api/buy/status/${paymentId}`);
+  async getStatus(paymentId: string): Promise<ApiResult<PaymentStatus>> {
+    return api.get<PaymentStatus>(`/api/buy/status/${paymentId}`);
   }
 
   /** Credit MLCNS on-chain once the reserved quote's payment is confirmed. */
@@ -226,22 +290,32 @@ class BuyApi {
    * Read-only preview for a cash-out, before the user signs anything —
    * surfaces the minimum-amount, weekly-limit, AML, and liquidity checks
    * all four rules the /sell route itself gates on, in one call.
+   *
+   * Pass `amountKes` instead of `amount` to quote in shillings: the server
+   * derives the MLCNS figure from its own verified rate, so the conversion is
+   * the same one the cash-out will settle at rather than a client-side guess.
+   * The returned `amount` is always the MLCNS amount to sign and send.
    */
-  async sellPreview(amount: number, sellerAddress?: string): Promise<ApiResult<SellPreview>> {
-    return api.get<SellPreview>('/api/buy/sell/preview', sellerAddress ? { amount, sellerAddress } : { amount });
-  }
-
-  /**
-   * The calculation the user reviews before accepting a cash-out, issued as a
-   * short-lived quote that `sell()` must carry. Unlike `sellPreview` this
-   * refuses up front an amount the chain cannot execute (a locked wallet, or
-   * an amount whose transfer fee pushes it past what the wallet can
-   * send), and it binds the numbers on screen to the numbers that get
-   * accepted — the on-chain price ticks every 100 blocks, so a bare preview
-   * could silently go stale between review and submit.
-   */
-  async sellQuote(amount: number, sellerAddress: string): Promise<ApiResult<SellQuote>> {
-    return api.post<SellQuote>('/api/buy/sell/quote', { amount, sellerAddress });
+  async sellPreview(amount: number, sellerAddress?: string, amountKes?: number): Promise<ApiResult<SellPreview>> {
+    const query: Record<string, string | number> = amountKes != null ? { amountKes } : { amount };
+    if (sellerAddress) query.sellerAddress = sellerAddress;
+    const res = await api.get<SellPreview>('/api/buy/sell/preview', query);
+    if (!res.ok || !res.data) return res;
+    const sellPriceKes = normalizeSellPriceKes(res.data.sellPriceKes);
+    const previewAmount = Number.isFinite(res.data.amount) ? res.data.amount : Number(amount);
+    return {
+      ...res,
+      data: {
+        ...res.data,
+        sellPriceKes,
+        // Keep the payout estimate and the displayed rate on the same
+        // normalized quote, even when an older server sent a raw out-of-band
+        // rate. The server re-prices and re-checks this on submission.
+        estimatedKes: previewAmount * sellPriceKes,
+        fallback: res.data.fallback === true,
+        source: typeof res.data.source === 'string' ? res.data.source : 'unknown',
+      },
+    };
   }
 
   /** Submit a client-signed MLCNS transfer to be broadcast, burned, and cashed out via M-Pesa. */
@@ -250,8 +324,6 @@ class BuyApi {
     amount: number;
     txBytes: string;
     phone: string;
-    /** From `sellQuote()`. Omitting it is still accepted (older builds), but the backend then re-runs the breakdown as a fail-closed preflight. */
-    quoteId?: string | null;
   }): Promise<ApiResult<SellResult>> {
     return api.post<SellResult>('/api/buy/sell', params);
   }

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { store } from '../../store/store';
-import { useStoreVersion, toast, fmtMoney } from '../../components/ui';
+import { useStoreVersion, toast, fmtMoney, fmtUnitPrice } from '../../components/ui';
 import { sendMallcoinTransfer, MallcoinTxError } from '../../services/mallcoinTx';
 import { receiveApi, ReceiveAmountMismatchError, type ReceiveIntentView } from '../../services/receiveApi';
 import { RateLimitError, markPinChallengeLocked } from '../../services/api';
@@ -12,10 +12,13 @@ import { useWizard } from '../../hooks/useWizard';
 import { useWalletData } from '../../hooks/useWalletData';
 import { useLivePrice } from '../../hooks/useLivePrice';
 import { useCurrencyConverter } from '../../services/currency';
-import { loadAddressBook } from '../../services/addressBookStore';
+import { AddressIdentity } from '../../components/WalletIdentity';
+import { useAddressBook } from '../../hooks/useAddressBook';
+import { RecipientPicker } from '../../components/RecipientPicker';
+import AddressScanner, { type ScannedWallet } from '../../components/AddressScanner';
 import {
   ArrowUpRight, Send, CheckCircle2, AlertTriangle, Shield,
-  ArrowRight, User, Hash, Coins, Zap, ChevronRight, ExternalLink
+  ArrowRight, User, Hash, Coins, Zap, ChevronRight, ExternalLink, QrCode
 } from 'lucide-react';
 
 const SEND_STEPS = ['recipient', 'review', 'authorize', 'broadcast'] as const;
@@ -44,7 +47,8 @@ export default function WalletSend() {
   // Live MLCNS market price (KES midpoint from the on-chain oracle, the one
   // canonical source via useLivePrice) converted into the user's display
   // currency — the Send page shows the real-world value of what's being sent.
-  const { midKes } = useLivePrice();
+  const price = useLivePrice();
+  const midKes = price.midKes;
   const toDisplay = useCurrencyConverter(st.prefs.currency);
 
   const wizard = useWizard<SendStep, SendData>({
@@ -64,6 +68,7 @@ export default function WalletSend() {
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   const [txHash, setTxHash] = useState('');
+  const [scanning, setScanning] = useState(false);
   const [gasError, setGasError] = useState(false);
   // Confirmation truth for the Sent step: what waitForConfirmation actually
   // resolved with (block height / timestamp), or that the broadcast settled
@@ -112,7 +117,7 @@ export default function WalletSend() {
 
   const validAddr = isValidMallAddress(addr);
   const max = st.balances.MALL;
-  const addressBook = useMemo(() => loadAddressBook(), []);
+  const { contacts: addressBook } = useAddressBook();
 
   // Live value of what's being inserted (amount + network fee), same
   // KES-oracle → display-currency path as the Wallet asset cards. Null
@@ -128,21 +133,64 @@ export default function WalletSend() {
   const amountDisplay = midKes !== null && Number.isFinite(amtNum) && amtNum > 0
     ? toDisplay(amtNum * midKes, 'KES')
     : null;
+  const feeDisplay = midKes !== null ? toDisplay(fee * midKes, 'KES') : null;
+  // The value box is ALWAYS rendered, so it must be able to explain WHY a fiat
+  // figure is absent. Three different things can be missing and each reads
+  // differently to the user: the price feed is still loading, the price feed
+  // failed (midKes stays null forever — useLivePrice sets error, not a value),
+  // or the price is known but the KES→display-currency FX rate has not arrived
+  // yet (only possible when the display currency is not KES).
+  const priceState: 'ready' | 'loading' | 'unavailable' =
+    midKes !== null ? 'ready' : price.loading ? 'loading' : 'unavailable';
+  const fxPending = midKes !== null && st.prefs.currency !== 'KES' && rateDisplay === null;
 
   const stepIdx = SEND_STEPS.indexOf(step);
 
   // Deep links from Receive QR codes / session links:
   // #/wallet/send?to=mall1…&amount=X opens the live network and pre-fills
   // this form. The URL always wins over whatever the persisted wizard held.
+  //
+  // A one-time receive code rides along as &scan=<token> and must be claimed
+  // before anything is pre-filled: the code is spent by its first scanner and
+  // is bound to that account, so a reload re-claims silently while a second
+  // holder of the same code gets the refusal and a blank form. The address is
+  // still typeable — what is refused is this link as a payment instruction.
+  const [scanBlocked, setScanBlocked] = useState<string | null>(null);
+
   useEffect(() => {
     const h = window.location.hash;
     const linkTo = h.match(/[?&]to=(mall1[a-z0-9]{38,58})/)?.[1];
     const linkAmt = h.match(/[?&]amount=([0-9]+(?:\.[0-9]+)?)/)?.[1];
-    if (!linkTo && !linkAmt) return;
-    const patch: Partial<SendData> = {};
-    if (linkTo) patch.addr = linkTo;
-    if (linkAmt && parseFloat(linkAmt) > 0) patch.amount = linkAmt;
-    if (Object.keys(patch).length) wizard.setData(patch);
+    const linkScan = h.match(/[?&]scan=([0-9a-f]{24})/i)?.[1] ?? null;
+    let cancelled = false;
+
+    const prefill = (patch: Partial<SendData>) => {
+      if (Object.keys(patch).length) wizard.setData(patch);
+    };
+
+    if (!linkScan) {
+      prefill({
+        ...(linkTo ? { addr: linkTo } : {}),
+        ...(linkAmt && parseFloat(linkAmt) > 0 ? { amount: linkAmt } : {}),
+      });
+      return;
+    }
+
+    receiveApi.claimCode(linkScan.toLowerCase()).then((r) => {
+      if (cancelled) return;
+      if (!r.ok) {
+        setScanBlocked(r.serverMessage || r.error || 'This payment code can no longer be used. Ask the receiver to generate a new one, or type their address.');
+        return;
+      }
+      const amt = linkAmt && parseFloat(linkAmt) > 0 ? linkAmt : r.data?.amountMlcns ? String(r.data.amountMlcns) : null;
+      prefill({
+        ...(linkTo ? { addr: linkTo } : {}),
+        ...(amt ? { amount: amt } : {}),
+      });
+    }).catch(() => {
+      if (!cancelled) setScanBlocked("The payment code could not be checked. Type the receiver's address instead.");
+    });
+    return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -172,6 +220,40 @@ export default function WalletSend() {
     wizard.next();
   };
 
+  /**
+   * A scanned code fills the same fields the deep link does, so scanning on this
+   * device and being scanned by another one reach the identical form state. The
+   * scanned recipient is still an input, not an instruction: it goes through
+   * Review (which prints the full address) and the cipher before a signature.
+   */
+  const applyScan = async (scan: ScannedWallet) => {
+    // A one-time receive code must be spent by its first scanner — the same
+    // gate the deep-link path applies — or scanning the QR inside the app
+    // would leave it reusable by whoever scans next. A bare address or an
+    // old link without &scan= stays claim-free.
+    if (scan.scanToken) {
+      try {
+        const r = await receiveApi.claimCode(scan.scanToken);
+        if (!r.ok) {
+          setScanning(false);
+          setScanBlocked(r.serverMessage || r.error || 'This payment code can no longer be used. Ask the receiver to generate a new one, or type their address.');
+          return;
+        }
+      } catch {
+        setScanning(false);
+        setScanBlocked("The payment code could not be checked. Type the receiver's address instead.");
+        return;
+      }
+    }
+    const amt = scan.amount ? parseFloat(scan.amount) : NaN;
+    wizard.setData(Number.isFinite(amt) && amt > 0 ? { addr: scan.address, amount: scan.amount! } : { addr: scan.address });
+    setScanning(false);
+    setErr('');
+    toast(Number.isFinite(amt) && amt > 0
+      ? `Recipient and ${scan.amount} MALL loaded from the code`
+      : 'Recipient loaded from the code');
+  };
+
   /** True for the backend's requireWalletOwnership 403 (send.js `wallet_not_linked`). */
   const isWalletNotLinkedError = (e: unknown): boolean =>
     e instanceof MallcoinTxError &&
@@ -188,7 +270,7 @@ export default function WalletSend() {
     store.applyTx({
       type: 'send', amount: parseFloat(amount), asset: 'MALL', kind: 'debit', to: addr, fee,
       note: `Sent ${amount} MALL to ${addr.slice(0, 10)}…`,
-      notifTitle: `Sent ${amount} MALL`, notifKind: 'tx', notifCategory: 'transactions',
+      notifTitle: `Sent ${amount} MALL`, notifKind: 'transaction', notifCategory: 'transactions',
       activityText: `Sent ${amount} MALL to ${addr.slice(0, 10)}…`,
     });
     setTxHash(result.txHash);
@@ -249,7 +331,17 @@ export default function WalletSend() {
       } else {
         const link = await authService.linkWallet(address, { mnemonic });
         if (!link.ok && link.reason !== 'pin_cancelled') {
-          console.info('[WalletSend] best-effort link skipped:', link.reason);
+          // Refusing the link does not stop this send — the broadcast is
+          // authorized by the signature, and an account that held this wallet
+          // before the verification rule keeps spending from it. What it does
+          // mean is the account never records the address, so say which of the
+          // two it was rather than logging one line for both.
+          console.info('[WalletSend] best-effort link skipped:',
+            link.reason === 'kyc_verification_required'
+              ? 'this account needs identity verification before the link can continue'
+              : link.reason === 'wallet_owner_verification_required'
+                ? 'the current wallet owner must verify before approving a cross-account link'
+                : link.reason);
         }
       }
     }
@@ -440,6 +532,19 @@ export default function WalletSend() {
       <div className="wo-card card-glow bg-gradient-card">
         {step === 'recipient' && (
           <>
+            {scanBlocked && (
+              <div
+                role="alert"
+                style={{
+                  display: 'flex', gap: 8, alignItems: 'flex-start', padding: 12, borderRadius: 10,
+                  background: 'rgba(193, 88, 77, 0.08)', border: '1px solid rgba(193, 88, 77, 0.35)',
+                  color: 'var(--red-2)', fontSize: 13, lineHeight: 1.5, marginBottom: 12,
+                }}
+              >
+                <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+                <span>{scanBlocked}</span>
+              </div>
+            )}
             <div className="field">
               <label htmlFor="send-recipient">
                 <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -453,7 +558,6 @@ export default function WalletSend() {
                 placeholder="mall1… (bech32 address)"
                 value={addr}
                 onChange={(e) => setAddr(e.target.value)}
-                list={addressBook.length > 0 ? 'send-address-book' : undefined}
                 aria-invalid={addr ? !validAddr : undefined}
                 aria-describedby="send-recipient-hint"
                 autoComplete="off"
@@ -461,12 +565,19 @@ export default function WalletSend() {
                 autoCorrect="off"
                 spellCheck={false}
               />
-              {addressBook.length > 0 && (
-                <datalist id="send-address-book">
-                  {addressBook.map((a) => (
-                    <option key={a.id} value={a.address}>{a.label}</option>
-                  ))}
-                </datalist>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setScanning(true)}
+                  style={{ gap: 6, display: 'inline-flex', alignItems: 'center' }}
+                >
+                  <QrCode size={13} /> Scan a wallet
+                </button>
+                <RecipientPicker contacts={addressBook} value={addr} onChange={setAddr} label="Choose contact" />
+              </div>
+              {scanning && (
+                <AddressScanner open={scanning} onClose={() => setScanning(false)} onScanned={applyScan} />
               )}
               <div id="send-recipient-hint">
                 {addr && !validAddr && (
@@ -510,32 +621,59 @@ export default function WalletSend() {
               >
                 <Zap size={11} style={{ marginRight: 4 }} /> Max
               </button>
-              {midKes !== null && (
-                <div className="hint" style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6, color: 'var(--txt-3)' }} role="status">
-                  <Coins size={11} style={{ color: 'var(--gold)' }} />
-                  <span>
-                    Live rate: <b>1 MALL ≈ {fmtMoney(rateDisplay!, st.prefs.currency)}</b>
-                    {amountDisplay !== null && amtNum > 0 && (
-                      <> · {amtNum} MALL ≈ <b>{fmtMoney(amountDisplay, st.prefs.currency)}</b></>
-                    )}
-                  </span>
+              <div className="wo-value-box" data-state={priceState}>
+                <div className="wo-value-top">
+                  <div className="wo-value-figure">
+                    {amountDisplay !== null
+                      ? fmtMoney(amountDisplay, st.prefs.currency)
+                      : <span className="wo-value-dash">—</span>}
+                  </div>
+                  <div className="wo-value-caption">
+                    {Number.isFinite(amtNum) && amtNum > 0
+                      ? <>real-world value of <b>{amtNum} MALL</b> at the live price</>
+                      : 'The fiat value of what you type appears here'}
+                  </div>
                 </div>
-              )}
-              {midKes === null && (
-                <div className="hint" style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6, color: 'var(--txt-3)' }}>
-                  <Coins size={11} /> loading live rate…
+                <div className="wo-value-lines">
+                  <div className="wo-value-line">
+                    <span>Live rate</span>
+                    <b>{rateDisplay !== null ? `1 MALL ≈ ${fmtUnitPrice(rateDisplay, st.prefs.currency)}` : 'not loaded'}</b>
+                  </div>
+                  <div className="wo-value-line">
+                    <span>Network fee</span>
+                    <b>
+                      {fee.toFixed(2)} MALL
+                      {feeDisplay !== null && <> ≈ {fmtUnitPrice(feeDisplay, st.prefs.currency)}</>}
+                    </b>
+                  </div>
+                  <div className="wo-value-line wo-value-line--total">
+                    <span>Total incl. fee</span>
+                    <b>
+                      {totalMlcns > 0 ? totalMlcns.toFixed(2) : '0.00'} MALL
+                      {totalDisplay !== null && <> ≈ {fmtMoney(totalDisplay, st.prefs.currency)}</>}
+                    </b>
+                  </div>
                 </div>
-              )}
-              {totalMlcns > 0 && (
-                <div className="hint" style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6 }}>
-                  <Coins size={11} style={{ color: 'var(--gold)' }} />
-                  <span>
-                    Total incl. fee: <b>{totalMlcns.toFixed(2)} MALL</b>
-                    {' · '}
-                    {totalDisplay !== null ? <>≈ <b>{fmtMoney(totalDisplay, st.prefs.currency)}</b> at live price</> : 'loading live price…'}
-                  </span>
+                <div className="wo-value-state" role="status">
+                  {priceState === 'ready' && !fxPending && (
+                    <>Midpoint of the on-chain buy/sell prices · refreshed every 30&nbsp;s.</>
+                  )}
+                  {priceState === 'ready' && fxPending && (
+                    <>Live price loaded · waiting on the KES → {st.prefs.currency} exchange rate to show fiat.</>
+                  )}
+                  {priceState === 'loading' && (
+                    <>Loading the live MALL price from the on-chain market feed…</>
+                  )}
+                  {priceState === 'unavailable' && (
+                    <>
+                      <AlertTriangle size={11} style={{ marginRight: 4, verticalAlign: -1 }} />
+                      Live price unavailable — the market feed could not be read, so no fiat figure is
+                      guessed. Token amounts stay exact; the page re-reads the feed every 30&nbsp;s and
+                      fills these figures as soon as it answers.
+                    </>
+                  )}
                 </div>
-              )}
+              </div>
             </div>
 
             <div className="field">
@@ -616,7 +754,9 @@ export default function WalletSend() {
                   <User size={13} /> To
                 </span>
                 <span className="wo-summary-value mono" style={{ fontSize: 12 }}>
-                  {addr.slice(0, 10)}…{addr.slice(-6)}
+                  {/* Who is about to be paid, when their account is public —
+                      the last chance to notice it is the wrong person. */}
+                  <AddressIdentity address={addr} label="To" size={18} />
                 </span>
               </div>
               <div className="wo-summary-row">
@@ -652,7 +792,19 @@ export default function WalletSend() {
                     <Coins size={13} /> Live rate applied
                   </span>
                   <span className="wo-summary-value">
-                    1 MALL ≈ {fmtMoney(rateDisplay!, st.prefs.currency)}
+                    1 MALL ≈ {fmtUnitPrice(rateDisplay!, st.prefs.currency)}
+                  </span>
+                </div>
+              )}
+              {midKes === null && (
+                <div className="wo-summary-row">
+                  <span className="wo-summary-label">
+                    <Coins size={13} /> Fiat value
+                  </span>
+                  <span className="wo-summary-value muted" style={{ fontWeight: 400 }}>
+                    {priceState === 'loading'
+                      ? 'price still loading — token amounts only'
+                      : 'live price unavailable — token amounts only'}
                   </span>
                 </div>
               )}

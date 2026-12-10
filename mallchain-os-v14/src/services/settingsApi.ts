@@ -22,7 +22,9 @@ export interface UserSettingsData {
   };
   security: {
     twoFactorEnabled: boolean;
-    sessionTimeout: number;
+    // null = the account has no preference and the deployment's
+    // SESSION_TTL_MIN decides. backend/src/utils/sessionPolicy.js.
+    sessionTimeout: number | null;
     loginNotifications: boolean;
     deviceManagement: boolean;
     trustedDevices: string[];
@@ -54,7 +56,20 @@ class SettingsApi {
     return unwrap(api.get('/api/settings'));
   }
 
-  async update(patch: Partial<UserSettingsData>): Promise<ApiResult<UserSettingsData>> {
+  /**
+   * `PUT /api/settings` merges per section — routes/settings.js Object.assigns
+   * each of prefs / notifications / security / privacy / display onto the stored
+   * document — and answers with the whole saved document. So a caller may send
+   * one key inside one section instead of re-sending a section it never touched,
+   * and a patch that omits a section leaves that section alone.
+   */
+  async update(patch: {
+    prefs?: Partial<UserSettingsData['prefs']>;
+    notifications?: Partial<UserSettingsData['notifications']>;
+    security?: Partial<UserSettingsData['security']>;
+    privacy?: Partial<UserSettingsData['privacy']>;
+    display?: Partial<UserSettingsData['display']>;
+  }): Promise<ApiResult<UserSettingsData>> {
     return unwrap(api.put('/api/settings', patch));
   }
 
@@ -90,7 +105,13 @@ class SettingsApi {
     return unwrap(api.put('/api/settings/contact', patch));
   }
 
-  async sendPhoneOtp(): Promise<ApiResult<{ sent: boolean; otp?: string; message: string }>> {
+  /**
+   * Asks the SMS provider to deliver a 6-digit code to the saved number.
+   * The digits never come back in this response — an earlier "dev mode" build
+   * returned them, which made phone verification a formality for anyone with
+   * the Network tab open. 503 means the provider refused; no code exists then.
+   */
+  async sendPhoneOtp(): Promise<ApiResult<{ sent: boolean; expiresAt: string; message: string }>> {
     return unwrap(api.post('/api/settings/contact/phone/send-otp', {}));
   }
 

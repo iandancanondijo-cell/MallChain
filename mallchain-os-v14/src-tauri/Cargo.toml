@@ -1,0 +1,22 @@
+[package]
+name = "mallchain"
+version = "14.0.0"
+description = "Mallchain Network desktop shell"
+authors = ["Mallchain"]
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "mallchain_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# The shell loads the canonical HTTPS origin, so no plugins are needed here.
+# Anything the product needs is a web capability, shared with the browser and
+# the installed PWA rather than reimplemented per platform.
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
