@@ -32,8 +32,18 @@ router.get('/proposal/:id/vote/:voter',
 // Minimum deposit needed to submit/activate a proposal
 router.get('/deposit-params', preventNoSQLInjection, governanceCtrl.getDepositParams);
 
+// The full rule set a vote is judged by — deposit, voting period, quorum and
+// threshold as configured on THIS chain, plus the bonded pool that turns
+// quorum into a token figure.
+router.get('/params', preventNoSQLInjection, governanceCtrl.getGovRules);
+
 // Real x/staking bonded delegation for an address — this, not the off-chain
 // MLCNS staking pool, is what determines real governance vote weight.
 router.get('/voting-power/:address', preventNoSQLInjection, governanceCtrl.getVotingPower);
+
+// Off-chain capacity governance: reviewers voting on whether the review pool
+// should grow. Mounted here because it belongs on the same page, and it is NOT
+// x/gov — see routes/reviewerCapacity.js.
+router.use('/reviewer-capacity', require('./reviewerCapacity'));
 
 module.exports = router;

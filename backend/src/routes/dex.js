@@ -11,6 +11,7 @@ const { rejectNonExecutableTx } = require('../services/chainCapability');
 // services/chainCapability.js). The swap UI computes quotes off-chain.
 const txLimiter = createLimiter({ windowMs: 60 * 1000, max: 30 });
 
+router.get('/params', preventNoSQLInjection, dexCtrl.getParams);
 router.get('/pools', preventNoSQLInjection, dexCtrl.listPools);
 router.get('/pools/:poolId', preventNoSQLInjection, dexCtrl.getPool);
 router.get('/pools/:poolId/liquidity/:address', preventNoSQLInjection, dexCtrl.getPoolLiquidity);

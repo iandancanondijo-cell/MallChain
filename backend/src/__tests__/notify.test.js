@@ -38,6 +38,17 @@ const { sendEmail } = require('../services/brevoService');
 const { sendSMS } = require('../services/brevoService');
 const { notify, notifyUser } = require('../services/notify');
 
+// services/notificationPolicy.js reads the per-user switches as
+//   UserSettings.findOne({ userId }).select('notifications contactInfo').lean()
+// so the mock has to be chainable through select(). A bare { lean } looked
+// fine while the policy read settings directly, but with select() in the
+// chain it threw inside getUserSettings, which fail-opens to null — i.e.
+// every preference test below silently ran on defaults (email on, SMS off),
+// so the "explicitly disabled" cases could never fail for the right reason.
+function settingsQuery(doc) {
+  return { select: jest.fn().mockReturnThis(), lean: jest.fn().mockResolvedValue(doc) };
+}
+
 describe('notify()', () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -89,7 +100,7 @@ describe('notifyUser()', () => {
   });
 
   test('always writes the in-app notification regardless of preferences', async () => {
-    UserSettings.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue(null) });
+    UserSettings.findOne.mockReturnValue(settingsQuery(null));
 
     await notifyUser({ _id: 'user1', email: 'a@b.com' }, { title: 'Badge earned', body: 'nice' });
 
@@ -97,7 +108,7 @@ describe('notifyUser()', () => {
   });
 
   test('sends email when badgeAlerts is enabled (or unset, defaulting on) and the user has an email', async () => {
-    UserSettings.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue(null) });
+    UserSettings.findOne.mockReturnValue(settingsQuery(null));
 
     await notifyUser({ _id: 'user1', email: 'a@b.com' }, { title: 'Badge earned', body: 'nice' });
 
@@ -109,9 +120,7 @@ describe('notifyUser()', () => {
   });
 
   test('does not send email when the user has explicitly disabled badgeAlerts for email', async () => {
-    UserSettings.findOne.mockReturnValue({
-      lean: jest.fn().mockResolvedValue({ notifications: { email: { badgeAlerts: false } } }),
-    });
+    UserSettings.findOne.mockReturnValue(settingsQuery({ notifications: { email: { badgeAlerts: false } } }));
 
     await notifyUser({ _id: 'user1', email: 'a@b.com' }, { title: 'Badge earned', body: 'nice' });
 
@@ -119,14 +128,12 @@ describe('notifyUser()', () => {
   });
 
   test('sends SMS only when explicitly enabled (defaults off, unlike email)', async () => {
-    UserSettings.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue(null) });
+    UserSettings.findOne.mockReturnValue(settingsQuery(null));
 
     await notifyUser({ _id: 'user1', phone: '254700000000' }, { title: 'Badge earned', body: 'nice' });
     expect(sendSMS).not.toHaveBeenCalled();
 
-    UserSettings.findOne.mockReturnValue({
-      lean: jest.fn().mockResolvedValue({ notifications: { sms: { badgeAlerts: true } } }),
-    });
+    UserSettings.findOne.mockReturnValue(settingsQuery({ notifications: { sms: { badgeAlerts: true } } }));
     await notifyUser({ _id: 'user1', phone: '254700000000' }, { title: 'Badge earned', body: 'nice' });
     expect(sendSMS).toHaveBeenCalledWith('254700000000', 'Mallchain: Badge earned — nice');
   });
@@ -135,6 +142,41 @@ describe('notifyUser()', () => {
     UserSettings.findOne.mockImplementation(() => { throw new Error('db down'); });
 
     await expect(notifyUser({ _id: 'user1', email: 'a@b.com' }, { title: 'X', body: 'y' })).resolves.toBeUndefined();
+  });
+
+  test('records the email it actually sent on the notification row', async () => {
+    UserSettings.findOne.mockReturnValue(settingsQuery(null));
+    sendEmail.mockResolvedValue({ success: true, messageId: 'msg-1' });
+
+    await notifyUser({ _id: 'user1', email: 'a@b.com' }, { kind: 'mines', title: 'Reviewer term ended', body: 'Stake returned' });
+
+    // Wallet-affecting notices are audited from these rows: an email that went
+    // out but is not recorded reads as "the user was never told".
+    expect(Notification.findByIdAndUpdate).toHaveBeenCalledWith('n1', {
+      channels: { email: true, sms: false, whatsapp: false, inApp: true },
+      deliveryStatus: { email: 'sent', sms: 'skipped', whatsapp: 'skipped' },
+    });
+  });
+
+  test('records a rejected send as failed instead of leaving it on the default "skipped"', async () => {
+    UserSettings.findOne.mockReturnValue(settingsQuery(null));
+    sendEmail.mockResolvedValue({ success: false, error: 'provider rejected the payload' });
+
+    await notifyUser({ _id: 'user1', email: 'a@b.com' }, { title: 'X', body: 'y' });
+
+    expect(Notification.findByIdAndUpdate).toHaveBeenCalledWith('n1', {
+      channels: { email: true, sms: false, whatsapp: false, inApp: true },
+      deliveryStatus: { email: 'failed', sms: 'skipped', whatsapp: 'skipped' },
+    });
+  });
+
+  test('leaves the row alone when no channel was attempted', async () => {
+    UserSettings.findOne.mockReturnValue(settingsQuery({ notifications: { email: { badgeAlerts: false } } }));
+
+    await notifyUser({ _id: 'user1', email: 'a@b.com' }, { title: 'X', body: 'y' });
+
+    expect(sendEmail).not.toHaveBeenCalled();
+    expect(Notification.findByIdAndUpdate).not.toHaveBeenCalled();
   });
 
   test('no-ops without throwing when user or title is missing', async () => {

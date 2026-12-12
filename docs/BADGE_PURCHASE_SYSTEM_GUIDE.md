@@ -617,14 +617,14 @@ CALLBACK_URL=https://your-domain/api/buy/mpesa/callback
 BADGE_CALLBACK_URL=https://your-domain/api/badge/mpesa/callback
 
 # Webhook security
-PAYMENT_WEBHOOK_SECRET=2ed381cc339e4b8b32934b282b3f8cf8a6d51505200a40ef99d35bec75de181c
+PAYMENT_WEBHOOK_SECRET=<redacted — live value in backend/.env, never commit>
 
 # Badge settings
 BADGE_PURCHASE_PRICE_KES=17
 BADGE_STREAK_REQUIRED_DAYS=7
 
 # Operator key for issuing badges on-chain
-OPERATOR_MNEMONIC="market repair reflect panther hobby under bar van unfair liquid hood minor lumber few order estate affair project infant remain depend loop disorder dinner"
+OPERATOR_MNEMONIC=<redacted — live value in backend/.env (VAULT_ADDR set, so it is read from Vault); this line was removed 2026-12-11 because the published value was the live issuance key>
 ALLOW_OPERATOR_MNEMONIC=true
 
 # Blockchain

@@ -2,6 +2,17 @@
 /* global require, module, process */
 const axios = require('axios')
 const { addLiquidityOnChain, removeLiquidityOnChain, toBaseUnits, getAddressFromMnemonic } = require('../services/dexTxBuilder')
+// The pool's net-margin ledger: buys in (Mallcoin + Mallpoints), settled
+// payouts out, reserve floor. Nothing here reaches back to this controller, so
+// a top-level require is cycle-free.
+const { getPoolReserveState } = require('../services/poolReserveService')
+const { initialMarketPrice, marketPriceFromCents } = require('../services/marketPriceContract')
+// Both liquidity routes are requireAdmin and carry a caller-supplied
+// `userAddress`, so the position moves for someone who is not the person
+// pressing the button. Same shape as routes/withdraw.js: resolve the holder
+// through the address blind index, then emit fire-and-forget so a notification
+// outage can never fail a committed on-chain move.
+const { userIdForAddress, emitLiquidityAdded, emitLiquidityRemoved } = require('../services/activityEvents')
 const { Console } = require('console')
 const { stdout, stderr } = require('process')
 const console = new Console(stdout, stderr)
@@ -88,10 +99,16 @@ async function fetchPoolReserves(base, poolAddress, denom0, denom1, dec0, dec1) 
 }
 
 // Reserves when no dedicated pool wallet is configured: the MLCN/KES pair
-// lives in the credited-purchase ledger, not in any bank account — MLCNS is
-// an x/mlcoin internal-ledger token (MsgTransferMallcoin never touches bank)
-// and the KES-side denom was never minted — so the pool is the sum of every
-// credited buy's real KES (M-Pesa till) + MLCNS pair.
+// lives in the purchase ledger, not in any bank account — MLCNS is an
+// x/mlcoin internal-ledger token (MsgTransferMallcoin never touches bank)
+// and the KES-side denom was never minted — so the pool is built from the
+// buys that actually landed.
+//
+// Kept as the GROSS credited-MallcoinPurchase aggregation, and deliberately
+// not widened to include Mallpoints buys or net out payouts: it is the
+// MLCNS-side reference figure the reconciliation job and its tests compare
+// against. The pool that users and every gate see is the net-margin view in
+// services/poolReserveService.js (buys in, payouts out, reserve floor).
 async function fetchLedgerPoolReserves() {
   try {
     const MallcoinPurchase = require('../models/MallcoinPurchase')
@@ -124,15 +141,14 @@ async function fetchMarketPrices() {
     const resp = await axios.get(url, { timeout: 5000 })
     const data = resp.data || {}
     const mp = data.market_price || data.marketPrice || {}
-    
-    const priceMlcn = (Number(mp.buy_price) + Number(mp.sell_price)) / 200 // Average of buy/sell, convert from cents
+    const priceMlcn = marketPriceFromCents(mp).midPriceKes
     const priceKes = 1.0 // KES is typically base unit
     
     return { priceMlcn, priceKes }
   } catch (err) {
     console.error('Failed to fetch market prices:', err.message)
     // Fallback prices
-    return { priceMlcn: 0.6, priceKes: 1.0 }
+    return { priceMlcn: initialMarketPrice().midPriceKes, priceKes: 1.0 }
   }
 }
 
@@ -148,24 +164,32 @@ async function fetchPoolsFromBlockchain() {
   try {
     const cleanBase = CHAIN_REST.replace(/\/$/, '')
 
-    // Fetch dynamic inputs from chain (or the purchase ledger when no pool
-    // wallet is configured — see fetchLedgerPoolReserves)
-    const [prices, reserves, volume24h] = await Promise.all([
+    const usePoolWallet = Boolean(POOL_ACCOUNT_ADDRESS)
+
+    // In wallet mode the reserves are bank balances and are already net (coins
+    // leave the account when they are paid out). In ledger mode the pool is the
+    // net-margin view: Mallcoin buys + Mallpoints buys in, settled payouts out,
+    // minus the reserve floor that must never be drawn.
+    const [prices, reserves, volume24h, netPool] = await Promise.all([
       fetchMarketPrices(),
-      POOL_ACCOUNT_ADDRESS
+      usePoolWallet
         ? fetchPoolReserves(cleanBase, POOL_ACCOUNT_ADDRESS, POOL_TOKEN0_DENOM, POOL_TOKEN1_DENOM, POOL_TOKEN0_DECIMALS, POOL_TOKEN1_DECIMALS)
         : fetchLedgerPoolReserves(),
-      fetchTradeVolume24h(cleanBase)
+      fetchTradeVolume24h(cleanBase),
+      usePoolWallet ? Promise.resolve(null) : getPoolReserveState(),
     ])
 
     const priceMlcn = prices.priceMlcn
     const priceKes = prices.priceKes
 
+    const reserve0 = netPool ? netPool.inflowMlcns : reserves.reserve0
+    const reserve1 = netPool ? netPool.availableKes : reserves.reserve1
+
     console.log(`[Liquidity] Prices - MLCN: ${priceMlcn}, KES: ${priceKes}`)
-    console.log(`[Liquidity] Reserves - ${POOL_TOKEN0_DENOM}: ${reserves.reserve0}, ${POOL_TOKEN1_DENOM}: ${reserves.reserve1}`)
+    console.log(`[Liquidity] Reserves - ${POOL_TOKEN0_DENOM}: ${reserve0}, ${POOL_TOKEN1_DENOM}: ${reserve1}`)
 
     // Calculate TVL dynamically
-    const tvl = calculateTVL(reserves.reserve0, reserves.reserve1, priceMlcn, priceKes)
+    const tvl = calculateTVL(reserve0, reserve1, priceMlcn, priceKes)
     console.log(`[Liquidity] Calculated TVL: ${tvl}`)
 
     const kesPool = {
@@ -173,15 +197,33 @@ async function fetchPoolsFromBlockchain() {
       name: 'MLCN/KES',
       token0: 'MLCN',
       token1: 'KES',
-      reserve0: reserves.reserve0,
-      reserve1: reserves.reserve1,
+      reserve0,
+      reserve1,
       tvl: Math.round(tvl),
       apy: LIQ_DEFAULT_APY,              // configurable until chain source exists
       volume24h: Math.round(volume24h || 0),
       fee: LIQ_DEFAULT_FEE,
-      totalLiquidity: reserves.reserve0 + reserves.reserve1,
+      totalLiquidity: reserve0 + reserve1,
       userPositions: {},
-      reserveSource: POOL_ACCOUNT_ADDRESS ? 'pool-wallet' : 'purchase-ledger',
+      reserveSource: usePoolWallet ? 'pool-wallet' : 'net-margin-ledger',
+      // GROSS side of the ledger, spelled out so nothing that means
+      // "everything ever taken in" has to infer it from reserve1 — which is
+      // net and therefore goes DOWN when users are paid (buyGateService's
+      // direct-buy lock and liquidityPoolCapService's cap are both gross
+      // cumulative thresholds by design).
+      ...(netPool ? {
+        reserve1Gross: netPool.inflowKes,
+        mallcoinInflowKes: netPool.mallcoinInflowKes,
+        mallpointsInflowKes: netPool.mallpointsInflowKes,
+        badgeInflowKesExcluded: true,
+        reserve1PaidOut: netPool.outflowKes,
+        reserve1Committed: netPool.committedKes,
+        reserveFloorPct: netPool.reserveFloorPct,
+        reserveFloorKes: netPool.reserveFloorKes,
+        drawableKes: netPool.drawableKes,
+        poolPercent: netPool.percent,
+        poolComputedAt: netPool.computedAt,
+      } : {}),
       priceMlcn,
       priceKes,
       blockchainSource: true,
@@ -193,7 +235,7 @@ async function fetchPoolsFromBlockchain() {
     console.error('[Liquidity] Fallback calculation:', err.message)
     const reserve0 = 0
     const reserve1 = 0
-    const priceMlcn = 0
+    const priceMlcn = initialMarketPrice().midPriceKes
     const priceKes = 1.0
     const tvl = 0
     const volume24h = 0
@@ -211,6 +253,11 @@ async function fetchPoolsFromBlockchain() {
       fee: 0.3,
       totalLiquidity: 0,
       userPositions: {},
+      // Fail-open here would report a healthy-looking empty pool as if it were
+      // measured. Callers that spend money must read the error state, not this.
+      reserveSource: 'unavailable',
+      unavailable: true,
+      error: err.message || String(err),
       priceMlcn,
       priceKes,
       blockchainSource: false,
@@ -339,6 +386,16 @@ async function addLiquidity(req, res) {
     }
 
     const liquidity = await addLiquidityToPool({ poolId, amount0, amount1, userAddress })
+    userIdForAddress(userAddress)
+      .then((uid) => uid && emitLiquidityAdded(uid, {
+        pool_name: liquidity.pool.name,
+        lp_amount: Number(liquidity.lpTokens).toFixed(2),
+        new_position: Number(liquidity.userPosition).toFixed(2),
+        tx_hash_short: liquidity.txHash ? String(liquidity.txHash).slice(0, 12) : 'not yet indexed',
+        eventId: `liquidity.add:${liquidity.txHash || liquidity.height}`,
+        referenceId: liquidity.txHash,
+      }))
+      .catch(() => {})
     return res.json({
       success: true,
       message: liquidity.message,
@@ -427,12 +484,23 @@ async function removeLiquidity(req, res) {
     pool.userPositions[userAddress] = Math.max(0, userLiquidity - lp)
 
     // Calculate new TVL
-    const poolTokenPrice = pool.priceMlcn || 0.6
+    const poolTokenPrice = pool.priceMlcn || initialMarketPrice().midPriceKes
     pool.tvl = Math.round((pool.reserve0 * poolTokenPrice) + pool.reserve1)
 
     const shareOfPool = pool.totalLiquidity > 0 ? (((pool.userPositions[userAddress] || 0) / pool.totalLiquidity) * 100) : 0
 
     const txHash = txResult.txHash
+
+    userIdForAddress(userAddress)
+      .then((uid) => uid && emitLiquidityRemoved(uid, {
+        pool_name: pool.name,
+        lp_amount: lp.toFixed(2),
+        new_position: (pool.userPositions[userAddress] || 0).toFixed(2),
+        tx_hash_short: txHash ? String(txHash).slice(0, 12) : 'not yet indexed',
+        eventId: `liquidity.remove:${txHash || `${userAddress}:${Date.now()}`}`,
+        referenceId: txHash,
+      }))
+      .catch(() => {})
 
     return res.json({
       success: true,
@@ -467,7 +535,7 @@ async function getUserPosition(req, res) {
 
     const lpTokens = pool.userPositions[userAddress] || 0
     const shareOfPool = pool.totalLiquidity > 0 ? ((lpTokens / pool.totalLiquidity) * 100) : 0
-    const estimatedValue = lpTokens * (pool.priceMlcn || 0.6)
+    const estimatedValue = lpTokens * (pool.priceMlcn || initialMarketPrice().midPriceKes)
 
     return res.json({
       poolId,

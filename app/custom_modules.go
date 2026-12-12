@@ -5,6 +5,7 @@ import (
 
 	storetypes "cosmossdk.io/store/types"
 
+	codectypes "github.com/cosmos/cosmos-sdk/codec/types"
 	"github.com/cosmos/cosmos-sdk/runtime"
 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 
@@ -171,4 +172,22 @@ func (app *App) registerCustomModules() error {
 	// validates its argument covers every HasGenesis-implementing module
 	// already in ModuleManager.Modules at call time.
 	return nil
+}
+
+// registerCustomModuleInterfaces registers the seven hybrid-wired modules'
+// interface implementations on a registry built by a bare depinject graph
+// (NewClientContext). That graph never runs RegisterModules — it only happens
+// on the app's own registry after appBuilder.Build() — so without this call
+// the REST gateway's AnyResolver (wired to the client context's registry in
+// server/api/server.go) and CLI tx encoding lack every Msg type these modules
+// emit: a simulate of e.g. MsgStoreCode executes fine and then dies at
+// response JSON marshal with "unable to resolve type URL ...MsgStoreCodeResponse".
+func registerCustomModuleInterfaces(registry codectypes.InterfaceRegistry) {
+	crosschainmoduletypes.RegisterInterfaces(registry)
+	dexmoduletypes.RegisterInterfaces(registry)
+	governancemoduletypes.RegisterInterfaces(registry)
+	marketplacemoduletypes.RegisterInterfaces(registry)
+	vaultmoduletypes.RegisterInterfaces(registry)
+	wasmbridgemoduletypes.RegisterInterfaces(registry)
+	wasmmoduletypes.RegisterInterfaces(registry)
 }

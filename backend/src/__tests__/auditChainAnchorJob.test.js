@@ -33,14 +33,25 @@ jest.mock('@cosmjs/stargate', () => ({
     fromString: jest.fn(() => ({})),
   },
 }));
+jest.mock('../services/poolReserveService', () => ({
+  getPoolReserveState: jest.fn(),
+}));
 
 const AuditChain = require('../models/AuditChain');
 const AnchorRegistry = require('../models/AnchorRegistry');
 const { DirectSecp256k1HdWallet } = require('@cosmjs/proto-signing');
 const { SigningStargateClient } = require('@cosmjs/stargate');
-const { runAuditChainAnchor, anchorMemo, MEMO_PREFIX } = require('../jobs/auditChainAnchor');
+const { getPoolReserveState } = require('../services/poolReserveService');
+const { runAuditChainAnchor, anchorMemo, poolReserveDigest, POOL_DIGEST_FIELDS, MEMO_PREFIX } = require('../jobs/auditChainAnchor');
 
 const HEAD = { seq: 7, entryHash: 'a'.repeat(64) };
+// Default: no pool witness (anchor rows omit the pool fields and the memo
+// stays the seq+hash-only format). The pool-witness describe below supplies
+// a state and asserts the commitment fields.
+const POOL_STATE = {
+  inflowKes: 1000, outflowKes: 200, committedKes: 50,
+  availableKes: 800, uncommittedKes: 750, drawableKes: 595,
+};
 
 function mockHead(head) {
   AuditChain.findOne.mockReturnValue({
@@ -60,6 +71,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   alreadyAnchoredRef = null;
   latestAnchorRef = null;
+  getPoolReserveState.mockResolvedValue(null);
   AnchorRegistry.findOne.mockImplementation((filter) =>
     filter === undefined
       ? { sort: () => ({ lean: async () => latestAnchorRef }) }
@@ -233,5 +245,57 @@ describe('anchor self-chain (anchorPrevHash / anchorHash)', () => {
     expect(result.ok).toBe(true);
     // Fallback insert carries the original commitment fields, no chain fields.
     expect(AnchorRegistry.create).toHaveBeenCalledWith(expect.objectContaining({ headSeq: 7, status: 'pending' }));
+  });
+});
+
+describe('pool-reserve witness (U6)', () => {
+  test('digest covers exactly the published POOL_DIGEST_FIELDS preimage', () => {
+    const digest = poolReserveDigest(POOL_STATE);
+    expect(digest).toMatch(/^[0-9a-f]{64}$/);
+    expect(digest).toBe(
+      require('crypto').createHash('sha256')
+        .update(POOL_DIGEST_FIELDS.map((k) => String(POOL_STATE[k])).join('|'))
+        .digest('hex')
+    );
+    // A rewritten pool number cannot reproduce the same witness.
+    expect(poolReserveDigest({ ...POOL_STATE, drawableKes: 999999 })).not.toBe(digest);
+  });
+
+  test('pool state present ⇒ row carries poolReserveHash + snapshot, memo commits to the witness', async () => {
+    process.env.OPERATOR_MNEMONIC = 'unit test mnemonic not real';
+    mockHead(HEAD);
+    getPoolReserveState.mockResolvedValue(POOL_STATE);
+
+    const result = await runAuditChainAnchor(new Date('2026-11-02T00:15:00Z'));
+
+    expect(result.ok).toBe(true);
+    const digest = poolReserveDigest(POOL_STATE);
+    expect(result.poolReserveHash).toBe(digest);
+    const created = AnchorRegistry.create.mock.calls[0][0];
+    expect(created.poolReserveHash).toBe(digest);
+    expect(created.poolSnapshot).toMatchObject(POOL_STATE);
+    expect(sendTokens).toHaveBeenCalledWith(
+      'mall1treasurymainaddress',
+      'mall1treasurymainaddress',
+      expect.anything(),
+      'auto',
+      `${MEMO_PREFIX} seq=7 hash=${HEAD.entryHash} pool=${digest.slice(0, 32)}`
+    );
+  });
+
+  test('pool state unavailable ⇒ anchor proceeds without the pool witness', async () => {
+    process.env.OPERATOR_MNEMONIC = 'unit test mnemonic not real';
+    mockHead(HEAD);
+    getPoolReserveState.mockRejectedValue(new Error('aggregation hung'));
+
+    const result = await runAuditChainAnchor(new Date('2026-11-02T00:15:00Z'));
+
+    expect(result.ok).toBe(true);
+    expect(result.poolReserveHash).toBeNull();
+    const created = AnchorRegistry.create.mock.calls[0][0];
+    expect(created.poolReserveHash).toBeUndefined();
+    expect(created.poolSnapshot).toBeUndefined();
+    // Memo falls back to the audit-head-only format.
+    expect(created.memo).toBe(`${MEMO_PREFIX} seq=7 hash=${HEAD.entryHash}`);
   });
 });

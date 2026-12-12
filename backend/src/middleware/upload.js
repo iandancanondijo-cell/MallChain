@@ -22,10 +22,9 @@ const KYC_MAX_BYTES = 10 * 1024 * 1024;
 const KYC_ALLOWED_MIME_TYPES = ALLOWED_MIME_TYPES;
 
 // Memory storage is intentional for KYC: the controller must inspect the
-// actual PNG/JPEG/PDF signature before anything reaches disk. The previous
-// diskStorage configuration left req.file.buffer empty, so every byte-level
-// check was silently skipped. AML/EDU/badge/proof uploads below are unrelated
-// and keep their existing storage behavior.
+// actual PNG/JPEG/PDF signature before anything reaches disk. Disk storage
+// leaves req.file.buffer empty, which silently bypasses byte-level checks.
+// AML/EDU/badge/proof uploads below are unrelated and keep their storage.
 const uploadKycDocument = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: KYC_MAX_BYTES, files: 1 },

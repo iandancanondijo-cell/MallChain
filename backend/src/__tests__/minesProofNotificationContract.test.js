@@ -30,14 +30,14 @@ jest.mock('../models/user', () => ({
   findOneAndUpdate: jest.fn(),
   findByIdAndUpdate: jest.fn().mockResolvedValue({}),
   decryptUserPii: jest.fn((u) => u),
-}));
-jest.mock('../models/TaskSubmission', () => ({
+}));jest.mock('../models/TaskSubmission', () => ({
   find: jest.fn(),
   findById: jest.fn(),
   findOne: jest.fn(),
   create: jest.fn(),
   aggregate: jest.fn(),
   findByIdAndUpdate: jest.fn(),
+  findOneAndUpdate: jest.fn(),
 }));
 jest.mock('../models/Campaign', () => ({
   find: jest.fn(),
@@ -178,7 +178,11 @@ describe('Mines proof notifications satisfy the catalogue contract', () => {
 
   test('POST /submissions/:id/reject emits mining.proof_rejected with a user-safe reason', async () => {
     User.findById.mockImplementation((id) => query({ _id: String(id), role: 'admin', banned: false }));
-    TaskSubmission.findByIdAndUpdate.mockReturnValue(query({
+    // The reject route first guards with findById(...).select('status').lean(),
+    // then settles the row with findOneAndUpdate(...).lean() — both must be
+    // chainable stubs or the route 400s before it ever emits.
+    TaskSubmission.findById.mockReturnValue(query({ _id: 'sub-9', status: 'pending' }));
+    TaskSubmission.findOneAndUpdate.mockReturnValue(query({
       _id: 'sub-9',
       miner_id: 'miner-7',
       campaign_id: 'camp-1',
@@ -205,7 +209,8 @@ describe('Mines proof notifications satisfy the catalogue contract', () => {
 
   test('POST /submissions/:id/reject still notifies with a reason when the admin note is empty', async () => {
     User.findById.mockImplementation((id) => query({ _id: String(id), role: 'admin', banned: false }));
-    TaskSubmission.findByIdAndUpdate.mockReturnValue(query({
+    TaskSubmission.findById.mockReturnValue(query({ _id: 'sub-9', status: 'pending' }));
+    TaskSubmission.findOneAndUpdate.mockReturnValue(query({
       _id: 'sub-9', miner_id: 'miner-7', campaign_id: 'camp-1', status: 'rejected',
     }));
 

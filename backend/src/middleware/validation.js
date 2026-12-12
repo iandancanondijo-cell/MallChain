@@ -179,16 +179,6 @@ const sellSchema = Joi.object({
     'any.required': 'Signed transaction bytes (txBytes) are required',
   }),
   phone: Joi.string().optional(),
-  // Issued by POST /sell/quote. Optional so the already-deployed frontend
-  // keeps working, but when present the submission must match the numbers the
-  // user actually reviewed (see withdrawalQuoteService.verifyQuote).
-  quoteId: Joi.string().hex().length(32).optional(),
-});
-
-// The pre-acceptance calculation for a cash-out — no signature involved yet.
-const sellQuoteSchema = Joi.object({
-  sellerAddress: addressSchema,
-  amount: amountSchema,
 });
 
 const buyStatusParamSchema = Joi.object({
@@ -268,7 +258,6 @@ module.exports = {
     badgeIssue: badgeIssueSchema,
     badgeStatusParam: badgeStatusParamSchema,
     sell: sellSchema,
-    sellQuote: sellQuoteSchema,
     faucetRequest: faucetRequestSchema,
     address: addressSchema,
     amount: amountSchema,

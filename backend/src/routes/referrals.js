@@ -10,6 +10,7 @@ const auth = require('../middleware/auth');
 const User = require('../models/user');
 const WalletTransaction = require('../models/WalletTransaction');
 const { syncMallPointAccount, requireWalletAddress } = require('../services/mallpointsService');
+const { emitReferralClaimed } = require('../services/activityEvents');
 
 /**
  * GET /api/referrals - Get user's referral stats
@@ -23,7 +24,14 @@ router.get('/', auth, async (req, res) => {
     }
 
     const referralData = {
-      code: user.referralCode || `MALL-${user.username || user._id}`.toUpperCase().substring(0, 15),
+      // No fallback, and that is the whole point of this line. The expression
+      // used here — `MALL-${username}` computed on the fly — produced a string
+      // that looked exactly like a real code but was never in the database, so
+      // anyone who used it to sign up credited nobody and was told nothing. A
+      // code now exists only once a wallet has been connected
+      // (authController.activateReferralCode), and `code: null` says so.
+      code: user.referralCode || null,
+      walletConnected: !!user.walletAddress,
       earned: user.referralEarnings || 0,
       count: user.referralCount || 0,
       claimed: user.referralClaimed || 0,
@@ -47,9 +55,11 @@ router.get('/code', auth, async (req, res) => {
       return res.status(404).json({ error: 'User not found' });
     }
 
-    const code = user.referralCode || `MALL-${user.username || user._id}`.toUpperCase().substring(0, 15);
-    
-    res.json({ code });
+    // Same no-invented-code rule as GET / above: a code only exists once a
+    // wallet is connected. `code: null` is the honest answer, and the frontend
+    // renders the "connect a wallet to earn your code" state from it plus
+    // walletConnected.
+    res.json({ code: user.referralCode || null, walletConnected: !!user.walletAddress });
   } catch (error) {
     logger.error('referrals', 'error fetching referral code', error);
     res.status(500).json({ error: 'Failed to fetch referral code' });
@@ -80,6 +90,7 @@ router.post('/claim', auth, async (req, res) => {
 
     // Atomically mark claimed AND credit the spendable balance
     const session = await mongoose.startSession();
+    let walletTx;
     try {
       await session.withTransaction(async () => {
         await User.findByIdAndUpdate(
@@ -87,7 +98,7 @@ router.post('/claim', auth, async (req, res) => {
           { $set: { referralClaimed: user.referralEarnings }, $inc: { mlpts_balance: unclaimed } },
           { session }
         );
-        await WalletTransaction.create(
+        [walletTx] = await WalletTransaction.create(
           [{ user_id: user._id, type: 'credit', amount: unclaimed, currency: 'MLPTS', description: 'Referral commission claimed' }],
           { session }
         );
@@ -103,6 +114,21 @@ router.post('/claim', auth, async (req, res) => {
     } finally {
       session.endSession();
     }
+
+    // The claim moved real Mallpoints and nobody told the user. The email is
+    // keyed to the WalletTransaction row so a retried request cannot send a
+    // second one, and emitted after the transaction commits so a rolled-back
+    // claim never announces itself. Hoisted to a module require and left
+    // unawaited: the money has already moved by this point, so a notification
+    // layer that cannot load must not turn a successful claim into a 500.
+    emitReferralClaimed(String(user._id), {
+      amount: unclaimed,
+      asset: 'MLPTS',
+      available_balance: (user.mlpts_balance || 0) + unclaimed,
+      reference_id: String(walletTx?._id || user._id),
+      eventId: `referral.claim:${walletTx?._id || user._id}`,
+      referenceId: String(walletTx?._id || ''),
+    }).catch(() => {});
 
     res.json({
       success: true,

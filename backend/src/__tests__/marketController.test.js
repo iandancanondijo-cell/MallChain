@@ -46,10 +46,27 @@ describe('marketController', () => {
       expect(res.json).toHaveBeenCalledTimes(1);
       const body = res.json.mock.calls[0][0];
       expect(body.market_price).toEqual(
-        expect.objectContaining({ buy_price: 1.5, sell_price: 1.6, mid: 1.55, last_update_height: 42 })
+        expect.objectContaining({ buy_price: 0.93, sell_price: 0.87, mid: 0.9, last_update_height: 42 })
       );
       expect(Array.isArray(body.history)).toBe(true);
       expect(body.aggregates).toBeTruthy();
+    });
+
+    test('clamps a legacy below-floor chain quote and recomputes the midpoint', async () => {
+      axios.get.mockResolvedValue({
+        data: { market_price: { buy_price: 11, sell_price: 10, last_update_height: 82102 } },
+      });
+      const res = mockRes();
+      await marketController.getMarketPrice({}, res);
+
+      expect(res.json.mock.calls[0][0].market_price).toEqual(
+        expect.objectContaining({ buy_price: 0.62, sell_price: 0.58, mid: 0.6, last_update_height: 82102 })
+      );
+      expect(res.json.mock.calls[0][0].market_price.raw).toEqual({
+        buy_price: 62,
+        sell_price: 58,
+        last_update_height: 82102,
+      });
     });
 
     test('502s when the chain response has no market_price', async () => {

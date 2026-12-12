@@ -4,6 +4,7 @@ import (
 	"github.com/cosmos/cosmos-sdk/codec"
 	codectypes "github.com/cosmos/cosmos-sdk/codec/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	"github.com/cosmos/cosmos-sdk/types/msgservice"
 )
 
 // RegisterCodec registers the necessary x/dex interfaces and concrete types on the provided LegacyAmino codec.
@@ -24,4 +25,7 @@ func RegisterInterfaces(registry codectypes.InterfaceRegistry) {
 		&MsgSwap{},
 		&MsgUpdateParams{},
 	)
+	// Response types must be registered or the REST gateway's AnyResolver
+	// fails marshaling simulate/tx JSON ("unable to resolve type URL ...Response").
+	msgservice.RegisterMsgServiceDesc(registry, &Msg_ServiceDesc)
 }

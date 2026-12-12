@@ -80,6 +80,52 @@ describe('buyGateService', () => {
     expect(liquidityController.fetchPoolsFromBlockchain).not.toHaveBeenCalled();
   });
 
+  test('measures the lock against the GROSS inflow, so payouts cannot re-open direct buying', async () => {
+    // The pool has taken in 600,000 KES but paid out 300,000 of it. `reserve1`
+    // is the net position and now reads below the threshold; this gate answers
+    // "has the pool ever accumulated this much", so it must still lock.
+    EconomyState.findById.mockReturnValue(leanResult(null));
+    liquidityController.fetchPoolsFromBlockchain.mockResolvedValue([
+      { id: 2, reserve1: 300000, reserve1Gross: 600000 },
+    ]);
+
+    const status = await getBuyGateStatus();
+
+    expect(status.locked).toBe(true);
+    expect(status.reserveKes).toBe(600000);
+    expect(EconomyState.findByIdAndUpdate).toHaveBeenCalledWith(
+      'singleton',
+      expect.objectContaining({ $set: expect.objectContaining({ poolKesReserveAtLock: 600000 }) }),
+      expect.objectContaining({ upsert: true })
+    );
+  });
+
+  test('a net position at the threshold that has not accumulated it yet does not lock', async () => {
+    // Guard the other direction: the gross figure is the one that counts, and
+    // a pool still below its allowance stays open even though it currently
+    // holds the same amount (nothing has been paid out yet).
+    EconomyState.findById.mockReturnValue(leanResult(null));
+    liquidityController.fetchPoolsFromBlockchain.mockResolvedValue([
+      { id: 2, reserve1: 400000, reserve1Gross: 400000 },
+    ]);
+
+    const status = await getBuyGateStatus();
+
+    expect(status.locked).toBe(false);
+    expect(EconomyState.findByIdAndUpdate).not.toHaveBeenCalled();
+  });
+
+  test('progress toward the lock is also stated as a percentage', async () => {
+    EconomyState.findById.mockReturnValue(leanResult(null));
+    liquidityController.fetchPoolsFromBlockchain.mockResolvedValue([
+      { id: 2, reserve1: 400000, reserve1Gross: 400000 },
+    ]);
+
+    const status = await getBuyGateStatus();
+
+    expect(status.percentOfThreshold).toBe(80);
+  });
+
   test('fails open (not locked) when the DB read throws', async () => {
     EconomyState.findById.mockImplementation(() => { throw new Error('mongo down'); });
 

@@ -24,7 +24,7 @@ jest.mock('../models/TaskSubmission', () => ({
   find: jest.fn(),
   findById: jest.fn(),
   create: jest.fn(),
-  exists: jest.fn(),
+  findOne: jest.fn(),
 }));
 jest.mock('../models/Campaign', () => ({
   find: jest.fn(),
@@ -79,6 +79,12 @@ function writeProof(name) {
   return filePath;
 }
 
+// The route resolves reviewer access through findOne(...).lean(), so the mock
+// has to model that two-step chain, not just a bare resolved value.
+function mockReviewerLookup(result) {
+  TaskSubmission.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue(result) });
+}
+
 describe('GET /api/mines/proof/:ref', () => {
   let app;
   const ref = 'miner-9-1700000000000-proof.png';
@@ -103,7 +109,7 @@ describe('GET /api/mines/proof/:ref', () => {
   test('requires authentication', async () => {
     const res = await request(app).get(`/api/mines/proof/${ref}`);
     expect(res.status).toBe(401);
-    expect(TaskSubmission.exists).not.toHaveBeenCalled();
+    expect(TaskSubmission.findOne).not.toHaveBeenCalled();
   });
 
   test('lets the file owner read their own proof', async () => {
@@ -111,23 +117,27 @@ describe('GET /api/mines/proof/:ref', () => {
     expect(res.status).toBe(200);
     expect(res.headers['content-type']).toMatch(/image\/png/);
     // The owner short-circuits — no reviewer lookup needed.
-    expect(TaskSubmission.exists).not.toHaveBeenCalled();
+    expect(TaskSubmission.findOne).not.toHaveBeenCalled();
   });
 
   test('lets an assigned non-admin reviewer read another user\'s proof', async () => {
     asUser('reviewer-77');
-    TaskSubmission.exists.mockResolvedValue({ _id: 'sub-1' });
+    mockReviewerLookup({ _id: 'sub-1' });
 
     const res = await request(app).get(`/api/mines/proof/${ref}`).set(authHeader('reviewer-77'));
 
     expect(res.status).toBe(200);
     expect(res.headers['content-type']).toMatch(/image\/png/);
-    expect(TaskSubmission.exists).toHaveBeenCalledWith({ proof_url: ref, assigned_validators: 'reviewer-77' });
+    expect(TaskSubmission.findOne).toHaveBeenCalledWith({
+      proof_url: ref,
+      assigned_validators: { $in: ['reviewer-77'] },
+      assignment_status: { $in: ['assigned', 'voting'] },
+    });
   });
 
   test('rejects a logged-in user the proof was never assigned to', async () => {
     asUser('stranger-1');
-    TaskSubmission.exists.mockResolvedValue(null);
+    mockReviewerLookup(null);
 
     const res = await request(app).get(`/api/mines/proof/${ref}`).set(authHeader('stranger-1'));
 
@@ -137,7 +147,7 @@ describe('GET /api/mines/proof/:ref', () => {
 
   test('fails closed when the reviewer lookup throws', async () => {
     asUser('reviewer-77');
-    TaskSubmission.exists.mockRejectedValue(new Error('db down'));
+    TaskSubmission.findOne.mockReturnValue({ lean: jest.fn().mockRejectedValue(new Error('db down')) });
 
     const res = await request(app).get(`/api/mines/proof/${ref}`).set(authHeader('reviewer-77'));
 
@@ -150,13 +160,13 @@ describe('GET /api/mines/proof/:ref', () => {
     const res = await request(app).get(`/api/mines/proof/${ref}`).set(authHeader('root-1'));
 
     expect(res.status).toBe(200);
-    expect(TaskSubmission.exists).not.toHaveBeenCalled();
+    expect(TaskSubmission.findOne).not.toHaveBeenCalled();
   });
 
   test('404s an unknown ref before any authorization work', async () => {
     const res = await request(app).get('/api/mines/proof/deadbeef-1-nope.png').set(authHeader('miner-9'));
     expect(res.status).toBe(404);
-    expect(TaskSubmission.exists).not.toHaveBeenCalled();
+    expect(TaskSubmission.findOne).not.toHaveBeenCalled();
   });
 
   test('serves only the basename — a traversal attempt cannot escape the proofs dir', async () => {

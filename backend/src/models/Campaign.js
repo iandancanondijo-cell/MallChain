@@ -16,9 +16,21 @@ const CampaignSchema = new mongoose.Schema({
   base_rate_mlpts: { type: Number, default: null },
   multiplier: { type: Number, default: 1, min: 0.5, max: 5 },
   rate_per_task: { type: Number, required: true, min: 0 },
+  // What the creator paid in at launch. `budget_remaining` is all the payout
+  // path touches, so without the funded total a participant cannot be shown
+  // "how much is left of this campaign" — and rows created before this field
+  // existed simply report no total rather than a guessed one.
+  budget_total: { type: Number, default: null, min: 0 },
   budget_remaining: { type: Number, required: true, min: 0 },
   status: { type: String, enum: ['active', 'paused', 'completed'], default: 'active' },
   completions_count: { type: Number, default: 0 },
+  // Set the first time the remaining budget can no longer cover one reward.
+  // Availability is decided from the budget itself (see
+  // services/campaignLifecycle), so this is only the owner-notice latch: it
+  // keeps the "your campaign ran out" message to exactly one per exhaustion.
+  // Status stays 'active' — funded-out is not the same as completed, and a
+  // later top-up should list the campaign again without a status change.
+  exhausted_notified_at: { type: Date, default: null },
   // Anti-abuse: how many times one user may be rewarded for this campaign,
   // and the minimum gap between their submissions to it.
   max_completions_per_user: { type: Number, default: 1, min: 1 },

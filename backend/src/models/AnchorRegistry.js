@@ -51,6 +51,28 @@ const AnchorRegistrySchema = new mongoose.Schema(
     headSeq: { type: Number, required: true },
     headHash: { type: String, required: true },
     memo: { type: String, required: true },
+    // ---- pool-reserve commitment (U6) ----
+    // The liquidity pool's drawable balance lives only in MongoDB; the audit
+    // head alone did not witness it, so a raw-DBA rewrite of the pool numbers
+    // contradicted nothing. Each anchor also commits to a SHA-256 over the
+    // canonical pool state (see jobs/auditChainAnchor.js poolReserveDigest)
+    // and stores the numbers it was computed from. null = pool state could
+    // not be computed at anchor time (then the memo simply omits `pool=`).
+    poolReserveHash: { type: String, default: null },
+    poolSnapshot: {
+      type: new mongoose.Schema(
+        {
+          inflowKes: { type: Number, default: null },
+          outflowKes: { type: Number, default: null },
+          committedKes: { type: Number, default: null },
+          availableKes: { type: Number, default: null },
+          uncommittedKes: { type: Number, default: null },
+          drawableKes: { type: Number, default: null },
+        },
+        { _id: false }
+      ),
+      default: null,
+    },
     // intent    — no signer configured: recorded + logged loudly, not on-chain yet
     // pending   — broadcast issued, confirmation not yet observed
     // confirmed — on-chain tx observed in a block

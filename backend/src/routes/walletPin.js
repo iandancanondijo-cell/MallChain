@@ -1,222 +1,122 @@
 /**
- * Wallet secret (PIN / Cipher Wall sequence) verification endpoints
- * POST /api/wallet/verify-pin - Verify the secret with rate limiting & lockout
- * Enforces server-side rate limiting for brute-force protection
+ * Wallet secret enrollment, verification, and rotation.
+ *
+ * POST /api/wallet/pin/verify-pin — compare one PIN or cipher with rate limiting
+ * POST /api/wallet/pin/set-pin     — initial enrollment, or keyless recovery
+ *                                    (recoveryEnrollment: true replaces the
+ *                                    server hash for a device that re-imports
+ *                                    its recovery phrase and holds no keys)
+ * POST /api/wallet/pin/rotate      — current-secret-proofed, versioned rotation
+ * GET  /api/wallet/pin/pin-status  — enrolled methods, active method, version
+ *
+ * Secrets never leave the device. The client sends bcrypt hashes for new
+ * credentials; only a rotation's current-secret proof is sent for comparison.
  */
 const express = require('express');
 const router = express.Router();
-const bcrypt = require('bcryptjs');
-const PinAttempt = require('../models/PinAttempt');
-const logger = require('../utils/logger');
 const { requireAuth } = require('../middleware/auth');
+const {
+  WalletProtectionError,
+  publicState,
+  enrollWalletProtection,
+  rotateWalletProtection,
+  verifyWalletSecret,
+} = require('../services/walletProtectionService');
+
+function sendResult(res, result) {
+  return res.status(result.status).json(result.body);
+}
+
+function sendError(res, error, req) {
+  if (error instanceof WalletProtectionError) {
+    return res.status(error.status).json({
+      ok: false,
+      code: error.code,
+      error: error.message,
+      ...error.details,
+    });
+  }
+  const logger = require('../utils/logger');
+  logger.error('wallet', 'Wallet protection request failed', error, {
+    userId: req.user && (req.user._id || req.user.id),
+    path: req.path,
+  });
+  return res.status(500).json({ ok: false, code: 'wallet_protection_failed', error: 'Wallet protection request failed. Please try again.' });
+}
 
 /**
- * POST /api/wallet/verify-pin
- * Verify PIN against user's stored hash with rate limiting
- * 
- * Body: { pin: string }
- * Response: { valid: bool, locked: bool, remainingTime?: number, attemptInfo?: object }
+ * Verify one enrolled secret. Body: { pin: string, method?: 'pin'|'cipher' }.
+ * When method is omitted both enrolled hashes are compared in parallel and the
+ * response names the one that matched. The user is never prompted twice.
  */
 router.post('/verify-pin', requireAuth, async (req, res) => {
-  const { pin } = req.body;
-  const userId = req.user._id || req.user.id;
-  const ipAddress = req.ip;
-
-  // Input validation
-  if (!pin || typeof pin !== 'string') {
-    return res.status(400).json({
-      ok: false,
-      error: 'PIN is required',
-    });
-  }
-
-  // Input validation. The secret is either a legacy 4-8 digit PIN or a
-  // Crypt Cipher Wall sequence (ordered glyphs: hieroglyphs, symbols,
-  // digits, letters). Both are just strings bcrypt-compared against the
-  // stored hash — the client decides which UX collects them. The 128-BYTE
-  // UTF-8 ceiling matters because bcrypt only ever reads the first 72
-  // bytes of the input; past that, client and server hashes could silently
-  // derive from different content. Glyphs are 1-4 UTF-8 bytes each, so
-  // this comfortably covers the 12-glyph maximum the wall enforces.
-  if (pin.length < 4 || pin.length > 128 || /[\r\n]/.test(pin) || Buffer.byteLength(pin, 'utf8') > 128) {
-    return res.status(400).json({
-      ok: false,
-      error: 'Invalid secret format (4-128 characters/bytes)',
-    });
-  }
-
   try {
-    // Check if user is locked out
-    const isLocked = await PinAttempt.isLocked(userId);
-    if (isLocked) {
-      const doc = await PinAttempt.findOne({ userId });
-      const remainingSeconds = doc.lockedUntil ? Math.ceil((doc.lockedUntil - Date.now()) / 1000) : 0;
-
-      logger.warn('wallet', 'PIN verification attempted while locked', {
-        userId,
-        ipAddress,
-        remainingSeconds,
-      });
-
-      return res.status(429).json({
-        ok: false,
-        error: 'Too many failed attempts. Try again later.',
-        valid: false,
-        locked: true,
-        remainingTime: remainingSeconds,
-      });
-    }
-
-    // Get user's wallet info
-    const User = require('../models/user');
-    const user = await User.findById(userId).select('+wallet.pinHash').lean();
-
-    if (!user || !user.wallet || !user.wallet.pinHash) {
-      return res.status(400).json({
-        ok: false,
-        code: 'no_pin_set',
-        error: 'No PIN set for this wallet. Use wallet setup to configure a PIN.',
-      });
-    }
-
-    // Verify PIN against hash
-    let isValid = false;
-    try {
-      isValid = await bcrypt.compare(pin, user.wallet.pinHash);
-    } catch (err) {
-      logger.error('wallet', 'bcrypt comparison failed', err, { userId });
-      return res.status(500).json({
-        ok: false,
-        error: 'PIN verification failed',
-      });
-    }
-
-    if (isValid) {
-      // Success: reset attempts
-      await PinAttempt.resetAttempts(userId);
-
-      logger.info('wallet', 'PIN verified successfully', {
-        userId,
-        ipAddress,
-      });
-
-      return res.json({
-        ok: true,
-        valid: true,
-        locked: false,
-      });
-    }
-
-    // Failed: record attempt
-    const result = await PinAttempt.recordFailedAttempt(userId);
-
-    logger.warn('wallet', 'PIN verification failed', {
-      userId,
-      ipAddress,
-      attempts: result.attempts,
-      locked: result.locked,
-    });
-
-    const attemptsRemaining = 3 - result.attempts;
-
-    return res.status(401).json({
-      ok: false,
-      error: result.locked ? 'Too many failed attempts. Account locked for 5 minutes.' : 'Incorrect PIN',
-      valid: false,
-      locked: result.locked,
-      remainingTime: result.remainingSeconds,
-      attemptsRemaining: result.locked ? 0 : Math.max(0, attemptsRemaining),
-    });
+    const result = await verifyWalletSecret(req.user._id || req.user.id, req.body || {});
+    return sendResult(res, result);
   } catch (error) {
-    logger.error('wallet', 'PIN verification error', error, { userId });
-    return res.status(500).json({
-      ok: false,
-      error: 'PIN verification failed. Please try again.',
-    });
+    return sendError(res, error, req);
   }
 });
 
 /**
- * POST /api/wallet/pin/set-pin
- * Upload (or replace) the bcrypt hash of the wallet PIN for this account.
- * The PIN itself never leaves the device — only its bcrypt hash, identical
- * to the one kept client-side in st.wallet.pinHash — so verify-pin can
- * enforce server-side rate limiting/lockout. Requires an authenticated
- * session; overwriting an existing hash is the legitimate "change PIN"
- * path (the client proves knowledge of nothing here — an attacker with a
- * hijacked session cookie already owns the account session).
- *
- * Body: { pinHash: string }  ($2a/$2b/$2y bcrypt, cost 04-15)
+ * Initial enrollment only. Body:
+ * { pinHash, method: 'pin'|'cipher', expectedVersion: 0, idempotencyKey }.
+ * An account that already has either hash must use /rotate with proof of its
+ * current secret; this endpoint can no longer overwrite a credential.
  */
 router.post('/set-pin', requireAuth, async (req, res) => {
-  const { pinHash } = req.body || {};
-  const userId = req.user._id || req.user.id;
-
-  if (typeof pinHash !== 'string' || !/^\$2[aby]\$(0[4-9]|1[0-5])\$[./A-Za-z0-9]{53}$/.test(pinHash)) {
-    return res.status(400).json({
-      ok: false,
-      error: 'pinHash must be a bcrypt hash of a 4-8 digit PIN',
-    });
-  }
-
   try {
-    const User = require('../models/user');
-    const user = await User.findById(userId);
-    if (!user) {
-      return res.status(404).json({ ok: false, error: 'user not found' });
-    }
-
-    user.wallet = user.wallet || {};
-    user.wallet.pinHash = pinHash;
-    user.markModified('wallet');
-    await user.save();
-
-    // A fresh PIN clears any stale lockout from wrong guesses on the old one.
-    await PinAttempt.resetAttempts(userId).catch(() => {});
-
-    logger.info('wallet', 'Wallet PIN hash stored', { userId, ip: req.ip });
-    return res.json({ ok: true, hasPinSet: true });
+    const result = await enrollWalletProtection(req.user._id || req.user.id, req.body || {}, req);
+    return sendResult(res, result);
   } catch (error) {
-    logger.error('wallet', 'PIN set error', error, { userId });
-    return res.status(500).json({ ok: false, error: 'Failed to store PIN' });
+    return sendError(res, error, req);
   }
 });
 
 /**
- * GET /api/wallet/pin-status
- * Check if user has PIN set and current lockout status (if any)
+ * Rotate or add a credential after proving any currently enrolled secret.
+ * Body:
+ * {
+ *   currentSecret, currentMethod, newMethod, newPinHash,
+ *   expectedVersion, idempotencyKey
+ * }
+ * The new method becomes the single active method. The other enrolled hash is
+ * retained, so the user may keep both and unlock with either one.
  */
-router.get('/pin-status', requireAuth, async (req, res) => {
-  const userId = req.user._id || req.user.id;
+router.post('/rotate', requireAuth, async (req, res) => {
+  try {
+    const result = await rotateWalletProtection(req.user._id || req.user.id, req.body || {}, req);
+    return sendResult(res, result);
+  } catch (error) {
+    return sendError(res, error, req);
+  }
+});
 
+/** Enrolled methods and version, never the hashes themselves. */
+router.get('/pin-status', requireAuth, async (req, res) => {
   try {
     const User = require('../models/user');
-    const user = await User.findById(userId).select('+wallet.pinHash').lean();
-    const hasPinSet = !!(user && user.wallet && user.wallet.pinHash);
+    const PinAttempt = require('../models/PinAttempt');
+    const userId = req.user._id || req.user.id;
+    const user = await User.findById(userId)
+      .select('+wallet.pinHash +wallet.cipherHash')
+      .lean();
+    if (!user) return res.status(404).json({ ok: false, code: 'user_not_found', error: 'User not found' });
 
     const isLocked = await PinAttempt.isLocked(userId);
     let lockStatus = null;
-    
     if (isLocked) {
       const doc = await PinAttempt.findOne({ userId });
       lockStatus = {
         locked: true,
-        remainingSeconds: Math.ceil((doc.lockedUntil - Date.now()) / 1000),
+        remainingSeconds: doc && doc.lockedUntil
+          ? Math.max(0, Math.ceil((doc.lockedUntil.getTime() - Date.now()) / 1000))
+          : 0,
       };
     }
-
-    return res.json({
-      ok: true,
-      hasPinSet,
-      locked: !!lockStatus,
-      lockStatus,
-    });
+    return res.json({ ...publicState(user), locked: !!lockStatus, lockStatus });
   } catch (error) {
-    logger.error('wallet', 'PIN status check error', error, { userId });
-    return res.status(500).json({
-      ok: false,
-      error: 'Failed to check PIN status',
-    });
+    return sendError(res, error, req);
   }
 });
 

@@ -26,6 +26,7 @@
 
 const Joi = require('joi');
 const sanitizeHtml = require('sanitize-html');
+const { normalizePhone } = require('../utils/phone');
 
 function emailOptions() {
   if (process.env.TEST_MODE === 'true') {
@@ -43,6 +44,24 @@ function emailOptions() {
 // sanitize-html needs no DOM, is pure-JS, and produces identical output to
 // the working jsdom+DOMPurify combination for every case tested.
 const SANITIZE_HTML_OPTS = { allowedTags: [], allowedAttributes: {} };
+
+// Optional phone, captured at signup when offered. This field existed on the
+// October snapshot side of the 2026-11-11 history merge and was dropped along
+// with it: with stripUnknown:true an undeclared `phone` is silently deleted,
+// so every registration lost the number and the SMS/WhatsApp channels had
+// nowhere to send (utils/phone.js itself survived with no non-test caller).
+const phoneField = Joi.string()
+  .trim()
+  .max(20)
+  .custom((value, helpers) => {
+    const normalized = normalizePhone(value);
+    if (!normalized) return helpers.error('phone.invalid');
+    return normalized;
+  })
+  .optional()
+  .messages({
+    'phone.invalid': 'Invalid phone number — use international format, e.g. +254712345678',
+  });
 
 /**
  * Task 8.6: Auth validation schemas
@@ -78,7 +97,9 @@ const authSchemas = {
       }),
     // Referral code carried in from a shared invite link. Without this field in
     // the schema stripUnknown:true silently deletes it and no referrer is ever
-    // credited (see authController.assignReferralCode).
+    // credited. What it does at signup is *attribution* only
+    // (authController.recordReferralAttribution); the code itself and the
+    // commission are a wallet-link event — authController.activateReferralCode.
     // allow('') because the signup form always sends the field — an optional
     // referral left blank arrives as "" and Joi's default string.empty rule
     // rejected the WHOLE register request with "referral code is not allowed
@@ -86,6 +107,7 @@ const authSchemas = {
     // signup). The controller's `if (referralCodeInput)` guard already treats
     // '' as "no referral", so an empty value is harmless downstream.
     referralCode: Joi.string().trim().allow('').max(64).optional(),
+    phone: phoneField,
   }),
   
   // Registration with username
@@ -112,6 +134,7 @@ const authSchemas = {
         'string.pattern.base': 'Password must contain uppercase, lowercase, and numbers',
       }),
     referralCode: Joi.string().trim().optional(),
+    phone: phoneField,
   }),
 
   // Login with email
@@ -170,6 +193,46 @@ const authSchemas = {
   // me route has no body, but declare a schema so validateInput can reject
   // any unexpected fields an attacker tries to POST/GET with.
   me: Joi.object({}).unknown(false),
+
+  // Forgot password: request a reset code by email. The controller answers a
+  // generic message whether or not the address exists (no account enumeration),
+  // so the only thing validated here is that the input is a plausible address.
+  forgotPassword: Joi.object({
+    email: Joi.string()
+      .email(emailOptions())
+      .lowercase()
+      .trim()
+      .max(255)
+      .required(),
+  }),
+
+  // Reset password: the code emailed by forgot-password plus the new password.
+  // The password rules match register exactly, so an account cannot be reset
+  // into a weaker password than it could have been created with.
+  resetPassword: Joi.object({
+    email: Joi.string()
+      .email(emailOptions())
+      .lowercase()
+      .trim()
+      .max(255)
+      .required(),
+    code: Joi.string()
+      .trim()
+      .pattern(/^\d{6}$/)
+      .required()
+      .messages({ 'string.pattern.base': 'Enter the 6-digit code from your email' }),
+    newPassword: Joi.string()
+      .min(8)
+      .max(128)
+      .pattern(/[A-Z]/)
+      .pattern(/[a-z]/)
+      .pattern(/[0-9]/)
+      .required()
+      .messages({
+        'string.min': 'Password must be at least 8 characters',
+        'string.pattern.base': 'Password must contain uppercase, lowercase, and numbers',
+      }),
+  }),
 };
 
 /**

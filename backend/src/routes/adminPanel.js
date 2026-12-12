@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const crypto = require('crypto');
 const logger = require('../utils/logger')
 const mongoose = require('mongoose');
 const User = require('../models/user');
@@ -9,13 +10,50 @@ const AnchorRegistry = require('../models/AnchorRegistry');
 const { appendAuditEvent } = require('../services/auditChainService');
 const { verifyAuditChain } = require('../services/auditChainVerify');
 const ValidatorApplication = require('../models/ValidatorApplication');
+const MinesReviewer = require('../models/MinesReviewer');
+const { allowedValidatorMap } = require('../services/validatorEligibility');
 const KYC = require('../models/kyc');
+// Referral payouts are gated on KYC verification, not wallet connection, and
+// paid exactly once per referred account — see services/referralRewards.js.
+const { creditReferrerForVerifiedKyc } = require('../services/referralRewards');
 const WithdrawalAmlReview = require('../models/WithdrawalAmlReview');
 const WithdrawalStructuringFlag = require('../models/WithdrawalStructuringFlag');
 const TaskSubmission = require('../models/TaskSubmission');
 const LiquidityReconciliation = require('../models/LiquidityReconciliation');
 const WithdrawalRequest = require('../models/WithdrawalRequest');
+// Availability and owner notice for Mines campaigns: a payout debits the
+// campaign budget, and the campaign that can no longer cover one reward has
+// to leave Discover and tell its owner. Same helper the participant routes
+// and the reviewer settle path use, so all three doors agree.
+const campaignLifecycle = require('../services/campaignLifecycle');
+// Pool accounting (net-margin reserves, percentage floors, all-time receipts)
+// and the 72-hour payment ceiling, so the treasury admin surfaces and the
+// reconcile report read the same numbers the gates read instead of a second,
+// coarser set.
+const { getPoolReserveState, getAllTimeReceipts } = require('../services/poolReserveService');
+// The one way a route tells every component about a movement that wrote no
+// ledger row of its own. Routes must not hand-call
+// poolReserveService.invalidatePoolReserveCache: that updates the pool and
+// silently leaves the buy gate, the chain mirror and the wallet room behind.
+const { announceExternalFlow, getFlowSyncHealth } = require('../services/flowSyncService');
+// The chain half of the balance picture, read from x/mlcoin's own store
+// (services/chainPositionService.js) and compared with this backend's durable
+// record of the same movements (services/balanceParityService.js). These are
+// the two halves of "everything is balanced and every component heard about it"
+// — a screen that shows only one of them can be true while the platform is
+// losing money.
+const chainPosition = require('../services/chainPositionService');
+const { runParityCheck, getLatestParity, DIRECT_TOLERANCE_BPS } = require('../services/balanceParityService');
+const ChainBalanceParity = require('../models/ChainBalanceParity');
+const FlowSyncIncident = require('../models/FlowSyncIncident');
+const {
+  describeSla,
+  enforceNow: enforceSlaNow,
+  MAX_DELAY_HOURS: MAX_WITHDRAWAL_DELAY_HOURS,
+  HELD_STATUSES: HELD_WITHDRAWAL_STATUSES,
+} = require('../services/withdrawalSlaService');
 const { initiateB2CPayout } = require('../services/b2cPayoutService');
+const { checkWalletWithdrawalAge, describeWalletAgeBlock } = require('../services/walletAgeService');
 const { requireAdmin, requireSuperAdmin } = require('../middleware/adminAuth');
 const { requireCategory, requireAnyCategory } = require('../middleware/categoryAccess');
 const activityEvents = require('../services/activityEvents');
@@ -29,6 +67,15 @@ const { invalidateCache: invalidateMaintenanceCache } = require('../middleware/m
 const Campaign = require('../models/Campaign');
 const WalletTransaction = require('../models/WalletTransaction');
 const BadgePurchase = require('../models/BadgePurchase');
+// The authoritative money documents behind the treasury deposits/payouts view:
+// a credited MallcoinPurchase is M-Pesa cash in, a successful
+// mallpoints_purchase journal row is the only durable record of Mallpoints
+// fiat (the purchase itself lives in Redis with a 10-minute TTL), and settled
+// WithdrawalRequests are the money that has actually left the till. Same
+// sources poolReserveService reads, so the admin window cannot disagree with
+// the payout gates.
+const MallcoinPurchase = require('../models/MallcoinPurchase');
+const LiquidityPoolActivity = require('../models/LiquidityPoolActivity');
 const BadgeIssuance = require('../models/BadgeIssuance');
 const BadgeDesign = require('../models/BadgeDesign');
 const { getUserBadgeInfo } = require('../services/badgeService');
@@ -37,32 +84,73 @@ const { notifyUser } = require('../services/notify');
 const { limiters } = require('../middleware/rateLimiter');
 const { blindIndex, decryptField } = require('../utils/fieldEncryption');
 const { uploadBadgeImage, BADGE_UPLOAD_DIR } = require('../middleware/upload');
-const { uploadProof, PROOFS_UPLOAD_DIR } = require('../middleware/upload');
+const { PROOFS_UPLOAD_DIR } = require('../middleware/upload');
+const { syncMallPointAccount, requireWalletAddress } = require('../services/mallpointsService');
 const fs = require('fs');
 const path = require('path');
+const { respondDriverError } = require('../utils/respondFailure');
+
+// A submission in one of these states has already been paid (or finally
+// refused) — no route may credit it again. Shared shape with
+// routes/mines.js's TERMINAL_STATUSES and services/minesReviewService.js's
+// settlement guard.
+const MINING_TERMINAL_STATUSES = ['auto_approved', 'approved', 'rejected'];
 
 const MAINTENANCE_SCOPES = ['send', 'withdraw', 'buy', 'payment', 'marketplace', 'staking', 'vault', 'key-vault', 'badge', 'dex'];
 
 // ============ BOOTSTRAP: Create first admin (only works when no admins exist) ============
-// Gated behind a one-time bootstrap token (BOOTSTRAP_TOKEN env var) so that
-// after a full admin wipe, a random scanner can't claim superadmin before the
-// real operator does. In production the env var is required; in dev/test a
-// missing token is tolerated but logged as a warning. [B7 remediation]
+//
+// This route deliberately sits above `router.use(requireAdmin)` further down —
+// it is what creates the first admin. Its only guard used to be "no admin
+// exists yet", so anyone who reached the API on a fresh deploy (or one where
+// every admin had been removed) could claim superadmin for themselves.
+//
+// Now fail-closed: an out-of-band secret must be configured server-side and
+// supplied in the request before the precondition is even evaluated.
+const BOOTSTRAP_SECRET_HEADER = 'x-bootstrap-key';
+const MIN_BOOTSTRAP_PASSWORD_LENGTH = 12;
+
+/**
+ * Resolved per request rather than at module load: operators commonly start a
+ * first boot without this variable and add it before running bootstrap.
+ */
+function configuredBootstrapSecret() {
+  if (process.env.BOOTSTRAP_SECRET_FILE) {
+    try {
+      return fs.readFileSync(process.env.BOOTSTRAP_SECRET_FILE, 'utf8').trim() || null;
+    } catch (e) {
+      // A configured-but-unreadable file is a misconfiguration, not an
+      // invitation to fall back to the env value.
+      logger.error('adminPanel', 'BOOTSTRAP_SECRET_FILE unreadable', e);
+      return null;
+    }
+  }
+  return process.env.BOOTSTRAP_SECRET || null;
+}
+
+// Both sides hashed to 32 bytes first: timingSafeEqual throws when lengths
+// differ, and throw-vs-no-match would leak the configured secret's length.
+function bootstrapSecretMatches(supplied) {
+  const expected = configuredBootstrapSecret();
+  if (!expected) return { configured: false, matches: false };
+  if (!supplied) return { configured: true, matches: false };
+
+  const a = crypto.createHash('sha256').update(String(supplied)).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
+  return { configured: true, matches: crypto.timingSafeEqual(a, b) };
+}
+
 router.post('/bootstrap', limiters.strict, async (req, res) => {
   try {
-    const bootstrapToken = process.env.BOOTSTRAP_TOKEN;
-    const suppliedToken = req.headers['x-bootstrap-token'];
-
-    if (process.env.NODE_ENV === 'production') {
-      if (!bootstrapToken) {
-        return res.status(503).json({ ok: false, error: 'Bootstrap not configured. Set BOOTSTRAP_TOKEN env var.' });
-      }
-      if (!suppliedToken || suppliedToken !== bootstrapToken) {
-        return res.status(403).json({ ok: false, error: 'Invalid or missing bootstrap token.' });
-      }
-    } else if (bootstrapToken && suppliedToken !== bootstrapToken) {
-      // Non-production: if a token IS configured, enforce it. If not configured, allow (dev convenience).
-      return res.status(403).json({ ok: false, error: 'Invalid bootstrap token.' });
+    const { configured, matches } = bootstrapSecretMatches(req.get(BOOTSTRAP_SECRET_HEADER));
+    if (!configured) {
+      // 404 rather than 403: a deployment that never enabled bootstrap should
+      // not advertise that a privileged route is here waiting for a key.
+      return res.status(404).json({ ok: false, error: 'not found' });
+    }
+    if (!matches) {
+      await AuditLog.create({ action: 'admin_bootstrap_denied', actor: req.body?.email || 'unknown', details: 'bootstrap key missing or invalid', outcome: 'failure' }).catch(() => null);
+      return res.status(403).json({ ok: false, error: 'invalid bootstrap key' });
     }
 
     const adminExists = await User.findOne({ role: { $in: ['admin', 'superadmin'] } });
@@ -70,17 +158,24 @@ router.post('/bootstrap', limiters.strict, async (req, res) => {
       return res.status(403).json({ ok: false, error: 'Admin already exists. Use normal admin auth to manage users.' });
     }
 
-    const { email, password } = req.body;
+    const { email, password } = req.body || {};
     if (!email || !password) {
       return res.status(400).json({ ok: false, error: 'email and password are required' });
     }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email))) {
+      return res.status(400).json({ ok: false, error: 'email is not valid' });
+    }
+    if (String(password).length < MIN_BOOTSTRAP_PASSWORD_LENGTH) {
+      return res.status(400).json({ ok: false, error: `password must be at least ${MIN_BOOTSTRAP_PASSWORD_LENGTH} characters` });
+    }
 
-    // findOneAndUpdate(..., {upsert: true}) here would silently overwrite
-    // the password and promote an EXISTING regular user's account the
-    // moment this endpoint's only guard (zero admins in the DB) is ever
-    // true — a fresh deploy, or every admin having been deleted — with no
-    // verification the caller controls that email. Create-only: never touch
-    // an existing user document.
+    // Create-only: never touch an existing user document. An
+    // updateOne(..., {upsert: true}) keyed on email would promote whoever
+    // registered that address the first time this endpoint's precondition
+    // (zero admins in the DB) happens to hold, with no verification that the
+    // caller controls the address. The unique index on email_blind still
+    // covers the race — the duplicate key is reported as 409 in the catch
+    // below. email is encrypted at rest, so the lookup uses the blind index.
     const existingUser = await User.findOne({ email_blind: blindIndex(email.toLowerCase().trim()) });
     if (existingUser) {
       return res.status(409).json({ ok: false, error: 'An account with this email already exists. Bootstrap only creates a brand-new superadmin account.' });
@@ -92,6 +187,14 @@ router.post('/bootstrap', limiters.strict, async (req, res) => {
     // Admin/superadmin accounts are pre-verified (kycLevel: 2) — they
     // manage KYC for other users, so showing them an "Under Review" banner
     // would be confusing and incorrect.
+    //
+    // User.create rather than the updateOne({...}, {$setOnInsert}, {upsert})
+    // the audit patch proposed: this schema encrypts email at rest in a
+    // pre('save') hook and derives email_blind there too, so a raw driver
+    // write would store plaintext with no blind index and break every
+    // email-based lookup. The remaining check-then-create window is between
+    // two callers that already hold the bootstrap secret, and a same-email
+    // collision in that window is caught as E11000 below.
     const user = await User.create({ email, password: hashedPassword, role: 'superadmin', kycLevel: 2 });
     const publicUser = user.toObject();
     delete publicUser.password;
@@ -104,6 +207,12 @@ router.post('/bootstrap', limiters.strict, async (req, res) => {
 
     return res.json({ ok: true, user: publicUser, message: 'Superadmin created successfully' });
   } catch (err) {
+    // Two bootstraps racing on the same email hit the unique index on
+    // email_blind — report the conflict, not a 500.
+    if (err && err.code === 11000) {
+      return res.status(409).json({ ok: false, error: 'An account with this email already exists.' });
+    }
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -172,6 +281,7 @@ router.get('/dashboard', requireSuperAdmin, async (req, res) => {
     await auditLog('dashboard_view', req.user, 'Admin viewed dashboard');
     return res.json({ ok: true, stats });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -217,6 +327,7 @@ router.get('/users', requireCategory('users'), async (req, res) => {
     await auditLog('users_search', req.user, { search: search || null, role: role || null, resultCount: users.length });
     return res.json({ ok: true, users, total, page: Number(page) || 0, limit: safeLimit });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -231,6 +342,7 @@ router.get('/users/:id', requireCategory('users'), async (req, res) => {
     await auditLog('user_view', req.user, { targetUserId: req.params.id, email: user.email });
     return res.json({ ok: true, user });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -262,6 +374,7 @@ router.put('/users/:id/role', requireSuperAdmin, limiters.strict, async (req, re
     notify(user._id, { kind: 'system', title: 'Account role updated', body: `Your account role is now ${role}` });
     return res.json({ ok: true, user });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -287,6 +400,7 @@ router.put('/users/:id/ban', requireCategory('users'), limiters.strict, async (r
     });
     return res.json({ ok: true, user });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -304,12 +418,118 @@ router.delete('/users/:id', requireSuperAdmin, limiters.strict, async (req, res)
     chainAudit(req, 'admin_user_delete', `user:${req.params.id}`, { email: decryptedEmail, role: user.role });
     return res.json({ ok: true, user });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
 });
 
 // ============ VALIDATOR MANAGEMENT ============
+
+// Shared with /chain/overview — one shape for every gov proposal the panel
+// surfaces, whatever the route that fetched it.
+function mapGovProposal(p) {
+  return {
+    id: p.id,
+    status: p.status,
+    title: p.title || p.messages?.[0]?.value?.title || null,
+    submitTime: p.submit_time || null,
+    votingEndTime: p.voting_end_time || null,
+    finalTallyResult: p.final_tally_result || null,
+  };
+}
+
+// One aggregated read for the Validator window: the real on-chain validator
+// set and x/gov proposals live on the chain, applications and the mines
+// reviewer pool live in Mongo. nodeMode distinguishes applicants who bonded
+// their own validator (their validatorAddress appears in the staking set)
+// from applicants who only delegated stake to someone else's operator.
+router.get('/validators/panel', requireCategory('validator'), async (req, res) => {
+  const axios = require('axios');
+  try {
+    const chainRest = (process.env.CHAIN_REST || 'http://localhost:1317').replace(/\/$/, '');
+    const { byKey } = await allowedValidatorMap();
+
+    const [valsRes, propsRes, apps, reviewers] = await Promise.all([
+      axios.get(`${chainRest}/cosmos/staking/v1beta1/validators?pagination.limit=200`, { timeout: 6000 }).catch(() => null),
+      axios.get(`${chainRest}/cosmos/gov/v1/proposals`, { timeout: 6000 }).catch(() => null),
+      ValidatorApplication.find({}).sort({ submittedAt: -1 }).limit(200).lean(),
+      MinesReviewer.find({}).sort({ mining_reputation: -1 }).limit(100).lean(),
+    ]);
+
+    const activeSet = new Set((valsRes?.data?.validators || []).map((v) => v.operator_address));
+    const chainValidators = (valsRes?.data?.validators || []).map((v) => ({
+      moniker: v.description?.moniker || 'Unknown',
+      operatorAddress: v.operator_address || '',
+      consensusAddress: v.consensus_pubkey?.key || '',
+      status: v.status || '',
+      tokens: v.tokens || '0',
+      delegatorShares: v.delegator_shares || '0',
+      commission: v.commission?.commission_rates?.rate || '0',
+      commissionMaxRate: v.commission?.commission_rates?.max_rate || '0',
+      jailed: !!v.jailed,
+      minSelfDelegation: v.min_self_delegation || '0',
+    }));
+
+    // One delegations probe per application with no validatorAddress: an
+    // applicant who delegated stake to another operator shows up here, which
+    // is the "delegated instead of running a node" answer. Failures read as 0
+    // so a dead REST endpoint cannot hide the rest of the panel.
+    const delegationCounts = new Map();
+    await Promise.all(apps
+      .filter((a) => !a.validatorAddress && a.applicantAddress)
+      .map(async (a) => {
+        const r = await axios.get(`${chainRest}/cosmos/staking/v1beta1/delegations/${encodeURIComponent(a.applicantAddress)}`, { timeout: 4000 }).catch(() => null);
+        delegationCounts.set(a.applicantAddress, (r?.data?.delegation_responses || []).length);
+      }));
+
+    const applications = apps.map((a) => {
+      const bonded = a.validatorAddress ? activeSet.has(a.validatorAddress) : false;
+      const delegations = delegationCounts.get(a.applicantAddress) || 0;
+      const nodeMode = bonded
+        ? 'own-node'
+        : a.validatorAddress ? 'own-node (not bonded)'
+          : delegations > 0 ? 'delegated' : 'no chain footprint';
+      return { ...a, onChainBonded: bonded, delegationsCount: delegations, nodeMode };
+    });
+
+    const proposals = (propsRes?.data?.proposals || []).map(mapGovProposal);
+
+    const reviewersOut = reviewers.map((r) => ({
+      moniker: r.moniker || byKey.get(String(r.validator_id))?.moniker || 'Unknown',
+      email: r.email || '',
+      stakedAmount: r.stakedAmount || 0,
+      stakeStatus: r.stakeStatus || 'unstaked',
+      totalSlashed: r.totalSlashed || 0,
+      missedVoteStreak: r.missedVoteStreak || 0,
+      tasksAssigned: r.tasks_assigned || 0,
+      tasksVoted: r.tasks_voted || 0,
+      tasksApproved: r.tasks_approved || 0,
+      tasksRejected: r.tasks_rejected || 0,
+      approvalRate: r.approval_rate || 0,
+      responseRate: r.response_rate || 0,
+      miningReputation: r.mining_reputation || 50,
+      totalEarnings: r.total_earnings || 0,
+      lastVoteAt: r.last_vote_at || null,
+      lastAssignedAt: r.last_assigned_at || null,
+      approvedApplication: byKey.has(String(r.validator_id)),
+    }));
+
+    return res.json({
+      ok: true,
+      chainValidators,
+      proposals,
+      applications,
+      reviewers: reviewersOut,
+      chainReachable: valsRes !== null,
+    });
+  } catch (err) {
+    if (respondDriverError(res, err)) return;
+    logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
+    return res.status(500).json({ ok: false, error: 'internal error' });
+  }
+});
+
 router.get('/validators/applications', requireCategory('validator'), async (req, res) => {
   try {
     const { status, page = 0, limit = 50 } = req.query;
@@ -326,6 +546,7 @@ router.get('/validators/applications', requireCategory('validator'), async (req,
 
     return res.json({ ok: true, applications, total });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -356,6 +577,7 @@ router.post('/validators/applications/:id/review', requireCategory('validator'),
     chainAudit(req, 'admin_validator_review', `validatorApplication:${req.params.id}`, { action, applicantAddress: application.applicantAddress });
     return res.json({ ok: true, application });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -391,6 +613,7 @@ router.get('/kyc/pending', requireCategory('kyc'), async (req, res) => {
     await auditLog('kyc_pending_view', req.user, { resultCount: submissions.length });
     return res.json({ ok: true, submissions, total });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -422,6 +645,7 @@ router.get('/kyc/reviewed', requireCategory('kyc'), async (req, res) => {
     await auditLog('kyc_reviewed_view', req.user, { resultCount: submissions.length });
     return res.json({ ok: true, submissions, total, page: Number(page) || 0, limit: safeLimit });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -460,6 +684,7 @@ router.get('/kyc/user/:userId', requireCategory('kyc'), async (req, res) => {
       aml: { total: amlRecords.length, pending: amlRecords.filter((r) => r.status === 'pending').length },
     });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -467,29 +692,9 @@ router.get('/kyc/user/:userId', requireCategory('kyc'), async (req, res) => {
 
 router.post('/kyc/:id/review', requireCategory('kyc'), limiters.strict, async (req, res) => {
   try {
-    const { action, notes, screenshotRef } = req.body;
+    const { action, notes } = req.body;
     if (!['approved', 'rejected'].includes(action)) {
       return res.status(400).json({ ok: false, error: 'action must be approved or rejected' });
-    }
-
-    // Screenshot proof of the admin's decision (their terminal/dashboard
-    // capture at review time) is mandatory for KYC — without it a review
-    // is a word-against-record between admin and applicant, which fails
-    // a compliance audit. Reject with 400 and a clear message; the
-    // frontend surfaces a file-picker so admins have no reason to omit
-    // it. We additionally require the file to physically exist in
-    // PROOFS_UPLOAD_DIR and carry this admin's userId prefix, so a
-    // crafted string can't impersonate an uploaded screenshot.
-    const adminId = req.user?._id || req.user?.id;
-    if (!screenshotRef || typeof screenshotRef !== 'string') {
-      return res.status(400).json({ ok: false, error: 'screenshotRef is required — upload the review screenshot via /api/admin/proof first' });
-    }
-    const safeName = path.basename(screenshotRef);
-    if (!safeName.startsWith(`${adminId}-`)) {
-      return res.status(400).json({ ok: false, error: 'screenshotRef was not uploaded by this admin account' });
-    }
-    if (!fs.existsSync(path.join(PROOFS_UPLOAD_DIR, safeName))) {
-      return res.status(400).json({ ok: false, error: 'screenshotRef not found on disk — re-upload via /api/admin/proof' });
     }
 
     const kyc = await KYC.findById(req.params.id);
@@ -499,14 +704,14 @@ router.post('/kyc/:id/review', requireCategory('kyc'), limiters.strict, async (r
     kyc.reviewedAt = new Date();
     kyc.reviewedBy = req.user._id;
     kyc.notes = notes || '';
-    // Persist the screenshot filename (not a URL) — the review-screenshot
-    // route streams it back after re-checking the adminId prefix, matching
-    // the KYC-document pattern.
-    kyc.reviewedScreenshotRef = safeName;
     await kyc.save();
 
     if (action === 'approved') {
       await User.findByIdAndUpdate(kyc.userId, { kycLevel: 2 });
+      // Now that this account is verified, pay their referrer — exactly once,
+      // and only now (services/referralRewards.js). Best-effort: a failed
+      // payout must not fail the approval, so the service logs and swallows.
+      await creditReferrerForVerifiedKyc(kyc.userId);
       // Template security.kyc_approved requires `kyc_level` — passing only
       // kycId made dispatchEvent reject the event ("Missing required
       // fields") so users were never told their KYC passed.
@@ -526,10 +731,11 @@ router.post('/kyc/:id/review', requireCategory('kyc'), limiters.strict, async (r
       }).catch((err) => logger.warn('adminPanel', 'KYC rejection notification dispatch failed', { error: err.message }));
     }
 
-    await auditLog('kyc_review', req.user, { kycId: req.params.id, action, applicantId: String(kyc.userId), screenshotRef: safeName });
-    chainAudit(req, 'admin_kyc_review', `kyc:${req.params.id}`, { action, applicantId: String(kyc.userId), screenshotRef: safeName });
+    await auditLog('kyc_review', req.user, { kycId: req.params.id, action, applicantId: String(kyc.userId) });
+    chainAudit(req, 'admin_kyc_review', `kyc:${req.params.id}`, { action, applicantId: String(kyc.userId) });
     return res.json({ ok: true, kyc });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -561,6 +767,7 @@ router.get('/aml-reviews/pending', requireCategory('kyc'), async (req, res) => {
     await auditLog('aml_pending_view', req.user, { resultCount: reviews.length });
     return res.json({ ok: true, reviews, total });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -591,6 +798,7 @@ router.get('/aml-reviews/reviewed', requireCategory('kyc'), async (req, res) => 
     await auditLog('aml_reviewed_view', req.user, { resultCount: reviews.length });
     return res.json({ ok: true, reviews, total, page: Number(page) || 0, limit: safeLimit });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -630,6 +838,7 @@ router.post('/aml-reviews/:id/review', requireCategory('kyc'), limiters.strict, 
     chainAudit(req, 'admin_aml_review', `amlReview:${req.params.id}`, { action, userId: String(review.userId) });
     return res.json({ ok: true, review: WithdrawalAmlReview.decryptAmlPii(review) });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -660,6 +869,7 @@ router.get('/structuring-flags', requireAnyCategory(['treasury', 'kyc']), async 
 
     return res.json({ ok: true, flags, total });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -682,6 +892,7 @@ router.post('/structuring-flags/:id/acknowledge', requireAnyCategory(['treasury'
     chainAudit(req, 'admin_structuring_flag_acknowledge', `structuringFlag:${req.params.id}`, { walletAddress: flag.walletAddress });
     return res.json({ ok: true, flag });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -828,16 +1039,221 @@ router.get('/treasury/ledger', requireCategory('treasury'), async (req, res) => 
   }
 });
 
-router.get('/treasury/metrics', requireCategory('treasury'), async (_req, res) => {
-  try {
-    const totals = await TreasuryLedger.aggregate([
-      { $group: { _id: { activity: '$activity', direction: '$direction' }, totalAmount: { $sum: '$amount' }, count: { $sum: 1 } } },
-      { $project: { activity: '$_id.activity', direction: '$_id.direction', totalAmount: 1, count: 1, _id: 0 } },
+// --- treasury deposits & payouts --------------------------------------------
+// The TreasuryLedger enum is written only by the burn services, so "inflow"
+// summed from it is always 0 — that is why the old metrics response reported
+// an empty treasury while the platform took in real M-Pesa money. Deposits
+// and payouts are therefore read from the same authoritative documents the
+// payout gates use (see the import comment and services/poolReserveService.js):
+//   deposits   = MallcoinPurchase 'credited' + mallpoints_purchase journal
+//                rows + paid badge fees (badge fees are treasury receipts,
+//                though poolReserveService keeps them out of the liquidity pool)
+//   payouts    = WithdrawalRequest 'completed' — money that actually left
+//   committed  = WithdrawalRequest 'payout_initiated' — promised, not settled
+// All windows and series are UTC so a bucket boundary is the same instant no
+// matter where this process runs; every window carries its exact `since`.
+
+const TREASURY_BADGE_PAID_STATUSES = ['confirmed', 'awaiting_admin', 'processing', 'issued'];
+const TREASURY_WINDOW_KEYS = ['day', 'week', 'month', 'year'];
+
+function treasuryRound(n) {
+  const v = Number(n);
+  return Number.isFinite(v) ? Math.round(v * 100) / 100 : 0;
+}
+
+function treasuryWindowStarts(now = new Date()) {
+  const day = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const week = new Date(day);
+  week.setUTCDate(week.getUTCDate() - ((week.getUTCDay() + 6) % 7));
+  return {
+    day,
+    week,
+    month: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)),
+    year: new Date(Date.UTC(now.getUTCFullYear(), 0, 1)),
+  };
+}
+
+function treasurySeriesSince(granularity, periods, now = new Date()) {
+  if (granularity === 'day') {
+    const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    start.setUTCDate(start.getUTCDate() - (periods - 1));
+    return start;
+  }
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - (periods - 1), 1));
+}
+
+function treasurySeriesKeys(granularity, periods, now = new Date()) {
+  const keys = [];
+  if (granularity === 'day') {
+    const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    for (let i = periods - 1; i >= 0; i -= 1) {
+      const d = new Date(start);
+      d.setUTCDate(d.getUTCDate() - i);
+      keys.push(d.toISOString().slice(0, 10));
+    }
+    return keys;
+  }
+  for (let i = periods - 1; i >= 0; i -= 1) {
+    const m = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1));
+    keys.push(`${m.getUTCFullYear()}-${String(m.getUTCMonth() + 1).padStart(2, '0')}`);
+  }
+  return keys;
+}
+
+// One deposits snapshot over [since, ∞); `since = null` means all time.
+// Badges are reported as their own line so including them in the total is a
+// visible choice, not something a reader has to discover.
+async function treasuryDepositBucket(since) {
+  const dateMatch = since ? { createdAt: { $gte: since } } : {};
+  const [mlcns, mlpts, badge] = await Promise.all([
+    MallcoinPurchase.aggregate([
+      { $match: { ...dateMatch, status: 'credited' } },
+      { $group: { _id: null, kes: { $sum: '$fiatAmount' }, mlcns: { $sum: '$amount' }, count: { $sum: 1 } } },
+    ]),
+    LiquidityPoolActivity.aggregate([
+      { $match: { ...dateMatch, flow: 'mallpoints_purchase', status: 'success' } },
+      { $group: { _id: null, kes: { $sum: '$fiatAmount' }, count: { $sum: 1 } } },
+    ]),
+    BadgePurchase.aggregate([
+      { $match: { ...dateMatch, status: { $in: TREASURY_BADGE_PAID_STATUSES } } },
+      { $group: { _id: null, kes: { $sum: '$fiatAmount' }, count: { $sum: 1 } } },
+    ]),
+  ]);
+  const mallcoinKes = treasuryRound(mlcns[0]?.kes);
+  const mallpointsKes = treasuryRound(mlpts[0]?.kes);
+  const badgeKes = treasuryRound(badge[0]?.kes);
+  return {
+    mallcoinKes,
+    mallcoinMlcns: treasuryRound(mlcns[0]?.mlcns),
+    mallcoinCount: mlcns[0]?.count || 0,
+    mallpointsKes,
+    mallpointsCount: mlpts[0]?.count || 0,
+    badgeKes,
+    badgeCount: badge[0]?.count || 0,
+    totalKes: treasuryRound(mallcoinKes + mallpointsKes + badgeKes),
+  };
+}
+
+// WithdrawalRequest rows carry no dedicated completedAt; updatedAt is written
+// by the same save() that flips status to 'completed', so it is the settle
+// instant. A later post-completion save would move the row to a later bucket —
+// it can never double-count or vanish.
+async function treasuryWithdrawalBucket(since) {
+  const dateMatch = since ? { updatedAt: { $gte: since } } : {};
+  const [settled, committed] = await Promise.all([
+    WithdrawalRequest.aggregate([
+      { $match: { ...dateMatch, status: 'completed' } },
+      { $group: { _id: null, kes: { $sum: '$amountKes' }, mlcns: { $sum: '$amountMlcns' }, count: { $sum: 1 } } },
+    ]),
+    WithdrawalRequest.aggregate([
+      { $match: { ...dateMatch, status: 'payout_initiated' } },
+      { $group: { _id: null, kes: { $sum: '$amountKes' }, mlcns: { $sum: '$amountMlcns' }, count: { $sum: 1 } } },
+    ]),
+  ]);
+  return {
+    kes: treasuryRound(settled[0]?.kes),
+    mlcns: treasuryRound(settled[0]?.mlcns),
+    count: settled[0]?.count || 0,
+    committedKes: treasuryRound(committed[0]?.kes),
+    committedMlcns: treasuryRound(committed[0]?.mlcns),
+    committedCount: committed[0]?.count || 0,
+  };
+}
+
+async function treasuryWindows() {
+  const starts = treasuryWindowStarts();
+  const entries = await Promise.all(TREASURY_WINDOW_KEYS.map(async (key) => {
+    const [deposits, withdrawals] = await Promise.all([
+      treasuryDepositBucket(starts[key]),
+      treasuryWithdrawalBucket(starts[key]),
     ]);
-    return res.json({ ok: true, totals });
+    return [key, { since: starts[key].toISOString(), deposits, withdrawals }];
+  }));
+  return Object.fromEntries(entries);
+}
+
+// Per-day (or per-month) series with every period present, zeros included —
+// a missing day must read as "nothing happened", not as a hole.
+async function treasurySeries(granularity, periods) {
+  const since = treasurySeriesSince(granularity, periods);
+  const format = granularity === 'day' ? '%Y-%m-%d' : '%Y-%m';
+  const [mlcns, mlpts, badge, payouts] = await Promise.all([
+    MallcoinPurchase.aggregate([
+      { $match: { createdAt: { $gte: since }, status: 'credited' } },
+      { $group: { _id: { $dateToString: { format, date: '$createdAt' } }, kes: { $sum: '$fiatAmount' }, mlcns: { $sum: '$amount' }, count: { $sum: 1 } } },
+    ]),
+    LiquidityPoolActivity.aggregate([
+      { $match: { createdAt: { $gte: since }, flow: 'mallpoints_purchase', status: 'success' } },
+      { $group: { _id: { $dateToString: { format, date: '$createdAt' } }, kes: { $sum: '$fiatAmount' }, count: { $sum: 1 } } },
+    ]),
+    BadgePurchase.aggregate([
+      { $match: { createdAt: { $gte: since }, status: { $in: TREASURY_BADGE_PAID_STATUSES } } },
+      { $group: { _id: { $dateToString: { format, date: '$createdAt' } }, kes: { $sum: '$fiatAmount' }, count: { $sum: 1 } } },
+    ]),
+    WithdrawalRequest.aggregate([
+      { $match: { updatedAt: { $gte: since }, status: 'completed' } },
+      { $group: { _id: { $dateToString: { format, date: '$updatedAt' } }, kes: { $sum: '$amountKes' }, mlcns: { $sum: '$amountMlcns' }, count: { $sum: 1 } } },
+    ]),
+  ]);
+
+  const byKey = new Map();
+  const rowFor = (key) => {
+    let row = byKey.get(key);
+    if (!row) {
+      row = {
+        date: key,
+        depositsKes: 0, depositsMlcns: 0, depositsCount: 0,
+        mallpointsKes: 0, mallpointsCount: 0,
+        badgeKes: 0,
+        payoutsKes: 0, payoutsMlcns: 0, payoutsCount: 0,
+      };
+      byKey.set(key, row);
+    }
+    return row;
+  };
+  for (const r of mlcns) {
+    const row = rowFor(r._id);
+    row.depositsKes = treasuryRound(r.kes);
+    row.depositsMlcns = treasuryRound(r.mlcns);
+    row.depositsCount = r.count;
+  }
+  for (const r of mlpts) {
+    const row = rowFor(r._id);
+    row.mallpointsKes = treasuryRound(r.kes);
+    row.mallpointsCount = r.count;
+  }
+  for (const r of badge) rowFor(r._id).badgeKes = treasuryRound(r.kes);
+  for (const r of payouts) {
+    const row = rowFor(r._id);
+    row.payoutsKes = treasuryRound(r.kes);
+    row.payoutsMlcns = treasuryRound(r.mlcns);
+    row.payoutsCount = r.count;
+  }
+
+  return treasurySeriesKeys(granularity, periods).map(
+    (key) => byKey.get(key) || { date: key, depositsKes: 0, depositsMlcns: 0, depositsCount: 0, mallpointsKes: 0, mallpointsCount: 0, badgeKes: 0, payoutsKes: 0, payoutsMlcns: 0, payoutsCount: 0 }
+  );
+}
+
+router.get('/treasury/metrics', requireCategory('treasury'), async (req, res) => {
+  try {
+    const [totals, windows, daily, monthly, allTime] = await Promise.all([
+      TreasuryLedger.aggregate([
+        { $group: { _id: { activity: '$activity', direction: '$direction' }, totalAmount: { $sum: '$amount' }, count: { $sum: 1 } } },
+        { $project: { activity: '$_id.activity', direction: '$_id.direction', totalAmount: 1, count: 1, _id: 0 } },
+      ]),
+      treasuryWindows(),
+      treasurySeries('day', 30),
+      treasurySeries('month', 12),
+      (async () => ({
+        deposits: await treasuryDepositBucket(null),
+        withdrawals: await treasuryWithdrawalBucket(null),
+      }))(),
+    ]);
+    return res.json({ ok: true, totals, windows, daily, monthly, allTime });
   } catch (err) {
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
-    return res.status(500).json({ error: 'internal error' });
+    return res.status(500).json({ ok: false, error: 'internal error' });
   }
 });
 
@@ -858,6 +1274,7 @@ router.get('/mining/campaigns', requireCategory('mining'), async (req, res) => {
 
     return res.json({ ok: true, campaigns, total });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -876,6 +1293,7 @@ router.get('/mining/submissions/pending', requireCategory('mining'), async (req,
 
     return res.json({ ok: true, submissions, total });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -883,31 +1301,26 @@ router.get('/mining/submissions/pending', requireCategory('mining'), async (req,
 
 router.post('/mining/submissions/:id/approve', requireCategory('mining'), limiters.strict, async (req, res) => {
   try {
-    const { rewardAmount, screenshotRef } = req.body || {};
+    const { rewardAmount } = req.body || {};
     const adminId = req.user?._id || req.user?.id;
-
-    // Same screenshot-proof rule as KYC review: an approval that pays out
-    // MLPTS must be backed by an uploaded capture, or a corrupt admin
-    // could approve phantom submissions with no traceable evidence.
-    if (!screenshotRef || typeof screenshotRef !== 'string') {
-      return res.status(400).json({ ok: false, error: 'screenshotRef is required — upload the approval screenshot via /api/admin/proof first' });
-    }
-    const safeName = path.basename(screenshotRef);
-    if (!safeName.startsWith(`${adminId}-`)) {
-      return res.status(400).json({ ok: false, error: 'screenshotRef was not uploaded by this admin account' });
-    }
-    if (!fs.existsSync(path.join(PROOFS_UPLOAD_DIR, safeName))) {
-      return res.status(400).json({ ok: false, error: 'screenshotRef not found on disk — re-upload via /api/admin/proof' });
-    }
 
     const sub = await TaskSubmission.findById(req.params.id).lean();
     if (!sub) return res.status(404).json({ ok: false, error: 'submission not found' });
+
+    // A settled submission must never pay a second time. The previous version
+    // of this route wrote status='auto_approved' and created a WalletTransaction
+    // but never checked what was already there, so a double-click (or a second
+    // admin with a fresh request) credited the reward again.
+    if (MINING_TERMINAL_STATUSES.includes(sub.status)) {
+      return res.status(409).json({ ok: false, error: `submission is already ${sub.status} — nothing to pay` });
+    }
 
     // Valid-task enforcement at the payout boundary too: even after a
     // submission passed mines.js's POST /submissions gate, the campaign
     // or its creator could have changed status between submission and
     // approval. Re-check before crediting MLPTS so a banned creator or
     // paused campaign can't keep paying out.
+    let finalReward = Number(rewardAmount) || 0;
     if (sub.campaign_id) {
       const campaign = await Campaign.findById(sub.campaign_id).lean();
       if (!campaign) {
@@ -923,37 +1336,131 @@ router.post('/mining/submissions/:id/approve', requireCategory('mining'), limite
       if (creator.banned === true) {
         return res.status(400).json({ ok: false, error: 'campaign creator is banned — cannot approve rewards' });
       }
+      // The campaign's own rate is the promised price of a task. The SPA's
+      // approve dialog lets an admin type an amount, which used to be the
+      // only number ever paid — so a mistyped figure silently over/under-paid
+      // against the published campaign. Default to the campaign rate and let
+      // an explicit, valid amount override it.
+      if (!finalReward) {
+        // A campaign document with no usable rate is misconfigured, not free.
+        // `Number(undefined) || 0` used to turn that into a 0-MLPTS payout that
+        // still marked the submission approved and notified the miner "+0
+        // MLPTS". Refuse instead so the admin sets the rate (or sends an
+        // explicit rewardAmount) rather than discovering it after the fact.
+        // A rate that is genuinely 0 still passes: that is the published price.
+        const published = campaign.rate_per_task;
+        if (published === undefined || published === null || !Number.isFinite(Number(published))) {
+          return res.status(400).json({
+            ok: false,
+            error: `campaign "${campaign.title}" has no rate_per_task set — approving it would pay 0 MLPTS. Set the campaign rate, or send an explicit rewardAmount.`,
+          });
+        }
+        finalReward = Number(published);
+      }
+    }
+    if (finalReward < 0) finalReward = 0;
+
+    // The claim and the payout share one transaction. Run separately, a
+    // failing credit (miner unlinked, dead session) left the row already
+    // marked 'auto_approved' while nothing was paid — the admin got a 500,
+    // and the retry then answered 409 "nothing was paid", which was no longer
+    // true. Inside one transaction a failed payout rolls the status write
+    // back too, so the submission stays reviewable and the retry is honest.
+    const session = await mongoose.startSession();
+    let updated;
+    let exhaustedCampaign = null;
+    try {
+      await session.withTransaction(async () => {
+        // Atomic claim: the status filter is part of the update itself, so two
+        // approvals racing — or an admin approval racing a reviewer vote —
+        // cannot both land; the loser matches no document.
+        updated = await TaskSubmission.findOneAndUpdate(
+          { _id: req.params.id, status: { $nin: MINING_TERMINAL_STATUSES } },
+          { $set: {
+            status: 'auto_approved',
+            // Closing the voting state is what stops minesReviewService
+            // .checkAndResolve() from settling this task a second time (and
+            // paying again) when a reviewer votes after an admin already
+            // approved it. Leaving it 'assigned'/'voting' was the
+            // double-payout path.
+            assignment_status: 'approved',
+            completed_at: new Date().toISOString(),
+            reward_amount: finalReward,
+            reviewedBy: adminId,
+          } },
+          { new: true, session }
+        ).lean();
+        if (!updated) {
+          const settled = new Error('already settled');
+          settled.alreadySettled = true;
+          throw settled;
+        }
+
+        // The reward has to actually reach the miner's balance. WalletTransaction
+        // is a ledger record, not a credit: nothing reads it to update
+        // User.mlpts_balance, so the previous version of this route left the
+        // miner's Mines earnings and wallet view at zero while claiming the
+        // reward was paid. Same transaction shape as routes/mines.js
+        // /submissions/:id/approve and minesReviewService.settle().
+        if (finalReward > 0) {
+          const miner = await User.findById(sub.miner_id).session(session);
+          if (!miner) throw new Error('miner user not found during transaction');
+
+          // GATE 61.1: Wallet-first enforcement — no reward to a linked-less account.
+          requireWalletAddress(miner, { userId: sub.miner_id, flow: 'mining_approval' });
+
+          await WalletTransaction.create([{
+            user_id: sub.miner_id,
+            type: 'credit',
+            amount: finalReward,
+            currency: sub.reward_currency || 'MLPTS',
+            description: 'Task reward approved by admin',
+          }], { session });
+
+          await User.findByIdAndUpdate(sub.miner_id, { $inc: { mlpts_balance: finalReward } }).session(session);
+
+          // GATE 61: Synchronize mining reward to MallPointAccount (conversion-eligible ledger)
+          await syncMallPointAccount(User.decryptUserPii(miner).walletAddress, finalReward, session, {
+            userId: sub.miner_id,
+            flow: 'mining_approval',
+          });
+        }
+
+        if (sub.campaign_id) {
+          await Campaign.findByIdAndUpdate(sub.campaign_id, {
+            $inc: finalReward > 0
+              ? { completions_count: 1, budget_remaining: -finalReward }
+              : { completions_count: 1 },
+          }).session(session);
+          // Collected inside the paying transaction, announced after it —
+          // see services/campaignLifecycle.
+          exhaustedCampaign = await campaignLifecycle.completeIfExhausted(sub.campaign_id, session);
+        }
+      });
+    } catch (err) {
+      if (err.alreadySettled) {
+        return res.status(409).json({ ok: false, error: 'submission was settled by another review moments ago — nothing was paid' });
+      }
+      throw err;
+    } finally {
+      session.endSession();
     }
 
-    const updated = await TaskSubmission.findByIdAndUpdate(
-      req.params.id,
-      { $set: {
-        status: 'auto_approved',
-        completed_at: new Date().toISOString(),
-        reviewedScreenshotRef: safeName,
-        reviewedBy: adminId,
-      } },
-      { new: true }
-    ).lean();
+    if (exhaustedCampaign) {
+      campaignLifecycle.announceExhaustion(exhaustedCampaign).catch(() => {});
+    }
 
-    await WalletTransaction.create({
-      user_id: sub.miner_id,
-      type: 'credit',
-      amount: rewardAmount || 0,
-      currency: 'MLPTS',
-      description: 'Task reward approved by admin',
+    notify(sub.miner_id, {
+      kind: 'mines',
+      title: 'Submission approved',
+      body: `Your Mines submission was approved — +${finalReward} ${sub.reward_currency || 'MLPTS'}`,
     });
 
-    if (sub.campaign_id) {
-      await Campaign.findByIdAndUpdate(sub.campaign_id, {
-        $inc: { completions_count: 1, budget_remaining: -(rewardAmount || 0) },
-      });
-    }
-
-    await auditLog('mining_submission_approve', req.user, { submissionId: req.params.id, rewardAmount, screenshotRef: safeName });
-    chainAudit(req, 'admin_mining_submission_approve', `submission:${req.params.id}`, { minerId: String(sub.miner_id), rewardAmount: rewardAmount || 0, screenshotRef: safeName });
+    await auditLog('mining_submission_approve', req.user, { submissionId: req.params.id, rewardAmount: finalReward });
+    chainAudit(req, 'admin_mining_submission_approve', `submission:${req.params.id}`, { minerId: String(sub.miner_id), rewardAmount: finalReward });
     return res.json({ ok: true, submission: updated });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -961,34 +1468,33 @@ router.post('/mining/submissions/:id/approve', requireCategory('mining'), limite
 
 router.post('/mining/submissions/:id/reject', requireCategory('mining'), limiters.strict, async (req, res) => {
   try {
-    const { note, screenshotRef } = req.body || {};
+    const { note } = req.body || {};
     const adminId = req.user?._id || req.user?.id;
 
-    if (!screenshotRef || typeof screenshotRef !== 'string') {
-      return res.status(400).json({ ok: false, error: 'screenshotRef is required — upload the rejection screenshot via /api/admin/proof first' });
-    }
-    const safeName = path.basename(screenshotRef);
-    if (!safeName.startsWith(`${adminId}-`)) {
-      return res.status(400).json({ ok: false, error: 'screenshotRef was not uploaded by this admin account' });
-    }
-    if (!fs.existsSync(path.join(PROOFS_UPLOAD_DIR, safeName))) {
-      return res.status(400).json({ ok: false, error: 'screenshotRef not found on disk — re-upload via /api/admin/proof' });
-    }
+    const existing = await TaskSubmission.findById(req.params.id).select('status').lean();
+    if (!existing) return res.status(404).json({ ok: false, error: 'submission not found' });
 
-    const row = await TaskSubmission.findByIdAndUpdate(
-      req.params.id,
+    // Rejection has to close the voting state too. While assignment_status
+    // stayed 'assigned'/'voting', minesReviewService.checkAndResolve() would
+    // still fire on the next reviewer vote and settle() the task — flipping
+    // status back to 'auto_approved' and paying a submission the admin had
+    // just refused. The status filter makes the claim atomic so a
+    // already-paid submission can't be silently re-labelled 'rejected'
+    // either.
+    const row = await TaskSubmission.findOneAndUpdate(
+      { _id: req.params.id, status: { $nin: MINING_TERMINAL_STATUSES } },
       { $set: {
         status: 'rejected',
+        assignment_status: 'rejected',
         rejection_note: note || null,
-        reviewedScreenshotRef: safeName,
         reviewedBy: adminId,
       } },
       { new: true }
     ).lean();
-    if (!row) return res.status(404).json({ ok: false, error: 'submission not found' });
+    if (!row) return res.status(409).json({ ok: false, error: 'submission is already settled — nothing to reject' });
 
-    await auditLog('mining_submission_reject', req.user, { submissionId: req.params.id, note, screenshotRef: safeName });
-    chainAudit(req, 'admin_mining_submission_reject', `submission:${req.params.id}`, { note: note || null, screenshotRef: safeName });
+    await auditLog('mining_submission_reject', req.user, { submissionId: req.params.id, note });
+    chainAudit(req, 'admin_mining_submission_reject', `submission:${req.params.id}`, { note: note || null });
     return res.json({ ok: true, submission: row });
   } catch (err) {
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
@@ -996,27 +1502,9 @@ router.post('/mining/submissions/:id/reject', requireCategory('mining'), limiter
   }
 });
 
-// Upload a proof screenshot — used by KYC reviewers, mining submission
-// approvers/rejectors. Returns a `documentRef` filename the caller then
-// sends back as `screenshotRef` in the review body. Stored under the
-// shared PROOFS_UPLOAD_DIR so the same retrieval/audit path works for
-// both mining proofs (user-side) and admin review proofs (admin-side);
-// ownership is encoded in the filename's `${userId}-` prefix.
-router.post('/proof', requireAdmin, uploadProof.single('proof'), async (req, res) => {
-  try {
-    if (!req.file) return res.status(400).json({ ok: false, error: 'proof file is required (PNG or JPG)' });
-    await auditLog('admin_proof_upload', req.user, { filename: req.file.filename, size: req.file.size });
-    chainAudit(req, 'admin_proof_upload', `proof:${req.file.filename}`, { size: req.file.size });
-    return res.json({ ok: true, documentRef: req.file.filename });
-  } catch (err) {
-    logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
-    return res.status(500).json({ ok: false, error: 'internal error' });
-  }
-});
-
-// Stream a previously-uploaded proof back to an admin (or, when the
-// caller is the same admin who uploaded it, for their own review). Used
-// for audit-log lookups and to show the proof beside a decision.
+// Stream a previously-uploaded decision proof back to an admin. Reviews no
+// longer require an uploaded screenshot, so this exists only to keep the
+// evidence attached to decisions made before that rule was removed.
 router.get('/proof/:ref', requireAdmin, async (req, res) => {
   const adminId = req.user?._id || req.user?.id;
   const isSuper = req.user?.role === 'superadmin';
@@ -1071,6 +1559,7 @@ router.get('/governance/stats', requireCategory('blockchain'), async (_req, res)
       return res.json({ ok: true, stats: { total: 0, voting: 0, passed: 0, rejected: 0 }, proposals: [], note: 'chain unavailable' });
     }
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1092,6 +1581,7 @@ router.get('/audit', requireSuperAdmin, async (req, res) => {
     ]);
     return res.json({ ok: true, logs, total, page: Number(page) || 0, limit: safeLimit });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1105,8 +1595,43 @@ router.post('/reconcile', requireCategory('treasury'), limiters.strict, async (r
 
     const pools = await liquidityController.fetchPoolsFromBlockchain();
     const metrics = await mallcoinService.getActivityMetrics();
+    // The pool as the accounting now defines it — inflow minus settled payouts
+    // with the percentage reserve floor carved out — plus how much of that is
+    // already promised to held withdrawals. A reconcile report that showed
+    // only `reserve1` could look healthy while every KES in it was committed.
+    const [state, allTime] = await Promise.all([
+      getPoolReserveState({ force: true }),
+      getAllTimeReceipts(),
+    ]);
+    const heldWithdrawals = await WithdrawalRequest.find({
+      status: { $in: HELD_WITHDRAWAL_STATUSES },
+    })
+      .select('withdrawalId status amountKes queuedAt slaDeadlineAt slaResolution')
+      .lean();
     const report = {
-      pools: pools.map(p => ({ id: p.id, name: p.name, reserve0: p.reserve0, reserve1: p.reserve1, tvl: p.tvl })),
+      pools: pools.map(p => ({
+        id: p.id,
+        name: p.name,
+        reserve0: p.reserve0,
+        reserve1: p.reserve1,
+        tvl: p.tvl,
+        // gross inflow / net available / drawable-after-floor, plus the
+        // percentages the gates actually operate on
+        reserve1Gross: p.reserve1Gross,
+        reserveFloorPct: p.reserveFloorPct,
+        reserveFloorKes: p.reserveFloorKes,
+        drawableKes: p.drawableKes,
+        poolPercent: p.poolPercent,
+        reserveSource: p.reserveSource,
+      })),
+      pool: state,
+      receipts: allTime,
+      paymentCeiling: {
+        maxDelayHours: MAX_WITHDRAWAL_DELAY_HOURS,
+        heldCount: heldWithdrawals.length,
+        heldKes: heldWithdrawals.reduce((sum, w) => sum + Number(w.amountKes || 0), 0),
+        held: heldWithdrawals.map((w) => ({ ...w, sla: describeSla(w) })),
+      },
       metrics,
       generatedAt: new Date().toISOString(),
     };
@@ -1114,6 +1639,7 @@ router.post('/reconcile', requireCategory('treasury'), limiters.strict, async (r
     await auditLog('system_reconcile', req.user, 'Pool reconciliation triggered');
     return res.json({ ok: true, report });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1127,6 +1653,7 @@ router.post('/reconciliation/run', requireCategory('treasury'), limiters.strict,
     chainAudit(req, 'admin_reconciliation_run', 'reconciliation:job', { detected: result?.detected, resolved: result?.resolved });
     return res.json({ ok: true, result });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1147,6 +1674,7 @@ router.get('/reconciliation/items', requireCategory('treasury'), async (req, res
 
     return res.json({ ok: true, items, total, page: Number(page) || 0, limit: safeLimit });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1181,6 +1709,7 @@ router.post('/reconciliation/:id/resolve', requireCategory('treasury'), limiters
     chainAudit(req, 'admin_reconciliation_resolved', `reconciliation:${item._id}`, { note: item.resolutionNote });
     return res.json({ ok: true, item });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1190,7 +1719,15 @@ router.get('/withdrawals', requireCategory('treasury'), async (req, res) => {
   try {
     const { status, page = 0, limit = 100 } = req.query;
     const query = {};
-    if (status) query.status = status;
+    // A comma-separated list is the "everything still owed money" filter the
+    // treasury window needs: `failed` is the historical shape of a refused
+    // payout (the user's MLCNS was sold and no KES was sent), and the ceiling
+    // sweep does not touch it, so hiding those rows would make the only
+    // available fix — recording a manual payment — unreachable.
+    if (status) {
+      const statuses = String(status).split(',').map((s) => s.trim()).filter(Boolean);
+      query.status = statuses.length > 1 ? { $in: statuses } : statuses[0];
+    }
 
     const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
     const skip = Math.max(Number(page) || 0, 0) * safeLimit;
@@ -1200,10 +1737,24 @@ router.get('/withdrawals', requireCategory('treasury'), async (req, res) => {
     ]);
     // phone is encrypted at rest; decrypt for the admin-facing list so it
     // doesn't render as ciphertext.
-    const withdrawals = rawWithdrawals.map((w) => WithdrawalRequest.decryptPhone(w));
+    // `sla` is the 72-hour countdown for each held item — the treasury queue
+    // has to show how long a user still has to wait, and what the sweep will
+    // do at the deadline, or the ceiling is invisible until it fires.
+    const withdrawals = rawWithdrawals.map((w) => ({
+      ...WithdrawalRequest.decryptPhone(w),
+      sla: describeSla(w),
+    }));
 
-    return res.json({ ok: true, withdrawals, total, page: Number(page) || 0, limit: safeLimit });
+    return res.json({
+      ok: true,
+      withdrawals,
+      total,
+      page: Number(page) || 0,
+      limit: safeLimit,
+      paymentCeilingHours: MAX_WITHDRAWAL_DELAY_HOURS,
+    });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1227,8 +1778,45 @@ router.post('/withdrawals/:id/retry', requireCategory('treasury'), limiters.stri
   try {
     const withdrawal = await WithdrawalRequest.findById(req.params.id);
     if (!withdrawal) return res.status(404).json({ ok: false, error: 'Withdrawal not found' });
-    if (withdrawal.status !== 'failed') {
-      return res.status(409).json({ ok: false, error: `Only a failed withdrawal can be retried (current status: ${withdrawal.status})` });
+    // Two shapes need a retry, and both are "the MLCNS is gone and the KES is
+    // owed": a record closed as failed, and one held for review after a payout
+    // that never started (sellExecutionService leaves it `pending_review` so the
+    // SLA sweep can see it). A `pending_review` with no sellTxHash was never
+    // broadcast, so re-pushing it would pay for a sell that did not happen —
+    // that one goes through settle-now instead, which cancels it.
+    const retryable = withdrawal.status === 'failed'
+      || (withdrawal.status === 'pending_review' && Boolean(withdrawal.sellTxHash));
+    if (!retryable) {
+      return res.status(409).json({
+        ok: false,
+        error: `Only a withdrawal whose sell broadcast but whose payout did not can be retried (current status: ${withdrawal.status})`,
+      });
+    }
+
+    // Wallet-age withdrawal rule — a retry initiates the same real B2C payout
+    // as the original request, so it is bound by the same 29-day clock.
+    // Without this, "retry" would be a working route around the rule for a
+    // wallet that was old enough to file but not to be paid (or whose request
+    // predates the rule entirely).
+    const ageCheck = await checkWalletWithdrawalAge(withdrawal.walletAddress);
+    if (!ageCheck.ok) {
+      return res.status(403).json({
+        ok: false,
+        error: describeWalletAgeBlock(ageCheck),
+        code: ageCheck.code,
+        details: ageCheck,
+      });
+    }
+
+    // A refund in flight or already on chain disqualifies a retry outright: the
+    // holder would then have their MLCNS back AND receive the KES for the same
+    // sale. `refundState` is set before anything is signed, so this cannot race
+    // the refund into existence (see services/withdrawalRefundService.js).
+    if (withdrawal.refundState && withdrawal.refundState !== 'abandoned') {
+      return res.status(409).json({
+        ok: false,
+        error: `This cash-out was returned to the holder as ${withdrawal.refundAmountMlcns} MLCNS (refund ${withdrawal.refundState}${withdrawal.refundTxHash ? `, tx ${withdrawal.refundTxHash}` : ''}) — retrying the payout would pay it twice.`,
+      });
     }
 
     const payoutResult = await initiateB2CPayout({
@@ -1238,6 +1826,16 @@ router.post('/withdrawals/:id/retry', requireCategory('treasury'), limiters.stri
     });
 
     if (!payoutResult.ok) {
+      if (payoutResult.retryable) {
+        // Keep the prior failed status so treasury can retry this same record
+        // when the chain price is readable again. Do not send another failure
+        // notification for a temporary verification outage.
+        withdrawal.notes = payoutResult.error || 'Payout deferred until the market price can be verified.';
+        await withdrawal.save();
+        await auditLog('withdrawal_retry', req.user, { withdrawalId: withdrawal.withdrawalId, outcome: 'deferred', reason: withdrawal.notes }, 'failure');
+        chainAudit(req, 'admin_withdrawal_retry', `withdrawal:${withdrawal.withdrawalId}`, { outcome: 'deferred', reason: withdrawal.notes });
+        return res.status(503).json({ ok: false, code: payoutResult.code, withdrawal });
+      }
       withdrawal.status = payoutResult.requiresApproval ? 'pending_review' : 'failed';
       withdrawal.notes = payoutResult.error || 'Retried payout initiation failed.';
       await withdrawal.save();
@@ -1275,6 +1873,77 @@ router.post('/withdrawals/:id/retry', requireCategory('treasury'), limiters.stri
     });
     return res.json({ ok: true, withdrawal });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
+    logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
+    return res.status(500).json({ ok: false, error: 'internal error' });
+  }
+});
+
+// The liquidity pool exactly as the gates see it: net-margin accounting with
+// the percentage reserve floor, the committed-vs-drawable split, and how many
+// withdrawals are currently waiting on it. Absolute KES is shown alongside,
+// but every decision on this page is a percentage of inflow — see
+// services/poolReserveService.js.
+router.get('/treasury/pool', requireCategory('treasury'), async (_req, res) => {
+  try {
+    const [state, allTime, held] = await Promise.all([
+      getPoolReserveState({ force: true }),
+      getAllTimeReceipts(),
+      WithdrawalRequest.find({ status: { $in: HELD_WITHDRAWAL_STATUSES } })
+        .sort({ queuedAt: 1, createdAt: 1 })
+        .select('withdrawalId status amountKes amountMlcns queuedAt slaDeadlineAt slaResolution slaBreachedAt')
+        .lean(),
+    ]);
+    return res.json({
+      ok: true,
+      pool: state,
+      receipts: allTime,
+      paymentCeiling: {
+        maxDelayHours: MAX_WITHDRAWAL_DELAY_HOURS,
+        slaFloorPct: state.slaReserveFloorPct,
+        heldCount: held.length,
+        heldKes: held.reduce((sum, w) => sum + Number(w.amountKes || 0), 0),
+        held: held.map((w) => ({ ...w, sla: describeSla(w) })),
+      },
+    });
+  } catch (err) {
+    if (respondDriverError(res, err)) return;
+    logger.error('adminPanel', { route: _req.originalUrl, error: err.message || String(err) });
+    return res.status(503).json({ ok: false, error: 'Pool ledger is not readable right now', detail: err.message });
+  }
+});
+
+// Runs the 72-hour ladder for one held withdrawal immediately. The same code
+// path the scheduled sweep uses, so an admin settling early cannot create a
+// state the automation would not itself have produced.
+router.post('/withdrawals/:id/settle-now', requireCategory('treasury'), limiters.strict, async (req, res) => {
+  try {
+    const outcome = await enforceSlaNow({ withdrawalId: req.params.id });
+    if (!outcome.ok && outcome.reason === 'not_found') {
+      return res.status(404).json({ ok: false, error: 'Withdrawal not found' });
+    }
+    if (!outcome.ok && outcome.reason === 'not_held') {
+      return res.status(409).json({
+        ok: false,
+        error: `Only a withdrawal still held by the platform can be settled early (current status: ${outcome.status})`,
+      });
+    }
+    if (!outcome.ok) {
+      return res.status(503).json({ ok: false, error: outcome.error || 'Pool ledger unreadable', code: outcome.reason });
+    }
+
+    await auditLog('withdrawal_settled_now', req.user, {
+      withdrawalId: outcome.withdrawalId,
+      action: outcome.action,
+      reason: outcome.reason,
+    });
+    chainAudit(req, 'admin_withdrawal_settle_now', `withdrawal:${outcome.withdrawalId}`, {
+      action: outcome.action,
+      reason: outcome.reason,
+    });
+    return res.json({ ok: true, ...outcome });
+  } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1296,8 +1965,20 @@ router.post('/withdrawals/:id/resolve', requireCategory('treasury'), limiters.st
 
     const withdrawal = await WithdrawalRequest.findById(req.params.id);
     if (!withdrawal) return res.status(404).json({ ok: false, error: 'Withdrawal not found' });
-    if (withdrawal.status !== 'failed') {
-      return res.status(409).json({ ok: false, error: `Only a failed withdrawal can be manually resolved (current status: ${withdrawal.status})` });
+    // Two states can be resolved by hand, and they are the two where the
+    // platform genuinely owes the seller: a closed `failed` record, and a
+    // `pending_review` whose sell broadcast but whose payout could not be
+    // started (B2C credentials refused, price unverifiable, caps exceeded).
+    // Excluding the second would leave a sold-but-unpaid seller with no route
+    // to their money at all, which is the reported failure.
+    // `queued_liquidity` / `resign_required` are deliberately NOT resolvable
+    // here: nothing has been sold yet, so settle-now (which cancels cleanly and
+    // leaves the MLCNS in the wallet) is the correct action.
+    if (!['failed', 'pending_review'].includes(withdrawal.status)) {
+      return res.status(409).json({
+        ok: false,
+        error: `Only a failed or payout-held withdrawal can be manually resolved (current status: ${withdrawal.status}). A cash-out that has not broadcast yet is closed with settle-now, which leaves the MLCNS in the wallet.`,
+      });
     }
 
     withdrawal.status = outcome;
@@ -1306,6 +1987,35 @@ router.post('/withdrawals/:id/resolve', requireCategory('treasury'), limiters.st
 
     await auditLog('withdrawal_resolved', req.user, { withdrawalId: withdrawal.withdrawalId, outcome, note: withdrawal.notes });
     chainAudit(req, 'admin_withdrawal_resolved', `withdrawal:${withdrawal.withdrawalId}`, { outcome, note: withdrawal.notes });
+
+    // Marking a withdrawal settled outside the automated path changes what the
+    // pool has paid out — the same KES a payout callback would have recorded —
+    // and nothing on this path writes a reserve-moving ledger row that would
+    // trigger the sync for us. Done for both outcomes: 'completed' definitely
+    // debits the till, and 'refunded' is re-checked rather than assumed, because
+    // the money reached the user through a channel this ledger cannot see. A
+    // spurious re-read costs one pool ledger aggregation; a missed one authorises
+    // a cash-out against KES that is already gone.
+    //
+    // 'refunded' does also journal a row (WithdrawalRequest's post-save hook),
+    // and that row pushes the owner's wallet room — so this announcement is
+    // deliberately at status 'info' for that outcome: it re-checks the pool
+    // without telling the same component twice.
+    announceExternalFlow({
+      flow: outcome === 'completed' ? 'withdraw' : 'refund',
+      stage: `withdrawal_resolved_${outcome}`,
+      status: outcome === 'completed' ? 'success' : 'info',
+      affectsReserves: true,
+      withdrawalId: withdrawal.withdrawalId,
+      saleId: withdrawal.saleId || null,
+      payoutRef: withdrawal.payoutRef || null,
+      walletAddress: withdrawal.walletAddress,
+      amountMlcns: Number(withdrawal.amountMlcns) || 0,
+      fiatAmount: Number(withdrawal.amountKes) || 0,
+      currency: withdrawal.currency || 'KES',
+      note: withdrawal.notes,
+      actor: req.user?.email || req.user?.sub || 'admin',
+    });
 
     // Tell the user how their failed withdrawal was settled. 'completed' = the
     // payout did reach them (manually) → wallet.withdrawal_completed (requires
@@ -1333,6 +2043,75 @@ router.post('/withdrawals/:id/resolve', requireCategory('treasury'), limiters.st
     }
     return res.json({ ok: true, withdrawal });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
+    logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
+    return res.status(500).json({ ok: false, error: 'internal error' });
+  }
+});
+
+// Returns a dead cash-out's MLCNS to the holder's wallet ON-CHAIN — the action
+// /withdrawals/:id/resolve can only record. The payout callback and the hourly
+// sweep (jobs/withdrawalRefundSweeper.js) normally do this by themselves; this
+// is for the row a treasury admin has decided will never be paid, or one the
+// sweep could not sign (Vault sealed, treasury short) and has now fixed.
+//
+// Whether the holder is owed anything is the service's call, not the caller's:
+// a withdrawal whose sell never broadcast still has its MLCNS in the wallet, and
+// sending more would mint it. Its refundState claim makes a double-click or a
+// concurrent sweep pay once.
+router.post('/withdrawals/:id/refund', requireCategory('treasury'), limiters.strict, async (req, res) => {
+  try {
+    const withdrawal = await WithdrawalRequest.findById(req.params.id);
+    if (!withdrawal) return res.status(404).json({ ok: false, error: 'Withdrawal not found' });
+
+    const { refundFailedWithdrawal } = require('../services/withdrawalRefundService');
+    const outcome = await refundFailedWithdrawal(withdrawal, {
+      trigger: 'admin_retry',
+      actor: req.user?.email || String(req.user?._id || 'admin'),
+    });
+
+    if (outcome.action === 'refunded') {
+      await auditLog('withdrawal_refunded_onchain', req.user, {
+        withdrawalId: withdrawal.withdrawalId,
+        amountMlcns: outcome.amountMlcns,
+        refundTxHash: outcome.txHash,
+      });
+      chainAudit(req, 'admin_withdrawal_refund', `withdrawal:${withdrawal.withdrawalId}`, {
+        amountMlcns: outcome.amountMlcns,
+        refundTxHash: outcome.txHash,
+      });
+      return res.json({ ok: true, outcome, withdrawal: await WithdrawalRequest.findById(req.params.id) });
+    }
+
+    await auditLog('withdrawal_refund_attempt', req.user, {
+      withdrawalId: withdrawal.withdrawalId,
+      outcome: outcome.action,
+      reason: outcome.reason,
+    }, 'failure');
+    chainAudit(req, 'admin_withdrawal_refund', `withdrawal:${withdrawal.withdrawalId}`, {
+      outcome: outcome.action,
+      reason: outcome.reason,
+    });
+
+    if (outcome.action === 'retry_scheduled') {
+      return res.status(202).json({ ok: false, code: 'refund_retry_scheduled', outcome });
+    }
+    return res.status(409).json({ ok: false, error: outcome.reason || 'this cash-out cannot be refunded', outcome });
+  } catch (err) {
+    if (respondDriverError(res, err)) return;
+    logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
+    return res.status(500).json({ ok: false, error: 'internal error' });
+  }
+});
+
+// What the platform still owes holders in MLCNS after payouts died, and what it
+// has stopped retrying. Read-only; the sweep itself runs hourly.
+router.get('/withdrawals/refund-backlog', requireCategory('treasury'), async (req, res) => {
+  try {
+    const { getRefundBacklog } = require('../services/withdrawalRefundService');
+    return res.json({ ok: true, ...(await getRefundBacklog({ limit: req.query.limit })) });
+  } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1355,6 +2134,7 @@ router.get('/badges/purchases', requireCategory('mining'), async (req, res) => {
 
     return res.json({ ok: true, purchases, total });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1376,6 +2156,7 @@ router.get('/badges/issuances', requireCategory('mining'), async (req, res) => {
 
     return res.json({ ok: true, issuances, total });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1426,6 +2207,7 @@ router.post('/badges/grant', requireSuperAdmin, limiters.strict, async (req, res
     chainAudit(req, 'admin_badge_grant', `wallet:${walletAddress}`, { txHash: result.txHash, badgeType: 'gold' });
     return res.json({ ok: true, txHash: result.txHash });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1451,6 +2233,7 @@ router.post('/badges/purchases/:quoteId/void', requireCategory('mining'), limite
     chainAudit(req, 'admin_badge_purchase_void', `badgePurchase:${req.params.quoteId}`, { reason: reason || null });
     return res.json({ ok: true, purchase: purchase.toObject() });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1528,6 +2311,7 @@ router.post('/badges/approve', requireCategory('mining'), limiters.strict, async
       throw issueErr;
     }
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1566,6 +2350,7 @@ router.post('/badges/reject', requireCategory('mining'), limiters.strict, async 
     chainAudit(req, 'admin_badge_reject', `badgePurchase:${quoteId}`, { reason: reason || null });
     return res.json({ ok: true, purchase: purchase.toObject() });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1592,6 +2377,7 @@ router.post('/badges/design', requireCategory('mining'), limiters.strict, upload
     chainAudit(req, 'admin_badge_design_upload', `badgeDesign:${design._id}`, { filename: req.file.filename });
     return res.json({ ok: true, design });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1603,6 +2389,7 @@ router.get('/badges/design', requireCategory('mining'), async (_req, res) => {
     const design = await BadgeDesign.findOne({ active: true }).sort({ createdAt: -1 }).lean();
     return res.json({ ok: true, design });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1616,6 +2403,7 @@ router.get('/badges/design/image', requireCategory('mining'), async (_req, res) 
     const filePath = path.join(__dirname, '..', '..', design.imageUrl.replace(/^\//, ''));
     return res.sendFile(filePath);
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1699,6 +2487,7 @@ router.get('/chain/blocks', requireCategory('blockchain'), async (req, res) => {
 
     return res.json({ ok: true, blocks });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1730,9 +2519,86 @@ router.get('/chain/validators', requireCategory('blockchain'), async (_req, res)
       bondedTokens: poolRes?.data?.pool?.bonded_tokens || '0',
     });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
+});
+
+// Full on-chain exposure for the Blockchain compliance window: every module's
+// live parameters and state, read straight off the node's REST surface. Each
+// section is fetched independently — one dead module (IBC and the upgrade
+// module are not compiled into this binary and answer the code-12 envelope)
+// must not blank the rest; the failed section is named in `failed` and the UI
+// says "not registered on this node" rather than inventing values. All reads,
+// no broadcasts.
+router.get('/chain/overview', requireCategory('blockchain'), async (_req, res) => {
+  const axios = require('axios');
+  const chainRest = (process.env.CHAIN_REST || 'http://localhost:1317').replace(/\/$/, '');
+  const chainRpc = (process.env.CHAIN_RPC || 'http://127.0.0.1:26657').replace(/\/$/, '');
+  const failed = [];
+
+  // One REST GET that reports null instead of throwing; the section name is
+  // recorded so the response can say exactly what could not be read.
+  const restGet = async (path) => {
+    try {
+      const r = await axios.get(`${chainRest}/${path}`, { timeout: 6000 });
+      return r.data;
+    } catch {
+      failed.push(path);
+      return null;
+    }
+  };
+
+  const [nodeInfo, rpcStatus, stakingParams, stakingPool, slashingParams, distributionParams, mintParams, authParams, govVoting, govTallying, govDeposit, proposals, supply, evidence] = await Promise.all([
+    restGet('cosmos/base/tendermint/v1beta1/node_info'),
+    axios.get(`${chainRpc}/status`, { timeout: 6000 }).then((r) => r.data?.result || null).catch(() => { failed.push('rpc:status'); return null; }),
+    restGet('cosmos/staking/v1beta1/params'),
+    restGet('cosmos/staking/v1beta1/pool'),
+    restGet('cosmos/slashing/v1beta1/params'),
+    restGet('cosmos/distribution/v1beta1/params'),
+    restGet('cosmos/mint/v1beta1/params'),
+    restGet('cosmos/auth/v1beta1/params'),
+    restGet('cosmos/gov/v1/params/voting'),
+    restGet('cosmos/gov/v1/params/tallying'),
+    restGet('cosmos/gov/v1/params/deposit'),
+    restGet('cosmos/gov/v1/proposals'),
+    restGet('cosmos/bank/v1beta1/supply'),
+    restGet('cosmos/evidence/v1beta1/evidence'),
+  ]);
+
+  const overview = {
+    node: nodeInfo ? {
+      chainId: nodeInfo.node_info?.network || null,
+      moniker: nodeInfo.node_info?.moniker || null,
+      version: nodeInfo.application_version?.version || nodeInfo.node_info?.version || null,
+      cosmosSdk: nodeInfo.application_version?.cosmos_sdk_version || null,
+      gitCommit: nodeInfo.application_version?.git_commit || null,
+      goVersion: nodeInfo.application_version?.go || null,
+      buildTags: nodeInfo.application_version?.build_tags || null,
+    } : null,
+    sync: rpcStatus ? {
+      latestHeight: Number(rpcStatus.sync_info?.latest_block_height) || null,
+      latestBlockTime: rpcStatus.sync_info?.latest_block_time || null,
+      catchingUp: rpcStatus.sync_info?.catching_up ?? null,
+      rpcPeers: rpcStatus.node_info?.peers ?? null,
+    } : null,
+    staking: stakingParams || stakingPool ? { params: stakingParams?.params || null, pool: stakingPool?.pool || null } : null,
+    slashing: slashingParams?.params || null,
+    distribution: distributionParams?.params || null,
+    mint: mintParams ? { params: mintParams.params, inflation: mintParams.inflation || null, inflationRateChange: mintParams.inflation_rate_change || null, nextInflation: mintParams.next_inflation || null } : null,
+    auth: authParams?.params || null,
+    gov: {
+      voting: govVoting?.params || null,
+      tallying: govTallying?.params || null,
+      deposit: govDeposit?.params || null,
+      proposals: (proposals?.proposals || []).map(mapGovProposal),
+    },
+    supply: (supply?.supply || []).map((c) => ({ denom: c.denom, amount: c.amount })),
+    evidenceCount: Array.isArray(evidence?.evidence) ? evidence.evidence.length : (evidence ? 0 : null),
+  };
+
+  return res.json({ ok: true, overview, failed });
 });
 
 // ============ BROADCAST NOTIFICATIONS ============
@@ -1807,6 +2673,7 @@ router.post('/notifications/broadcast', requireSuperAdmin, limiters.strict, asyn
       skippedCount: 0,
     });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1828,6 +2695,7 @@ router.get('/maintenance', requireSuperAdmin, async (_req, res) => {
       updatedAt: state?.updatedAt || null,
     });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1876,6 +2744,7 @@ router.post('/maintenance', requireSuperAdmin, limiters.strict, async (req, res)
       updatedAt: state.updatedAt || null,
     });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1917,6 +2786,7 @@ router.get('/presence', async (_req, res) => {
       lastSeenEmail: decryptedEmail,
     });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1948,6 +2818,7 @@ router.post('/reports', limiters.strict, async (req, res) => {
 
     return res.json({ ok: true, report });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -1980,6 +2851,7 @@ router.get('/reports', async (req, res) => {
     }));
     return res.json({ ok: true, reports });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -2003,6 +2875,7 @@ router.patch('/reports/:id/read', requireSuperAdmin, async (req, res) => {
     }
     return res.json({ ok: true, report });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -2030,6 +2903,7 @@ router.patch('/reports/:id/action', requireSuperAdmin, async (req, res) => {
     chainAudit(req, 'admin_report_actioned', `report:${report._id}`, { replied: Boolean(report.superadminReply) });
     return res.json({ ok: true, report });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -2089,6 +2963,7 @@ router.post('/users', requireSuperAdmin, limiters.strict, async (req, res) => {
       },
     });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -2125,6 +3000,7 @@ router.patch('/users/:id/category', requireSuperAdmin, limiters.strict, async (r
       },
     });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -2154,6 +3030,7 @@ router.get('/audit-chain', requireSuperAdmin, async (req, res) => {
     ]);
     return res.json({ ok: true, entries, total, page: Number(page) || 0, limit: safeLimit });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -2174,6 +3051,7 @@ router.get('/audit-chain/verify', requireSuperAdmin, async (req, res) => {
     });
     return res.json({ ok: true, ...result });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -2226,6 +3104,7 @@ router.get('/integrity/status', requireSuperAdmin, async (req, res) => {
       hmacSecretConfigured: hmacSecretPresent,
     });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -2246,6 +3125,7 @@ router.post('/integrity/verify', requireSuperAdmin, async (req, res) => {
       checkedAt: new Date().toISOString(),
     });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -2266,6 +3146,7 @@ router.get('/pending-tasks/summary', requireAdmin, async (req, res) => {
     const total = Object.values(byCategory).reduce((sum, c) => sum + (c.total || 0), 0);
     return res.json({ ok: true, byCategory, total });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
@@ -2283,8 +3164,248 @@ router.post('/pending-tasks/notify', requireSuperAdmin, limiters.strict, async (
     await auditLog('pending_tasks_notify_run', req.user, { force, sent: result.sent, skipped: result.skipped, failed: result.failed });
     return res.json({ ok: true, force, grandTotal: result.snapshot.grandTotal, sent: result.sent, skipped: result.skipped, failed: result.failed });
   } catch (err) {
+    if (respondDriverError(res, err)) return;
     logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
     return res.status(500).json({ ok: false, error: 'internal error' });
+  }
+});
+
+// ============ CHAIN POSITION / BALANCE PARITY / FLOW SYNC ============
+// The Platform window's "Balance" section. Three questions, three endpoints:
+//   what does the chain say per activity      -> GET /chain/position
+//   does that agree with this backend         -> GET/POST /balance-parity
+//   did every component hear about it         -> GET /flow-sync/health
+// All reads are superadmin-or-treasury; the two POSTs (run a check, replay a
+// sync) are superadmin, because they are the actions an operator takes when
+// they do not trust the numbers, and both are audited.
+//
+// None of these endpoints moves money. chainPositionService and
+// balanceParityService are read-only over the node and over Mongo, and
+// /flow-sync/resync only re-runs cache invalidations and socket pushes.
+router.get('/chain/position', requireAnyCategory(['treasury', 'blockchain']), async (req, res) => {
+  try {
+    const force = req.query.fresh === '1' || req.query.fresh === 'true';
+    let state;
+    try {
+      state = await chainPosition.getChainState({ force });
+    } catch (err) {
+      // A failed read still carries the partial state (each half reports its
+      // own reason), so the panel shows what could not be read instead of an
+      // empty table that looks like "nothing has settled".
+      state = err.state;
+      if (!state) throw err;
+    }
+    return res.json({
+      ok: true,
+      available: Boolean(state.available),
+      unavailableReason: state.unavailableReason || null,
+      height: state.height,
+      positions: state.positions,
+      supplyBaseline: state.supplyBaseline,
+      emission: state.emission,
+      fees: state.fees,
+      intervals: state.intervals,
+      conversionWindow: state.conversionWindow,
+      mirror: chainPosition.getChainStateStatus(),
+      readAt: state.fetchedAt,
+    });
+  } catch (err) {
+    if (respondDriverError(res, err)) return;
+    logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
+    return res.status(503).json({ ok: false, error: 'On-chain position ledger is not readable right now', detail: err.message });
+  }
+});
+
+// The stored answer, plus how it was produced. Never runs a check: a screen
+// that polls this must not poll the node seven times a hit.
+router.get('/balance-parity', requireAnyCategory(['treasury', 'blockchain']), async (req, res) => {
+  try {
+    const [latest, history, sync] = await Promise.all([
+      getLatestParity(),
+      ChainBalanceParity.findRecent({ limit: Number(req.query.limit) || 24 }).catch(() => []),
+      Promise.resolve().then(() => getFlowSyncHealth()).catch(() => null),
+    ]);
+    return res.json({
+      ok: true,
+      toleranceBps: DIRECT_TOLERANCE_BPS,
+      latest,
+      // The verdict the operator acts on, per run, without shipping every
+      // whole report to the client.
+      history: (history || []).map((row) => ({
+        computedAt: row.computedAt,
+        verdict: row.verdict,
+        height: row.height,
+        durationMs: row.durationMs,
+        triggeredBy: row.triggeredBy,
+        unexplainedBase: row.identity?.unexplainedBase ?? null,
+        findings: (row.findings || []).length,
+      })),
+      // What this process has seen since it started — the stored report is
+      // chain/Mongo state, this is whether the components kept up with it.
+      flowSync: sync ? { complete: sync.complete, components: sync.components, totalFailures: sync.totalFailures } : null,
+    });
+  } catch (err) {
+    if (respondDriverError(res, err)) return;
+    logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
+    return res.status(500).json({ ok: false, error: 'internal error' });
+  }
+});
+
+// Runs one pass now: forces a fresh chain read (bypassing the mirror),
+// recomputes the identity, re-compares every position with the ledger, and
+// stores the snapshot. `?monitor=1` additionally takes the whole monitor path
+// — metrics plus the admin alert — which is what the "check this works" button
+// next to the hourly job wants.
+router.post('/balance-parity/refresh', requireSuperAdmin, limiters.strict, async (req, res) => {
+  try {
+    const useMonitor = req.query.monitor === '1' || req.body?.monitor === true;
+    const outcome = useMonitor
+      ? await require('../jobs/chainParityMonitor').runChainParityMonitor({ triggeredBy: `admin:${req.user?.email ? User.decryptUserPii(req.user).email : 'unknown'}` })
+      : { report: await runParityCheck({ persist: true, forceChainRefresh: true, triggeredBy: `admin:${req.user?.email ? User.decryptUserPii(req.user).email : 'unknown'}` }), sync: null, alertReasons: [], alerted: false };
+
+    await auditLog('balance_parity_refresh', req.user, {
+      verdict: outcome.report.verdict,
+      height: outcome.report.chain?.height ?? null,
+      findings: (outcome.report.findings || []).length,
+      monitor: useMonitor,
+    });
+    chainAudit(req, 'admin_balance_parity_refresh', 'platform:balance-parity', {
+      verdict: outcome.report.verdict,
+      height: outcome.report.chain?.height ?? null,
+    });
+    return res.json({ ok: true, report: outcome.report, flowSync: outcome.sync, alertReasons: outcome.alertReasons, alerted: outcome.alerted });
+  } catch (err) {
+    if (respondDriverError(res, err)) return;
+    logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
+    return res.status(503).json({ ok: false, error: 'Balance check could not be completed', detail: err.message });
+  }
+});
+
+// Has every component heard about every movement? `components[]` is the
+// registry's own per-component counters, so "the wallet room pushed 4,112 times
+// and the pool ledger updated 3,980" is visible as a shape rather than guessed.
+router.get('/flow-sync/health', requireAnyCategory(['treasury', 'blockchain']), async (_req, res) => {
+  try {
+    const health = getFlowSyncHealth();
+    const [open, byComponent] = await Promise.all([
+      FlowSyncIncident.countOpen().catch(() => null),
+      FlowSyncIncident.summarise({ sinceDays: Number(_req.query.days) || 7 }).catch(() => []),
+    ]);
+    return res.json({
+      ok: true,
+      ...health,
+      incidents: {
+        // null = could not be counted (no DB in this process). Reported as
+        // unknown rather than as zero, because zero is an all-clear.
+        open,
+        openKnown: open !== null,
+        byComponent: byComponent.map((row) => ({
+          component: row._id, incidents: row.incidents, open: row.open, lastAt: row.lastAt, lastError: row.lastError,
+        })),
+      },
+    });
+  } catch (err) {
+    if (respondDriverError(res, err)) return;
+    logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
+    return res.status(500).json({ ok: false, error: 'internal error' });
+  }
+});
+
+router.get('/flow-sync/incidents', requireAnyCategory(['treasury', 'blockchain']), async (req, res) => {
+  try {
+    const status = req.query.status === 'all' ? 'all' : 'open';
+    const limit = Math.min(Number(req.query.limit) || 50, 200);
+    const rows = status === 'open'
+      ? await FlowSyncIncident.findOpen({ limit })
+      : await FlowSyncIncident.find().sort({ at: -1 }).limit(limit).lean();
+    return res.json({ ok: true, status, incidents: rows });
+  } catch (err) {
+    if (respondDriverError(res, err)) return;
+    logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
+    return res.status(500).json({ ok: false, error: 'internal error' });
+  }
+});
+
+// Closes an incident. Deliberately does not re-run the sync: resolving the
+// record is a statement that the underlying movement has been dealt with (by
+// /flow-sync/resync below, or by hand), and conflating the two would let an
+// operator mark something healthy without anything actually having been
+// re-synced.
+router.post('/flow-sync/incidents/:id/resolve', requireSuperAdmin, limiters.strict, async (req, res) => {
+  try {
+    const note = String(req.body?.note || '').trim();
+    if (!note) return res.status(400).json({ ok: false, error: 'A resolution note is required' });
+    const resolved = await FlowSyncIncident.findByIdAndUpdate(
+      req.params.id,
+      {
+        resolvedAt: new Date(),
+        resolvedBy: (req.user?.email ? User.decryptUserPii(req.user).email : 'admin'),
+        resolutionNote: note,
+      },
+      { new: true, lean: true },
+    );
+    if (!resolved) return res.status(404).json({ ok: false, error: 'Incident not found' });
+    await auditLog('flow_sync_incident_resolved', req.user, { incident: req.params.id, component: resolved.component, note });
+    return res.json({ ok: true, incident: resolved });
+  } catch (err) {
+    if (respondDriverError(res, err)) return;
+    logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
+    return res.status(500).json({ ok: false, error: 'internal error' });
+  }
+});
+
+// Replays the component sync for recent ledger rows. This is the recovery path
+// for "the backend was restarting while those purchases settled" or "the pool
+// cache is distrusted": it writes nothing and moves nothing, it just makes every
+// component re-read the state the journal already recorded.
+//
+// Only reserve-moving rows are replayed by default. A wallet push for a
+// two-day-old reward would emit a socket update nobody is waiting for, while the
+// pool ledger and the buy gate are exactly what a stale cache corrupts.
+router.post('/flow-sync/resync', requireSuperAdmin, limiters.strict, async (req, res) => {
+  try {
+    const hours = Math.min(Number(req.body?.hours) || 6, 24 * 7);
+    const limit = Math.min(Number(req.body?.limit) || 200, 1000);
+    const includeInformational = req.body?.informational === true;
+    const since = new Date(Date.now() - hours * 60 * 60 * 1000);
+    const LiquidityPoolActivity = require('../models/LiquidityPoolActivity');
+    const query = { recordedAt: { $gte: since } };
+    if (!includeInformational) query.affectsReserves = true;
+
+    const rows = await LiquidityPoolActivity.find(query).sort({ recordedAt: -1 }).limit(limit).lean();
+    const { syncFlow } = require('../services/flowSyncService');
+
+    // Sequential on purpose: each handler is a cache invalidation or a socket
+    // push, and replaying 200 of them concurrently would burst 200 wallet
+    // balance reads at the node for a benefit nobody is measuring.
+    const results = [];
+    for (const row of rows) {
+      // eslint-disable-next-line no-await-in-loop
+      const outcome = await syncFlow({ ...row, row, source: 'resync', settled: row.status === 'success' });
+      results.push(outcome);
+    }
+    const failed = results.reduce((sum, r) => sum + r.failed, 0);
+
+    await auditLog('flow_sync_resync', req.user, {
+      hours, limit, includeInformational, replayed: rows.length, failed,
+    });
+    chainAudit(req, 'admin_flow_sync_resync', 'platform:flow-sync', { replayed: rows.length, failed, hours });
+
+    return res.json({
+      ok: true,
+      replayed: rows.length,
+      failed,
+      since: since.toISOString(),
+      // Compact per-row outcomes; the full component list would be 5x the row
+      // count for a screen that only needs to know whether anything failed.
+      outcomes: results.map((r) => ({
+        flow: r.flow, stage: r.stage, direction: r.direction, synced: r.synced, failed: r.failed,
+      })),
+    });
+  } catch (err) {
+    if (respondDriverError(res, err)) return;
+    logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
+    return res.status(503).json({ ok: false, error: 'Resync could not run', detail: err.message });
   }
 });
 

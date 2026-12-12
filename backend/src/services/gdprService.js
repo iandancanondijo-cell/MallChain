@@ -1,7 +1,7 @@
 const User = require('../models/user');
 const KYC = require('../models/kyc');
 const UserSettings = require('../models/UserSettings');
-const ApiKey = require('../models/ApiKey');
+const ApiKey = require('../models/devhubApiKey');
 const Contract = require('../models/Contract');
 const Notification = require('../models/Notification');
 const ValidatorApplication = require('../models/ValidatorApplication');
@@ -9,6 +9,7 @@ const WalletTransaction = require('../models/WalletTransaction');
 const Transaction = require('../models/transaction');
 const Conversation = require('../models/Conversation');
 const Message = require('../models/Message');
+const CommunityPost = require('../models/CommunityPost');
 const BadgeIssuance = require('../models/BadgeIssuance');
 const BadgePurchase = require('../models/BadgePurchase');
 const MallcoinPurchase = require('../models/MallcoinPurchase');
@@ -18,6 +19,7 @@ const B2CPayout = require('../models/B2CPayout');
 const LiquidityPoolActivity = require('../models/LiquidityPoolActivity');
 const LiquidityReconciliation = require('../models/LiquidityReconciliation');
 const AuditLog = require('../models/AuditLog');
+const communityFeed = require('./communityFeed');
 const logger = require('../utils/logger');
 const { blindIndex, decryptField } = require('../utils/fieldEncryption');
 
@@ -66,6 +68,7 @@ async function gatherUserData(user) {
     transactions,
     conversations,
     messages,
+    communityPosts,
     badgeIssuances,
   ] = await Promise.all([
     KYC.find({ userId }).lean(),
@@ -78,6 +81,7 @@ async function gatherUserData(user) {
     Transaction.find({ userId }).lean(),
     Conversation.find({ participants: userId }).lean(),
     Message.find({ senderId: userId }).lean(),
+    CommunityPost.find({ authorId: userId }).lean(),
     walletAddress ? BadgeIssuance.find({ walletAddress }).lean() : [],
   ]);
 
@@ -131,6 +135,7 @@ async function gatherUserData(user) {
     transactions,
     conversations,
     messages,
+    communityPosts,
     badgeIssuances,
     financial,
   };
@@ -190,6 +195,20 @@ async function eraseUserData(user) {
 
   await Message.updateMany({ senderId: userId }, { $set: { text: '[message deleted by user]' } });
 
+  // Community posts survive erasure exactly as they were written — the platform
+  // owner's rule is that taking an account away must not destroy what that
+  // person said in the open stream. What goes away is the *authorship*: the
+  // anonymized User row below is what every read resolves to "deleted account"
+  // (see communityFeed.shapePosts), so nothing here touches the post body. The
+  // one link left between the erased account and the posts is the like list,
+  // which is a per-account mark rather than a statement — pulled so an erased
+  // account's likes leave the counts with them.
+  await CommunityPost.updateMany({}, { $pull: { likes: userId } });
+  // Live clients are looking at rows shaped with the old name; the room hears
+  // who went anonymous so they relabel in place instead of showing a dead name
+  // until every reader happens to reload.
+  communityFeed.publish('community:anonymize', { authorId: String(userId) });
+
   // Phone is now encrypted at rest — query by blind index instead
   const phoneBlind = phone ? blindIndex(phone) : null;
 
@@ -213,7 +232,17 @@ async function eraseUserData(user) {
   if (sellerAddressPhoneFilter) {
     redactPhoneOps.push(MallcoinSale.updateMany(sellerAddressPhoneFilter, { $set: { phone: REDACTED } }));
   }
-  const b2cFilter = phoneOrWalletFilter('sellerAddress', 'sellerPhone');
+  // B2CPayout is the one financial model whose phone is NOT encrypted at
+  // rest: models/B2CPayout.js declares a plain `sellerPhone` string with no
+  // ENCRYPTED_FIELDS entry and no phone_blind column (its index is on
+  // sellerPhone itself). Routing it through phoneOrWalletFilter() compared a
+  // blind index against a plaintext column, so this branch matched nothing and
+  // a user's B2C payout phone numbers silently survived erasure. Match the
+  // decrypted phone directly instead.
+  const b2cOr = [];
+  if (walletAddress) b2cOr.push({ sellerAddress: walletAddress });
+  if (phone) b2cOr.push({ sellerPhone: phone });
+  const b2cFilter = b2cOr.length ? { $or: b2cOr } : null;
   if (b2cFilter) {
     redactPhoneOps.push(B2CPayout.updateMany(b2cFilter, { $set: { sellerPhone: REDACTED } }));
   }
@@ -221,16 +250,27 @@ async function eraseUserData(user) {
 
   // Anonymize the account itself last, once every other record that needed
   // the still-live email/phone/walletAddress to be matched has been handled.
-  user.email = `erased-${userId}@erased.mallchain.local`;
-  user.password = undefined;
-  user.googleId = undefined;
-  user.name = undefined;
-  user.username = undefined;
-  user.phone = undefined;
-  user.walletAddress = undefined;
-  user.banned = true;
-  user.erasedAt = erasedAt;
-  await user.save();
+  //
+  // Persist through a freshly hydrated document, not the caller's object:
+  // callers pass req.user, which is a lean plain object whenever the auth
+  // cache answered (see middleware/requireAuth.js) and has no save() —
+  // erasure died here with "user.save is not a function". A hydrated
+  // document is also what runs the pre-save hook, so the anonymized email
+  // is encrypted at rest and its email_blind recomputed like any other
+  // write. +password because the hash is select:false: assigning undefined
+  // only unsets a path the document actually holds.
+  const doc = await User.findById(userId).select('+password');
+  if (!doc) throw new Error(`erasure target ${userId} no longer exists`);
+  doc.email = `erased-${userId}@erased.mallchain.local`;
+  doc.password = undefined;
+  doc.googleId = undefined;
+  doc.name = undefined;
+  doc.username = undefined;
+  doc.phone = undefined;
+  doc.walletAddress = undefined;
+  doc.banned = true;
+  doc.erasedAt = erasedAt;
+  await doc.save();
 
   try {
     await AuditLog.create({

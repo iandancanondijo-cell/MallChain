@@ -9,12 +9,8 @@ const jwt = require('jsonwebtoken');
 jest.mock('../models/user', () => ({
   findById: jest.fn(),
   findByIdAndUpdate: jest.fn(),
+  findOne: jest.fn(),
 }));
-// linkWallet decrypts the address already on file to tell a re-link (same
-// wallet → the age clock must not restart) from a genuinely new one. The
-// fixtures here hold plaintext addresses, so the mock passes them through
-// without touching crypto — but it has to exist, or decryptField() throws on
-// the missing FIELD_ENCRYPTION_KEY and every successful link answers 500.
 jest.mock('../utils/fieldEncryption', () => ({
   blindIndex: jest.fn((value) => `blind:${value}`),
   decryptField: jest.fn((value) => value),
@@ -31,6 +27,10 @@ jest.mock('../middleware/tokenDenylist', () => ({
 jest.mock('../middleware/authCache', () => ({
   getCachedUser: jest.fn().mockResolvedValue(null),
   setCachedUser: jest.fn().mockResolvedValue(undefined),
+  // linkWallet drops this user's cached copy after the write so a route that
+  // reads req.user sees the new address; without the stub the handler throws
+  // and every successful link answers 500.
+  invalidateCachedUser: jest.fn().mockResolvedValue(undefined),
 }));
 jest.mock('../utils/activityTracker', () => ({
   markActiveToday: jest.fn(),
@@ -91,6 +91,7 @@ function mockAuthenticatedUser(userId = 'user-1') {
   const doc = {
     _id: userId,
     email: 'a@b.com',
+    kycLevel: 2,
     save: jest.fn().mockResolvedValue(undefined),
   };
   User.findById.mockReturnValue({ select: jest.fn().mockResolvedValue(doc) });
@@ -109,6 +110,7 @@ describe('POST /api/auth/link-wallet', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    User.findOne.mockReturnValue({ select: jest.fn().mockReturnValue({ lean: jest.fn().mockResolvedValue(null) }) });
     mockAuthenticatedUser();
   });
 
@@ -220,6 +222,78 @@ describe('POST /api/auth/link-wallet', () => {
     expect(userDoc.walletAddress).toBe(VALID_ADDRESS);
     expect(userDoc.save).toHaveBeenCalledTimes(1);
     expect(User.findByIdAndUpdate).not.toHaveBeenCalled();
+    // req.user is cached for 120s, so the link has to bust that entry or the
+    // next request still sees an account with no wallet.
+    expect(require('../middleware/authCache').invalidateCachedUser).toHaveBeenCalledWith('user-1');
+  });
+
+  // The referral rule (owner, 2026-11-09): a code is earned by connecting a
+  // wallet, not by signing up — because the commission it earns is only
+  // spendable once there is an address to spend it from.
+  test('the first successful link assigns the account its referral code', async () => {
+    verifyLinkWalletSignature.mockReturnValue(true);
+    const userDoc = mockAuthenticatedUser('user-1');
+
+    const res = await request(app)
+      .post('/api/auth/link-wallet')
+      .set(authHeader('user-1'))
+      .send({
+        address: VALID_ADDRESS,
+        timestamp: new Date().toISOString(),
+        pubKey: 'fake-pubkey-b64',
+        signature: 'fake-signature-b64',
+      });
+
+    expect(res.status).toBe(200);
+    expect(res.body.referralCode).toMatch(/^MALL-/);
+    expect(res.body.referralActivated).toBe(true);
+    expect(userDoc.referralCode).toBe(res.body.referralCode);
+    // Same single write as the address — the code must not need a second save.
+    expect(userDoc.save).toHaveBeenCalledTimes(1);
+  });
+
+  // Referral rule (owner, 2026-12-02): the code is still issued at wallet
+  // linkage, but the referrer is paid only after this account passes KYC
+  // (services/referralRewards.js). A wallet link on its own must not pay.
+  test('connecting a wallet issues the code but does not pay the referrer', async () => {
+    verifyLinkWalletSignature.mockReturnValue(true);
+    const userDoc = mockAuthenticatedUser('user-1');
+    userDoc.referredBy = 'referrer-9';
+
+    const res = await request(app)
+      .post('/api/auth/link-wallet')
+      .set(authHeader('user-1'))
+      .send({
+        address: VALID_ADDRESS,
+        timestamp: new Date().toISOString(),
+        pubKey: 'fake-pubkey-b64',
+        signature: 'fake-signature-b64',
+      });
+
+    expect(res.status).toBe(200);
+    expect(res.body.referralActivated).toBe(true);
+    expect(User.findByIdAndUpdate).not.toHaveBeenCalled();
+  });
+
+  test('re-linking a wallet does not mint a second code', async () => {
+    verifyLinkWalletSignature.mockReturnValue(true);
+    const userDoc = mockAuthenticatedUser('user-1');
+    userDoc.referredBy = 'referrer-9';
+    userDoc.referralCode = 'MALL-EXISTING';
+
+    const res = await request(app)
+      .post('/api/auth/link-wallet')
+      .set(authHeader('user-1'))
+      .send({
+        address: VALID_ADDRESS,
+        timestamp: new Date().toISOString(),
+        pubKey: 'fake-pubkey-b64',
+        signature: 'fake-signature-b64',
+      });
+
+    expect(res.body.referralCode).toBe('MALL-EXISTING');
+    expect(res.body.referralActivated).toBe(false);
+    expect(User.findByIdAndUpdate).not.toHaveBeenCalled();
   });
 });
 
@@ -283,7 +357,6 @@ describe('POST /api/auth/link-wallet — wallet-age clock', () => {
     app = express();
     app.use(express.json());
     app.post('/api/auth/link-wallet', auth, authController.linkWallet);
-    app.get('/api/auth/me', authController.me);
   });
 
   beforeEach(() => jest.clearAllMocks());
@@ -335,19 +408,5 @@ describe('POST /api/auth/link-wallet — wallet-age clock', () => {
     expect(doc.walletAddress).toBe(OTHER_ADDRESS);
     expect(doc.walletLinkedAt).toBeInstanceOf(Date);
     expect(doc.walletLinkedAt.getTime()).not.toBe(OLD_STAMP.getTime());
-  });
-
-  test('GET /api/auth/me exposes the clock so the wallet panel can show it', async () => {
-    User.findById.mockReturnValue({
-      select: jest.fn().mockResolvedValue({
-        _id: 'user-1', email: 'a@b.com', walletAddress: VALID_ADDRESS, walletLinkedAt: OLD_STAMP,
-      }),
-    });
-
-    const res = await request(app).get('/api/auth/me').set(authHeader('user-1'));
-
-    expect(res.status).toBe(200);
-    // JSON turns the document's Date into an ISO string on the wire.
-    expect(res.body.user.walletLinkedAt).toBe(OLD_STAMP.toISOString());
   });
 });

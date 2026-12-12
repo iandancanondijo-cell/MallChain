@@ -6,6 +6,7 @@ const {
   fetchUserVote,
   fetchParams,
   fetchDepositParams,
+  fetchGovRules,
   fetchVotingPower,
 } = require('../services/governanceService');
 
@@ -14,24 +15,32 @@ const CHAIN_REST = config.chain.rest.replace(/\/$/, '');
 async function fetchProposalsAnyVersion(status) {
   const statusQuery = status ? `?proposal_status=${status}` : '';
   const endpoints = [
-    `${CHAIN_REST}/cosmos/gov/v1/proposals${statusQuery}`,
-    `${CHAIN_REST}/cosmos/gov/v1beta1/proposals${statusQuery}`,
+    { version: 'v1', url: `${CHAIN_REST}/cosmos/gov/v1/proposals${statusQuery}` },
+    { version: 'v1beta1', url: `${CHAIN_REST}/cosmos/gov/v1beta1/proposals${statusQuery}` },
   ];
-  for (const url of endpoints) {
+  // `answered` separates a chain that has no proposals from one that could not
+  // be reached. Reporting "unavailable" for an empty v1 list made an outage and
+  // a fresh chain look identical to the client, which then promised the operator
+  // proposals existed somewhere while telling a user the ledger was empty.
+  let answered = null;
+  for (const { version, url } of endpoints) {
     try {
       const r = await axios.get(url, { timeout: 6000 });
+      if (!answered) answered = version;
       if (r.data?.proposals?.length || r.data?.proposal) {
+        // source names the endpoint that produced THIS payload: v1 answering
+        // empty before v1beta1 answered with rows must not be reported as v1.
         return {
           proposals: r.data.proposals || [r.data.proposal],
           pagination: r.data.pagination || {},
-          source: url.includes('v1beta1') ? 'v1beta1' : 'v1',
+          source: version,
         };
       }
     } catch {
       /* next */
     }
   }
-  return { proposals: [], pagination: {}, source: 'unavailable' };
+  return { proposals: [], pagination: {}, source: answered || 'unavailable' };
 }
 
 exports.listProposals = async (req, res) => {
@@ -66,7 +75,9 @@ exports.listProposals = async (req, res) => {
     });
   } catch (e) {
     console.error('governance proposals error:', e.message);
-    res.json({ success: true, proposals: [], pagination: {}, source: 'fallback', stats: { total: 0, active: 0 } });
+    // success:false + source:'unavailable' — an empty list with success:true
+    // reads as "this chain has no proposals" to any client that trusts the flag.
+    res.json({ success: false, error: e.message, proposals: [], pagination: {}, source: 'unavailable', stats: { total: 0, active: 0 } });
   }
 };
 
@@ -108,6 +119,12 @@ exports.getDepositParams = async (_req, res) => {
   } catch (e) {
     res.status(500).json({ success: false, error: e.message });
   }
+};
+
+/** GET /api/governance/params — the live rules a vote is judged by. */
+exports.getGovRules = async (_req, res) => {
+  const rules = await fetchGovRules();
+  return res.json({ success: rules.available, rules });
 };
 
 exports.getVotingPower = async (req, res) => {

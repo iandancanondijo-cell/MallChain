@@ -1,4 +1,5 @@
 const { getMarketPrice, getChainParams } = require('./mallcoinService');
+const { normalizeMarketPrice } = require('./marketPriceContract');
 const { getCacheService, CacheService } = require('./cacheService');
 const { getMallpointPriceKes } = require('./economyConstants');
 const logger = require('../utils/logger');
@@ -30,7 +31,7 @@ async function getDynamicConversionRate() {
 
   const mlptsPriceKes = pointPrice();
   const marketPrice = await getMarketPrice();
-  const mlcnsMidPriceKes = marketPrice.midPriceKes;
+  const mlcnsMidPriceKes = normalizeMarketPrice(marketPrice).midPriceKes;
 
   const chainParams = await getChainParams();
   const minRate = Number(chainParams.min_conversion_rate) || 1_000;

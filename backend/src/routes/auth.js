@@ -22,6 +22,17 @@ const passport = require('passport');
 const { validateInput, preventNoSQLInjection, sanitizeInputs, limitPayloadSize, schemas } = require('../middleware/inputValidation');
 const { limiters } = require('../middleware/rateLimiter');
 const { asyncHandler } = require('../utils/errorHandler');
+const { requireVerifiedKyc, kycVerdict } = require('../middleware/requireKyc');
+const oauthState = require('../utils/oauthState');
+const { googleCallbackUrl } = require('../utils/googleCallback');
+const deviceIdentity = require('../middleware/deviceIdentity');
+
+// Mint the stable device cookie (utils/deviceCookie.js) on any auth request
+// that does not carry one. Every route below issues or inspects a session, and
+// the cookie is what lets GET /api/sessions show one row per device instead of
+// one per rotated token. Harmless on routes that do not issue a token: the
+// cookie carries no authority, it is only a label.
+router.use(deviceIdentity);
 
 /**
  * Task 4.1: POST /api/auth/register
@@ -93,6 +104,35 @@ router.post('/login',
 );
 
 /**
+ * POST /api/auth/forgot-password
+ * Sends a single-use reset code. Always answers with the same generic message
+ * (see authController.forgotPassword), so it cannot be used to enumerate
+ * registered addresses. limiters.auth runs after validation so only
+ * well-formed requests draw from the auth budget.
+ */
+router.post('/forgot-password',
+  limitPayloadSize(0.1),
+  sanitizeInputs,
+  validateInput(schemas.auth.forgotPassword),
+  limiters.auth,
+  asyncHandler(authCtrl.forgotPassword)
+);
+
+/**
+ * POST /api/auth/reset-password
+ * Completes a reset with the emailed code + a new password. Wrong codes answer
+ * 400 with details.code = 'invalid_reset' (never 401, which the SPA treats as
+ * session death).
+ */
+router.post('/reset-password',
+  limitPayloadSize(0.1),
+  sanitizeInputs,
+  validateInput(schemas.auth.resetPassword),
+  limiters.auth,
+  asyncHandler(authCtrl.resetPassword)
+);
+
+/**
  * Task 4.1: POST /api/auth/register-username
  * Alternative registration with username instead of email
  */
@@ -134,28 +174,33 @@ router.get('/me', asyncHandler(authCtrl.me));
  * the client already consumes: kycStatus/amlStatus/geographicRestriction.
  *
  * Data sources (the real ones, not the legacy /api/compliance/status
- * mocks): latest KYC record from models/kyc.js drives kycStatus; any
- * pending WithdrawalAmlReview flips amlStatus to 'under_review' and a
- * rejected one to 'flagged'. Geographic restriction follows the same
- * Cloudflare header + RESTRICTED_COUNTRIES list as compliance.js.
+ * mocks): kycStatus/verdict come from middleware/requireKyc.js's kycVerdict,
+ * the same function the wallet gate answers with; any pending
+ * WithdrawalAmlReview flips amlStatus to 'under_review' and a rejected one to
+ * 'flagged'. Geographic restriction follows the same Cloudflare header +
+ * RESTRICTED_COUNTRIES list as compliance.js.
+ *
+ * Shape: { kycStatus, verdict, amlStatus, geographicRestriction, ... } where
+ * verdict is the machine-readable four-value answer — 'verified' |
+ * 'rejected' | 'pending' | 'not_submitted' — that a client is meant to branch
+ * on instead of reading kycLevel and kycStatus together and hoping they agree.
  */
 router.get('/compliance-status', auth, asyncHandler(async (req, res) => {
   const User = require('../models/user');
-  const KYC = require('../models/kyc');
   const WithdrawalAmlReview = require('../models/WithdrawalAmlReview');
 
   const userId = req.user?._id || req.user?.id;
   const user = await User.findById(userId).select('kycLevel tosAcceptedAt privacyAcceptedAt createdAt').lean();
   if (!user) return res.status(404).json({ error: 'User not found' });
 
-  const kyc = await KYC.findOne({ userId, status: { $ne: 'draft' } }).select('status riskLevel reviewedAt').sort({ submittedAt: -1 }).lean();
-  const kycStatus = kyc?.status === 'approved' || (user.kycLevel || 0) >= 2
-    ? 'approved'
-    : kyc?.status === 'rejected'
-      ? 'rejected'
-      : kyc
-        ? 'pending'
-        : 'unverified';
+  // The same derivation the wallet gate uses (middleware/requireKyc.js), which
+  // is what makes this endpoint and a blocked wallet action unable to disagree
+  // about where the account stands. It used to be re-implemented here as an
+  // inline ternary over the latest non-draft KYC record plus kycLevel — the
+  // handoff §6 complaint that a verdict was a *combination* of fields rather
+  // than a field. `verdict` is the four-value answer clients should branch on;
+  // `kycStatus` keeps its existing vocabulary for current consumers.
+  const { kycStatus, verdict } = await kycVerdict(user);
 
   const pendingAml = await WithdrawalAmlReview.countDocuments({ userId, status: 'pending' });
   const rejectedAml = await WithdrawalAmlReview.countDocuments({ userId, status: 'rejected' });
@@ -169,6 +214,7 @@ router.get('/compliance-status', auth, asyncHandler(async (req, res) => {
     ok: true,
     kycLevel: user.kycLevel || 0,
     kycStatus,
+    verdict,
     amlStatus,
     geographicRestriction,
     restrictedReason: geographicRestriction
@@ -189,8 +235,14 @@ router.get('/compliance-status', auth, asyncHandler(async (req, res) => {
  * this file's other non-me routes used to) so it accepts the httpOnly
  * session cookie, gets CSRF-checked when cookie-authenticated, and honors
  * the token denylist/banned-user checks like every other protected route.
+ *
+ * Wallet attachment is open to signed-in accounts. Cross-account attachment
+ * additionally requires owner-email authorization through the two endpoints
+ * below, and the final link rechecks both accounts' verification.
  */
 router.post('/link-wallet', auth, asyncHandler(authCtrl.linkWallet));
+router.post('/wallet-link/authorize', auth, limiters.auth, asyncHandler(authCtrl.requestWalletLinkAuthorization));
+router.post('/wallet-link/verify', auth, limiters.auth, asyncHandler(authCtrl.verifyWalletLinkAuthorization));
 
 /**
  * POST /api/auth/refresh — silently renews the session (new JWT/cookie,
@@ -240,13 +292,40 @@ function requireGoogleConfigured(req, res, next) {
   next();
 }
 router.get('/google', requireGoogleConfigured, (req, res, next) => {
-  // Carries the referral code through Google's redirect round-trip via the
-  // OAuth `state` param — the only field Google echoes back verbatim to the
-  // callback. Without this, a referral code in the URL when the user clicked
-  // "Continue with Google" was silently dropped (see googleCallback below).
-  const state = req.query.ref ? String(req.query.ref).trim().slice(0, 64) : undefined;
-  passport.authenticate('google', { scope: ['profile', 'email'], state })(req, res, next);
+  // `state` is a fresh random nonce (see utils/oauthState.js). The referral
+  // code rides along in the signed cookie the nonce is verified against, so
+  // it survives Google's round-trip without making state attacker-chosen.
+  const state = oauthState.issue(req, res, req.query.ref);
+  passport.authenticate('google', {
+    scope: ['profile', 'email'],
+    state,
+    // Same value must be used on the way back for the code exchange; both
+    // routes derive it from the request so a public deployment gets its own
+    // registered origin instead of the localhost fallback.
+    callbackURL: googleCallbackUrl(req),
+  })(req, res, next);
 });
-router.get('/google/callback', requireGoogleConfigured, passport.authenticate('google', { session: false, failureRedirect: '/' }), asyncHandler(authCtrl.googleCallback));
+
+// Runs before passport.authenticate: an invalid state must reject the attempt
+// outright, not create or log in a user and then complain.
+function requireOAuthState(req, res, next) {
+  const { valid, ref } = oauthState.consume(req, res, req.query.state);
+  if (!valid) {
+    return res.status(400).json({
+      error: 'invalid_oauth_state',
+      message: 'Google sign-in could not be completed. Please start again.',
+    });
+  }
+  req.oauthReferralCode = ref;
+  next();
+}
+
+router.get('/google/callback', requireGoogleConfigured, requireOAuthState, (req, res, next) => {
+  passport.authenticate('google', {
+    session: false,
+    failureRedirect: '/',
+    callbackURL: googleCallbackUrl(req),
+  })(req, res, next);
+}, asyncHandler(authCtrl.googleCallback));
 
 module.exports = router;

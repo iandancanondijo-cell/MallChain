@@ -16,6 +16,7 @@ const { config } = require('../config');
 const LiquidityReconciliation = require('../models/LiquidityReconciliation');
 const WithdrawalRequest = require('../models/WithdrawalRequest');
 const { getMarketPrice } = require('../services/mallcoinService');
+const { normalizeMarketPrice, requireVerifiedMarketPrice } = require('../services/marketPriceContract');
 const { createBlockchainBreaker, createPaymentBackoff } = require('../utils/circuitBreaker');
 const { processMpesaCallback, describeFailure } = require('../services/mpesaCallbackService');
 const { enqueueFailedCallback } = require('../mallwallet/queue/paymentCallbackQueue');
@@ -27,12 +28,15 @@ const WithdrawalAmlReview = require('../models/WithdrawalAmlReview');
 const { checkMinimumWithdrawal } = require('../services/withdrawalMinimumService');
 const { checkWeeklyWithdrawalLimit, WEEKLY_WITHDRAWAL_LIMIT } = require('../services/withdrawalRateLimitService');
 const { requireApprovedAmlReview, checkAndFlagStructuring, AML_WITHDRAWAL_THRESHOLD_KES } = require('../services/withdrawalAmlGateService');
+const { checkWalletWithdrawalAge, describeWalletAgeBlock } = require('../services/walletAgeService');
 const { holdForLiquidity } = require('../services/withdrawalLiquidityQueueService');
 const { executeSellSettlement } = require('../services/sellExecutionService');
 const verifyWebhookToken = require('../middleware/verifyWebhookToken');
 const requireAuth = require('../middleware/requireAuth');
 const { limiters } = require('../middleware/rateLimiter');
 const idempotency = require('../middleware/idempotency');
+const optionalAuth = require('../middleware/optionalAuth');
+const { ownsRecord, redactIdentity } = require('../utils/recordOwnership');
 const {
   recordBuyLiquidityActivity,
   recordWithdrawLiquidityActivity,
@@ -45,11 +49,7 @@ const {
   userIdForAddress,
 } = require('../services/activityEvents');
 const { isPoolCapReached, getPoolCapStatus } = require('../services/liquidityPoolCapService');
-const {
-  buildWithdrawalBreakdown,
-  verifyQuote,
-  saveQuote,
-} = require('../services/withdrawalQuoteService');
+const { requireVerifiedWalletForCashout } = require('../services/unverifiedSpendService');
 
 const {
   apiBaseUrl: SAFARICOM_API,
@@ -204,6 +204,8 @@ async function initiateMpesaRequest(purchase, phone, amount, description) {
       notifyHolder(purchase.walletAddress, emitMlcnsPurchaseFailed, {
         user_safe_reason: message,
         payment_status: 'not delivered',
+        eventId: `purchase.failed:${purchase._id}`,
+        referenceId: String(purchase._id),
       });
       const err = new Error(message);
       err.status = 400;
@@ -230,6 +232,10 @@ async function initiateMpesaRequest(purchase, phone, amount, description) {
       payment_amount: purchase.fiatAmount,
       payment_currency: purchase.currency || 'KES',
       purchase_status: 'awaiting PIN on your phone',
+      // Keyed to the purchase record, so a client retry of this route cannot
+      // stack a second "we started your payment" email on the first.
+      eventId: `purchase.initiated:${purchase._id}`,
+      referenceId: String(purchase._id),
     });
 
     return { ok: true, paymentId, status: 'payment_initiated', raw: resp, providerMode: 'live' };
@@ -317,6 +323,29 @@ async function ensureLiquidityReconciliation(purchase, reason) {
 async function saleSummary(sale) {
   if (!sale) return null;
   const { payout } = await syncSaleWithPayout(sale);
+  // The payout row only exists once Safaricom has accepted a request, so it
+  // cannot answer "what happened to this cash-out" for the cases that matter
+  // most (payout never started, held for retry, closed as failed). The
+  // withdrawal is the record that carries that state, and it is the one the
+  // user is waiting on.
+  const withdrawal = await WithdrawalRequest.findOne({ saleId: sale.saleId })
+    .select('withdrawalId status notes payoutRef amountKes slaDeadlineAt createdAt refundState refundAmountMlcns refundTxHash refundedAt')
+    .lean();
+
+  const paidThrough = payout?.payoutStatus === 'succeeded';
+  const payoutRejected = payout?.payoutStatus === 'failed';
+  // 'broadcasted' means the MLCNS left the wallet and no B2C request is in
+  // flight — reporting that verbatim as an overall status reads as "done" to
+  // any client, so the unpaid state gets its own name.
+  const overallStatus = paidThrough
+    ? 'completed'
+    : payoutRejected
+      ? 'failed'
+      : payout?.payoutStatus === 'initiated'
+        ? 'payout_initiated'
+        : sale.status === 'broadcasted'
+          ? 'payout_pending'
+          : sale.status;
 
   return {
     saleId: sale.saleId,
@@ -324,14 +353,25 @@ async function saleSummary(sale) {
     amountMlcns: sale.amount,
     phone: MallcoinSale.decryptPhone(sale).phone || null,
     status: sale.status,
-    overallStatus:
-      payout?.payoutStatus === 'succeeded'
-        ? 'completed'
-        : payout?.payoutStatus === 'failed'
-          ? 'failed'
-          : payout?.payoutStatus === 'initiated'
-            ? 'payout_initiated'
-            : sale.status,
+    overallStatus,
+    // Split so a client cannot read the on-chain leg as the payment: `sold` is
+    // what happened to the MLCNS, `moneySent` is what happened to the KES.
+    sold: ['broadcasted', 'completed'].includes(sale.status) || Boolean(sale.txHash),
+    moneySent: paidThrough,
+    withdrawalId: withdrawal?.withdrawalId || null,
+    withdrawalStatus: withdrawal?.status || null,
+    // `overallStatus: 'failed'` stops being the whole story once the sold MLCNS is
+    // signed back to the wallet: the client needs the refund's own state and tx to
+    // tell "lost the money" from "paid back" (services/withdrawalRefundService.js).
+    refund: withdrawal?.refundState
+      ? {
+        state: withdrawal.refundState,
+        amountMlcns: withdrawal.refundAmountMlcns ?? null,
+        txHash: withdrawal.refundTxHash || null,
+        refundedAt: withdrawal.refundedAt || null,
+      }
+      : null,
+    resolveBy: withdrawal?.slaDeadlineAt || withdrawal?.createdAt || null,
     txHash: sale.txHash || null,
     burnAmount: sale.burnAmount || 0,
     treasuryAmount: sale.treasuryAmount || 0,
@@ -353,6 +393,8 @@ router.get('/config', async (_req, res) => {
     getMarketPrice(),
     getPoolCapStatus(),
   ]);
+  const marketPrice = normalizeMarketPrice(price);
+  const priceFallback = price?.fallback === true;
   return res.json({
     ok: true,
     provider: 'safaricom_mpesa',
@@ -373,31 +415,44 @@ router.get('/config', async (_req, res) => {
       cashoutReceiverAddress: config.payment.safaricom.cashoutReceiverAddress || null,
     },
     rates: {
-      buyPriceKes: price.buyPriceKes,
-      sellPriceKes: price.sellPriceKes,
+      buyPriceKes: marketPrice.buyPriceKes,
+      sellPriceKes: marketPrice.sellPriceKes,
+      fallback: priceFallback,
+      source: priceFallback ? 'configured-default' : 'onchain',
     },
     directBuy: {
       locked: gate.locked,
       thresholdKes: gate.thresholdKes,
+      // Gross cumulative KES inflow, not the net pool: this lock answers "has
+      // the pool ever accumulated this much", so it must not move when payouts
+      // reduce the net position (services/buyGateService.js).
       reserveKes: gate.reserveKes,
+      percentOfThreshold: gate.percentOfThreshold,
     },
     liquidityPool: {
       capReached: capStatus.reached,
+      // Gross inflow the cap is measured against (same reason as above).
       currentKes: capStatus.currentKes,
       capKes: capStatus.capKes,
       remainingKes: capStatus.remainingKes,
-      utilizationPercent: capStatus.utilizationPercent,
+      utilizationPercent: capStatus.percent ? capStatus.percent.capUtilization : capStatus.utilizationPercent,
+      remainingPercent: capStatus.percent ? capStatus.percent.capRemaining : null,
     },
   });
 });
 
-// The MLCN/KES pool is the credited-purchase ledger itself (see
-// liquidityController.fetchLedgerPoolReserves): a buy that reaches status
-// 'credited' has already added its real KES + MLCNS pair to the pool, so
-// there is no separate on-chain step. The previous x/dex MsgAddLiquidity
-// could never carry the real pair — MLCNS is an internal x/mlcoin ledger
-// token and the KES-side bank denom was never minted — and the operator
-// account was never funded, so it failed on every single purchase.
+// The MLCN/KES pool is a ledger, not a bank account: a buy that reaches status
+// 'credited' has already added its real KES + MLCNS pair to the pool, so there
+// is no separate on-chain step (the previous x/dex MsgAddLiquidity could never
+// carry the real pair — MLCNS is an internal x/mlcoin ledger token, the KES-side
+// bank denom was never minted, and the operator account was never funded, so it
+// failed on every single purchase).
+//
+// What "counted in the pool" now means, precisely: services/poolReserveService.js
+// adds this purchase's fiat to pool inflow the moment the journal row below is
+// written (recordLiquidityActivity drops the pool cache on any affectsReserves
+// row), so the very next gate check sees it. Mallcoin buys, Mallpoints buys and
+// settled payouts are all in that one ledger; badge purchases are not.
 async function applyLiquidityAfterCredit(purchase, mlcnsAmount) {
   const fiatAmount = Number(purchase.fiatAmount || 0);
   if (fiatAmount <= 0) return null;
@@ -502,6 +557,10 @@ async function handleReservedCredit({ quoteId, walletAddress, creditMlcns }) {
     payment_currency: purchase.currency || 'KES',
     purchase_reference: result.transfer?.txHash || purchase.mpesaRef,
     mlcns_balance: result.balance?.availableDisplay,
+    // The transfer hash is the credit's identity; fall back to the purchase id
+    // so a credit recorded without a hash still dedups against its own retries.
+    eventId: `purchase.confirmed:${result.transfer?.txHash || purchase._id}`,
+    referenceId: result.transfer?.txHash || purchase.mpesaRef || String(purchase._id),
   });
 
   return { ok: true, success: true, txHash: result.transfer?.txHash, balance: result.balance, liquidity: liquidityResult };
@@ -615,7 +674,7 @@ router.post('/mpesa', limiters.financial, idempotency({ required: true }), requi
 });
 
 // Check payment status
-router.get('/status/:paymentId', async (req, res) => {
+router.get('/status/:paymentId', optionalAuth, async (req, res) => {
   try {
     const { error, value } = schemas.buyStatusParam.validate(req.params);
     if (error) {
@@ -629,7 +688,8 @@ router.get('/status/:paymentId', async (req, res) => {
       ]
     });
     if (!purchase) return res.json({ status: 'unknown', providerMode: getProviderMode() });
-    return res.json(paymentSummary(purchase));
+    const summary = paymentSummary(purchase);
+    return res.json(ownsRecord(req.user, purchase) ? summary : redactIdentity(summary));
   } catch (e) {
     logger.error('buy', { route: req.originalUrl, error: e.message || String(e) });
     res.json({ status: 'error', reason: 'internal error', providerMode: getProviderMode() });
@@ -692,43 +752,6 @@ router.post('/payout/callback', verifyWebhookToken, validate(schemas.payoutCallb
 
 // Sell Mallcoins: accept client-signed txBytes that transfer MLCNS from seller to operator
 /**
- * Refuse a cash-out whose arithmetic the chain cannot execute, before any
- * record or weekly-limit slot is spent on it. MsgTransferMallcoin charges
- * `fee = floor(amount * 97 / 10_000_000)` (0.00097%) ON TOP of the amount and
- * rejects a wallet that still holds locked MLCNS outright
- * (x/mlcoin/keeper/msg_server_transfer_mallcoin.go) — both used to surface
- * only after the user had already signed.
- *
- * Returns null when the breakdown is fine to present.
- */
-function cashoutRejection(breakdown) {
-  if (!breakdown) return null;
-  if (breakdown.wallet && breakdown.wallet.transferable === false) {
-    return {
-      status: 409,
-      body: {
-        ok: false,
-        code: 'wallet_locked',
-        error: 'This wallet still holds vesting-locked MLCNS, and the chain refuses every transfer out of a locked wallet — cash-out has to wait for the unlock.',
-        details: breakdown.wallet,
-      },
-    };
-  }
-  if (breakdown.exceedsBalance) {
-    return {
-      status: 400,
-      body: {
-        ok: false,
-        code: 'exceeds_available_balance',
-        error: `That amount plus its transfer fee is more than this wallet can send. The largest cash-out right now is ${breakdown.wallet?.maxSellableMlcns ?? 0} MLCNS.`,
-        details: breakdown.wallet,
-      },
-    };
-  }
-  return null;
-}
-
-/**
  * Runs the read-only version of every /sell gate (price -> minimum ->
  * weekly limit -> AML -> liquidity) so the frontend can show the user
  * exactly where they stand before they ever build or sign a transaction.
@@ -737,65 +760,125 @@ function cashoutRejection(breakdown) {
  */
 router.get('/sell/preview', async (req, res) => {
   try {
-    const { error, value } = schemas.amount.validate(req.query.amount);
-    if (error) {
-      return res.status(400).json({ error: error.details?.[0]?.message || 'Invalid amount' });
+    // Either unit may be quoted. /sell itself moves MLCNS, but a participant
+    // may think in shillings: when amountKes is supplied, the MLCNS figure is
+    // derived from THIS request's verified quote — the same price the cash-out
+    // will use — rather than from a client-side rate that may be stale.
+    const hasKes = req.query.amountKes !== undefined && req.query.amountKes !== '';
+
+    let amount;
+    let requestedKes = null;
+    if (hasKes) {
+      const kesCheck = schemas.amount.validate(req.query.amountKes);
+      if (kesCheck.error) {
+        return res.status(400).json({ error: 'Invalid amountKes: a positive KES amount is required' });
+      }
+      requestedKes = Number(kesCheck.value);
+    } else {
+      const { error, value } = schemas.amount.validate(req.query.amount);
+      if (error) {
+        return res.status(400).json({ error: error.details?.[0]?.message || 'Invalid amount' });
+      }
+      amount = value;
     }
     const sellerAddress = typeof req.query.sellerAddress === 'string' ? req.query.sellerAddress : null;
 
-    let breakdown;
+    let marketPrice;
     try {
-      breakdown = await buildWithdrawalBreakdown({ amount: value, sellerAddress });
+      const quotedMarket = await getMarketPrice();
+      marketPrice = requireVerifiedMarketPrice(quotedMarket);
     } catch (err) {
-      logger.warn('buy', { route: req.originalUrl, error: err.message || String(err) });
       return res.status(503).json({ error: 'Unable to verify the current market price right now. Please try again shortly.' });
     }
+    if (requestedKes !== null) {
+      amount = Math.round((requestedKes / marketPrice.sellPriceKes) * 1e6) / 1e6;
+      if (!Number.isFinite(amount) || amount <= 0) {
+        return res.status(400).json({ error: 'amountKes is too small to convert at the current rate' });
+      }
+    }
+    const estimatedKes = Number(amount) * marketPrice.sellPriceKes;
+
+    const minimumCheck = checkMinimumWithdrawal(estimatedKes);
+    const rateLimitCheck = sellerAddress
+      ? await checkWeeklyWithdrawalLimit(sellerAddress)
+      : { ok: true, count: 0, limit: WEEKLY_WITHDRAWAL_LIMIT, nextAvailableAt: null };
+    const amlCheck = sellerAddress
+      ? await requireApprovedAmlReview(sellerAddress, estimatedKes)
+      : { ok: true, required: false, thresholdKes: AML_WITHDRAWAL_THRESHOLD_KES, reviewId: null, reviewStatus: 'none' };
+    const walletLinked = sellerAddress ? Boolean(await User.findOne({ walletAddress_blind: blindIndex(sellerAddress) }).select('_id').lean()) : false;
+    let cashoutVerification = { verified: false, required: true };
+    if (sellerAddress) {
+      try {
+        await requireVerifiedWalletForCashout(sellerAddress);
+        cashoutVerification = { verified: true, required: false };
+      } catch (error) {
+        if (error.code !== 'kyc_verification_required') throw error;
+      }
+    }
+    // Wallet-age rule (services/walletAgeService.js) — reported here so the
+    // withdrawal screen can name the unlock date instead of failing on submit.
+    const walletAgeCheck = await checkWalletWithdrawalAge(sellerAddress);
+    const liquidityCheck = await checkSellLiquidity(estimatedKes);
+
+    const burnPercentage = 30; // default applied burn rate — see burnCalculator.js, actual split confirmed at settlement time
+    const burnAmount = Math.floor(amount * (burnPercentage / 100));
+    const treasuryAmount = amount - burnAmount;
 
     return res.json({
-      ...breakdown,
+      ok: true,
+      amount,
+      estimatedKes,
+      sellPriceKes: marketPrice.sellPriceKes,
+      fallback: false,
+      source: 'onchain',
+      burnPercentage,
+      burnAmount,
+      treasuryAmount,
       payoutConfigured: isPayoutConfigured(),
+      cashoutVerification,
       note: 'Estimate only — confirmed on submission.',
-      // Deprecated top-level aliases — the deployed frontend reads these
-      // directly; kept for one release alongside the structured fields above
-      // rather than requiring a simultaneous two-file change.
-      estimatedKes: breakdown.grossKes,
-      liquidityOk: breakdown.liquidity.ok,
-      liquidityError: breakdown.liquidity.ok ? null : breakdown.liquidity.error,
-    });
-  } catch (e) {
-    logger.error('buy', { route: req.originalUrl, error: e.message || String(e) });
-    return res.status(500).json({ error: 'internal error' });
-  }
-});
-
-/**
- * POST /sell/quote — the calculation the user must review before accepting a
- * cash-out. Same arithmetic as the preview, but bound to a short-lived
- * quoteId that POST /sell re-checks, so what gets accepted cannot silently
- * differ from what was shown when the price ticks or the pool moves.
- */
-router.post('/sell/quote', limiters.financial, validate(schemas.sellQuote), async (req, res) => {
-  try {
-    const { sellerAddress, amount } = req.validatedBody;
-
-    let breakdown;
-    try {
-      breakdown = await buildWithdrawalBreakdown({ amount, sellerAddress });
-    } catch (err) {
-      logger.warn('buy', { route: req.originalUrl, error: err.message || String(err) });
-      return res.status(503).json({ error: 'Unable to verify the current market price right now. Please try again shortly.' });
-    }
-
-    // Refuse to quote an arithmetic the chain would reject.
-    const rejection = cashoutRejection(breakdown);
-    if (rejection) return res.status(rejection.status).json(rejection.body);
-
-    const issued = await saveQuote(breakdown).catch(() => null);
-    return res.json({
-      ...breakdown,
-      quoteId: issued?.quoteId || null,
-      quoteExpiresInSeconds: issued?.expiresIn || null,
-      payoutConfigured: isPayoutConfigured(),
+      minimum: minimumCheck,
+      rateLimit: rateLimitCheck,
+      aml: {
+        required: amlCheck.required,
+        thresholdKes: amlCheck.thresholdKes,
+        walletLinked,
+        reviewStatus: amlCheck.reviewStatus,
+      },
+      walletAge: {
+        ok: walletAgeCheck.ok,
+        code: walletAgeCheck.code,
+        minimumDays: walletAgeCheck.minimumDays,
+        ageDays: walletAgeCheck.ageDays,
+        reference: walletAgeCheck.reference,
+        referenceAt: walletAgeCheck.referenceAt,
+        unlockAt: walletAgeCheck.unlockAt,
+        walletLinked: walletAgeCheck.walletLinked,
+      },
+      liquidity: {
+        ok: liquidityCheck.ok,
+        // `reserveKes` is kept as the field name the client already reads, but
+        // its meaning changed: it is now the DRAWABLE amount (net available
+        // minus the percentage reserve floor), not the pool's gross KES. See
+        // services/poolReserveService.js.
+        reserveKes: liquidityCheck.reserveKes,
+        drawableKes: liquidityCheck.drawableKes,
+        drawablePct: liquidityCheck.drawablePct,
+        availableKes: liquidityCheck.availableKes,
+        inflowKes: liquidityCheck.inflowKes,
+        reserveFloorPct: liquidityCheck.reserveFloorPct,
+        reserveFloorKes: liquidityCheck.reserveFloorKes,
+        requestedPctOfPool: liquidityCheck.requestedPctOfPool,
+        utilizationPercent: liquidityCheck.utilizationPercent,
+        resultingFloorPct: liquidityCheck.resultingFloorPct,
+        error: liquidityCheck.ok ? null : liquidityCheck.error,
+        wouldQueue: !liquidityCheck.ok,
+      },
+      // Deprecated top-level aliases — WalletWithdraw.tsx reads these
+      // directly today; kept for one release alongside the new `liquidity`
+      // object above rather than requiring a simultaneous two-file change.
+      liquidityOk: liquidityCheck.ok,
+      liquidityError: liquidityCheck.ok ? null : liquidityCheck.error,
     });
   } catch (e) {
     logger.error('buy', { route: req.originalUrl, error: e.message || String(e) });
@@ -805,32 +888,19 @@ router.post('/sell/quote', limiters.financial, validate(schemas.sellQuote), asyn
 
 router.post('/sell', limiters.financial, validate(schemas.sell), async (req, res) => {
   try {
-    const { sellerAddress, amount, txBytes, phone, quoteId } = req.validatedBody;
+    const { sellerAddress, amount, txBytes, phone } = req.validatedBody;
+
+    try {
+      await requireVerifiedWalletForCashout(sellerAddress);
+    } catch (error) {
+      if (error.code === 'kyc_verification_required') {
+        return res.status(error.status).json({ error: error.code, message: error.message, details: error.details });
+      }
+      throw error;
+    }
 
     if (!isPayoutConfigured()) {
       return res.status(503).json({ error: 'Safaricom cash-out is not configured yet' });
-    }
-
-    // "Enable vivid calculations before accepting": the signed tx must match
-    // the arithmetic the user was shown. When the client brings a quote from
-    // POST /sell/quote, the numbers are re-checked here and a mismatch is a
-    // rejection, not a surprise settlement.
-    const quoteCheck = await verifyQuote({ quoteId, amount, sellerAddress });
-    if (!quoteCheck.ok) {
-      return res.status(quoteCheck.code === 'quote_stale' ? 409 : 400).json({
-        ok: false,
-        code: quoteCheck.code,
-        error: quoteCheck.error,
-        current: quoteCheck.current || null,
-      });
-    }
-
-    // A client that skipped the quote step still cannot spend a sale record
-    // and a weekly-limit slot on a cash-out the chain would refuse.
-    if (!quoteCheck.presented) {
-      const preflight = await buildWithdrawalBreakdown({ amount, sellerAddress }).catch(() => null);
-      const rejection = cashoutRejection(preflight);
-      if (rejection) return res.status(rejection.status).json(rejection.body);
     }
 
     // A failed price fetch must not silently become "this sale is worth
@@ -840,11 +910,12 @@ router.post('/sell', limiters.financial, validate(schemas.sell), async (req, res
     // trustworthy. Fail closed here too, consistent with sellGateService.
     let marketPrice;
     try {
-      marketPrice = await getMarketPrice();
+      const quotedMarket = await getMarketPrice();
+      marketPrice = requireVerifiedMarketPrice(quotedMarket);
     } catch (err) {
       return res.status(503).json({ error: 'Unable to verify the current market price right now. Please try again shortly.' });
     }
-    const estimatedKes = Number(amount) * Number(marketPrice?.sellPriceKes || 0);
+    const estimatedKes = Number(amount) * marketPrice.sellPriceKes;
 
     // Cheapest checks first: arithmetic -> indexed Mongo count -> indexed
     // Mongo lookup -> external chain read last. Each of these fails BEFORE
@@ -856,6 +927,20 @@ router.post('/sell', limiters.financial, validate(schemas.sell), async (req, res
         error: `Minimum withdrawal is ${minimumCheck.minimumKes} KES-equivalent — this amount is short by ${minimumCheck.shortfallKes} KES.`,
         code: 'below_minimum_withdrawal',
         details: minimumCheck,
+      });
+    }
+
+    // Wallet-age withdrawal rule (product owner, 2026-11-11): a wallet cannot
+    // cash out until it has been attached to the platform for
+    // WITHDRAWAL_MIN_WALLET_AGE_DAYS (29 by default) — regardless of balance.
+    // Checked before the weekly counter and before anything is written, so a
+    // refused cash-out neither burns a slot nor leaves a phantom request.
+    const walletAgeCheck = await checkWalletWithdrawalAge(sellerAddress);
+    if (!walletAgeCheck.ok) {
+      return res.status(403).json({
+        error: describeWalletAgeBlock(walletAgeCheck),
+        code: walletAgeCheck.code,
+        details: walletAgeCheck,
       });
     }
 
@@ -936,6 +1021,23 @@ router.post('/sell', limiters.financial, validate(schemas.sell), async (req, res
         code: 'queued_liquidity',
         withdrawalId,
         saleId,
+        // The pool figure that caused the queue, expressed the way the pool is
+        // now accounted for everywhere: net available, percentage reserve
+        // floor, and the drawable headroom underneath it.
+        liquidity: {
+          drawableKes: liquidityCheck.drawableKes,
+          drawablePct: liquidityCheck.drawablePct,
+          availableKes: liquidityCheck.availableKes,
+          inflowKes: liquidityCheck.inflowKes,
+          reserveFloorPct: liquidityCheck.reserveFloorPct,
+          reserveFloorKes: liquidityCheck.reserveFloorKes,
+          requestedPctOfPool: liquidityCheck.requestedPctOfPool,
+        },
+        // Nothing may sit held past this instant — services/withdrawalSlaService.js
+        // pays, re-pushes or cancels it by then, whichever the ledger allows.
+        resolveBy: withdrawal.slaDeadlineAt || null,
+        maxDelayHours: Number(withdrawal.slaDeadlineAt ?
+          Math.round((new Date(withdrawal.slaDeadlineAt).getTime() - withdrawal.queuedAt.getTime()) / 36e5) : 72),
         message: liquidityCheck.error || 'Pool liquidity is temporarily insufficient — this withdrawal has been queued and will process automatically once liquidity recovers.',
       });
     }
@@ -969,6 +1071,27 @@ router.post('/sell/:saleId/resign', limiters.financial, async (req, res) => {
       return res.status(409).json({ error: `This withdrawal isn't awaiting a re-sign (current status: ${withdrawal.status})` });
     }
 
+    // Same wallet-age rule as POST /sell — a held withdrawal must not be able
+    // to re-enter the queue by presenting a fresh signature, otherwise the
+    // 29-day clock would be a one-time submission check instead of a real
+    // block on the cash-out.
+    try {
+      await requireVerifiedWalletForCashout(withdrawal.walletAddress || sale.sellerAddress);
+    } catch (error) {
+      if (error.code === 'kyc_verification_required') {
+        return res.status(error.status).json({ error: error.code, message: error.message, details: error.details });
+      }
+      throw error;
+    }
+    const resignAgeCheck = await checkWalletWithdrawalAge(withdrawal.walletAddress || sale.sellerAddress);
+    if (!resignAgeCheck.ok) {
+      return res.status(403).json({
+        error: `This wallet can't be re-queued for cash-out yet${resignAgeCheck.ageDays == null ? '' : ` (${resignAgeCheck.ageDays} of ${resignAgeCheck.minimumDays} days)`}.`,
+        code: resignAgeCheck.code,
+        details: resignAgeCheck,
+      });
+    }
+
     sale.status = 'queued_liquidity';
     sale.pendingTxBytes = txBytes; // encrypted on save via MallcoinSale's pre-save hook
     sale.pendingTxBytesSetAt = new Date();
@@ -993,7 +1116,7 @@ router.post('/sell/:saleId/resign', limiters.financial, async (req, res) => {
   }
 });
 
-router.get('/sell/status/:saleId', async (req, res) => {
+router.get('/sell/status/:saleId', optionalAuth, async (req, res) => {
   try {
     const { error, value } = schemas.sellStatusParam.validate(req.params);
     if (error) {
@@ -1004,7 +1127,8 @@ router.get('/sell/status/:saleId', async (req, res) => {
     if (!sale) {
       return res.status(404).json({ error: 'sale not found' });
     }
-    return res.json(await saleSummary(sale));
+    const summary = await saleSummary(sale);
+    return res.json(ownsRecord(req.user, sale) ? summary : redactIdentity(summary));
   } catch (e) {
     logger.error('buy', { route: req.originalUrl, error: e.message || String(e) });
     return res.status(500).json({ error: 'internal error' });

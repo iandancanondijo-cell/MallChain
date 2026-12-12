@@ -132,4 +132,31 @@ describe('CORS Configuration (Tasks 3.1 & 3.2)', () => {
       expect(typeof allowedOrigins).toBe('function'); // In dev mode, returns a function
     });
   });
+
+  describe('getAllowedOrigins() rejects a foreign origin', () => {
+    it('passes a 403 cors_origin_denied error to the CORS callback', () => {
+      process.env.FRONTEND_URL = 'http://localhost:5173';
+      process.env.CORS_ORIGINS = '';
+      process.env.NODE_ENV = 'development';
+
+      jest.resetModules();
+      process.env.JWT_SECRET = 'test-secret-key-at-least-32-characters-long!!!';
+      process.env.SESSION_SECRET = 'session-secret-key-at-least-32-chars!!!';
+      process.env.ADMIN_API_KEY = 'admin-api-key-at-least-32-characters!!!';
+
+      ({ getAllowedOrigins } = require('../config'));
+
+      const callback = jest.fn();
+      getAllowedOrigins()('https://evil.example', callback);
+
+      expect(callback).toHaveBeenCalledTimes(1);
+      const [err, allowed] = callback.mock.calls[0];
+      expect(allowed).toBeUndefined();
+      // A client mistake must not masquerade as a server fault.
+      expect(err.statusCode).toBe(403);
+      expect(err.code).toBe('cors_origin_denied');
+      expect(err.expose).toBe(true);
+      expect(err.message).toBe('Not allowed by CORS');
+    });
+  });
 });

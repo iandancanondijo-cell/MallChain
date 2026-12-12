@@ -86,6 +86,19 @@ function getCacheDuration(req, contentType) {
     return 0;
   }
 
+  // The storefront shelf changes the moment a seller posts, pauses or signs a
+  // listing to the chain, so it cannot sit on an hour-long TTL the way /api/market
+  // (windowed price samples) can. Its two node-backed probes must not be cached at
+  // all: /catalog/chain-status answers "is the registry answering, and how many
+  // codes has it minted", and caching that freezes the storefront's chain-registry
+  // banner for the whole TTL — the same class of bug as caching /api/blockchain.
+  if (path.includes('/api/marketplace/catalog/chain-status') || path.includes('/api/marketplace/catalog/code/')) {
+    return 0;
+  }
+  if (path.includes('/api/marketplace')) {
+    return 30;
+  }
+
   // Public data: cache for 1 hour
   if (path.includes('/api/market')) {
     return 3600;
@@ -119,7 +132,11 @@ function cacheControlMiddleware(req, res, next) {
 
   // Override res.json to attach caching headers
   res.json = function(data) {
-    const cacheMaxAge = getCacheDuration(req, 'application/json');
+    // An error body is never cacheable in a shared cache. A node that was
+    // briefly unreachable answered /catalog/chain-status with a 503, the header
+    // said `public, max-age=3600`, and the storefront kept showing "chain
+    // registry not answering" for an hour after the node had recovered.
+    const cacheMaxAge = res.statusCode >= 400 ? 0 : getCacheDuration(req, 'application/json');
 
     if (cacheMaxAge > 0) {
       // Check for conditional request (If-None-Match)

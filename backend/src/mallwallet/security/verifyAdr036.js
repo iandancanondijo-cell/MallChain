@@ -36,6 +36,18 @@ function subscribeWalletMessage(address, timestamp) {
 }
 
 /**
+ * Signed text for a MLCNS -> MLPTS swap quote.
+ *
+ * The swap settles in two calls — price it, then hand back a transfer hash — and
+ * both cover the same fields, so a signature collected for the quote cannot be
+ * reused to settle a different amount, and neither can be replayed against the
+ * convert flow (whose message says something else entirely).
+ */
+function swapMessage(address, timestamp, mlcns) {
+  return `Swap ${mlcns} Mallcoin to Mallpoints for ${address} at ${timestamp}`;
+}
+
+/**
  * Verifies a signature proves control of `address` for this specific
  * `message`. Two things must both hold:
  *  1. The signature is cryptographically valid over the exact signed doc.
@@ -105,6 +117,17 @@ function verifySubscribeWalletSignature({ address, timestamp, pubKeyBase64, sign
   });
 }
 
+function verifySwapSignature({ address, timestamp, mlcns, pubKeyBase64, signatureBase64, addressPrefix }) {
+  if (!timestamp || mlcns === undefined || mlcns === null || mlcns === '') return false;
+  return verifyOwnershipSignature({
+    address,
+    message: swapMessage(address, timestamp, mlcns),
+    pubKeyBase64,
+    signatureBase64,
+    addressPrefix,
+  });
+}
+
 /**
  * Derive the bech32 addresses a signed transaction's signer infos prove
  * control of. Only secp256k1 pubkeys are considered (every Mallchain wallet
@@ -134,8 +157,10 @@ module.exports = {
   verifyConvertSignature,
   verifyLinkWalletSignature,
   verifySubscribeWalletSignature,
+  verifySwapSignature,
   signerAddressesFromPubkeys,
   convertMessage,
   linkWalletMessage,
   subscribeWalletMessage,
+  swapMessage,
 };

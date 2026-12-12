@@ -3,7 +3,7 @@ const router = express.Router();
 const logger = require('../utils/logger')
 const axios = require('axios');
 const requireAuth = require('../middleware/requireAuth');
-const mallcoinService = require('../services/mallcoinService');
+const { initialMarketPrice, marketPriceFromCents, marketPricePayload } = require('../services/marketPriceContract');
 const { rejectNonExecutableTx } = require('../services/chainCapability');
 
 const CHAIN_RPC = process.env.CHAIN_RPC || 'http://localhost:26657';
@@ -20,17 +20,14 @@ router.get('/market/price', async (req, res) => {
     const data = response.data || {};
     const mp = data.market_price || {};
 
-    // On-chain prices are scaled by 100 (e.g., 39 = 0.39 KES)
-    const buyPrice = Number(mp.buy_price) / 100;
-    const sellPrice = Number(mp.sell_price) / 100;
-    const midPrice = (buyPrice + sellPrice) / 2;
+    // On-chain prices are integer KES cents. Normalize at the API boundary so
+    // a legacy node still cannot publish below-floor or above-ceiling quotes.
+    const quote = marketPriceFromCents(mp);
 
     return res.json({
       success: true,
       market_price: {
-        buy_price: buyPrice,
-        sell_price: sellPrice,
-        mid: midPrice,
+        ...marketPricePayload(quote),
         total_buy_volume: Number(mp.total_buy_volume || 0),
         total_sell_volume: Number(mp.total_sell_volume || 0)
       },
@@ -38,13 +35,12 @@ router.get('/market/price', async (req, res) => {
     });
   } catch (e) {
     logger.error('onchain', { route: req.originalUrl, error: e.message || String(e) });
-    // Fallback prices
+    // Fallback uses the same canonical initial quote as the chain and the
+    // economy service, never a separate hardcoded spread.
     return res.json({
       success: true,
       market_price: {
-        buy_price: 0.40,
-        sell_price: 0.38,
-        mid: 0.39,
+        ...marketPricePayload(initialMarketPrice()),
         total_buy_volume: 0,
         total_sell_volume: 0
       },
@@ -96,41 +92,23 @@ router.get('/wallet/:address/balance', async (req, res) => {
       return res.status(400).json({ error: 'Address required' });
     }
 
-    // MLCNS is NOT a bank denom — the mlcoin module keeps its own
-    // wallet_balance store (x/mlcoin keeper), and cosmos/bank/v1beta1/balances
-    // for a normal user answers with only stake/MLC. Reading bank here and
-    // picking `denom === 'mlcoin'` therefore reported balance 0 for a wallet
-    // that really holds 3,000,032 MLCNS while still answering
-    // `success: true, source: 'blockchain'` — a silent wrong number rather
-    // than an error. Query the module that actually holds the asset, and keep
-    // the bank call only as an supplementary field for anyone who wants the
-    // spendable coin-denom balance.
-    const mlcoin = await mallcoinService.getWalletBalance(address);
+    const url = `${CHAIN_REST.replace(/\/$/, '')}/cosmos/bank/v1beta1/balances/${address}`;
+    const response = await axios.get(url, { timeout: 3000 });
+    const data = response.data || {};
 
-    let bankCoins = [];
-    try {
-      const bankUrl = `${CHAIN_REST.replace(/\/$/, '')}/cosmos/bank/v1beta1/balances/${address}`;
-      const bankRes = await axios.get(bankUrl, { timeout: 3000 });
-      bankCoins = bankRes.data?.balances || [];
-    } catch (bankErr) {
-      // Bank denoms are secondary information; the mlcoin figure above is the
-      // answer this endpoint exists to give, so a bank failure is not fatal.
+    let mlcBalance = 0;
+    const balances = data.balances || [];
+    const mlcBalObj = balances.find(b => b.denom === 'mlcoin');
+    if (mlcBalObj) {
+      mlcBalance = Number(mlcBalObj.amount);
     }
 
     return res.json({
       success: true,
       address,
-      // base-unit (1e6 = 1 MLCNS) strings straight from the mlcoin store, plus
-      // the human-readable form so no caller has to guess the scaling.
-      balance: mlcoin.balance,
-      balanceMlcns: mlcoin.balanceDisplay,
-      locked: mlcoin.locked,
-      available: mlcoin.available,
-      availableMlcns: mlcoin.availableDisplay,
-      unlockTime: mlcoin.unlockTime,
-      denom: 'MLCNS',
-      source: 'blockchain',
-      bankCoins,
+      balance: mlcBalance,
+      denom: 'mlcoin',
+      source: 'blockchain'
     });
   } catch (e) {
     logger.error('onchain', { route: req.originalUrl, error: e.message || String(e) });
@@ -138,7 +116,7 @@ router.get('/wallet/:address/balance', async (req, res) => {
       success: true,
       address: req.params.address,
       balance: 0,
-      denom: 'MLCNS',
+      denom: 'mlcoin',
       source: 'fallback',
       error: 'internal error'
     });

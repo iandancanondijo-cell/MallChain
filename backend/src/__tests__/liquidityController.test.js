@@ -110,10 +110,20 @@ describe('liquidity controller / routes', () => {
       const pool = res.body.pools[0];
       expect(pool.reserve0).toBe(5);
       expect(pool.reserve1).toBe(3);
-      expect(pool.priceMlcn).toBeCloseTo(1.1);
-      expect(pool.tvl).toBe(9); // (5*1.1 + 3*1.0) = 8.5 -> rounds to 9
+      expect(pool.priceMlcn).toBeCloseTo(0.9); // 120/100 cents clamps to the 93/87 ceiling
+      expect(pool.tvl).toBe(8); // (5*0.9 + 3*1.0) = 7.5 -> rounds to 8
       expect(pool.totalLiquidity).toBe(8);
       expect(pool.blockchainSource).toBe(true);
+    });
+
+    test('clamps a legacy below-floor chain quote before valuing the pool', async () => {
+      mockChainResponses(axios, { buyPrice: 11, sellPrice: 10 });
+
+      const res = await request(app).get('/api/liquidity/pools');
+
+      expect(res.status).toBe(200);
+      expect(res.body.pools[0].priceMlcn).toBe(0.6);
+      expect(res.body.pools[0].tvl).toBe(6); // 5 * 0.6 + 3 * 1.0
     });
 
     test('serves the second request from cache without hitting the chain again', async () => {

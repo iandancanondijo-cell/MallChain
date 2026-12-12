@@ -34,7 +34,13 @@ async function getBuyGateStatus() {
     } else {
       const pools = await liquidityController.fetchPoolsFromBlockchain();
       const kesPool = pools.find((p) => p.id === 2);
-      const reserveKes = kesPool?.reserve1 || 0;
+      // GROSS cumulative inflow on purpose. `reserve1` is now the pool's NET
+      // position (it goes down when users get paid), while this gate answers
+      // "has the pool ACCUMULATED this much KES" — a one-way cap on how big
+      // the pool is allowed to get. Reading reserve1 here would let payouts
+      // unlock direct buying again, which the permanent lock flag explicitly
+      // exists to prevent.
+      const reserveKes = kesPool?.reserve1Gross ?? kesPool?.reserve1 ?? 0;
 
       if (reserveKes >= DIRECT_BUY_LOCK_THRESHOLD_KES) {
         await EconomyState.findByIdAndUpdate(
@@ -61,6 +67,13 @@ async function getBuyGateStatus() {
     logger.warn('buyGateService status check failed; failing open', { error: err.message });
     status = { locked: false, reserveKes: null, thresholdKes: DIRECT_BUY_LOCK_THRESHOLD_KES, error: true };
   }
+
+  // Progress toward the lock stated as a percentage too, so the buy screen can
+  // show how much of the pool's allowance is used without treating the
+  // threshold as a KES figure the user has to compare by eye.
+  status.percentOfThreshold = Number.isFinite(status.reserveKes) && status.thresholdKes > 0
+    ? Math.round((status.reserveKes / status.thresholdKes) * 10000) / 100
+    : null;
 
   cache = { status, fetchedAt: Date.now() };
   return status;

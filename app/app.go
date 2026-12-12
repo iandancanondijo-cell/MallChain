@@ -236,6 +236,8 @@ func NewClientContext() (client.Context, error) {
 		return client.Context{}, err
 	}
 
+	registerCustomModuleInterfaces(interfaceRegistry)
+
 	return client.Context{}.
 		WithCodec(appCodec).
 		WithInterfaceRegistry(interfaceRegistry).

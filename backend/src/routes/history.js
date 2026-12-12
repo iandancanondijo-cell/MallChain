@@ -61,6 +61,16 @@ async function getLatestHeight() {
 // Must stay defined before GET /:address — an address-shaped param route
 // would otherwise swallow this path (Express matches routes in registration
 // order, and "performance" is itself a valid-looking path segment).
+//
+// Discovery runs on the raw CometBFT RPC (tx_search on :26657): the SDK REST
+// list endpoint rejects EVERY events query on this node with "query cannot
+// be empty", which made this aggregation permanently empty while its errors
+// were swallowed into a clean success. The three queries mirror
+// /api/tx/history — a wallet's signed txs (message.sender), MLCNS credits it
+// never signed (mlcoin_transfer.to — M-Pesa purchases and faucet payments are
+// operator-signed), and plain bank transfers it received.
+const PERF_MAX_HITS = 500
+
 router.get('/performance', limiters.lenient, async (req, res) => {
   try {
     const address = req.query.address
@@ -68,21 +78,80 @@ router.get('/performance', limiters.lenient, async (req, res) => {
       return res.status(400).json({ error: 'invalid or missing address' })
     }
     const days = Math.min(Math.max(parseInt(req.query.days, 10) || 30, 1), 90)
-
-    const rawTxs = await fetchAddressTxs(address, { limit: 200 })
-    const txs = rawTxs.map(tx => mapTx(tx, address))
-
     const cutoff = Date.now() - days * 24 * 60 * 60 * 1000
-    const buckets = new Map() // 'YYYY-MM-DD' -> { date, inflow, outflow }
-    for (const tx of txs) {
-      if (!tx.timestamp) continue
-      const t = new Date(tx.timestamp).getTime()
-      if (Number.isNaN(t) || t < cutoff) continue
-      const day = tx.timestamp.slice(0, 10)
-      const amt = Number(tx.amount) || 0
+
+    const chainRpc = (process.env.CHAIN_RPC || 'http://127.0.0.1:26657').replace(/\/$/, '')
+    // [] means the node answered "no matches"; null means it could not answer
+    // at all. Only an all-null discovery is an error worth surfacing — an
+    // empty index is a real state, not a failure.
+    const searchTxs = async (query) => {
+      try {
+        const r = await chainClient.get(`${chainRpc}/tx_search`, {
+          params: { query: `"${query}"`, per_page: 100, order_by: '"desc"' },
+          timeout: 10000,
+        })
+        return r.data?.result?.txs || []
+      } catch (e) {
+        logger.error('history', 'performance tx_search failed', { query, error: e.message || String(e) })
+        return null
+      }
+    }
+
+    const [sent, mlcoinIn, bankIn] = await Promise.all([
+      searchTxs(`message.sender='${address}'`),
+      searchTxs(`mlcoin_transfer.to='${address}'`),
+      searchTxs(`transfer.recipient='${address}'`),
+    ])
+    if (sent === null && mlcoinIn === null && bankIn === null) {
+      return res.status(502).json({ error: 'Chain unreachable — performance could not be computed' })
+    }
+
+    const byHash = new Map()
+    for (const hits of [sent, mlcoinIn, bankIn]) {
+      if (!Array.isArray(hits)) continue
+      for (const hit of hits) {
+        if (byHash.size >= PERF_MAX_HITS) break
+        if (hit && hit.hash && !byHash.has(hit.hash)) byHash.set(hit.hash, hit)
+      }
+    }
+    const truncated = byHash.size >= PERF_MAX_HITS
+
+    // tx_search only yields hashes and heights; amounts and timestamps come
+    // from the REST single-tx endpoint, which works even though its list
+    // sibling does not (see the discovery note in routes/tx.js). Bank-module
+    // messages are skipped for the same reason /api/tx/history skips them:
+    // the stake-denom gas top-up that accompanies every MLCNS credit is not
+    // the user's money moving. Failed txs moved nothing; a self-transfer
+    // moved nothing anywhere — neither belongs in an inflow/outflow chart.
+    const decode = async (hash) => {
+      try {
+        const r = await chainClient.get(`${CHAIN_REST}/cosmos/tx/v1beta1/txs/${hash}`, { timeout: 10000 })
+        const resp = r.data?.tx_response || {}
+        const msg = r.data?.tx?.body?.messages?.[0] || {}
+        if ((resp.code ?? 0) !== 0) return null
+        if (typeof msg['@type'] === 'string' && msg['@type'].includes('cosmos.bank.')) return null
+        const from = msg.from_address || msg.creator || ''
+        const to = msg.to_address || msg.to || ''
+        if (from === address && to === address) return null
+        const raw = (Array.isArray(msg.amount) && msg.amount[0]?.amount) || (typeof msg.amount === 'string' || typeof msg.amount === 'number' ? msg.amount : 0)
+        const amount = Number(raw) || 0
+        if (!amount || !resp.timestamp) return null
+        return { ts: Date.parse(resp.timestamp), outflow: from === address, amount }
+      } catch (e) {
+        logger.error('history', 'performance tx decode failed', { hash, error: e.message || String(e) })
+        return null
+      }
+    }
+
+    const decoded = (await Promise.all([...byHash.values()].map((h) => decode(h.hash)))).filter(Boolean)
+
+    const buckets = new Map() // UTC 'YYYY-MM-DD' -> { date, inflow, outflow }
+    for (const tx of decoded) {
+      if (Number.isNaN(tx.ts) || tx.ts < cutoff) continue
+      const day = new Date(tx.ts).toISOString().slice(0, 10)
       const bucket = buckets.get(day) || { date: day, inflow: 0, outflow: 0 }
-      if (tx.type === 'incoming') bucket.inflow += amt
-      else bucket.outflow += amt
+      if (tx.outflow) bucket.outflow += tx.amount
+      else bucket.inflow += tx.amount
       buckets.set(day, bucket)
     }
 
@@ -95,7 +164,7 @@ router.get('/performance', limiters.lenient, async (req, res) => {
         return { ...b, net, cumulativeNet }
       })
 
-    res.json({ address, days, series })
+    res.json({ address, days, series, txCount: decoded.length, truncated })
   } catch (e) {
     logger.error('history', 'performance aggregation failed', e)
     res.status(500).json({ error: 'Failed to compute wallet performance', details: e && e.message ? e.message : String(e) })

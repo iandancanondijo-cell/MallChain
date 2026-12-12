@@ -417,14 +417,13 @@ router.post('/credit', requireAuth(), async (req, res) => {
       newBalance: account.balance,
     })
 
-    // The MLCN/KES pool is the credited-purchase ledger (see
-    // liquidityController.fetchLedgerPoolReserves) — there is no on-chain add
-    // to perform here. Note: Mallpoints purchases live in Redis with a
-    // 10-minute TTL, so their fiat is not part of the durable ledger
-    // reserves; this only settles the purchase's own liquidity bookkeeping
-    // instead of reporting a guaranteed x/dex failure (MLCNS is an internal
-    // x/mlcoin ledger token, the KES-side bank denom was never minted, and
-    // the operator account was never funded).
+    // The MLCN/KES pool is a ledger, not an on-chain reserve: a purchase that
+    // settles has already brought its real KES into the till, so there is no
+    // x/dex MsgAddLiquidity to perform here (MLCNS is an internal x/mlcoin
+    // ledger token, the KES-side bank denom was never minted, and the operator
+    // account was never funded — that call failed on every single purchase).
+    // The durable accounting lives in services/poolReserveService.js, which
+    // reads Mallpoints fiat from the journal row written below.
     let liquidityResult = null
     try {
       const fiatAmount = Number(purchase.amountKes || 0)
@@ -432,7 +431,10 @@ router.post('/credit', requireAuth(), async (req, res) => {
         purchase.liquidityAdded = true
         liquidityResult = { added: true, ledgerTracked: true }
 
-        // Invalidate the cap cache so the next check sees the new pool value
+        // Invalidate the cap cache so the next check sees the new pool value.
+        // (The journal row below also drops the pool ledger cache and, through
+        // it, this one — this call just makes the credit itself immediate
+        // rather than depending on the ledger write landing first.)
         invalidateCapCache()
 
         logger.info('mallpoints-purchase', 'liquidity bookkeeping settled', {
@@ -449,14 +451,18 @@ router.post('/credit', requireAuth(), async (req, res) => {
       purchase.liquidityError = liqErr.message || String(liqErr)
     }
 
-    // Pool-ledger coverage: an MLPTS purchase brings real M-Pesa fiat into
-    // the economy, but Mallpoints purchases live in Redis (10-min TTL) and
-    // the durable pool reserves are the credited-MallcoinPurchase ledger —
-    // so this is recorded as an informational row (affectsReserves: false).
-    // Non-fatal by design: a ledger miss must never break the credit.
+    // Pool-ledger coverage: an MLPTS purchase brings real M-Pesa fiat into the
+    // same till as an MLCNS purchase, so it IS pool liquidity. Mallpoints
+    // purchases live in Redis with a 10-minute TTL, which makes this journal
+    // row the only durable record that money ever created — it is read back by
+    // services/poolReserveService.js as the Mallpoints side of pool inflow.
+    // It therefore must not be marked informational (affectsReserves stays at
+    // its true default), or the pool would understate itself by every
+    // Mallpoints purchase. Non-fatal by design: a ledger miss must never break
+    // the credit.
     try {
       await Promise.resolve(recordMallpointsPurchaseActivity('mallpoints_credited', purchase, {
-        note: 'MLPTS purchased via M-Pesa; informational — pool reserves track credited MallcoinPurchases only.',
+        note: 'MLPTS purchased via M-Pesa; counted as pool inflow (the only durable record of this fiat).',
       })).catch((ledgerErr) => logger.warn('mallpoints-purchase', 'pool-activity ledger write failed (non-fatal)', {
         quoteId: purchase.quoteId,
         error: ledgerErr.message || String(ledgerErr),

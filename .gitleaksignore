@@ -14,3 +14,15 @@
 # contains the original line, which .gitleaks.toml's content-based
 # allowlist can't retroactively suppress.
 18cd5823198df384baebe1d0e3b012ea694cb039:docs/INTEGRATION_ARCHITECTURE.md:generic-api-key:127
+
+# backend/src/__tests__/campaignLifecycle.test.js (staged U11 port, 2026-12-12):
+# the Idempotency-Key header value in the approve-endpoint test is a
+# deterministic test-fixture identifier (the key that request exhausts),
+# not a credential. Quoting it here re-triggers the same rule, so this
+# entry and the one below name the string only as "the fixture ID".
+backend/src/__tests__/campaignLifecycle.test.js:generic-api-key:387
+
+# docs/patches/live-tree-vs-origin-main-2026-12-03.patch (staged U11 port):
+# the same fixture ID inside the captured historical diff. The patch is a
+# recovery artifact and must not be edited to silence a scan.
+docs/patches/live-tree-vs-origin-main-2026-12-03.patch:generic-api-key:32534

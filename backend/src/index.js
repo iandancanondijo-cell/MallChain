@@ -17,7 +17,7 @@ const jwt = require('jsonwebtoken');
 const cookie = require('cookie');
 const User = require('./models/user');
 const Conversation = require('./models/Conversation');
-const { createLimiter, limiters } = require('./middleware/rateLimiter')
+const { createLimiter, createGlobalLimiters, limiters } = require('./middleware/rateLimiter')
 const { apiKeyAuth } = require('./middleware/apiKeyAuth')
 const { errorHandler } = require('./utils/errorHandler')
 const logger = require('./utils/logger')
@@ -44,6 +44,7 @@ const blockchainTxRoutes = require('./routes/blockchainTx');
 const walletsRoutes = require('./routes/wallets');
 const kycRoutes = require('./routes/kyc');
 const { startBlockchainListener } = require('./services/blockchainListener');
+const { startBlockBroadcaster, getBroadcastLatestBlock } = require('./services/blockBroadcaster');
 const walletConnectionRoutes = require('./routes/walletConnection');
 const walletCreationRoutes = require('./routes/walletCreation');
 const governanceRoutes = require('./routes/governance');
@@ -65,8 +66,10 @@ const adminPanelRoutes = require('./routes/adminPanel');
 const consoleDataRoutes = require('./routes/consoleData');
 const maintenanceStatusRoutes = require('./routes/maintenanceStatus');
 const contractsRoutes = require('./routes/contracts');
+const careersRoutes = require('./routes/careers');
 const devhubRoutes = require('./routes/devhub');
 const settingsRoutes = require('./routes/settings');
+const contactsRoutes = require('./routes/contacts');
 const rewardsRoutes = require('./routes/rewards');
 const addressMapRoutes = require('./routes/addressMap');
 const searchRoutes = require('./routes/search');
@@ -77,11 +80,13 @@ const net = require('net')
 const { Server } = require('socket.io')
 const { csrfProtection } = require('./middleware/csrf')
 
-// Real-time services
-const { priceEngine } = require('./services/priceEngine');
-const { marketFeed } = require('./services/marketActivityFeed');
-const { walletSyncService } = require('./services/walletSync');
-const { notificationManager } = require('./services/notificationManager');
+// Real-time services. These four names used to resolve to five-line stubs that
+// answered with invented numbers (price 0, empty activity feed, no wallet
+// cache) — see the header comment in each module for what it replaced.
+const { startPriceFeed, getLatestPriceSnapshot, getPriceFeedStatus, isSnapshotCurrent, buildSnapshot: buildPriceSnapshot } = require('./services/priceEngine');
+const { startMarketFeed, getRecentEvents } = require('./services/marketActivityFeed');
+const communityFeed = require('./services/communityFeed');
+const walletSyncService = require('./services/walletSync');
 const { initializeDefaultBurnPolicies, initializeDefaultDynamicThresholds } = require('./services/burnCalculator');
 
 const app = express();
@@ -216,7 +221,7 @@ app.use(cors({
   // PIN UI for exactly the cool-down window. Browsers hide every non-simple
   // response header on cross-origin reads unless it is explicitly exposed
   // here — without this, api.ts would see the 429 but never its Retry-After.
-  exposedHeaders: ['RateLimit', 'RateLimit-Policy', 'Retry-After'],
+  exposedHeaders: ['RateLimit', 'RateLimit-Policy', 'Retry-After', 'X-RateLimit-Limit', 'X-RateLimit-Remaining', 'X-RateLimit-Reset'],
 }));
 app.use(express.json({ limit: '1mb' }));
 app.use(cookieParser());
@@ -249,19 +254,22 @@ const minesLimiter = createLimiter({
 });
 
 // [B9 remediation] Global baseline rate limiter — catches routes that don't
-// have an explicit per-route limiter (market, staking, governance, notifications,
-// etc.). Generous enough to not interfere with normal use, but caps burst abuse.
-// Applied to all /api/* before route mounting so every endpoint has a floor.
-const globalLimiter = createLimiter({
-  windowMs: 15 * 60 * 1000,
-  max: 300, // 300 requests per 15 min per IP ≈ 20/min
-  message: { error: 'rate_limit_exceeded', message: 'Too many requests. Please try again later.' },
-  keyGenerator: (req) => {
-    // Key by user id when authenticated (so a logged-in user hitting many
-    // routes still shares one budget), fall back to IP for anonymous traffic.
-    return req.user?.id || req.ip || req.headers['x-forwarded-for']?.split(',')[0];
-  },
-});
+// have an explicit per-route limiter (market, staking, governance,
+// notifications, etc.). Applied to all /api/* before route mounting so every
+// endpoint has a floor.
+//
+// Split into two buckets because the previous single IP-keyed limiter was
+// both too tight for a signed-in browser session and too blunt to be real
+// abuse protection: one open tab polls ~35 req/min across the dashboard,
+// price, notification and mines endpoints, so 300/15min per IP was routinely
+// exhausted by legitimate use — which surfaced to users as
+// "rate_limit_exceeded"/"unavailable" panels inside the admin windows and
+// 429s on /api/health. Anonymous traffic keeps the same 300/15min per-IP
+// floor; authenticated traffic is keyed by account (verified JWT, resolved at
+// the edge — `req.user` is not populated this early, so the old
+// `req.user?.id || req.ip` key was dead code) with a budget sized to normal
+// use. See middleware/rateLimiter.js's createGlobalLimiters().
+const globalLimiter = createGlobalLimiters();
 
 // Apply global limiter to all API routes
 app.use('/api', globalLimiter);
@@ -432,6 +440,71 @@ app.get('/api/admin/health', requireAdmin, async (req, res) => {
   });
 });
 
+// Deep health — what every load-bearing dependency is actually doing, in one
+// call. /api/admin/health answers "is the stack up"; this answers "which
+// custody/compliance paths are running in their degraded-by-design mode right
+// now". Vault is expected to boot sealed (fails closed); AML without a vendor
+// screens nobody. Both are honest states, not incidents — but an operator
+// must see them without guessing, so each lands in `degradations` when active.
+// Admin-only: it is the same class of infrastructure detail /api/admin/health
+// already guards.
+const { describeAmlProvider } = require('./services/amlProvider');
+
+async function checkVaultHealth() {
+  const addr = process.env.VAULT_ADDR;
+  if (!addr) return { status: 'unconfigured', reason: 'VAULT_ADDR not set' };
+  // Vault's own health contract: 200 unsealed+active, 429 sealed (but
+  // reachable), 503 unsealed standby, 501 not initialized. Non-2xx throw in
+  // axios unless validateStatus says otherwise, and those codes ARE the
+  // signal, so accept every status and classify here.
+  try {
+    const { data, status } = await axios.get(`${addr.replace(/\/$/, '')}/v1/sys/health`, { timeout: 3000, validateStatus: () => true });
+    if (status === 200) return { status: 'unsealed', version: data?.version || null };
+    if (status === 429) return { status: 'sealed', initialized: data?.initialized !== false };
+    if (status === 501) return { status: 'not_initialized' };
+    if (status === 503) return { status: 'standby', sealed: Boolean(data?.sealed) };
+    return { status: 'unknown_http', httpStatus: status };
+  } catch (err) {
+    return { status: 'down', error: err.message || String(err) };
+  }
+}
+
+app.get('/api/health/deep', requireAdmin, async (req, res) => {
+  const { overallStatus, chain, database, redis } = await getDetailedHealthStatus();
+
+  const vault = await checkVaultHealth();
+
+  let aml;
+  try {
+    const { mode, screening } = describeAmlProvider();
+    aml = { status: screening === 'live' ? 'live' : 'not-screening', mode };
+  } catch (err) {
+    aml = { status: 'error', mode: null, error: err.message || String(err) };
+  }
+
+  const degradations = [];
+  if (chain.status !== 'ok') degradations.push(`chain:${chain.status}`);
+  if (database.status !== 'ok') degradations.push(`database:${database.status}`);
+  if (redis.status !== 'ok') degradations.push(`redis:${redis.status}`);
+  if (vault.status === 'sealed') degradations.push('vault:sealed');
+  if (vault.status === 'down') degradations.push('vault:down');
+  if (vault.status === 'unconfigured') degradations.push('vault:unconfigured');
+  if (aml.status === 'not-screening') degradations.push(`aml:${aml.mode}`);
+  if (aml.status === 'error') degradations.push('aml:error');
+
+  return res.status(degradations.length === 0 ? 200 : 503).json({
+    status: degradations.length === 0 ? 'ok' : overallStatus === 'ok' ? 'degraded' : overallStatus,
+    backend: 'ok',
+    chain,
+    database,
+    redis,
+    vault,
+    aml,
+    degradations,
+    timestamp: new Date().toISOString(),
+  });
+});
+
 // Readiness probe - checks if service can accept traffic
 app.get('/api/ready', async (req, res) => {
   try {
@@ -474,6 +547,18 @@ app.use('/uploads/store', express.static(path.join(__dirname, '..', 'uploads', '
 app.use('/uploads/courses', express.static(path.join(__dirname, '..', 'uploads', 'courses')));
 app.use('/uploads/documents', express.static(path.join(__dirname, '..', 'uploads', 'documents')));
 
+// The same tree, reachable under /api as well. The SPA is frequently deployed
+// apart from this server, and its dev proxy forwards only /api — so a stored
+// '/uploads/avatars/x.jpg' resolves to the page's own origin and 404s there.
+// One mount for every category, because a per-directory list is what drifted
+// out of sync with the categories routes/upload.js actually writes.
+// dotfiles/index are off: a directory listing of every user's uploads is not a
+// feature, and the stored paths always name a file.
+app.use(
+  '/api/uploads',
+  express.static(path.join(__dirname, '..', 'uploads'), { index: false, dotfiles: 'ignore' }),
+);
+
 app.use('/api/auth', authRoutes);
 
 // Proxy /rpc and /rest to local blockchain node for static-frontend deployments
@@ -508,6 +593,8 @@ const complianceRoutes = require('./routes/compliance');
 app.use('/api/compliance', complianceRoutes);
 const sessionsRoutes = require('./routes/sessions');
 app.use('/api/sessions', sessionsRoutes);
+const webauthnRoutes = require('./routes/webauthn');
+app.use('/api/webauthn', webauthnRoutes);
 const loginActivityRoutes = require('./routes/loginActivity');
 app.use('/api/login-activity', loginActivityRoutes);
 const emailManagementRoutes = require('./routes/emailManagement');
@@ -524,6 +611,10 @@ app.use('/api/send', maintenanceGuard('send'), sendRoutes);
 app.use('/api/receive', receiveRoutes);
 app.use('/api/blockchain', limiters.lenient, blockchainRoutes);
 app.use('/api/blockchain/tx', blockchainTxRoutes);
+// Chain identity for the UI's network label, read from the node rather than
+// from each surface's own build flag (backend-handoff-2026-11-09 §5).
+const networkIdentityRoutes = require('./routes/networkIdentity');
+app.use('/api/network', limiters.lenient, networkIdentityRoutes);
 app.use('/api/wallets', walletsRoutes);
 app.use('/api/kyc', kycRoutes);
 const walletPinRoutes = require('./routes/walletPin');
@@ -542,6 +633,11 @@ const marketplaceEscrowRoutes = require('./routes/marketplace');
 app.use('/api/marketplace', maintenanceGuard('marketplace'), marketplaceEscrowRoutes);
 const messagingRoutes = require('./routes/messaging');
 app.use('/api/messaging', messagingRoutes);
+// The open stream. Separate router, separate collection — turning /api/messaging
+// into this would have meant relaxing the participant gate that keeps existing
+// private threads private.
+const communityRoutes = require('./routes/community');
+app.use('/api/community', communityRoutes);
 app.use('/api/payment', maintenanceGuard('payment'), paymentRoutes);
 app.use('/api/buy', maintenanceGuard('buy'), buyRoutes);
 const badgeRoutes = require('./routes/badge');
@@ -771,12 +867,19 @@ if (EXPLORER_ENABLED && EXPLORER_BACKEND_URL) {
 // Previously-written but unmounted routes: registering existing, already-
 // implemented handlers — no new backend logic.
 app.use('/api/contracts', contractsRoutes);
+app.use('/api/careers', careersRoutes);
 app.use('/api/devhub', devhubRoutes);
 app.use('/api/settings', settingsRoutes);
+app.use('/api/contacts', contactsRoutes);
 const whatsappWebhookRoutes = require('./routes/whatsappWebhook');
 app.use('/api/whatsapp', whatsappWebhookRoutes);
 app.use('/api/rewards', rewardsRoutes);
 app.use('/api/address', addressMapRoutes);
+// Wallet address → public display identity (name + picture), the lookup the
+// transaction lists use to show a face beside an address. See
+// routes/identity.js for what it does and deliberately does not reveal.
+const identityRoutes = require('./routes/identity');
+app.use('/api/identity', identityRoutes);
 app.use('/api/search', limiters.standard, searchRoutes);
 
 // Public node-download bundles (landing-page CTAs hit ${API_BASE}/downloads/node/...).
@@ -788,7 +891,7 @@ app.use('/downloads', downloadsRoutes);
 // Global error handling middleware
 app.use(errorHandler())
 
-function checkRedisAvailable(host, port, timeoutMs = 2000) {
+function probeRedisOnce(host, port, timeoutMs) {
   return new Promise(resolve => {
     const socket = new net.Socket()
     const onDone = available => {
@@ -805,6 +908,45 @@ function checkRedisAvailable(host, port, timeoutMs = 2000) {
   })
 }
 
+/**
+ * Redis reachability probe, retried.
+ *
+ * This used to be one 2s `net.connect` attempt, and on a cold start that is
+ * not a measurement of Redis — it is a measurement of how busy the machine
+ * is. Observed on 2026-11-12: redis-server was answering `PING` in under a
+ * millisecond the whole time, the backend's log simultaneously reported a
+ * 4.5s Mongo query, and this probe timed out, so `startBackgroundWorkers`
+ * logged "Redis is unavailable" and returned. Every queue worker, the
+ * liquidity-release scanner, the recurring-withdrawal runner and the reward
+ * sweeps then silently stayed off until someone restarted the process — the
+ * kind of "that part is not working" that reappears after each reboot rather
+ * than being fixed. Attempts get a longer budget (2s, 4s, 6s) with a short
+ * backoff, which costs nothing when Redis is healthy (the first probe
+ * returns immediately) and turns a startup race into a log line.
+ */
+async function checkRedisAvailable(host, port, timeoutMs = 2000, attempts = 3) {
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    // eslint-disable-next-line no-await-in-loop -- sequential probe by design
+    const available = await probeRedisOnce(host, port, timeoutMs * attempt)
+    if (available) {
+      if (attempt > 1) {
+        logger.info(`Redis became reachable on probe attempt ${attempt}/${attempts}`, { host, port })
+      }
+      return true
+    }
+    logger.warn(`Redis probe attempt ${attempt}/${attempts} timed out or failed`, {
+      host,
+      port,
+      budgetMs: timeoutMs * attempt,
+    })
+    if (attempt < attempts) {
+      // eslint-disable-next-line no-await-in-loop -- backoff between probes
+      await new Promise(resolve => setTimeout(resolve, 1000 * attempt))
+    }
+  }
+  return false
+}
+
 async function startBackgroundWorkers() {
   try {
     const redisHost = config.redis.host
@@ -812,7 +954,7 @@ async function startBackgroundWorkers() {
     const redisReady = await checkRedisAvailable(redisHost, redisPort)
 
     if (!redisReady) {
-      logger.warn('Redis is unavailable; background workers will remain disabled')
+      logger.warn('Redis is unavailable after every probe; background workers will remain disabled — queues will build up and nothing scheduled will run until this process restarts with Redis reachable')
       return
     }
 
@@ -998,18 +1140,31 @@ async function start() {
 // - Server broadcasts wallet:update only to subscribed clients
 // - Prevents unauthorized access to other wallets' data
 const server = http.createServer(app)
-const socketAllowedOrigins = [
-  process.env.FRONTEND_URL,
-  ...(process.env.CORS_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean),
-].filter(Boolean)
-if (!config.isProduction) {
-  socketAllowedOrigins.push('http://localhost:5173', 'http://127.0.0.1:5173')
+// One CORS policy for the whole process. This used to build its own copy of the
+// FRONTEND_URL/CORS_ORIGINS list, which drifted from getAllowedOrigins(): REST
+// accepted any localhost port while the socket accepted only 5173, so a page
+// served from `vite preview` (:4173) or a second dev port loaded, made API
+// calls, and sat at "Disconnected" forever with nothing in the logs to explain
+// it. Handing Socket.IO the same delegate removes that class of failure.
+const configuredOrigins = [config.frontendUrl, ...(config.corsOrigins || [])].filter(Boolean);
+const onlyLoopbackOrigins = configuredOrigins.every(
+  (origin) => /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin)
+);
+if (config.isProduction && onlyLoopbackOrigins) {
+  // `frontendUrl` defaults to the vite dev port, so a production process can
+  // come up answering "allowed origins: localhost:5173" and refuse every real
+  // browser. That failure looks like a dead app, not a config problem, so say
+  // which it is at boot.
+  logger.warn(
+    `NODE_ENV=production but every configured origin is loopback (${configuredOrigins.join(', ')}): real users' origins will be refused by CORS. Set FRONTEND_URL / CORS_ORIGINS to the deployed app origin.`,
+    { context: 'cors' }
+  )
 }
 const io = new Server(server, {
   // CORS configuration for Socket.IO connections
   // Must match frontend origin to allow WebSocket handshake
   cors: {
-    origin: socketAllowedOrigins.length > 0 ? socketAllowedOrigins : ['http://localhost:5173', 'http://127.0.0.1:5173'],
+    origin: getAllowedOrigins(),
     methods: ['GET', 'POST'],
     credentials: true
   },
@@ -1147,11 +1302,19 @@ io.on('connection', socket => {
     logger.info('Socket subscribed to wallet', { socketId: socket.id, address })
 
     // Task 5.6: Send cached wallet data if available
-    // Prevents initial UI flicker by providing immediate data
-    // walletSyncService maintains cache of recent wallet states
+    // Prevents initial UI flicker by providing immediate data. The cache is
+    // real now (services/walletSync.js) and holds an entry only for as long as
+    // mallcoinService's own 30s chain cache can still be called current; no
+    // entry means the client fetches, which is the honest answer.
     const cached = walletSyncService.getCachedWallet(address)
     if (cached) {
       socket.emit('wallet:update', cached)
+    } else {
+      // Nothing current in the cache: read the balance once and let the
+      // service emit to the room this socket just joined. Deliberately not
+      // awaited — a slow chain read must not delay the subscription ack, and
+      // the client's own fetch covers the gap if this returns nothing.
+      walletSyncService.publish(address, io)
     }
   })
 
@@ -1178,24 +1341,75 @@ io.on('connection', socket => {
 
   // Task 5.5: Market feed subscription
   // All clients subscribe to single "market:feed" room for market-wide updates
-  socket.on('subscribe:market', () => {
+  socket.on('subscribe:market', async () => {
     if (!joinRoomWithCap(socket, 'market:feed')) return
-    // Send recent market events to new subscriber
-    socket.emit('market:feed', marketFeed.getRecentEvents(50))
+    // Backlog of real activity, read from the ledger and the catalog (see
+    // services/marketActivityFeed.js for what is deliberately not published
+    // here). Live rows arrive separately as `market:event`.
+    try {
+      socket.emit('market:feed', await getRecentEvents(50))
+    } catch (err) {
+      // A failed read must look like "no data yet", not like "nothing has
+      // happened": the client treats an empty array as a valid backlog, so
+      // surface the failure in the log and let the page fall back to REST.
+      logger.warn('Socket', 'Market backlog read failed', err, { socketId: socket.id })
+    }
+  })
+
+  // The Community stream — one open room, no per-thread gate.
+  //
+  // `subscribe:conversation` three handlers down refuses anyone who is not a
+  // participant, which is exactly the check this feature exists to not have. The
+  // JWT from io.use() is still required: the stream is for members of the
+  // platform, and an anonymous socket has no one to attribute a post to.
+  // Structurally this is market:feed — join, take a bounded backlog, then deltas.
+  socket.on('subscribe:community', async () => {
+    if (!socket.data.userId) {
+      logger.warn('Unauthenticated community subscription attempt', { socketId: socket.id })
+      return
+    }
+    if (!joinRoomWithCap(socket, communityFeed.ROOM)) return
+    try {
+      socket.emit('community:feed', await communityFeed.listPosts({ limit: communityFeed.BACKLOG, viewerId: socket.data.userId }))
+    } catch (err) {
+      // Same rule as the market backlog: a failed read must not be dressed up as
+      // an empty stream, because the client takes [] to mean "nothing posted yet".
+      logger.warn('Socket', 'Community backlog read failed', err, { socketId: socket.id })
+    }
   })
 
   // Task 5.5: Price updates subscription
   // All clients subscribe to "price:updates" room for price data
-  socket.on('subscribe:price', () => {
+  socket.on('subscribe:price', async () => {
     if (!joinRoomWithCap(socket, 'price:updates')) return
-    // Send current market prices to new subscriber
-    socket.emit('price:current', priceEngine.getMarketData())
+    // The feed's cached snapshot, so joining is instant — but only while it is
+    // still current. The feed stops talking to the chain when the room empties
+    // (priceEngine's shouldPoll), so `latest` on a room that has been empty for
+    // a while is exactly as old as that gap; observed live at 11 minutes.
+    // Stale beats a moment's delay nowhere, so past one poll interval the
+    // joiner reads a fresh snapshot — and the timer that restarts on this
+    // socket joining keeps it current from then on.
+    const snapshot = getLatestPriceSnapshot()
+    if (isSnapshotCurrent(snapshot, getPriceFeedStatus().pollMs)) {
+      socket.emit('price:current', snapshot)
+      return
+    }
+    try {
+      socket.emit('price:current', await buildPriceSnapshot())
+    } catch (err) {
+      logger.warn('Socket', 'Price snapshot failed', err, { socketId: socket.id })
+    }
   })
 
   // Task 5.5: Live blocks subscription
   // All clients subscribe to "blocks:live" room for new blockchain blocks
   socket.on('subscribe:blocks', () => {
     if (!joinRoomWithCap(socket, 'blocks:live')) return
+    // Mirror the market/price handlers and answer the subscription with
+    // something: a page that joins between two blocks would otherwise show no
+    // live data at all until the next height lands.
+    const latest = getBroadcastLatestBlock()
+    if (latest) socket.emit('block:new', latest)
     logger.info('Socket subscribed to block updates', { socketId: socket.id })
   })
 
@@ -1271,28 +1485,63 @@ io.on('connection', socket => {
     });
   }).then(() => {
     // Start background workers (non-blocking)
-    startBackgroundWorkers().catch(err => logger.error('Background workers failed', { error: err }));
-    
-    // Start blockchain event listener (pulls from RPC)
+    startBackgroundWorkers().catch(err => logger.error('workers', 'Background workers failed', err));
+
+    // Each job below reads its own schedule from the environment, so one bad
+    // REVIEW_CAPACITY_CRON value used to take the whole API with it: `start()` is a
+    // bare call in this chain, a throw rejected it, the catch at the bottom logged
+    // "Server startup failed" and exited 1 — every route offline because one timer
+    // could not be parsed. A failing schedule should cost that schedule, not the
+    // process. (`{"error":{}}` in that log line is pino finding no enumerable
+    // message on the thrown value, which is why the failure looked unexplained.)
+    const startJob = (name) => {
+      try {
+        require(`./jobs/${name}`).start();
+      } catch (err) {
+        // logger.error takes (context, message, error, data) — the error goes in the
+        // third slot, which is what fills in errorMessage/errorStack.
+        logger.error('job-boot', `${name} failed to start, its schedule is not running`, err, { job: name });
+      }
+    };
+
+    // Reconciles pending/failed transactions against the chain (pull-based;
+    // despite the name it emits no socket events).
     const stopBlockListener = startBlockchainListener();
 
-    // Daily volume reset
-    setInterval(() => {
-      priceEngine.resetDailyVolume()
-      logger.info('Daily volume reset')
-    }, 24 * 60 * 60 * 1000)
+    // Pushes every new block to the `blocks:live` room as `block:new`. Without
+    // this the clients that subscribe to blocks sat on a poll and nothing ever
+    // arrived — see services/blockBroadcaster.js.
+    const stopBlockBroadcast = startBlockBroadcaster(io);
+
+    // Pushes the on-chain market price, the Mallpoint peg and 24h traded volume
+    // to the `price:updates` room. This used to be a `setInterval` that called a
+    // no-op `priceEngine.resetDailyVolume()` and logged "Daily volume reset" —
+    // a job that described work nothing did. Volume is now measured from the
+    // ledger instead of being reset anywhere. See services/priceEngine.js.
+    const stopPriceFeed = startPriceFeed(io);
+
+    // Holds the io reference for the `market:feed` room so settled purchases
+    // and new listings can be published as they are recorded.
+    const stopMarketFeed = startMarketFeed(io);
 
     // Monthly badge snapshot (14th of each month, see jobs/badgeSnapshot.js).
     // Not Redis-gated like startBackgroundWorkers() above — it's a plain
     // node-cron schedule, and the streak check it depends on already
     // degrades gracefully (reads as "no badge") when Redis is unavailable.
-    require('./jobs/badgeSnapshot').start();
+    startJob('badgeSnapshot');
+
+    // Records who led the task economy each hour — both the all-time board at
+    // that instant and who earned the most inside the hour (see
+    // jobs/participationSnapshots.js). This is the only way the leaderboard's
+    // history exists at all: the board is derived from current totals, so an
+    // hour that passed unrecorded can never be redrawn afterwards.
+    startJob('participationSnapshots');
 
     // Auto-tops-up the operator wallet's gas balance from the treasury before
     // it runs dry (see jobs/operatorStakeWatcher.js) — badge issuance,
     // Mallpoints awards, and EDU chain anchoring all sign with the operator
     // key and fail together the moment it hits zero.
-    require('./jobs/operatorStakeWatcher').start();
+    startJob('operatorStakeWatcher');
 
     // Claims the treasury's staking rewards (x/mint inflation via
     // x/distribution) back into its liquid balance — see
@@ -1300,14 +1549,14 @@ io.on('connection', socket => {
     // ongoing source of stake in production rather than something that only
     // ever depletes. No-ops harmlessly until scripts/delegate-treasury.js has
     // bonded some treasury stake to a validator.
-    require('./jobs/treasuryRewardsSweeper').start();
+    startJob('treasuryRewardsSweeper');
 
     // Hourly liquidity-pool reconciliation (see jobs/liquidityReconciliation.js):
     // previously runReconciliationJob was only reachable via
     // POST /api/admin/reconciliation/run, so failed liquidity bookkeeping
     // lingered until an operator noticed. The cron run makes discrepancies
     // self-heal; skipped entirely when DISABLE_CRON=1.
-    require('./jobs/liquidityReconciliation').start();
+    startJob('liquidityReconciliation');
 
     // Daily on-chain anchoring of the tamper-evident audit ledger's head
     // hash (see jobs/auditChainAnchor.js): broadcasts a tx whose memo
@@ -1315,7 +1564,7 @@ io.on('connection', socket => {
     // MongoDB is contradicted by a public on-chain witness. Skipped when
     // DISABLE_CRON=1; degrades to logged anchor intents when no system
     // signer mnemonic is configured.
-    require('./jobs/auditChainAnchor').start();
+    startJob('auditChainAnchor');
 
     // Hourly pending-task email digests to the category admins who own each
     // open queue (validator / kyc / treasury / mining), plus a combined digest
@@ -1323,15 +1572,61 @@ io.on('connection', socket => {
     // adminPanel.js pending filters exactly, and a changed-counts/reminder
     // cooldown keeps "always notify" responsive to new work without re-mailing
     // an unchanged queue every hour. Skipped when DISABLE_CRON=1.
-    require('./jobs/pendingTaskNotifier').start();
+    startJob('pendingTaskNotifier');
 
-    // Cleanup on shutdown
-    process.on('SIGINT', () => {
-      logger.info('Shutting down...')
+    // Hourly chain↔ledger balance check (see jobs/chainParityMonitor.js):
+    // recomputes x/mlcoin's own supply identity from the raw store read,
+    // compares every on-chain per-activity position with this backend's
+    // durable record of the same movement, stores the report, and emails
+    // treasury/super admins when the two disagree or a component missed a flow.
+    // Read-only — it moves nothing. Skipped when DISABLE_CRON=1.
+    startJob('chainParityMonitor');
+
+    // Hourly refund of cash-outs whose sell broadcast went through but whose
+    // M-Pesa payout died (see jobs/withdrawalRefundSweeper.js): signs the MLCNS
+    // back to the holder from the treasury wallet and marks the row `refunded`,
+    // then emails the treasury admins the refunds it could not sign. Gated on
+    // WITHDRAWAL_AUTO_REFUND_ENABLED and skipped when DISABLE_CRON=1.
+    startJob('withdrawalRefundSweeper');
+
+    // Hourly reviewer rotation (see jobs/reviewerTerm.js): a Proof Reviewer seat
+    // is held for 19 days, then this gives it up, returns the holder's FULL stake
+    // to their MLPTS balance, takes them off the rounds they had not voted in, and
+    // starts their 12-hour restake cooldown — with an email, because both the seat
+    // and the balance changed. Read-and-refund only; it never slashes. Gated on
+    // MINES_REVIEWER_TERM_ENFORCEMENT and skipped when DISABLE_CRON=1.
+    startJob('reviewerTerm');
+
+    // Every 10 minutes (see jobs/reviewCapacityPoll.js): measures how many review
+    // votes each staked reviewer owes and how long the backlog would take to
+    // clear; past the threshold it opens a Governance poll asking the reviewers
+    // themselves whether to raise reviewers-per-task and approve the staked
+    // accounts waiting on approval, then tallies it by stake weight when it
+    // closes. Gated on REVIEW_CAPACITY_POLLS and skipped when DISABLE_CRON=1.
+    startJob('reviewCapacityPoll');
+
+    // Nightly KYC retention sweep (see jobs/kycRetentionCleanup.js): deletes
+    // KYC records whose retention period has lapsed AND whose PII was already
+    // erased. Deletion is the second half of the retention promise — without
+    // it, "expires at" dates were written but never acted on, so records
+    // accumulated forever. Set KYC_RETENTION_DRY_RUN=1 to observe before the
+    // first live sweep. Skipped when DISABLE_CRON=1.
+    startJob('kycRetentionCleanup');
+
+    // Cleanup on shutdown. SIGTERM is what `kill`, nodemon, systemd and PM2
+    // actually send — handling only SIGINT meant the ordinary restart path
+    // exited without stopping any of these loops.
+    const shutdown = (signal) => {
+      logger.info('Shutting down...', { signal })
       if (stopBlockListener) stopBlockListener()
+      if (stopBlockBroadcast) stopBlockBroadcast()
+      if (stopPriceFeed) stopPriceFeed()
+      if (stopMarketFeed) stopMarketFeed()
       process.exit(0)
-    })
+    }
+    process.on('SIGINT', () => shutdown('SIGINT'))
+    process.on('SIGTERM', () => shutdown('SIGTERM'))
   });
 }
 
-start().catch(err => { logger.error('Server startup failed', { error: err }); process.exit(1); });
+start().catch(err => { logger.error('startup', 'Server startup failed', err); process.exit(1); });

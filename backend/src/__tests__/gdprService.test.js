@@ -15,10 +15,18 @@ function mockModel(overrides = {}) {
   };
 }
 
-jest.mock('../models/user', () => mockModel());
+// eraseUserData re-reads the account as a hydrated document before writing
+// it (the caller's req.user is a lean POJO with no save) — this is that
+// document, per test.
+let mockAccountDoc = null;
+jest.mock('../models/user', () =>
+  mockModel({
+    findById: jest.fn(() => ({ select: jest.fn(() => Promise.resolve(mockAccountDoc)) })),
+  })
+);
 jest.mock('../models/kyc', () => mockModel());
 jest.mock('../models/UserSettings', () => mockModel());
-jest.mock('../models/ApiKey', () => mockModel());
+jest.mock('../models/devhubApiKey', () => mockModel());
 jest.mock('../models/Contract', () => mockModel());
 jest.mock('../models/Notification', () => mockModel());
 jest.mock('../models/ValidatorApplication', () => mockModel());
@@ -26,6 +34,7 @@ jest.mock('../models/WalletTransaction', () => mockModel());
 jest.mock('../models/transaction', () => mockModel());
 jest.mock('../models/Conversation', () => mockModel());
 jest.mock('../models/Message', () => mockModel());
+jest.mock('../models/CommunityPost', () => mockModel());
 jest.mock('../models/BadgeIssuance', () => mockModel());
 jest.mock('../models/BadgePurchase', () => mockModel());
 jest.mock('../models/MallcoinPurchase', () => mockModel());
@@ -35,9 +44,12 @@ jest.mock('../models/B2CPayout', () => mockModel());
 jest.mock('../models/LiquidityPoolActivity', () => mockModel());
 jest.mock('../models/LiquidityReconciliation', () => mockModel());
 jest.mock('../models/AuditLog', () => mockModel());
+jest.mock('../services/communityFeed', () => ({ publish: jest.fn() }));
 
 const KYC = require('../models/kyc');
+const User = require('../models/user');
 const Message = require('../models/Message');
+const CommunityPost = require('../models/CommunityPost');
 const BadgePurchase = require('../models/BadgePurchase');
 const MallcoinPurchase = require('../models/MallcoinPurchase');
 const WithdrawalRequest = require('../models/WithdrawalRequest');
@@ -45,12 +57,16 @@ const B2CPayout = require('../models/B2CPayout');
 const LiquidityPoolActivity = require('../models/LiquidityPoolActivity');
 const Notification = require('../models/Notification');
 const UserSettings = require('../models/UserSettings');
-const ApiKey = require('../models/ApiKey');
+const ApiKey = require('../models/devhubApiKey');
 const Contract = require('../models/Contract');
 const AuditLog = require('../models/AuditLog');
+const communityFeed = require('../services/communityFeed');
 
+const { blindIndex } = require('../utils/fieldEncryption');
 const { exportUserData, eraseUserData } = require('../services/gdprService');
 
+// What requireAuth actually attaches: a lean POJO with no model methods
+// (middleware/requireAuth.js + authCache.js) — so it cannot save itself.
 function buildUser(overrides = {}) {
   return {
     _id: 'user-1',
@@ -58,12 +74,19 @@ function buildUser(overrides = {}) {
     password: 'hashed',
     phone: '+254700000000',
     walletAddress: 'mall1realaddress',
-    save: jest.fn().mockResolvedValue(undefined),
-    toObject() {
-      const { save, toObject, ...rest } = this;
-      return rest;
-    },
     ...overrides,
+  };
+}
+
+// The hydrated document eraseUserData re-reads and saves.
+function buildAccountDoc() {
+  return {
+    _id: 'user-1',
+    email: 'real@example.com',
+    password: 'hashed',
+    phone: '+254700000000',
+    walletAddress: 'mall1realaddress',
+    save: jest.fn().mockResolvedValue(undefined),
   };
 }
 
@@ -80,7 +103,10 @@ describe('gdprService.exportUserData', () => {
 });
 
 describe('gdprService.eraseUserData', () => {
-  beforeEach(() => jest.clearAllMocks());
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockAccountDoc = buildAccountDoc();
+  });
 
   test('hard-deletes non-financial per-user records', async () => {
     const user = buildUser();
@@ -121,11 +147,43 @@ describe('gdprService.eraseUserData', () => {
     );
   });
 
+  // The platform owner's rule: taking an account away must not destroy what
+  // that person posted in the open stream. The post body is untouched and the
+  // document is neither removed nor flagged — the erasure reaches the *author*
+  // (the anonymized User row renders as "deleted account", see
+  // communityFeed.shapePosts), and the only per-account mark that goes with
+  // them is their likes.
+  test('keeps community posts exactly as written and only unlinks the author', async () => {
+    const user = buildUser();
+    await eraseUserData(user);
+
+    expect(CommunityPost.updateMany).toHaveBeenCalledWith({}, { $pull: { likes: 'user-1' } });
+    // No body rewrite, no removal flag, no deletion — the post stays as it was.
+    expect(CommunityPost.updateMany).toHaveBeenCalledTimes(1);
+    expect(CommunityPost.updateMany.mock.calls[0][1]).not.toHaveProperty('$set');
+    expect(CommunityPost.deleteMany).not.toHaveBeenCalled();
+  });
+
+  test('tells the live stream which author just went anonymous', async () => {
+    const user = buildUser();
+    await eraseUserData(user);
+
+    expect(communityFeed.publish).toHaveBeenCalledWith('community:anonymize', { authorId: 'user-1' });
+  });
+
   test('redacts phone numbers on financial records while leaving them otherwise intact', async () => {
     const user = buildUser();
     await eraseUserData(user);
 
-    const expectedFilter = { $or: [{ walletAddress: 'mall1realaddress' }, { phone: '+254700000000' }] };
+    // BadgePurchase / MallcoinPurchase / WithdrawalRequest / LiquidityPoolActivity /
+    // MallcoinSale all encrypt `phone` at rest and carry a phone_blind column,
+    // so the erasure can only find a user's rows through the blind index —
+    // matching the plaintext column would erase nothing. B2CPayout is the
+    // exception (sellerPhone is stored in plain text, no blind index), which is
+    // why its filter below still carries the decrypted number.
+    const expectedFilter = {
+      $or: [{ walletAddress: 'mall1realaddress' }, { phone_blind: blindIndex('+254700000000') }],
+    };
     expect(BadgePurchase.updateMany).toHaveBeenCalledWith(expectedFilter, { $set: { phone: '[erased]' } });
     expect(MallcoinPurchase.updateMany).toHaveBeenCalledWith(expectedFilter, { $set: { phone: '[erased]' } });
     expect(WithdrawalRequest.updateMany).toHaveBeenCalledWith(expectedFilter, { $set: { phone: '[erased]' } });
@@ -140,13 +198,17 @@ describe('gdprService.eraseUserData', () => {
     const user = buildUser();
     await eraseUserData(user);
 
-    expect(user.email).toBe('erased-user-1@erased.mallchain.local');
-    expect(user.password).toBeUndefined();
-    expect(user.phone).toBeUndefined();
-    expect(user.walletAddress).toBeUndefined();
-    expect(user.banned).toBe(true);
-    expect(user.erasedAt).toBeInstanceOf(Date);
-    expect(user.save).toHaveBeenCalledTimes(1);
+    // The account is re-read as a hydrated document before the write — the
+    // caller's POJO has no save(), and the document is what runs the
+    // pre-save hook (email encryption + email_blind).
+    expect(User.findById).toHaveBeenCalledWith('user-1');
+    expect(mockAccountDoc.email).toBe('erased-user-1@erased.mallchain.local');
+    expect(mockAccountDoc.password).toBeUndefined();
+    expect(mockAccountDoc.phone).toBeUndefined();
+    expect(mockAccountDoc.walletAddress).toBeUndefined();
+    expect(mockAccountDoc.banned).toBe(true);
+    expect(mockAccountDoc.erasedAt).toBeInstanceOf(Date);
+    expect(mockAccountDoc.save).toHaveBeenCalledTimes(1);
   });
 
   test('writes a compliance audit log entry for the erasure itself', async () => {

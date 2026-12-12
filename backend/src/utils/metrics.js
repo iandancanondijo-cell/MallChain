@@ -106,6 +106,50 @@ const cspViolationsTotal = new promClient.Counter({
   registers: [register],
 });
 
+// --- component flow sync (services/flowSyncService.js) ----------------------
+// "Whenever there is an inflow, every component is updated; same for an
+// outflow" is a claim, and a claim needs a series next to it. One increment per
+// (component, outcome) for every value movement that ran the registry, so a
+// component that quietly stopped participating shows up as `skipped` climbing
+// while `success` flatlines, and a component that throws is visible the minute
+// it happens rather than in a log line nobody reads.
+const flowSyncTotal = new promClient.Counter({
+  name: 'flow_sync_total',
+  help: 'Total flow-sync component runs by component, flow, direction and outcome',
+  labelNames: ['component', 'flow', 'direction', 'outcome'],
+  registers: [register],
+});
+
+// The chain's own balance verdict, recomputed independently by
+// services/balanceParityService.js; jobs/chainParityMonitor.js sets exactly one
+// label to 1 per run. Alert on verdict="imbalanced", and read
+// verdict="unverified" as "the position-ledger binary is not deployed yet, or a
+// node is unreachable" — a different page from a leak.
+const chainParityVerdict = new promClient.Gauge({
+  name: 'chain_parity_verdict',
+  help: 'Latest chain<->ledger balance check verdict (1 for the current verdict)',
+  labelNames: ['verdict'],
+  registers: [register],
+});
+
+// Supply movement with no recorded activity behind it, in base units: the
+// quantity keeper/supply_balance.go calls Unexplained and this repo recomputes
+// from the raw store read. A gauge in BASE units so an alert threshold is stated
+// in the same denomination the chain stores.
+const chainParityUnexplainedBaseUnits = new promClient.Gauge({
+  name: 'chain_parity_unexplained_base_units',
+  help: 'Unexplained circulating-supply movement from the latest balance check, in MLCNS base units',
+  registers: [register],
+});
+
+// Unresolved FlowSyncIncident rows — a component that missed a value movement
+// and has not been closed. This should sit at zero.
+const flowSyncOpenIncidents = new promClient.Gauge({
+  name: 'flow_sync_open_incidents',
+  help: 'Unresolved flow-sync incidents (a component missed a value movement)',
+  registers: [register],
+});
+
 // Operator/treasury `stake` (gas denom) balances — see jobs/operatorStakeWatcher.js.
 // A gauge, not a counter: balances go up (top-ups) and down (every
 // operator-signed tx), and what matters for alerting is the current level,
@@ -196,6 +240,10 @@ module.exports = {
   socketErrorsTotal,
   socketRoomCapRejectionsTotal,
   liquidityActivityTotal,
+  flowSyncTotal,
+  chainParityVerdict,
+  chainParityUnexplainedBaseUnits,
+  flowSyncOpenIncidents,
   cspViolationsTotal,
   recordCspViolation,
   operatorStakeBalance,

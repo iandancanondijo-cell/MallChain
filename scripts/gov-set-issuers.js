@@ -21,16 +21,30 @@
  * and submitting costs a 1,000-stake deposit that is burned if the proposal
  * fails to reach quorum (ExecuteTreasuryTransfer). Requires owner authorization.
  *
- *   node scripts/gov-set-issuers.js            # show the plan
- *   node scripts/gov-set-issuers.js --execute  # submit + vote YES
+ *   node scripts/gov-set-issuers.js                # show the plan
+ *   node scripts/gov-set-issuers.js --simulate     # sign + simulate the exact submit tx, nothing broadcast
+ *   node scripts/gov-set-issuers.js --execute      # submit + vote YES
+ *
+ * Signing key vs issuer are independent on purpose: the proposal can only pass
+ * if the signer holds voting power (the validator-owner key, mall130ec9…),
+ * while the ISSUER named inside MsgUpdateParams must be the wallet the backend
+ * actually signs issuance txs from (OPERATOR_MNEMONIC → mall13ajr9…).
+ *
+ * The validator-owner key is a RAW HEX key, not a seed phrase: it is the
+ * commented-out FAUCET_PRIVATE_KEY_HEX line in backend/.env (verified to
+ * derive to mall130ec9f903l5ylmztxzwzawpywy2s43xrfwfplu). Pass it without
+ * printing it:
+ *
+ *   SIGNER_PRIVATE_KEY_HEX="$(grep -oP '^#\s*FAUCET_PRIVATE_KEY_HEX=\K.*' backend/.env)" \
+ *   ISSUER_ADDRESS=mall13ajr9kyyyewhtcd797xjte7jsptar49j0nlwe2 \
+ *   node scripts/gov-set-issuers.js --execute
  */
 
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { DirectSecp256k1HdWallet } = require('@cosmjs/proto-signing');
-const { Registry, defaultRegistryTypes } = require('@cosmjs/proto-signing');
-const { SigningStargateClient, GasPrice } = require('@cosmjs/stargate');
+const { DirectSecp256k1HdWallet, DirectSecp256k1Wallet, Registry } = require('@cosmjs/proto-signing');
+const { SigningStargateClient, GasPrice, defaultRegistryTypes } = require('@cosmjs/stargate');
 
 const ROOT = path.resolve(__dirname, '..');
 for (const envFile of [path.join(ROOT, 'backend/.env'), path.join(ROOT, '.env')]) {
@@ -94,9 +108,9 @@ function uvarint(no, value) {
   if (!value) return new Uint8Array();
   return bytes(varint((no << 3) | 0), varint(value));
 }
-// google.protobuf.Any: type_url = 2, value = 3 (field 1 does not exist).
+// google.protobuf.Any (gogo types.Any, same shape): type_url = 1, value = 2.
 function any(typeUrl, value) {
-  return { typeUrl, value: bytes(raw(2, Buffer.from(typeUrl, 'utf8')), raw(3, value)) };
+  return { typeUrl, value: bytes(raw(1, Buffer.from(typeUrl, 'utf8')), raw(2, value)) };
 }
 function coin(denom, amount) {
   return bytes(str(1, denom), str(2, String(amount)));
@@ -172,13 +186,36 @@ async function jsonFetch(url) {
 
 async function main() {
   const execute = process.argv.includes('--execute');
-  const mnemonic = process.env.OPERATOR_MNEMONIC;
-  if (!mnemonic) throw new Error('OPERATOR_MNEMONIC is not set — it signs the proposal and pays its deposit');
-
   const govAuthority = moduleAddr('gov');
-  const wallet = await DirectSecp256k1HdWallet.fromMnemonic(mnemonic, { prefix: PREFIX });
+  let wallet;
+  if (process.env.SIGNER_MNEMONIC) {
+    wallet = await DirectSecp256k1HdWallet.fromMnemonic(process.env.SIGNER_MNEMONIC, { prefix: PREFIX });
+  } else if ((process.env.SIGNER_PRIVATE_KEY_HEX || '').trim()) {
+    wallet = await DirectSecp256k1Wallet.fromKey(Buffer.from(process.env.SIGNER_PRIVATE_KEY_HEX.trim(), 'hex'), PREFIX);
+  } else if (process.env.OPERATOR_MNEMONIC) {
+    wallet = await DirectSecp256k1HdWallet.fromMnemonic(process.env.OPERATOR_MNEMONIC, { prefix: PREFIX });
+  } else {
+    throw new Error('no signer: set SIGNER_MNEMONIC or SIGNER_PRIVATE_KEY_HEX (or OPERATOR_MNEMONIC in backend/.env)');
+  }
   const [account] = await wallet.getAccounts();
   const operator = account.address;
+  const issuerAddress = process.env.ISSUER_ADDRESS || operator;
+
+  // The backend signs issuance txs from OPERATOR_MNEMONIC. If the signer is
+  // not that wallet and ISSUER_ADDRESS was not given, naming the signer as
+  // issuer would hand issuance to the wrong key (e.g. the validator-owner).
+  let backendIssuer = '';
+  if (process.env.OPERATOR_MNEMONIC) {
+    const opWallet = await DirectSecp256k1HdWallet.fromMnemonic(process.env.OPERATOR_MNEMONIC, { prefix: PREFIX });
+    backendIssuer = (await opWallet.getAccounts())[0].address;
+  }
+  if (!process.env.ISSUER_ADDRESS && backendIssuer && issuerAddress !== backendIssuer) {
+    const hint = execute ? '\nBLOCKED' : '\nWARNING';
+    console.log(`${hint}: signer ${operator} is not the backend issuance wallet (${backendIssuer}) and ISSUER_ADDRESS is unset. `
+      + 'The proposal would name the signer as issuer, so the backend could not sign issuance. '
+      + 'Re-run with ISSUER_ADDRESS=' + backendIssuer + (execute ? ' or abort.' : '.'));
+    if (execute) return;
+  }
 
   const [opBank, opDelg, params] = await Promise.all([
     jsonFetch(`${REST}/cosmos/bank/v1beta1/balances/${operator}`).catch(() => ({ balances: [] })),
@@ -201,23 +238,52 @@ async function main() {
   const stake = (opBank.balances || []).find((c) => c.denom === DENOM)?.amount || '0';
   const ownShares = (opDelg.delegation_responses || []).reduce((n, d) => n + BigInt(d.balance?.amount || 0), 0n);
   const messages = [
-    { typeUrl: MSG_UPDATE_PARAMS_BADGE, value: msgUpdateParams(govAuthority, 1, operator) },
-    { typeUrl: MSG_UPDATE_PARAMS_POINTS, value: msgUpdateParams(govAuthority, 1, operator) },
+    { typeUrl: MSG_UPDATE_PARAMS_BADGE, value: msgUpdateParams(govAuthority, 1, issuerAddress) },
+    { typeUrl: MSG_UPDATE_PARAMS_POINTS, value: msgUpdateParams(govAuthority, 1, issuerAddress) },
   ];
 
   console.log(`chain             ${CHAIN_ID} (${REST})`);
-  console.log(`proposer/operator ${operator}  (${stake} ${DENOM} available)`);
+  console.log(`signer            ${operator}  (${stake} ${DENOM} available, ${ownShares} delegated)`);
+  console.log(`issuer named      ${issuerAddress}`);
   console.log(`proposal authority ${govAuthority}  (module account "gov", keyless)`);
   console.log(`params now        badge="${params.badge}"  mallpoints="${params.points}"`);
-  console.log(`params after      badge_issuer=${operator}, points_issuer=${operator}`);
+  console.log(`params after      badge_issuer=${issuerAddress}, points_issuer=${issuerAddress}`);
   console.log(`deposit           ${MIN_DEPOSIT} ${DENOM} (min per DefaultParams; burned if the proposal fails)`);
-  console.log(`operator stake    ${ownShares} delegated — tally is stake-weighted (keeper.go:329 skips zero-stake voters)`);
   console.log(`voting            ${VOTING_PERIOD_DAYS} d, quorum 0.334, threshold 0.5`);
 
-  if (params.badge.includes(operator) && params.points.includes(operator)) {
-    console.log('\nAlready set to this operator — nothing to submit.');
+  if (params.badge.includes(issuerAddress) && params.points.includes(issuerAddress)) {
+    console.log('\nAlready set to this issuer — nothing to submit.');
     return;
   }
+
+  const submit = {
+    proposer: operator,
+    metadata: 'Enable badge and Mallpoints issuance by naming the backend issuance wallet as issuer.',
+    title: 'Set badge_issuer and points_issuer',
+    summary: `Both params are unset, so x/badge and x/mallpoints reject every issuance. This proposal names ${issuerAddress} as issuer for both — the wallet the backend signs issuance txs from (OPERATOR_MNEMONIC).`,
+    messages,
+    deposit: MIN_DEPOSIT,
+    expedited: false,
+  };
+
+  if (process.argv.includes('--simulate')) {
+    const registry = new Registry([
+      ...defaultRegistryTypes,
+      [MSG_SUBMIT_PROPOSAL, asType(msgSubmitProposal)],
+      [MSG_VOTE, asType(msgVote)],
+    ]);
+    const client = await SigningStargateClient.connectWithSigner(RPC, wallet, {
+      registry,
+      gasPrice: GasPrice.fromString(GAS_PRICE),
+    });
+    const res = await client.simulate(operator, [{ typeUrl: MSG_SUBMIT_PROPOSAL, value: submit }], 'enable-badge-and-points-issuance');
+    console.log(`\nSIMULATE OK — gas used ${res.gasInfo?.gasUsed ?? '?'} of ${res.gasInfo?.gasWanted ?? '?'} wanted. Nothing broadcast, no deposit locked.`);
+    console.log(ownShares > 0n
+      ? `Signer holds 100% of voting power, so --execute submits AND votes YES in one run.`
+      : 'The YES vote still needs the validator-owner key (mall130ec9f903l5ylmztxzwzawpywy2s43xrfwfplu): it holds 100% of voting power.');
+    return;
+  }
+
   if (BigInt(stake) <= BigInt(MIN_DEPOSIT)) {
     console.log(`\nBLOCKED: operator holds ${stake} ${DENOM}, needs > ${MIN_DEPOSIT} for the deposit plus gas. Fund it first.`);
     return;
@@ -225,8 +291,9 @@ async function main() {
   if (ownShares === 0n) {
     console.log('\nBLOCKED: this proposer has no delegated stake, so its YES carries no voting power and the proposal will fail '
       + 'at the tally (the deposit is burned). mallchain-1 has one bonded validator whose self-delegation is 100% of the vote, '
-      + 'so the YES must come from mall130ec9f903l5ylmztxzwzawpywy2s43xrfwfplu. None of OPERATOR/TREASURY/FAUCET derives that '
-      + 'address — submit only if that validator-owner key is available to vote.');
+      + 'so the signer must be the validator-owner key (mall130ec9f903l5ylmztxzwzawpywy2s43xrfwfplu), not the backend issuance wallet. '
+      + 'Ready-to-sign command: SIGNER_PRIVATE_KEY_HEX="$(grep -oP \'^#\\s*FAUCET_PRIVATE_KEY_HEX=\\K.*\' backend/.env)" '
+      + 'ISSUER_ADDRESS=' + issuerAddress + ' node scripts/gov-set-issuers.js --execute');
     return;
   }
   if (!execute) {
@@ -243,16 +310,6 @@ async function main() {
     registry,
     gasPrice: GasPrice.fromString(GAS_PRICE),
   });
-
-  const submit = {
-    proposer: operator,
-    metadata: 'Enable badge and Mallpoints issuance by naming the operator wallet as issuer.',
-    title: 'Set badge_issuer and points_issuer',
-    summary: 'Both params are unset, so x/badge and x/mallpoints reject every issuance. This proposal names the operator hot wallet as issuer for both, matching what backend/src/services/badgeTxBuilder.js already signs.',
-    messages,
-    deposit: MIN_DEPOSIT,
-    expedited: false,
-  };
 
   console.log('\nsubmitting MsgSubmitProposal…');
   const res = await client.signAndBroadcast(operator, [{ typeUrl: MSG_SUBMIT_PROPOSAL, value: submit }], {

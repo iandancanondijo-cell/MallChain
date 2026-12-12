@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
 const auth = require('../middleware/auth');
+const User = require('../models/user');
 const { limiters } = require('../middleware/rateLimiter');
 const { exportUserData, eraseUserData } = require('../services/gdprService');
 const logger = require('../utils/logger');
@@ -27,12 +28,18 @@ router.get('/export', auth, limiters.standard, async (req, res) => {
 router.post('/delete', auth, limiters.strict, async (req, res) => {
   try {
     const user = req.user;
-    if (user.password) {
+    // `req.user` never carries the hash: middleware/requireAuth.js reads the
+    // document with `.select('-password')` and authCache.js stores that shape,
+    // so testing `user.password` here made the confirmation fire for nobody —
+    // an irreversible erasure ran on the session alone. Read the hash the way
+    // the login routes do.
+    const withHash = await User.findById(user._id).select('+password').lean();
+    if (withHash?.password) {
       const { password } = req.body || {};
       if (!password) {
         return res.status(400).json({ ok: false, error: 'password confirmation is required' });
       }
-      const ok = await bcrypt.compare(password, user.password);
+      const ok = await bcrypt.compare(password, withHash.password);
       if (!ok) {
         return res.status(401).json({ ok: false, error: 'incorrect password' });
       }

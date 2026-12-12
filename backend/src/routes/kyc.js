@@ -1,7 +1,9 @@
 const express = require('express');
-const multer = require('multer');
 const router = express.Router();
 const kycCtrl = require('../controllers/kycController');
+const KYC = require('../models/kyc');
+const AuditLog = require('../models/AuditLog');
+const logger = require('../utils/logger');
 const auth = require('../middleware/auth');
 const { validateInput, schemas } = require('../middleware/inputValidation');
 const { uploadKycDocument } = require('../middleware/upload');
@@ -32,19 +34,18 @@ const kycSchemas = {
     annualIncome: Joi.string().required(),
     politicalExposure: Joi.boolean().default(false)
   })
-  // New submissions need both sides of a card/license. Legacy clients may
-  // still submit idDocumentUrl alone. Joi's relational rules produce normal
-  // validation details; the previous .external() threw a plain Error, which
-  // surfaced as a 500 instead of an actionable 400.
+  // New submissions need both sides of a card/licence. Legacy clients may
+  // still submit idDocumentUrl alone. Relational rules produce normal Joi
+  // validation details; a plain Error from .external() became a 500.
   .with('idFrontUrl', 'idBackUrl')
   .with('idBackUrl', 'idFrontUrl')
-  .or('idDocumentUrl', 'idFrontUrl');
+  .or('idDocumentUrl', 'idFrontUrl')
 };
 
 const kycDocumentUpload = uploadKycDocument.single('document');
 
-// Multer runs before the controller, so its rejections must be translated here
-// rather than falling through the global error handler as generic 500s.
+// Multer runs before the controller, so translate its rejections here rather
+// than letting the global error handler turn actionable client errors into 500s.
 function uploadKycDocumentWithErrors(req, res, next) {
   kycDocumentUpload(req, res, (err) => {
     if (!err) return next();
@@ -119,10 +120,13 @@ router.post('/request-erasure', auth, async (req, res) => {
       kyc.idFrontUrl = null;
       kyc.idBackUrl = null;
       kyc.amlChecks = {
+        screened: false,
         sanctions: false,
         pep: false,
         adverseMedia: false,
         watchlist: false,
+        // Erased records must not read as "screened and clean": the screening
+        // evidence itself was removed, so what is left states that.
         provider: '[erased]',
         raw: null
       };
