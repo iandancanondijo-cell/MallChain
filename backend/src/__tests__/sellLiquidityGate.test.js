@@ -62,8 +62,9 @@ jest.mock('../services/sellGateService', () => ({
   checkSellLiquidity: jest.fn(),
   SELL_POOL_ID: 2,
 }));
-jest.mock('../services/unverifiedSpendService', () => ({
-  requireVerifiedWalletForCashout: jest.fn().mockResolvedValue({ _id: 'verified-owner', kycLevel: 2 }),
+jest.mock('../middleware/requireKyc', () => ({
+  requireVerifiedWalletOwner: jest.fn().mockResolvedValue({ _id: 'verified-owner', kycLevel: 2 }),
+  requireVerifiedKyc: () => (_req, _res, next) => next(),
 }));
 jest.mock('../services/mallcoinService', () => ({
   getMarketPrice: jest.fn(),

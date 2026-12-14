@@ -13,7 +13,8 @@ import { AccountPicture, AddressIdentity } from '../../components/WalletIdentity
 import { networkLabel, useNetworkSnapshot } from '../../hooks/useNetworkIdentity';
 import {
   ArrowUpRight, ArrowDownLeft, CreditCard, Building2, Sparkles,
-  Repeat, Clock, BarChart3, Wallet, Copy, ExternalLink, Settings, Lock, Banknote, ContactRound
+  Repeat, Clock, BarChart3, Wallet, Copy, ExternalLink, Settings, Lock, Banknote,
+  ContactRound, HandCoins
 } from 'lucide-react';
 
 /**
@@ -174,6 +175,7 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
   const actions = [
     { label: 'Send', icon: ArrowUpRight, p: '/wallet/send', color: 'var(--green-2)' },
     { label: 'Receive', icon: ArrowDownLeft, p: '/wallet/receive', color: 'var(--cyan)' },
+    { label: 'Request', icon: HandCoins, p: '/wallet/request', color: 'var(--gold)' },
     { label: 'Buy', icon: CreditCard, p: '/wallet/buy', color: 'var(--gold)' },
     { label: 'Withdraw', icon: Building2, p: '/wallet/withdraw', color: 'var(--purple)' },
     { label: 'Swap', icon: Repeat, p: '/wallet/swap', color: 'var(--emerald)' },
@@ -356,7 +358,10 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
             // device that cannot sign for that wallet must not offer it —
             // topping up a read-only wallet just moves money to a key it does
             // not hold. History, receive and performance stay readable.
-            const readOnlyAction = ['/wallet/history', '/wallet/receive', '/wallet/performance', '/wallet/address-book'].includes(a.p);
+            // Requesting money names the account's server-linked address, not
+            // this device's key — it stays usable on a read-only device, and
+            // the page answers honestly when no wallet is linked yet.
+            const readOnlyAction = ['/wallet/history', '/wallet/receive', '/wallet/performance', '/wallet/address-book', '/wallet/request'].includes(a.p);
             const isLocked = !hasDisplayWallet || (!canSign && !readOnlyAction);
             return (
               <button

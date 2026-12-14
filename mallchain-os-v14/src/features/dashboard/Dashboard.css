@@ -296,7 +296,10 @@
    Dashboard List Rows
    ============================================================ */
 
-.list-row {
+/* Scoped under .dash-stack: the dashboard only renders these rows inside it, and
+   a bare `.list-row` here overrode the design-system row on every other page
+   (notifications included) once this sheet loaded. */
+.dash-stack .list-row {
   display: flex;
   align-items: center;
   gap: var(--space-3);
@@ -305,22 +308,22 @@
   font-size: var(--text-sm);
 }
 
-.list-row:last-child {
+.dash-stack .list-row:last-child {
   border-bottom: none;
 }
 
-.list-row .grow {
+.dash-stack .list-row .grow {
   flex: 1;
   min-width: 0;
 }
 
-.list-row .t {
+.dash-stack .list-row .t {
   font-weight: var(--weight-medium);
   color: var(--txt-1);
   margin-bottom: var(--space-1);
 }
 
-.list-row .m {
+.dash-stack .list-row .m {
   font-size: var(--text-xs);
   color: var(--txt-3);
 }

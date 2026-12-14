@@ -33,8 +33,22 @@ jest.mock('../models/MallPointAccount', () => ({
   create: jest.fn(),
 }));
 jest.mock('../models/user', () => ({
-  findOne: jest.fn(() => ({ session: jest.fn(() => Promise.resolve(null)) })),
+  // Two shapes: creditPoints/settle read findOne().session(tx), and the
+  // transaction gate in routes/mallpoints.js reads
+  // findOne().select('_id kycLevel').lean(). The implementation is set in
+  // beforeEach, because clearAllMocks() does not restore a chain a test replaced.
+  findOne: jest.fn(),
   updateOne: jest.fn().mockResolvedValue({}),
+}));
+// Only consulted when the owner's kycLevel is below 2.
+jest.mock('../models/kyc', () => ({
+  findOne: jest.fn(() => ({
+    select: jest.fn(() => ({
+      sort: jest.fn(() => ({
+        lean: jest.fn(() => Promise.resolve(null)),
+      })),
+    })),
+  })),
 }));
 jest.mock('../utils/fieldEncryption', () => ({
   blindIndex: (v) => `blind:${v}`,
@@ -156,8 +170,13 @@ beforeEach(() => {
   emitMlptsSwapInCompleted.mockResolvedValue(undefined);
   verifySwapSignature.mockReturnValue(true);
   // creditPoints looks the profile up by blind index to mirror the debit side of
-  // /convert, so a swap must have a user to notify for these cases.
-  User.findOne.mockImplementation(() => ({ session: jest.fn(async () => ({ _id: 'user-1' })) }));
+  // /convert, so a swap must have a user to notify for these cases. The same row
+  // answers the identity gate, which needs a verified owner: kycLevel 2 is what
+  // the admin approval path writes and settles the verdict on its own.
+  User.findOne.mockImplementation(() => ({
+    session: jest.fn(async () => ({ _id: 'user-1' })),
+    select: jest.fn(() => ({ lean: jest.fn(async () => ({ _id: 'user-1', kycLevel: 2 })) })),
+  }));
 });
 
 describe('the keeper transfer fee', () => {
@@ -556,6 +575,24 @@ describe('the swap routes', () => {
     verifySwapSignature.mockReturnValue(false);
     const res = await request(app).post('/api/mallpoints/swap/quote').send({ ...signatureBody, mlcns: 10 });
     expect(res.status).toBe(401);
+    expect(MallcoinSwap.create).not.toHaveBeenCalled();
+  });
+
+  test('a quote for an unverified wallet is refused before the nonce is spent', async () => {
+    // A swap spends the sender's MLCNS, so it is a transaction and needs the
+    // verified identity — and the check runs ahead of claimSwapNonce, because a
+    // nonce consumed on a request that was always going to be refused burns the
+    // one signature the client holds and forces a re-sign.
+    User.findOne.mockImplementation(() => ({
+      session: jest.fn(async () => ({ _id: 'user-1' })),
+      select: jest.fn(() => ({ lean: jest.fn(async () => ({ _id: 'user-1', kycLevel: 1 })) })),
+    }));
+
+    const res = await request(app).post('/api/mallpoints/swap/quote').send({ ...signatureBody, mlcns: 10 });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toBe('kyc_verification_required');
+    expect(res.body.details.verdict).toBe('not_submitted');
     expect(MallcoinSwap.create).not.toHaveBeenCalled();
   });
 

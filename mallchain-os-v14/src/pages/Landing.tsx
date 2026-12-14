@@ -7,6 +7,7 @@ import { usePwaState } from '../hooks/usePwa';
 import { config } from '../services/config';
 import { platform } from '../services/platform';
 import { promptInstall } from '../services/pwa';
+import { APP_VERSION } from '../services/appVersion';
 import { ThemeToggle } from '../components/ThemeToggle';
 import '../styles/landing.css';
 
@@ -170,9 +171,8 @@ const NODE_DOWNLOADS = [
 const NODE_DOCS_INDEX = `${API_BASE}/downloads/node/`;
 
 // The signed Android package ships with the site (public/downloads/app/ via
-// scripts/stage-app-downloads.mjs). Keep the version in step with
-// package.json, android versionName and src-tauri/tauri.conf.json.
-const APP_VERSION = '14.0.0';
+// scripts/stage-app-downloads.mjs). The version is stamped at build time from
+// package.json, which appVersion.test.ts keeps equal to the native shells'.
 const ANDROID_APK_URL = '/downloads/app/mallchain-android.apk';
 
 // Auto-contrast glyph color for a chip background (WCAG relative luminance)

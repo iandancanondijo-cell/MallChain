@@ -12,6 +12,10 @@
   z-index: 10000;
   backdrop-filter: blur(4px);
   animation: fadeIn 0.3s ease-out;
+  /* viewport-fit=cover means a full-bleed fixed layer reaches the notch and the
+     home indicator; without the insets the gate's buttons sit under them. */
+  padding: env(safe-area-inset-top) env(safe-area-inset-right)
+           env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
 
 @keyframes fadeIn {
@@ -30,7 +34,10 @@
   box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
   max-width: 500px;
   width: 90%;
-  max-height: 90vh;
+  /* vh is the tall layout viewport behind a mobile browser's URL bar, so the
+     last row of the gate falls below what the person can see and cannot be
+     scrolled to. dvh is the visible height; on desktop the two are equal. */
+  max-height: min(90vh, 90dvh);
   overflow-y: auto;
   animation: slideUp 0.4s ease-out;
   position: relative;
@@ -253,7 +260,7 @@
 @media (max-width: 640px) {
   .kyc-gate-modal {
     width: 95%;
-    max-height: 95vh;
+    max-height: min(95vh, 95dvh);
     border-radius: 12px;
   }
 

@@ -328,6 +328,7 @@ export function getSEOForRoute(path: string): SEOConfig {
     cleanPath === '/transactions' ||
     cleanPath === '/notifications' ||
     cleanPath === '/community' ||
+    cleanPath.startsWith('/community/') ||
     cleanPath === '/admin' ||
     cleanPath.startsWith('/admin') ||
     cleanPath === '/auth' ||

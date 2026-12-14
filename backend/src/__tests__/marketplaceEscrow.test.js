@@ -9,6 +9,22 @@ jest.mock('axios');
 // a listing route, and the node reader itself is covered by
 // listingChainCodes.test.js and marketplaceCatalog.test.js.
 jest.mock('../utils/chainClient', () => ({ get: jest.fn() }));
+// POST /escrow/broadcast now demands a session and a verified identity
+// (routes/marketplace.js) — the relay forwards bytes the buyer signed, so the
+// account behind them has to be one a reviewer has approved. The gates stay
+// real; this double only replaces the token lookup. GET /escrow/:id is a read
+// and remains open, which the tests below would catch if it changed.
+const mockState = { user: { _id: 'user-1', kycLevel: 2 } };
+jest.mock('../middleware/requireAuth', () => () => (req, res, next) => {
+  if (!mockState.user) return res.status(401).json({ error: 'auth required' });
+  req.user = mockState.user;
+  return next();
+});
+jest.mock('../models/kyc', () => ({
+  findOne: () => ({
+    select: () => ({ sort: () => ({ lean: async () => null }) }),
+  }),
+}));
 const axios = require('axios');
 const marketplaceRoutes = require('../routes/marketplace');
 
@@ -23,6 +39,27 @@ describe('marketplace escrow relay routes', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockState.user = { _id: 'user-1', kycLevel: 2 };
+  });
+
+  test('POST /escrow/broadcast refuses an unverified account before the node sees the bytes', async () => {
+    mockState.user = { _id: 'user-1', kycLevel: 1 };
+
+    const res = await request(app).post('/api/marketplace/escrow/broadcast').send({ txBytes: 'base64data' });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toBe('kyc_verification_required');
+    expect(res.body.next).toBe('/kyc');
+    expect(axios.post).not.toHaveBeenCalled();
+  });
+
+  test('POST /escrow/broadcast requires a session', async () => {
+    mockState.user = null;
+
+    const res = await request(app).post('/api/marketplace/escrow/broadcast').send({ txBytes: 'base64data' });
+
+    expect(res.status).toBe(401);
+    expect(axios.post).not.toHaveBeenCalled();
   });
 
   test('POST /escrow/broadcast requires txBytes', async () => {

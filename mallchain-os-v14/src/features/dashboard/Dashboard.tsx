@@ -6,6 +6,7 @@ import { stakingApi, type StakingSummary } from '../../services/stakingApi';
 import { walletApi, type Transaction } from '../../services/walletApi';
 import { notificationsApi, type AppNotification } from '../../services/notificationsApi';
 import { useLivePrice } from '../../hooks/useLivePrice';
+import { useWalletData } from '../../hooks/useWalletData';
 import { useNetworkIdentity } from '../../hooks/useNetworkIdentity';
 import { useCurrencyConverter } from '../../services/currency';
 import { api } from '../../services/api';
@@ -235,6 +236,13 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
 
   const localWalletAddress = st.wallet.address;
   const displayWalletAddress = store.getDisplayWalletAddress();
+  // The store only holds a balance once something has fetched it (the wallet
+  // hub, or a socket push), so a fresh sign-in rendered "0 MALL" here while
+  // the wallet page showed the real figure for the same account.
+  const { balance: liveBalance } = useWalletData(displayWalletAddress);
+  const balances = liveBalance
+    ? { MALL: liveBalance.MALL, MLPTS: liveBalance.MLPTS, USD_M: liveBalance.USD_M }
+    : st.balances;
   const canSign = store.hasLocalWalletKeys();
   const isWalletConnected = canSign;
   const hasDisplayWallet = !!displayWalletAddress;
@@ -384,7 +392,7 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
   const sparkLabels = earningDays.map(dayLabel);
   const spark = earningDays.map((d) => creditsByDay[d]);
 
-  const mallKes = midKes !== null ? (st.balances.MALL || 0) * midKes : null;
+  const mallKes = midKes !== null ? (balances.MALL || 0) * midKes : null;
 
   // The wallet hub's "Total balance" counts MALL + Mallpoints + USD-M, while
   // this headline used to sum only MALL + USD-M. A holder of 3 MLPTS therefore
@@ -394,8 +402,8 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
   // non-zero, stay pending rather than quietly understate the portfolio.
   const portfolioDisplay = (() => {
     const mallDisp = toDisplay(mallKes, 'KES');
-    const usdDisp = toDisplay(st.balances.USD_M || 0, 'USD');
-    const pts = st.balances.MLPTS || 0;
+    const usdDisp = toDisplay(balances.USD_M || 0, 'USD');
+    const pts = balances.MLPTS || 0;
     const ptsDisp = pts === 0 ? 0 : pointPriceKes !== null ? toDisplay(pts * pointPriceKes, 'KES') : null;
     if (mallDisp === null || usdDisp === null || ptsDisp === null) return '…';
     return fmtMoney(mallDisp + usdDisp + ptsDisp, cur);
@@ -423,7 +431,7 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
   // at the live Mallpoints rate instead.
   const mlpointsValueDisplay = (() => {
     if (pointPriceKes === null) return 'Mallpoints rate unavailable';
-    const t = toDisplay((st.balances.MLPTS || 0) * pointPriceKes, 'KES');
+    const t = toDisplay((balances.MLPTS || 0) * pointPriceKes, 'KES');
     return t === null ? '…' : `≈ ${fmtMoney(t, cur)}`;
   })();
 
@@ -568,7 +576,7 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
               </button>
             </div>
           ) : (
-            <WalletFlowChart address={displayWalletAddress} balanceCoins={st.balances.MALL || 0} buyKes={buyKes} sellKes={sellKes} currency={cur} height={130} />
+            <WalletFlowChart address={displayWalletAddress} balanceCoins={balances.MALL || 0} buyKes={buyKes} sellKes={sellKes} currency={cur} height={130} />
           )}
         </div>
       </section>
@@ -593,7 +601,7 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
           </div>
           <div className="dash-stat-body">
             <div className="card-label">MALL balance</div>
-            <div className="card-value">{fmtNum(st.balances.MALL || 0)} <span className="unit">MALL</span></div>
+            <div className="card-value">{fmtNum(balances.MALL || 0)} <span className="unit">MALL</span></div>
             <div className="card-sub">{mallValueDisplay}</div>
           </div>
         </div>
@@ -603,7 +611,7 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
           </div>
           <div className="dash-stat-body">
             <div className="card-label">Mallpoints</div>
-            <div className="card-value">{fmtNum(st.balances.MLPTS || 0)} <span className="unit">MLPTS</span></div>
+            <div className="card-value">{fmtNum(balances.MLPTS || 0)} <span className="unit">MLPTS</span></div>
             <div className="card-sub">{mlpointsValueDisplay}</div>
           </div>
         </div>

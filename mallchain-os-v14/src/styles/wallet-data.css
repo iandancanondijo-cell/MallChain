@@ -20,13 +20,20 @@
   justify-content: center;
   z-index: 1000;
   animation: wd-fade-in 0.25s var(--ease, ease);
+  /* viewport-fit=cover puts a full-bleed fixed layer under the notch and the
+     home indicator; the insets keep the dialog clear of both. */
+  padding: env(safe-area-inset-top) env(safe-area-inset-right)
+           env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
 
 .modal-overlay .card {
   max-width: 500px;
   width: 90%;
-  max-height: 80vh;
+  /* vh is the layout viewport behind a mobile URL bar, so the footer buttons of
+     a tall dialog sat below the visible area; dvh is what the person can see. */
+  max-height: min(80vh, 80dvh);
   overflow-y: auto;
+  overscroll-behavior: contain;
   position: relative;
   animation: wd-slide-up 0.35s var(--ease, ease);
   border: 1px solid var(--glass-border, rgba(28, 24, 16, 0.10));
@@ -193,7 +200,7 @@
 @media (max-width: 768px) {
   .modal-overlay .card {
     max-width: 95%;
-    max-height: 85vh;
+    max-height: min(85vh, 85dvh);
   }
 
   .pagination-container {

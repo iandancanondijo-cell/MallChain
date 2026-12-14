@@ -332,6 +332,12 @@ h1, h2, h3, h4, h5, h6 {
     font-size: 1.75rem;
   }
 
+  /* the bare h1 above never won: .view-head h1 is more specific, so every page
+     title stayed at 2.5rem and ate two lines on a phone */
+  .view-head h1 {
+    font-size: 1.75rem;
+  }
+
   .card {
     border-radius: 12px;
     padding: var(--space-4);

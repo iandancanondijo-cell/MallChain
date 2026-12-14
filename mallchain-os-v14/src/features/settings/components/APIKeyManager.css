@@ -1,11 +1,15 @@
+/* Every rule is scoped under .api-key-manager (the component root). This sheet
+   ships its own .btn/.chip/.field/.tiny/.modal-* mini design system; unscoped it
+   re-skinned every hand-written control on other pages — and Settings is imported
+   statically, so the leak landed after the first visit to #/settings. */
 /* API Key List */
-.api-key-list {
+.api-key-manager .api-key-list {
   display: grid;
   gap: 12px;
   margin-bottom: 16px;
 }
 
-.api-key-item {
+.api-key-manager .api-key-item {
   padding: 12px;
   border: 1px solid var(--outline);
   border-radius: 8px;
@@ -13,12 +17,12 @@
   transition: all 0.2s ease;
 }
 
-.api-key-item:hover {
+.api-key-manager .api-key-item:hover {
   border-color: var(--accent);
-  background: var(--surface-hover);
+  background: var(--surface-2);
 }
 
-.api-key-header {
+.api-key-manager .api-key-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -26,20 +30,20 @@
   margin-bottom: 10px;
 }
 
-.api-key-name {
+.api-key-manager .api-key-name {
   font-weight: 600;
   font-size: 13.5px;
   color: var(--txt-1);
 }
 
-.api-key-prefix {
+.api-key-manager .api-key-prefix {
   font-size: 11px;
   font-family: 'Monaco', 'Courier New', monospace;
   color: var(--txt-3);
   margin-top: 4px;
 }
 
-.api-key-status {
+.api-key-manager .api-key-status {
   padding: 4px 10px;
   border-radius: 4px;
   font-size: 11px;
@@ -49,7 +53,7 @@
   letter-spacing: 0.5px;
 }
 
-.api-key-details {
+.api-key-manager .api-key-details {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   gap: 12px;
@@ -59,13 +63,13 @@
   border-radius: 6px;
 }
 
-.detail {
+.api-key-manager .detail {
   display: flex;
   flex-direction: column;
   gap: 3px;
 }
 
-.detail .label {
+.api-key-manager .detail .label {
   font-size: 10px;
   font-weight: 600;
   text-transform: uppercase;
@@ -73,25 +77,25 @@
   color: var(--txt-3);
 }
 
-.detail .value {
+.api-key-manager .detail .value {
   font-size: 12px;
   color: var(--txt-2);
   font-weight: 500;
 }
 
-.api-key-actions {
+.api-key-manager .api-key-actions {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
 }
 
-.api-key-actions .btn {
+.api-key-manager .api-key-actions .btn {
   flex: 0 1 auto;
   font-size: 11px;
 }
 
 /* Modal Styles */
-.modal-overlay {
+.api-key-manager .modal-overlay {
   position: fixed;
   top: 0;
   left: 0;
@@ -103,17 +107,24 @@
   justify-content: center;
   z-index: 1000;
   backdrop-filter: blur(2px);
+  /* the app ships viewport-fit=cover, so without this the dialog title sat under
+     the status bar and the buttons under the home indicator */
+  padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+           max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
 }
 
-.modal-content {
+.api-key-manager .modal-content {
   background: var(--surface);
   border: 1px solid var(--outline);
   border-radius: 12px;
   padding: 24px;
   width: 90%;
   max-width: 500px;
-  max-height: 90vh;
+  /* 90vh measures against the tall viewport behind a mobile browser's URL bar,
+     which pushed Create/Cancel below the fold; dvh is the visible height. */
+  max-height: min(90vh, 90dvh);
   overflow-y: auto;
+  overscroll-behavior: contain;
   box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1);
   animation: slideUp 0.2s ease;
 }
@@ -129,18 +140,18 @@
   }
 }
 
-.modal-content h2 {
+.api-key-manager .modal-content h2 {
   margin: 0 0 12px 0;
   font-size: 18px;
   color: var(--txt-1);
 }
 
 /* Form Fields */
-.field {
+.api-key-manager .field {
   margin-bottom: 16px;
 }
 
-.field label {
+.api-key-manager .field label {
   display: block;
   font-size: 12px;
   font-weight: 600;
@@ -150,8 +161,8 @@
   color: var(--txt-2);
 }
 
-.field input,
-.field select {
+.api-key-manager .field input,
+.api-key-manager .field select {
   width: 100%;
   padding: 8px 10px;
   border: 1px solid var(--outline);
@@ -163,25 +174,35 @@
   transition: all 0.2s ease;
 }
 
-.field input:hover,
-.field select:hover {
+.api-key-manager .field input:hover,
+.api-key-manager .field select:hover {
   border-color: var(--accent);
   background: var(--surface);
 }
 
-.field input:focus,
-.field select:focus {
+/* the scope pickers sit inside .field too, so width:100% stretched each checkbox
+   into a 196px box and the tick painted far from the name it belongs to */
+.api-key-manager .field input[type='checkbox'] {
+  width: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  accent-color: var(--accent);
+}
+
+.api-key-manager .field input:focus,
+.api-key-manager .field select:focus {
   outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 2px rgba(var(--accent-rgb), 0.1);
 }
 
-.field input::placeholder {
+.api-key-manager .field input::placeholder {
   color: var(--txt-3);
 }
 
 /* Chip Component */
-.chip {
+.api-key-manager .chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -195,7 +216,7 @@
 }
 
 /* Buttons */
-.btn {
+.api-key-manager .btn {
   padding: 8px 14px;
   border: 1px solid transparent;
   border-radius: 6px;
@@ -208,51 +229,51 @@
   white-space: nowrap;
 }
 
-.btn:hover {
+.api-key-manager .btn:hover {
   transform: translateY(-1px);
 }
 
-.btn:active {
+.api-key-manager .btn:active {
   transform: translateY(0);
 }
 
-.btn-primary {
+.api-key-manager .btn-primary {
   background: var(--accent);
   color: white;
   border-color: var(--accent);
 }
 
-.btn-primary:hover {
+.api-key-manager .btn-primary:hover {
   opacity: 0.9;
 }
 
-.btn-primary:disabled {
+.api-key-manager .btn-primary:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
 
-.btn-ghost {
+.api-key-manager .btn-ghost {
   border-color: var(--outline);
   background: transparent;
 }
 
-.btn-ghost:hover {
+.api-key-manager .btn-ghost:hover {
   background: var(--surface-alt);
   border-color: var(--accent);
 }
 
-.btn-sm {
+.api-key-manager .btn-sm {
   padding: 4px 8px;
   font-size: 11px;
 }
 
-.btn-block {
+.api-key-manager .btn-block {
   width: 100%;
   display: block;
 }
 
 /* Spinner */
-.spin {
+.api-key-manager .spin {
   display: inline-block;
   width: 14px;
   height: 14px;
@@ -271,80 +292,80 @@
 
 /* Responsive */
 @media (max-width: 600px) {
-  .api-key-header {
+  .api-key-manager .api-key-header {
     flex-direction: column;
     align-items: flex-start;
   }
 
-  .api-key-status {
+  .api-key-manager .api-key-status {
     align-self: flex-start;
   }
 
-  .api-key-details {
+  .api-key-manager .api-key-details {
     grid-template-columns: 1fr;
   }
 
-  .modal-content {
+  .api-key-manager .modal-content {
     width: 95%;
     padding: 16px;
   }
 
-  .modal-content h2 {
+  .api-key-manager .modal-content h2 {
     font-size: 16px;
   }
 }
 
 /* Deepened shadow behind the dialog — keyed on the in-app palette so a dark
    operating system cannot cast it under the light theme. */
-:where(html[data-theme='dark']) .modal-overlay {
+:where(html[data-theme='dark']) .api-key-manager .modal-overlay {
   background: rgba(0, 0, 0, 0.7);
 }
 
-:where(html[data-theme='dark']) .modal-content {
+:where(html[data-theme='dark']) .api-key-manager .modal-content {
   box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.3);
 }
 
 /* Accessibility */
-.btn:focus,
-.field input:focus,
-.field select:focus {
+.api-key-manager .btn:focus,
+.api-key-manager .field input:focus,
+.api-key-manager .field select:focus {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 
-button[disabled] {
+.api-key-manager button[disabled] {
   cursor: not-allowed;
   opacity: 0.6;
 }
 
 /* Utility Classes */
-.tiny {
+.api-key-manager .tiny {
   font-size: 11px;
   color: var(--txt-3);
 }
 
-.sec-title {
+.api-key-manager .sec-title {
   display: flex;
   align-items: baseline;
   gap: 8px;
   margin-bottom: 12px;
 }
 
-.sec-title h2 {
+.api-key-manager .sec-title h2 {
   margin: 0;
   font-size: 14px;
   font-weight: 700;
 }
 
-.sub {
+.api-key-manager .sub {
   font-size: 11px;
   color: var(--txt-3);
   font-weight: 400;
 }
 
 /* ── what the server actually does with these fields ── */
-.api-key-truth,
-.api-key-note {
+.api-key-manager .api-key-truth,
+.api-key-manager .api-key-note {
   border: 1px solid var(--outline);
   border-left: 3px solid var(--accent);
   border-radius: 8px;
@@ -352,27 +373,27 @@ button[disabled] {
   background: var(--surface-alt);
 }
 
-.api-key-truth { margin-bottom: 14px; }
+.api-key-manager .api-key-truth { margin-bottom: 14px; }
 
-.api-key-note { border-left-color: var(--txt-3); }
-.api-key-note-warn { border-left-color: var(--gold); margin-bottom: 10px; }
+.api-key-manager .api-key-note { border-left-color: var(--txt-3); }
+.api-key-manager .api-key-note-warn { border-left-color: var(--gold); margin-bottom: 10px; }
 
-.api-key-truth .t,
-.api-key-note .t {
+.api-key-manager .api-key-truth .t,
+.api-key-manager .api-key-note .t {
   font-size: 12px;
   font-weight: 700;
   margin-bottom: 4px;
 }
 
-.api-key-truth .m,
-.api-key-note .m {
+.api-key-manager .api-key-truth .m,
+.api-key-manager .api-key-note .m {
   font-size: 11.5px;
   line-height: 1.5;
   color: var(--txt-3);
 }
 
-.api-key-truth code,
-.api-key-note code {
+.api-key-manager .api-key-truth code,
+.api-key-manager .api-key-note code {
   font-family: 'Monaco', 'Courier New', monospace;
   font-size: 11px;
   color: var(--txt-1);
@@ -382,12 +403,12 @@ button[disabled] {
   padding: 1px 4px;
 }
 
-.api-key-field-note {
+.api-key-manager .api-key-field-note {
   margin-top: 5px;
   line-height: 1.45;
 }
 
-.api-key-scope-flag {
+.api-key-manager .api-key-scope-flag {
   align-self: flex-start;
   margin-top: 3px;
   font-size: 9.5px;

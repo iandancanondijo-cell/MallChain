@@ -106,7 +106,12 @@ const UserSettingsSchema = new Schema({
   privacy: {
     profileVisibility: { type: String, default: 'public' },
     showActivity: { type: Boolean, default: true },
+    // Master switch for showing MLPTS/MLCNS balances on the Community profile.
+    // It only ever reveals them to accounts in a connection with this one; the
+    // per-person opt-outs below narrow that further.
     showBalance: { type: Boolean, default: false },
+    // Connections who never see the balance even while the master switch is on.
+    balanceHiddenFrom: { type: [Schema.Types.ObjectId], ref: 'User', default: [] },
     allowMessages: { type: Boolean, default: true },
     dataSharing: { type: Boolean, default: false },
   },

@@ -21,7 +21,7 @@ const optionalAuth = require('../middleware/optionalAuth');
 const { ownsRecord, redactIdentity } = require('../utils/recordOwnership');
 const { appendAuditEvent } = require('../services/auditChainService');
 const { describeSla } = require('../services/withdrawalSlaService');
-const { requireVerifiedWalletForCashout } = require('../services/unverifiedSpendService');
+const { requireVerifiedWalletOwner } = require('../middleware/requireKyc');
 // This mirror is one of the two ways a withdrawal reaches 'completed' — the
 // other is the payout callback itself, which writes a reserve-moving ledger row
 // and is synced by liquidityActivityService. A movement that settles without
@@ -179,7 +179,7 @@ router.post('/mpesa', requireAdmin, idempotency({ required: true }), validateReq
     const withdrawalId = crypto.randomBytes(12).toString('hex');
 
     try {
-      await requireVerifiedWalletForCashout(walletAddress);
+      await requireVerifiedWalletOwner(walletAddress);
     } catch (error) {
       if (error.code === 'kyc_verification_required') {
         return res.status(error.status).json({ ok: false, error: error.code, message: error.message, details: error.details });

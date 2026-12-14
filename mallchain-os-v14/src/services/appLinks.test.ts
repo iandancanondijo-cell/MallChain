@@ -80,6 +80,18 @@ describe('scanned intent held across sign-in', () => {
     expect(peekAppIntent()).toBeNull();
   });
 
+  test('a shared payment request link is an errand', () => {
+    // The payer may have to sign in before paying; the request must survive
+    // the trip through the auth doors, exactly like a scanned send link.
+    const path = `/pay/${'ab'.repeat(18)}`;
+    rememberAppIntent(path);
+    expect(peekAppIntent()).toBe(path);
+    // The bare route names no request and is not an errand on its own.
+    clearAppIntent();
+    rememberAppIntent('/pay');
+    expect(peekAppIntent()).toBeNull();
+  });
+
   test('only a hash-relative app path is stored', () => {
     // The value is written back into location.hash; an absolute or foreign URL
     // would turn a redirect into an exit.

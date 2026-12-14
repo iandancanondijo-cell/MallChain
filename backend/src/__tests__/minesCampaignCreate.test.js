@@ -31,6 +31,16 @@ jest.mock('../models/Campaign', () => ({
   findByIdAndUpdate: jest.fn(),
 }));
 jest.mock('../models/WalletTransaction', () => ({ find: jest.fn(), create: jest.fn() }));
+// requireVerifiedKyc falls through to the KYC document whenever kycLevel < 2.
+// Doubled so 'no submission on record' reads as unverified (403) rather than as
+// an unreachable database (503, kyc_check_unavailable).
+jest.mock('../models/kyc', () => ({
+  findOne: jest.fn(() => ({
+    select: jest.fn(() => ({
+      sort: jest.fn(() => ({ lean: jest.fn().mockResolvedValue(null) })),
+    })),
+  })),
+}));
 jest.mock('../services/minesReviewService', () => ({ autoAssignReviewers: jest.fn() }));
 // Both flows debit/credit Mallpoints and then sync the on-chain
 // MallPointAccount. Left real, that service reaches for the chain and the
@@ -103,8 +113,17 @@ describe('POST /api/mines/campaigns/create', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    // kycLevel: 2 is what the admin approval path writes, and it is the whole
+    // basis of the transaction gate in middleware/requireKyc.js — creating a
+    // campaign escrows budget_mlpts out of the creator's balance, so the route
+    // now refuses an unverified account before it ever reaches the handler
+    // below. The fixtures here are about rate math and the abuse limits, so
+    // they carry a verified account; 'blocks an unverified creator' covers the
+    // gate itself.
     User.findById.mockReturnValue({
-      select: jest.fn().mockResolvedValue({ _id: 'user-1', email: 'test@example.com', role: 'user' }),
+      select: jest.fn().mockResolvedValue({
+        _id: 'user-1', email: 'test@example.com', role: 'user', kycLevel: 2,
+      }),
     });
   });
 
@@ -170,6 +189,31 @@ describe('POST /api/mines/campaigns/create', () => {
 
     expect(res.status).toBe(400);
     expect(res.body.error).toMatch(/insufficient Mallpoints balance/);
+    expect(Campaign.create).not.toHaveBeenCalled();
+  });
+
+  test('blocks an unverified creator before any balance is touched', async () => {
+    // The transaction gate: creating a campaign moves MLPTS, so it needs the
+    // same verified identity as a send. The refusal must land before the
+    // atomic balance debit, or an unverified account would pay for a campaign
+    // it was never allowed to create.
+    User.findById.mockReturnValue({
+      select: jest.fn().mockResolvedValue({
+        _id: 'user-1', email: 'test@example.com', role: 'user', kycLevel: 1,
+      }),
+    });
+    User.findOneAndUpdate.mockResolvedValue({ _id: 'user-1', mlpts_balance: 90, walletAddress: 'mall1creator' });
+
+    const res = await request(app)
+      .post('/api/mines/campaigns/create')
+      .set(authHeader())
+      .send({ platform: 'instagram', activity_type: 'follow', content_link: 'https://instagram.com/x', budget_mlpts: 10 });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toBe('kyc_verification_required');
+    expect(res.body.verdict).toBe('not_submitted');
+    expect(res.body.next).toBe('/kyc');
+    expect(User.findOneAndUpdate).not.toHaveBeenCalled();
     expect(Campaign.create).not.toHaveBeenCalled();
   });
 });
@@ -269,5 +313,22 @@ describe('POST /api/mines/submissions — campaign anti-abuse limits', () => {
     expect(res.body.error).toMatch(/campaign_id is required/);
     expect(Campaign.findById).not.toHaveBeenCalled();
     expect(TaskSubmission.create).not.toHaveBeenCalled();
+  });
+
+  test('submitting proof stays open to an unverified account — earning is not spending', async () => {
+    // The identity rule gates transactions, not rewards: a submission credits
+    // the submitter, so an account with no reviewed documents must still get
+    // past the gate and into the handler. Campaign-less id 400s on its own
+    // check, which is only reachable if the gate let it through.
+    Campaign.findById.mockReturnValue(chainable(null));
+
+    const res = await request(app)
+      .post('/api/mines/submissions')
+      .set(authHeader())
+      .send({ campaign_id: 'camp-missing', proof_url: 'https://proof' });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/campaign not found/);
+    expect(res.body.error).not.toBe('kyc_verification_required');
   });
 });

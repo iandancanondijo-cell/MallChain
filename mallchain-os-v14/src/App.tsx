@@ -43,6 +43,7 @@ import './styles/wallet-ops.css';
 import './styles/explorer.css';
 import './styles/animated-background.css';
 import './styles/landing-aesthetic.css';
+import './styles/community.css';
 
 /** Maps a route path to a section ID for per-section ambient theming via [data-section] in global.css. */
 function getSectionId(path: string): string {
@@ -57,14 +58,13 @@ function getSectionId(path: string): string {
   if (p.startsWith('/validators')) return 'validators';
   if (p.startsWith('/explorer')) return 'explorer';
   if (p.startsWith('/economy')) return 'economy';
-  if (p.startsWith('/community')) return 'community';
   if (p.startsWith('/settings')) return 'settings';
   if (p === '/kyc') return 'settings';
   if (p.startsWith('/referrals')) return 'referrals';
   if (p.startsWith('/admin')) return 'admin';
   if (p.startsWith('/help') || p.startsWith('/edu')) return 'help';
   if (['/terms', '/privacy', '/docs', '/security-audit', '/tokenomics'].some((route) => p === route || p.startsWith(route + '/'))) return 'help';
-  if (p.startsWith('/notifications')) return 'community';
+  if (p.startsWith('/community') || p === '/notifications') return 'community';
   return 'dashboard';
 }
 
@@ -535,13 +535,16 @@ export default function App() {
   // signed-in dashboard chrome. Marketplace renders its own public header and
   // account-action gates; authenticated sellers keep the normal app shell.
   const guestMarketplace = !isAuthenticated && cleanPath === '/marketplace';
-  const hiddenNav = effectivePath.startsWith('/auth') || effectivePath.startsWith('/landing') || isPublicReadingRoute(effectivePath) || guestMarketplace;
+  // A shared payment request is the same story: public card, public header,
+  // and sign-in only behind the "pay" action.
+  const guestPayRequest = !isAuthenticated && cleanPath === '/pay';
+  const hiddenNav = effectivePath.startsWith('/auth') || effectivePath.startsWith('/landing') || isPublicReadingRoute(effectivePath) || guestMarketplace || guestPayRequest;
   // Based on the RESOLVED route, not the raw hash — a non-admin's hash can
   // still literally read "#/admin" after being redirected (matchRoute swaps
   // what renders, not the URL), and the badge/accent must not lie about that.
   const isAdminRoute = route.path.startsWith('/admin');
   const showMobileNav = !hiddenNav && !isAdminRoute;
-  const hideTopBar = effectivePath.startsWith('/admin') || effectivePath.startsWith('/landing') || effectivePath.startsWith('/auth') || isPublicReadingRoute(effectivePath) || guestMarketplace;
+  const hideTopBar = effectivePath.startsWith('/admin') || effectivePath.startsWith('/landing') || effectivePath.startsWith('/auth') || isPublicReadingRoute(effectivePath) || guestMarketplace || guestPayRequest;
 
   // SEO: Update meta tags and structured data on route change
   useEffect(() => {
@@ -671,7 +674,7 @@ export default function App() {
         <div className="sidebar-backdrop" onClick={closeMobileNav} aria-hidden="true" />
       )}
       <main
-        className={'main' + (guestMarketplace ? ' main--public-marketplace' : '')}
+        className={'main' + (guestMarketplace || guestPayRequest ? ' main--public-marketplace' : '')}
         id="main-content"
         data-section={getSectionId(effectivePath)}
         tabIndex={-1}
@@ -769,8 +772,8 @@ export default function App() {
                   fallback (/wallet/anything → /wallet) and an admin denial that
                   swaps in the dashboard both get the right answer. */}
               {requiresWalletUnlock(route.path)
-                ? <WalletUnlockGate navigate={navigate}>{route.render(navigate)}</WalletUnlockGate>
-                : route.render(navigate)}
+                ? <WalletUnlockGate navigate={navigate}>{route.render(navigate, route.params)}</WalletUnlockGate>
+                : route.render(navigate, route.params)}
             </div>
           </Suspense>
         </ErrorBoundary>

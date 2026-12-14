@@ -3,10 +3,14 @@ import { store } from '../../store/store';
 import { useStoreVersion, toast, fmtMoney, fmtUnitPrice } from '../../components/ui';
 import { sendMallcoinTransfer, MallcoinTxError } from '../../services/mallcoinTx';
 import { receiveApi, ReceiveAmountMismatchError, type ReceiveIntentView } from '../../services/receiveApi';
+import { paymentRequestsApi } from '../../services/paymentRequestsApi';
 import { RateLimitError, markPinChallengeLocked } from '../../services/api';
 import { isValidMallAddress } from '../../services/wallet';
 import { faucetApi } from '../../services/faucetApi';
 import { requestMnemonic } from '../../services/mnemonicAccess';
+import { useTxGate } from '../../hooks/useTxGate';
+import { TxVerificationRequiredError } from '../../services/txGate';
+import WalletGateNotice from './WalletGateNotice';
 import { authService } from '../../services/auth';
 import { useWizard } from '../../hooks/useWizard';
 import { useWalletData } from '../../hooks/useWalletData';
@@ -18,7 +22,7 @@ import { RecipientPicker } from '../../components/RecipientPicker';
 import AddressScanner, { type ScannedWallet } from '../../components/AddressScanner';
 import {
   ArrowUpRight, Send, CheckCircle2, AlertTriangle, Shield,
-  ArrowRight, User, Hash, Coins, Zap, ChevronRight, ExternalLink, QrCode
+  ArrowRight, User, Hash, Coins, Zap, ChevronRight, ExternalLink, QrCode, FileText
 } from 'lucide-react';
 
 const SEND_STEPS = ['recipient', 'review', 'authorize', 'broadcast'] as const;
@@ -28,8 +32,9 @@ type SendData = {
   addr: string;
   amount: string;
   fee: number;
+  memo: string;
 };
-const INITIAL_SEND_DATA: SendData = { addr: '', amount: '', fee: 0.05 };
+const INITIAL_SEND_DATA: SendData = { addr: '', amount: '', fee: 0.05, memo: '' };
 
 const STEP_META = [
   { key: 'recipient', label: 'Recipient', icon: User },
@@ -43,6 +48,13 @@ export default function WalletSend() {
   useStoreVersion();
   const st = store.state;
   useWalletData(st.wallet.address || null);
+
+  // Spending requires a verified identity, and the app says so before it asks for
+  // a cipher rather than after: this notice is what the Authorize button is
+  // waiting on. The server enforces the same rule (requireVerifiedKyc on
+  // /api/send/mallcoins), so this is explanation, not the gate itself.
+  const { gate: txGate, refresh: refreshTxGate } = useTxGate();
+  const txGateBlocked = txGate.blocked && txGate.state !== 'checking';
 
   // Live MLCNS market price (KES midpoint from the on-chain oracle, the one
   // canonical source via useLivePrice) converted into the user's display
@@ -64,6 +76,8 @@ export default function WalletSend() {
   const setAmount = (a: string) => wizard.setData({ amount: a });
   const fee = wizard.data.fee;
   const setFee = (f: number) => wizard.setData({ fee: f });
+  const memo = wizard.data.memo ?? '';
+  const setMemo = (m: string) => wizard.setData({ memo: m });
 
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
@@ -79,11 +93,12 @@ export default function WalletSend() {
     height?: string;
     timestamp?: string;
   } | null>(null);
-  // Backend 429 (financialLimiter/readLimiter): epoch ms until which the send
-  // is throttled. While it runs the Authorize button is disabled with a live
-  // countdown and the PIN modal must NOT open or accept input — retrying
-  // would re-prompt the PIN and burn attempt budgets for a request that
-  // cannot succeed.
+  // Backend 429 (limiters.financial / readLimiter): epoch ms until which the
+  // send is refused. Since the identity gate replaced the send allowances, a
+  // 429 here is the abuse ceiling rather than a throttled free tier, so it is
+  // very rarely reached — but while one is running the Authorize button is
+  // disabled with a live countdown and the cipher wall must NOT open, since
+  // answering it would decrypt the phrase for a request that cannot succeed.
   const [rateLimitedUntil, setRateLimitedUntil] = useState(0);
   const [rateLimitRemaining, setRateLimitRemaining] = useState(0);
 
@@ -157,11 +172,28 @@ export default function WalletSend() {
   // still typeable — what is refused is this link as a payment instruction.
   const [scanBlocked, setScanBlocked] = useState<string | null>(null);
 
+  // A shared payment request rides along as &pr=<token>, with the note it names
+  // arriving as &memo=. The token changes nothing about this screen's own
+  // checks — it is only how the ask gets settled, by reading the transfer back
+  // from the chain, the moment the broadcast lands.
+  const [payRequestToken] = useState<string | null>(() => {
+    const match = window.location.hash.match(/[?&]pr=([A-Za-z0-9_-]{16,64})/);
+    return match ? match[1] : null;
+  });
+  const [payConfirm, setPayConfirm] = useState<{
+    state: 'idle' | 'pending' | 'settled' | 'failed';
+    message?: string;
+  }>({ state: 'idle' });
+
   useEffect(() => {
     const h = window.location.hash;
     const linkTo = h.match(/[?&]to=(mall1[a-z0-9]{38,58})/)?.[1];
     const linkAmt = h.match(/[?&]amount=([0-9]+(?:\.[0-9]+)?)/)?.[1];
     const linkScan = h.match(/[?&]scan=([0-9a-f]{24})/i)?.[1] ?? null;
+    const rawMemo = h.match(/[?&]memo=([^&]*)/)?.[1];
+    const linkMemo = rawMemo
+      ? (() => { try { return decodeURIComponent(rawMemo.replace(/\+/g, ' ')); } catch { return rawMemo; } })()
+      : '';
     let cancelled = false;
 
     const prefill = (patch: Partial<SendData>) => {
@@ -172,6 +204,7 @@ export default function WalletSend() {
       prefill({
         ...(linkTo ? { addr: linkTo } : {}),
         ...(linkAmt && parseFloat(linkAmt) > 0 ? { amount: linkAmt } : {}),
+        ...(linkMemo ? { memo: linkMemo.slice(0, 140) } : {}),
       });
       return;
     }
@@ -186,6 +219,7 @@ export default function WalletSend() {
       prefill({
         ...(linkTo ? { addr: linkTo } : {}),
         ...(amt ? { amount: amt } : {}),
+        ...(linkMemo ? { memo: linkMemo.slice(0, 140) } : {}),
       });
     }).catch(() => {
       if (!cancelled) setScanBlocked("The payment code could not be checked. Type the receiver's address instead.");
@@ -259,6 +293,47 @@ export default function WalletSend() {
     e instanceof MallcoinTxError &&
     (e.code === 'wallet_not_linked' || /wallet_not_linked|not linked/i.test(e.message));
 
+  /**
+   * Settle the shared request this send came from.
+   *
+   * The chain may take a few seconds to index the new tx, so a `tx_not_found`
+   * answer is retried — the broadcast hash is final, and the verification
+   * itself only passes once the chain actually shows the transfer. Failure
+   * here does not taint the send: the money has already moved, and the
+   * requester can still confirm from their own link.
+   */
+  const settlePaymentRequest = async (hash: string) => {
+    if (!payRequestToken) return;
+    setPayConfirm({ state: 'pending' });
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const result = await paymentRequestsApi.confirm(payRequestToken, hash);
+      if (result.ok) {
+        setPayConfirm({
+          state: 'settled',
+          message: result.data?.alreadySettled
+            ? 'This request was already marked paid.'
+            : 'The requester has been told this request is paid.',
+        });
+        toast('Payment request settled');
+        return;
+      }
+      if (result.error === 'tx_not_found') {
+        await new Promise((resolve) => setTimeout(resolve, 2500 * (attempt + 1)));
+        continue;
+      }
+      setPayConfirm({
+        state: 'failed',
+        message: result.serverMessage || result.error || 'The request could not be marked paid',
+      });
+      toast('Payment sent — the request could not be marked paid automatically; the requester can verify it on chain', false);
+      return;
+    }
+    setPayConfirm({
+      state: 'failed',
+      message: 'The chain has not indexed this transfer yet. The payment is on chain; the request can be confirmed from its link in a moment.',
+    });
+  };
+
   /** Signs + broadcasts + records the transfer. Throws on failure; caller handles it. */
   const broadcast = async (mnemonic: string) => {
     const result = await sendMallcoinTransfer({
@@ -266,6 +341,7 @@ export default function WalletSend() {
       fromAddress: st.wallet.address,
       toAddress: addr,
       amountMlcns: parseFloat(amount),
+      memo: memo.trim() || undefined,
     });
     store.applyTx({
       type: 'send', amount: parseFloat(amount), asset: 'MALL', kind: 'debit', to: addr, fee,
@@ -275,6 +351,9 @@ export default function WalletSend() {
     });
     setTxHash(result.txHash);
     setConfirmation({ confirmed: result.confirmed !== false, height: result.height, timestamp: result.timestamp });
+    // Settlement of a shared request runs behind the Sent screen; the transfer
+    // itself never waits on it.
+    void settlePaymentRequest(result.txHash);
     // A send that got this far proves the limiter window has passed — clear any
     // stale rate-limit state so the next authorize isn't gated.
     setRateLimitedUntil(0);
@@ -349,6 +428,14 @@ export default function WalletSend() {
     try {
       await broadcast(mnemonic);
     } catch (e) {
+      if (e instanceof TxVerificationRequiredError) {
+        // The server's identity gate answered 403 mid-flight. reportKycRejection
+        // has already refreshed the client verdict, so the notice above the
+        // buttons now explains it; repeating it as a generic failure would
+        // imply the send was tried and rejected for some other reason.
+        setBusy(false);
+        return;
+      }
       if (e instanceof RateLimitError) {
         // 429 (broadcast limiter or persistent status-limiter 429s): show the
         // exact cool-down window and gate the PIN UI — this is NOT a failure
@@ -475,11 +562,32 @@ export default function WalletSend() {
                 {txHash}
               </div>
             )}
+            {payRequestToken && (
+              <div
+                className={'wo-info ' + (payConfirm.state === 'failed' ? 'wo-info--error' : 'wo-info--tip')}
+                style={{ marginTop: 12, maxWidth: 460 }}
+                role="status"
+              >
+                {payConfirm.state === 'settled' ? (
+                  <CheckCircle2 size={14} className="wo-info-icon" />
+                ) : payConfirm.state === 'failed' ? (
+                  <AlertTriangle size={14} className="wo-info-icon" />
+                ) : (
+                  <Zap size={14} className="wo-info-icon" />
+                )}
+                <span>
+                  {payConfirm.state === 'idle' && 'This send answers a shared payment request.'}
+                  {payConfirm.state === 'pending' && 'Marking the payment request as paid…'}
+                  {payConfirm.state === 'settled' && (payConfirm.message || 'Payment request settled.')}
+                  {payConfirm.state === 'failed' && (payConfirm.message || 'The request could not be marked paid automatically.')}
+                </span>
+              </div>
+            )}
           </div>
           <div className="wo-actions" style={{ marginTop: 16 }}>
-            <button className="btn btn-ghost" onClick={() => { wizard.reset(); navigate(txHash ? `/explorer?tx=${txHash}` : '/explorer'); }}>
+            <button className="btn btn-ghost" onClick={() => { wizard.reset(); navigate(txHash ? `/receipt/${txHash}` : '/explorer'); }}>
               <ExternalLink size={13} style={{ marginRight: 6 }} />
-              {txHash ? `View tx ${txHash.slice(0, 10)}… in Explorer` : 'Explorer'}
+              {txHash ? 'View receipt' : 'Explorer'}
             </button>
             <button className="btn btn-ghost" onClick={() => { wizard.reset(); navigate('/transactions'); }}>
               Transactions
@@ -677,6 +785,30 @@ export default function WalletSend() {
             </div>
 
             <div className="field">
+              <label htmlFor="send-memo">
+                <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <FileText size={13} style={{ color: 'var(--txt-3)' }} />
+                  Note (optional)
+                </span>
+                <span className="tiny muted" style={{ float: 'right', fontWeight: 400 }}>
+                  {memo.length}/140
+                </span>
+              </label>
+              <input
+                id="send-memo"
+                className="input"
+                type="text"
+                maxLength={140}
+                placeholder="What is this for? Travels on chain with the transfer"
+                value={memo}
+                onChange={(e) => setMemo(e.target.value)}
+              />
+              <div className="hint">
+                Written into the transaction itself, so both sides and the explorer see the same note.
+              </div>
+            </div>
+
+            <div className="field">
               <label htmlFor="send-fee">
                 <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <Zap size={13} style={{ color: 'var(--txt-3)' }} />
@@ -733,6 +865,10 @@ export default function WalletSend() {
               </div>
             )}
 
+            {/* Shown before the cipher wall is ever offered, so the reason a send
+                stops is visible in the form rather than only as a toast. */}
+            <WalletGateNotice gate={txGate} onRetry={refreshTxGate} />
+
             <div className="wo-actions">
               <button className="btn btn-primary btn-block" onClick={review}>
                 Review transaction <ChevronRight size={14} style={{ marginLeft: 4 }} />
@@ -769,6 +905,14 @@ export default function WalletSend() {
                     </span>
                   )}</span>
               </div>
+              {memo.trim() && (
+                <div className="wo-summary-row">
+                  <span className="wo-summary-label">
+                    <FileText size={13} /> Note
+                  </span>
+                  <span className="wo-summary-value" style={{ maxWidth: '60%' }}>“{memo.trim()}”</span>
+                </div>
+              )}
               <div className="wo-summary-row">
                 <span className="wo-summary-label">
                   <Zap size={13} /> Network fee
@@ -881,9 +1025,15 @@ export default function WalletSend() {
               </div>
             )}
 
+            <WalletGateNotice gate={txGate} onRetry={refreshTxGate} />
+
             <div className="wo-actions">
               <button className="btn btn-ghost" onClick={() => wizard.back()}>Back</button>
-              <button className="btn btn-primary" disabled={busy || rateLimitRemaining > 0} onClick={authorize}>
+              <button
+                className="btn btn-primary"
+                disabled={busy || rateLimitRemaining > 0 || txGateBlocked}
+                onClick={authorize}
+              >
                 {busy && <span className="wo-spinner" style={{ width: 14, height: 14, marginRight: 6, display: 'inline-block' }} />}
                 <Shield size={14} style={{ marginRight: 6 }} /> Authorize & broadcast
               </button>

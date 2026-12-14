@@ -2348,3 +2348,52 @@
 }
 
 
+
+/* ── touch floors (round 4) ──
+   The landing page was written for a mouse: footer links land at 21px tall, the
+   status "Refresh now" pill at 33px and the app-download CTA at 39px, so on a
+   phone most of the page's actionable items are below the 44px floor. Doubling
+   .landing-page keeps these ahead of the theme blocks at the bottom of the
+   sheet. Inline prose links (.lk.inline) are deliberately left alone — padding
+   them would make them steal taps from the words beside them. */
+@media (max-width: 767px) {
+  .landing-page.landing-page .bt,
+  .landing-page.landing-page .status-refresh {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+  }
+
+  .landing-page.landing-page .foot-col .lk {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    margin: 0;
+  }
+
+  .landing-page.landing-page .landing-mobile-menu .lk,
+  .landing-page.landing-page .landing-nav-links .lk {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  /* stays grid (its one child is the 24px mark) so the icon centres inside the
+     larger box instead of sitting at the start of a flex line */
+  .landing-page.landing-page .landing-nav-toggle {
+    min-height: 44px;
+    min-width: 44px;
+    align-items: center;
+    justify-items: center;
+  }
+}
+@media (pointer: coarse) and (min-width: 768px) {
+  /* touch tablets and touch laptops sit above the phone breakpoint but need the
+     same floor. */
+  .landing-page.landing-page .bt,
+  .landing-page.landing-page .status-refresh,
+  .landing-page.landing-page .landing-nav-links .lk {
+    min-height: 44px;
+  }
+}

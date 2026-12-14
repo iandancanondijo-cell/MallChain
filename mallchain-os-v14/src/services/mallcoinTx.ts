@@ -18,6 +18,7 @@ import { api, RateLimitError } from './api';
 import { chain } from './config';
 import { estimateGas } from './gasEstimation';
 import { broadcastWithRetry } from './broadcastWithRetry';
+import { TxVerificationRequiredError } from './txGate';
 import { waitForConfirmation, TxConfirmationError } from './txConfirmation';
 import { MSG_TRANSFER_MALLCOIN, createMlcoinRegistry } from './mlcoinProto';
 import { ReceiveAmountMismatchError } from './receiveApi';
@@ -162,6 +163,10 @@ export async function sendMallcoinTransfer(opts: {
     // Rate limiting is actionable state (cool-down window), not a send
     // failure — keep it typed so the caller can gate the PIN UI on it.
     if (err instanceof RateLimitError) throw err;
+    // A mid-flight 403 is likewise not a failed send: the identity behind this
+    // wallet is not verified. Keep it typed so the surface shows the KYC notice
+    // instead of a failure the user cannot act on.
+    if (err instanceof TxVerificationRequiredError) throw err;
     // Stated-amount mismatch is likewise structured state for the UI —
     // keep the expected figure instead of flattening to a generic error.
     if (err instanceof ReceiveAmountMismatchError) throw err;

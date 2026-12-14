@@ -418,7 +418,11 @@ class AuthService {
     if (!address) return { ok: false, reason: 'no_wallet_address' };
     if (!this.isAuthenticated()) return { ok: false, reason: 'not_signed_in' };
     try {
-      const mnemonic = opts?.mnemonic ?? (await requestMnemonic());
+      // Declared as a link, not a transaction: the server gates this signature
+      // with the narrower wallet-link rule, whose restore exceptions (an owner
+      // whose cipher wall disconnected their own wallet getting the same address
+      // back) must not be pre-empted by the transaction gate.
+      const mnemonic = opts?.mnemonic ?? (await requestMnemonic({ purpose: 'wallet_link' }));
       if (!mnemonic) return { ok: false, reason: 'pin_cancelled' };
       const proof = await signWalletLinkProof(address, mnemonic);
       const res = await api.post<WalletLinkResponse>('/api/auth/link-wallet', {

@@ -3,6 +3,7 @@ const router = express.Router();
 const axios = require('axios');
 const logger = require('../utils/logger');
 const auth = require('../middleware/auth');
+const { requireVerifiedKyc } = require('../middleware/requireKyc');
 const { config } = require('../config');
 const Contract = require('../models/Contract');
 const User = require('../models/user');
@@ -11,6 +12,8 @@ const { blindIndex, decryptField } = require('../utils/fieldEncryption');
 const { preventNoSQLInjection, limitPayloadSize } = require('../middleware/inputValidation');
 const { createLimiter } = require('../middleware/rateLimiter');
 const { respondFailure } = require('../utils/respondFailure');
+
+const requireVerifiedTx = requireVerifiedKyc({ transactions: true });
 
 const CHAIN_REST = config.chain.rest;
 // CometBFT's own tx lookup, used when the LCD cannot answer — see verifyOnChainTx.
@@ -290,6 +293,7 @@ async function partyFor(contractId, userId) {
 // POST /api/contracts/broadcast - Relay a client-signed wasm tx to the chain
 router.post('/broadcast',
   auth,
+  requireVerifiedTx,
   txLimiter,
   limitPayloadSize(2),
   preventNoSQLInjection,

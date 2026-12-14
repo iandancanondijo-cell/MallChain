@@ -27,6 +27,7 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
   ) => {
     const classes = [
       'btn',
+      'ui-btn',
       `btn-${variant}`,
       `btn-${size}`,
       loading && 'loading',

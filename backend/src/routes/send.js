@@ -4,55 +4,19 @@ const sendCtrl = require('../controllers/sendController');
 const { validate, schemas } = require('../middleware/validation');
 const { preventNoSQLInjection, sanitizeInputs, limitPayloadSize, validateQuery } = require('../middleware/inputValidation');
 const { asyncHandler } = require('../utils/errorHandler');
-const { createUserLimiter } = require('../middleware/rateLimiter');
+const { createUserLimiter, limiters } = require('../middleware/rateLimiter');
 const requireAuth = require('../middleware/requireAuth');
+const { requireVerifiedKyc } = require('../middleware/requireKyc');
 const { enforceReceiveIntent, settleReceiveIntent } = require('../middleware/receiveIntent');
 const { blindIndex } = require('../utils/fieldEncryption');
 const User = require('../models/user');
 const Joi = require('joi');
-const { requireVerifiedMarketPrice } = require('../services/marketPriceContract');
-const { getMarketPrice } = require('../services/mallcoinService');
-const { reserveUnverifiedSpend } = require('../services/unverifiedSpendService');
 
-function reserveSpend(amountFromBody, verifySignedMlcnsAmount = false) {
-  return async (req, res, next) => {
-    try {
-      const body = req.validatedBody || req.body;
-      let amountKes = amountFromBody(body);
-      let market;
-      if (amountKes.mlcns !== undefined) {
-        market = requireVerifiedMarketPrice(await getMarketPrice());
-        amountKes = Number(amountKes.mlcns) * market.sellPriceKes;
-      }
-      const reservation = await reserveUnverifiedSpend({
-        walletAddress: body.from || body.buyerAddress,
-        requester: req.user,
-        amountKes,
-        txBytes: body.txBytes,
-        sellPriceKes: market?.sellPriceKes,
-        expectedAmountMlcns: verifySignedMlcnsAmount ? (body.amount ?? body.amountMlcns) : undefined,
-        expectedFrom: body.from || body.buyerAddress,
-        expectedTo: body.to || body.sellerAddress,
-      });
-      req.spendReservation = reservation;
-      next();
-    } catch (error) {
-      if (error.code === 'market_price_unverified') {
-        return res.status(503).json({ error: error.code, message: error.message });
-      }
-      if (error.expose) {
-        return res.status(error.status).json({ error: error.code, message: error.message, details: error.details });
-      }
-      return next(error);
-    }
-  };
-}
-
-// Keyed by the signing wallet address (from req.body.from), not just IP —
-// these broadcast routes run with no auth middleware (client signs, backend
-// just relays), so IP alone is bypassable by rotating source IPs against
-// one wallet. Same budget as the old limiters.financial (20/15min).
-const financialLimiter = createUserLimiter({ windowMs: 15 * 60 * 1000, max: 20, message: { error: 'rate_limit_exceeded', message: 'Too many financial operations. Please try again later.' } });
+// Nothing below broadcasts without this gate: signing a transaction is an
+// identity act here, so an unverified account is answered with the KYC route
+// rather than with a spend ceiling. `limiters.financial` stays mounted alongside
+// as an abuse ceiling only — it is far above what a real payment session uses.
+const requireVerifiedTx = requireVerifiedKyc({ transactions: true });
 
 // Lighter rate limit for read-only GET endpoints (balance checks, tx status,
 // price lookups). These don't move funds but can be used for enumeration or
@@ -175,28 +139,28 @@ const addressParamSchema = Joi.object({
 // Send mallcoins from one wallet to another
 router.post('/mallcoins',
   requireAuth(),
+  requireVerifiedTx,
   requireWalletOwnership('from'),
-  financialLimiter,
+  limiters.financial,
   limitPayloadSize(0.5),
   preventNoSQLInjection,
   sanitizeInputs,
   validate(schemas.transfer),
   enforceReceiveIntent,
   settleReceiveIntent,
-  reserveSpend((body) => ({ mlcns: body.amount }), true),
   asyncHandler(sendCtrl.sendMallcoins)
 );
 
 // Pay for something using mallcoins
 router.post('/payment',
   requireAuth(),
+  requireVerifiedTx,
   requireWalletOwnership('buyerAddress'),
-  financialLimiter,
+  limiters.financial,
   limitPayloadSize(0.5),
   preventNoSQLInjection,
   sanitizeInputs,
   validate(schemas.mallcoinPayment),
-  reserveSpend((body) => body.amountKES),
   asyncHandler(sendCtrl.processPayment)
 );
 
@@ -241,15 +205,15 @@ router.get('/mlcns/validate/:address',
 
 router.post('/mlcns/transfer',
   requireAuth(),
+  requireVerifiedTx,
   requireWalletOwnership('from'),
-  financialLimiter,
+  limiters.financial,
   limitPayloadSize(0.5),
   preventNoSQLInjection,
   sanitizeInputs,
   validate(schemas.mlcnsTransfer),
   enforceReceiveIntent,
   settleReceiveIntent,
-  reserveSpend((body) => ({ mlcns: body.amountMlcns }), true),
   asyncHandler(sendCtrl.transferMlcns)
 );
 

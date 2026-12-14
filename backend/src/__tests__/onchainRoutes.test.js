@@ -20,6 +20,17 @@ jest.mock('../middleware/tokenDenylist', () => ({
   isRevoked: jest.fn().mockResolvedValue(false),
 }));
 
+// The gate on POST /broadcast reads the account's latest non-draft KYC document
+// whenever kycLevel < 2, so the unverified case below needs an answer that is not
+// a real Mongo query.
+jest.mock('../models/kyc', () => ({
+  findOne: jest.fn(() => ({
+    select: jest.fn(() => ({
+      sort: jest.fn(() => ({ lean: jest.fn(async () => null) })),
+    })),
+  })),
+}));
+
 jest.mock('../utils/activityTracker', () => ({
   markActiveToday: jest.fn(),
 }));
@@ -46,8 +57,12 @@ describe('Onchain Routes', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    // kycLevel: 2 satisfies the verification gate POST /broadcast now runs
+    // before it forwards any bytes to the node.
     User.findById.mockReturnValue({
-      select: jest.fn().mockResolvedValue({ _id: 'user-1', email: 'test@example.com', role: 'user' }),
+      select: jest.fn().mockResolvedValue({
+        _id: 'user-1', email: 'test@example.com', role: 'user', kycLevel: 2,
+      }),
     });
     axios.get.mockResolvedValue({ data: {} });
     axios.post.mockResolvedValue({ data: { tx_response: {} } });
@@ -61,6 +76,23 @@ describe('Onchain Routes', () => {
 
       expect(res.status).toBe(401);
       expect(res.body.error).toMatch(/missing auth token/);
+    });
+
+    test('refuses an unverified account before any bytes reach the node', async () => {
+      User.findById.mockReturnValue({
+        select: jest.fn().mockResolvedValue({
+          _id: 'user-1', email: 'test@example.com', role: 'user', kycLevel: 1,
+        }),
+      });
+
+      const res = await request(app)
+        .post('/api/onchain/broadcast')
+        .set(authHeader())
+        .send({ tx: { body: { messages: [] } } });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error).toBe('kyc_verification_required');
+      expect(axios.post).not.toHaveBeenCalled();
     });
 
     test('validates tx field is required', async () => {

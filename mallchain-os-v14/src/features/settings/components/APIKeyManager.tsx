@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { apiKeyApi, type APIKey, type CreateKeyRequest } from '../../../services/apiKeyApi';
 import { useStoreVersion, toast } from '../../../components/ui';
 import './APIKeyManager.css';
@@ -141,11 +142,11 @@ export function APIKeyManager() {
   };
 
   if (loading && keys.length === 0) {
-    return <div className="tiny">Loading API keys…</div>;
+    return <div className="api-key-manager tiny">Loading API keys…</div>;
   }
 
   return (
-    <div className="card mb">
+    <div className="card mb api-key-manager">
       <div className="sec-title">
         <h2>API Keys</h2>
         <span className="sub">bearer keys for the metrics and treasury endpoints</span>
@@ -262,8 +263,11 @@ export function APIKeyManager() {
         + Create New API Key
       </button>
 
-      {/* New Key Modal */}
-      {(showCreateModal || newKeyResponse) && (
+      {/* New Key Modal — portalled to <body>: the panel's .card lifts on hover
+          (transform), which would otherwise become the containing block for the
+          fixed overlay and trap the dialog inside the card. */}
+      {(showCreateModal || newKeyResponse) && createPortal(
+        <div className="api-key-manager">
         <div className="modal-overlay" onClick={() => !newKeyResponse && setShowCreateModal(false)}>
           <div className="modal-content" onClick={(e) => e.stopPropagation()}>
             {newKeyResponse ? (
@@ -480,6 +484,8 @@ export function APIKeyManager() {
             )}
           </div>
         </div>
+        </div>,
+        document.body
       )}
 
       {/* Help Text */}

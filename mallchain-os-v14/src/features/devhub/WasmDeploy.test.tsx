@@ -79,7 +79,11 @@ function mount(initial: WasmInspection | null = null) {
 async function drop(file = wasmFile()) {
   const input = screen.getByLabelText('Choose a compiled .wasm module');
   await act(async () => { fireEvent.change(input, { target: { files: [file] } }); });
-  await waitFor(() => expect(document.querySelector('.dh-report')).toBeTruthy());
+  // Wait for the report THIS file produced, not for any report: dropping a second
+  // module while the first one's card is still mounted satisfied a bare
+  // ".dh-report exists" check, so the assertions after it read the previous
+  // inspection — green on its own, flaky under parallel load.
+  await waitFor(() => expect(screen.getByText(file.name)).toBeTruthy());
 }
 
 const report = (): WasmInspection => onInspect.mock.calls[onInspect.mock.calls.length - 1][0] as WasmInspection;

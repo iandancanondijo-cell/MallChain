@@ -199,7 +199,7 @@ async function getFundingAccount() {
 // explicit not-ready states over simulated/mock data.
 function faucetUnfundedError(fundingAccount, underlyingMessage) {
   const err = new Error(
-    `Faucet account has not been funded in genesis yet. Contact admin to add ${fundingAccount?.address || '(unknown)'} to auth.accounts with a bank.balances allocation for mlc+stake.`
+    `Faucet wallet ${fundingAccount?.address || '(unknown)'} holds no MLCNS: its x/mlcoin wallet balance is empty, so payouts cannot be signed. An operator must send mlcoin to this address (MsgTransferMallcoin) to refill the payout float.`
   );
   err.status = 503;
   err.code = 'faucet_unfunded';

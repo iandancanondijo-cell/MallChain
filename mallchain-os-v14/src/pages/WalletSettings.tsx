@@ -51,7 +51,10 @@ export function WalletSettings() {
 
   const handleDownloadBackup = async () => {
     if (!store.hasLocalWalletKeys()) { toast('Connect your cold-storage drive to export the phrase', false); return; }
-    const mnemonic = await requestMnemonic();
+    // `view`: exporting the phrase to a file or the printer signs nothing, and an
+    // account that is still waiting on a reviewer must never be locked out of its
+    // own backup.
+    const mnemonic = await requestMnemonic({ purpose: 'view' });
     if (!mnemonic) return;
     const content = buildBackupContent(mnemonic);
     const blob = new Blob([content], { type: 'text/plain' });
@@ -68,7 +71,10 @@ export function WalletSettings() {
 
   const handlePrintBackup = async () => {
     if (!store.hasLocalWalletKeys()) { toast('Connect your cold-storage drive to print the phrase', false); return; }
-    const mnemonic = await requestMnemonic();
+    // `view`: exporting the phrase to a file or the printer signs nothing, and an
+    // account that is still waiting on a reviewer must never be locked out of its
+    // own backup.
+    const mnemonic = await requestMnemonic({ purpose: 'view' });
     if (!mnemonic) return;
     const win = window.open('', '_blank', 'width=600,height=600');
     if (!win) { toast('Pop-up blocked — allow pop-ups to print your backup', false); return; }

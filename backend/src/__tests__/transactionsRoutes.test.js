@@ -30,6 +30,17 @@ jest.mock('../middleware/tokenDenylist', () => ({
   isRevoked: jest.fn().mockResolvedValue(false),
 }));
 
+// The transaction gate reads the account's latest non-draft KYC document whenever
+// kycLevel < 2. With kycLevel: 2 on the fixture below it never runs the query,
+// but an unverified test case falls through to here and must not hit Mongo.
+jest.mock('../models/kyc', () => ({
+  findOne: jest.fn(() => ({
+    select: jest.fn(() => ({
+      sort: jest.fn(() => ({ lean: jest.fn(async () => null) })),
+    })),
+  })),
+}));
+
 jest.mock('../utils/activityTracker', () => ({
   markActiveToday: jest.fn(),
 }));
@@ -60,10 +71,36 @@ describe('POST /api/transactions/send', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    // kycLevel: 2 satisfies the verification gate POST /send now runs ahead of
+    // any signature being accepted (see middleware/requireKyc.js).
     User.findById.mockReturnValue({
-      select: jest.fn().mockResolvedValue({ _id: 'user-1', email: 'test@example.com', role: 'user' }),
+      select: jest.fn().mockResolvedValue({
+        _id: 'user-1', email: 'test@example.com', role: 'user', kycLevel: 2,
+      }),
     });
     Transaction.create.mockResolvedValue({ _id: 'tx-1', status: 'queued' });
+  });
+
+  // The gate is the whole point of dropping the send rate limits: nothing that
+  // moves value may be relayed on an identity nobody reviewed.
+  test('refuses an unverified account before its signature is accepted', async () => {
+    User.findById.mockReturnValue({
+      select: jest.fn().mockResolvedValue({
+        _id: 'user-1', email: 'test@example.com', role: 'user', kycLevel: 1,
+      }),
+    });
+
+    const res = await request(app)
+      .post('/api/transactions/send')
+      .set(authHeader())
+      .send({ from: FROM, to: TO, amount: '100', denom: 'mlcoin', signedTx: SIGNED_TX });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toBe('kyc_verification_required');
+    expect(res.body.verdict).toBe('not_submitted');
+    expect(res.body.next).toBe('/kyc');
+    expect(Transaction.create).not.toHaveBeenCalled();
+    expect(addMock).not.toHaveBeenCalled();
   });
 
   test('requires authentication', async () => {

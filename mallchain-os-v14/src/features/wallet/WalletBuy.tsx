@@ -6,7 +6,7 @@ import { buyApi, type BuyConfig, type PaymentStatus } from '../../services/buyAp
 import { normalizeBuyPriceKes } from '../../services/marketPrice';
 import { useLivePrice } from '../../hooks/useLivePrice';
 
-type Step = 'form' | 'awaiting_payment' | 'stalled' | 'crediting' | 'done';
+type Step = 'form' | 'awaiting_payment' | 'stalled' | 'crediting' | 'credit_failed' | 'done';
 
 const STEP_META: { label: string; icon: typeof CreditCard }[] = [
   { label: 'Details', icon: CreditCard },
@@ -15,7 +15,7 @@ const STEP_META: { label: string; icon: typeof CreditCard }[] = [
   { label: 'Done', icon: CheckCircle2 },
 ];
 
-const STEP_INDEX: Record<Step, number> = { form: 0, awaiting_payment: 1, stalled: 1, crediting: 2, done: 3 };
+const STEP_INDEX: Record<Step, number> = { form: 0, awaiting_payment: 1, stalled: 1, crediting: 2, credit_failed: 2, done: 3 };
 
 // Safaricom never calls back when a prompt is left unanswered, so a quote can
 // sit in `payment_initiated` forever. Stop polling before the buyer thinks the
@@ -44,6 +44,11 @@ export default function WalletBuy({ navigate }: { navigate: (p: string) => void 
   const [quote, setQuote] = useState<PaymentStatus | null>(null);
   const [secondsLeft, setSecondsLeft] = useState(STALL_SECONDS);
   const [stallNote, setStallNote] = useState('');
+  // The paid-but-uncredited quote. A credit failure must never send the buyer
+  // back to the form — a fresh form submission reserves a NEW quote and would
+  // take the payment a second time. Retry always targets this same quote.
+  const [activeCredit, setActiveCredit] = useState<{ quoteId: string; paymentId: string } | null>(null);
+  const [creditFailNote, setCreditFailNote] = useState('');
   const pollRef = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
 
   const stopPolling = () => {
@@ -132,7 +137,43 @@ export default function WalletBuy({ navigate }: { navigate: (p: string) => void 
   const cancelPayment = () => {
     stopPolling();
     setBusy(false);
+    setActiveCredit(null);
+    setCreditFailNote('');
     setStep('form');
+  };
+
+  // Re-run POST /credit against the SAME quote. Safe to repeat: the backend
+  // rolls a failed credit claim back to 'confirmed' for exactly this path, and
+  // a credit that actually landed answers ok with the original txHash instead
+  // of double-paying.
+  const retryCredit = async () => {
+    if (!activeCredit) return;
+    const { quoteId, paymentId } = activeCredit;
+    setBusy(true);
+    setStep('crediting');
+    const creditRes = await buyApi.credit({ quoteId });
+    if (!creditRes.ok) {
+      setCreditFailNote(creditRes.error || 'The on-chain credit could not be completed.');
+      setStep('credit_failed');
+      setBusy(false);
+      return;
+    }
+    pollStatus(paymentId, {
+      onConfirmed: () => {},
+      onCredited: () => {
+        stopPolling();
+        setStep('done');
+        setBusy(false);
+        toast('Mallcoin credited to your wallet!');
+      },
+      onStalled: () => {
+        // Money taken, credit not landed — the retry-credit panel is the only
+        // safe next action; the form would start a second payment.
+        setCreditFailNote('');
+        setStep('credit_failed');
+        setBusy(false);
+      },
+    });
   };
 
   const submit = async () => {
@@ -198,6 +239,7 @@ export default function WalletBuy({ navigate }: { navigate: (p: string) => void 
     }
 
     setStallNote('');
+    setActiveCredit({ quoteId, paymentId: mpesaRes.data.paymentId });
     setStep('awaiting_payment');
     toast('Check your phone for the M-Pesa prompt');
 
@@ -207,8 +249,11 @@ export default function WalletBuy({ navigate }: { navigate: (p: string) => void 
         setStep('crediting');
         const creditRes = await buyApi.credit({ quoteId });
         if (!creditRes.ok) {
-          toast(creditRes.error || 'On-chain credit failed', false);
-          setStep('form');
+          // The money has been taken; the credit against THIS quote can be
+          // retried (the backend rolls the claim back to 'confirmed'). Going
+          // back to the form would start a second payment for the same coins.
+          setCreditFailNote(creditRes.error || 'The on-chain credit could not be completed.');
+          setStep('credit_failed');
           setBusy(false);
           return;
         }
@@ -222,10 +267,10 @@ export default function WalletBuy({ navigate }: { navigate: (p: string) => void 
           },
           onStalled: () => {
             // The money left the buyer's phone but the credit never landed —
-            // say so explicitly instead of spinning, and keep the quote id
-            // visible so support can trace it.
-            setStallNote(`Payment reached us but the on-chain credit has not landed yet. Quote ${quoteId} — contact support with this id.`);
-            setStep('stalled');
+            // the retry-credit panel is the only safe next action here, since
+            // the form would start a second payment for the same coins.
+            setCreditFailNote('');
+            setStep('credit_failed');
             setBusy(false);
           },
         });
@@ -495,6 +540,30 @@ export default function WalletBuy({ navigate }: { navigate: (p: string) => void 
           </div>
         )}
 
+        {step === 'credit_failed' && (
+          <div className="wo-status" style={{ textAlign: 'center', padding: '24px 16px' }}>
+            <div style={{ width: 56, height: 56, borderRadius: '50%', background: 'rgba(251, 191, 36, 0.1)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginBottom: 16 }}>
+              <AlertTriangle size={24} style={{ color: 'var(--gold)' }} />
+            </div>
+            <div className="wo-status-title" style={{ color: 'var(--warning)' }}>Payment received — credit pending</div>
+            <div className="wo-status-text" style={{ lineHeight: 1.6 }}>
+              Your payment was confirmed, but the on-chain credit did not complete{creditFailNote ? `: ${creditFailNote}` : '.'} Your
+              coins are still owed for this quote — retry the credit below, or contact support with the quote id.
+            </div>
+            {activeCredit && (
+              <div className="wo-hash" style={{ marginTop: 12 }}>Quote {activeCredit.quoteId}</div>
+            )}
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'center', marginTop: 20 }}>
+              <button className="btn btn-primary" onClick={retryCredit} disabled={busy} style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+                {busy ? <><span className="wo-spinner" /> Retrying…</> : <><Coins size={14} /> Retry credit</>}
+              </button>
+              <button className="btn btn-ghost" onClick={() => { setCreditFailNote(''); setActiveCredit(null); setQuote(null); setStep('form'); }} disabled={busy}>
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
         {step === 'crediting' && (
           <div className="wo-status" style={{ textAlign: 'center', padding: '24px 16px' }}>
             <div style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginBottom: 16 }}>
@@ -525,7 +594,7 @@ export default function WalletBuy({ navigate }: { navigate: (p: string) => void 
             )}
             <button
               className="btn btn-primary"
-              onClick={() => { setStep('form'); setQuote(null); }}
+              onClick={() => { setStep('form'); setQuote(null); setActiveCredit(null); }}
               style={{ marginTop: 20 }}
             >
               New purchase

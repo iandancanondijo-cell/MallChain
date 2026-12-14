@@ -11,6 +11,14 @@
 import type { WalletGate } from './walletGate';
 import './WalletGateNotice.css';
 
+/**
+ * What this notice actually reads, so both doors can share it: the wallet-attach
+ * gate (features/wallet/walletGate.ts) and the transaction gate
+ * (services/txGate.ts) publish the same state names, and a refusal that looks and
+ * reads the same in both places is the point of having one component.
+ */
+export type GateNoticeView = Pick<WalletGate, 'state' | 'allowed' | 'blocked' | 'message' | 'action'>;
+
 const HEADINGS: Record<string, string> = {
   signed_out: 'Sign in first',
   kyc_required: 'Verify your identity first',
@@ -27,7 +35,7 @@ const ICONS: Record<string, string> = {
   signed_out: '🔐',
 };
 
-export default function WalletGateNotice({ gate, onRetry }: { gate: WalletGate; onRetry: () => void }) {
+export default function WalletGateNotice({ gate, onRetry }: { gate: GateNoticeView; onRetry: () => void }) {
   if (gate.allowed) return null;
 
   if (gate.state === 'checking') {

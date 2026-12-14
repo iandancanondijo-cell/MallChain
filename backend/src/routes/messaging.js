@@ -11,6 +11,12 @@ const Conversation = require('../models/Conversation');
 const Message = require('../models/Message');
 const { blindIndex } = require('../utils/fieldEncryption');
 const { respondDriverError } = require('../utils/respondFailure');
+const { isBlockedPair } = require('../services/communityBlocks');
+
+/** The other party's id in a two-person conversation, from one side. */
+function otherParticipant(conversation, userId) {
+  return (conversation.participants || []).find((p) => String(p._id || p) !== String(userId));
+}
 
 async function requireParticipant(req, res, next) {
   try {
@@ -58,11 +64,15 @@ router.get('/conversations', auth, async (req, res) => {
     const result = await Promise.all(
       conversations.map(async (c) => {
         const other = c.participants.find((p) => String(p._id) !== String(req.user._id));
-        const lastMessage = await Message.findOne({ conversationId: c._id }).sort({ createdAt: -1 }).lean();
+        const lastMessage = await Message.findOne({
+          conversationId: c._id,
+          hiddenFor: { $ne: req.user._id },
+        }).sort({ createdAt: -1 }).lean();
         const unread = await Message.countDocuments({
           conversationId: c._id,
           senderId: { $ne: req.user._id },
           readBy: { $ne: req.user._id },
+          hiddenFor: { $ne: req.user._id },
         });
         return {
           id: c._id,
@@ -72,7 +82,12 @@ router.get('/conversations', auth, async (req, res) => {
           avatarUrl: other?.erasedAt ? null : other?.avatarUrl || null,
           deleted: Boolean(other?.erasedAt),
           unread,
-          lastMessage: lastMessage ? { text: lastMessage.text, ts: lastMessage.createdAt, mine: String(lastMessage.senderId) === String(req.user._id) } : null,
+          lastMessage: lastMessage ? {
+            text: lastMessage.text,
+            attachment: Boolean(lastMessage.attachment?.url),
+            ts: lastMessage.createdAt,
+            mine: String(lastMessage.senderId) === String(req.user._id),
+          } : null,
         };
       })
     );
@@ -90,7 +105,10 @@ router.get('/conversations', auth, async (req, res) => {
  */
 router.get('/conversations/:id', auth, requireParticipant, async (req, res) => {
   try {
-    const messages = await Message.find({ conversationId: req.conversation._id })
+    const messages = await Message.find({
+      conversationId: req.conversation._id,
+      hiddenFor: { $ne: req.user._id },
+    })
       .sort({ createdAt: 1 })
       .limit(200)
       .lean();
@@ -101,7 +119,16 @@ router.get('/conversations/:id', auth, requireParticipant, async (req, res) => {
         id: m._id,
         from: String(m.senderId) === String(req.user._id) ? 'me' : 'them',
         text: m.text,
+        attachment: !m.deletedAt && m.attachment?.url ? {
+          url: m.attachment.url,
+          name: m.attachment.name || '',
+          size: Number(m.attachment.size) || 0,
+        } : null,
         ts: m.createdAt,
+        deleted: Boolean(m.deletedAt),
+        // Read by anyone other than the sender — for own rows that is the
+        // recipient, so the sender's bubble can show Seen.
+        seen: (m.readBy || []).some((id) => String(id) !== String(m.senderId)),
       })),
     });
   } catch (error) {
@@ -116,15 +143,41 @@ router.get('/conversations/:id', auth, requireParticipant, async (req, res) => {
  */
 router.post('/conversations/:id/messages', auth, requireParticipant, async (req, res) => {
   try {
-    const { text } = req.body;
-    if (!text || !text.trim()) {
+    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+
+    // An image may stand alone; only an empty message with no attachment is
+    // rejected. The URL prefix is the one routes/upload.js writes, so a DM can
+    // never point at another user's avatar, a KYC document, or an off-site URL.
+    let attachment = null;
+    const raw = req.body?.attachment;
+    if (raw) {
+      const url = typeof raw === 'string' ? raw : raw.url;
+      if (!/^\/uploads\/messages\/[A-Za-z0-9._-]+$/.test(String(url || ''))) {
+        return res.status(400).json({ error: 'Attachment must be an uploaded message image' });
+      }
+      attachment = {
+        url: String(url),
+        name: String((typeof raw === 'object' && raw.name) || '').slice(0, 120),
+        size: Number((typeof raw === 'object' && raw.size) || 0) || 0,
+      };
+    }
+
+    if (!text && !attachment) {
       return res.status(400).json({ error: 'Message text required' });
+    }
+
+    // A block is mutual for messaging: whichever side raised it, neither party
+    // delivers to the other. The existing thread stays readable but closed.
+    const otherId = otherParticipant(req.conversation, req.user._id);
+    if (otherId && await isBlockedPair(req.user._id, otherId._id || otherId)) {
+      return res.status(403).json({ error: 'Messaging is unavailable between these accounts' });
     }
 
     const message = await Message.create({
       conversationId: req.conversation._id,
       senderId: req.user._id,
-      text: text.trim(),
+      text,
+      attachment,
       readBy: [req.user._id],
     });
 
@@ -134,16 +187,89 @@ router.post('/conversations/:id/messages', auth, requireParticipant, async (req,
     // Note: no "from" field here — the socket room broadcasts to every
     // subscriber including the sender's own open tab, so "them" would be
     // wrong for the sender. Clients derive from/me by comparing senderId.
-    const payload = { id: message._id, conversationId: req.conversation._id, senderId: req.user._id, text: message.text, ts: message.createdAt };
+    const payload = {
+      id: message._id,
+      conversationId: req.conversation._id,
+      senderId: req.user._id,
+      text: message.text,
+      attachment: attachment && { url: attachment.url, name: attachment.name, size: attachment.size },
+      ts: message.createdAt,
+    };
     if (global.io) {
       global.io.to(`conversation:${req.conversation._id}`).emit('message:new', payload);
     }
 
-    res.json({ success: true, message: { id: message._id, from: 'me', text: message.text, ts: message.createdAt } });
+    res.json({ success: true, message: { id: message._id, from: 'me', text: message.text, attachment: payload.attachment, ts: message.createdAt } });
   } catch (error) {
     if (respondDriverError(res, error)) return;
     logger.error('messaging', 'error sending message', error);
     res.status(500).json({ error: 'Failed to send message' });
+  }
+});
+
+/**
+ * DELETE /api/messaging/conversations/:id/messages/:messageId — delete a
+ * message for yourself (`scope: 'me'`) or for everyone (`scope: 'all'`).
+ *
+ * "For me" hides the row only from the caller: it is added to `hiddenFor`,
+ * filtered out of every read, and pushed to the caller's own tabs as
+ * `message:hidden`. Any participant may do this to any message, their own or
+ * the other side's.
+ *
+ * "For everyone" is the sender's alone: the row survives in place so both ends
+ * keep their order, and its body is replaced with a placeholder that names who
+ * deleted it. Open tabs update through `message:deleted`. Repeating either call
+ * is a no-op success.
+ */
+router.delete('/conversations/:id/messages/:messageId', auth, requireParticipant, async (req, res) => {
+  try {
+    const { messageId } = req.params;
+    if (!/^[0-9a-fA-F]{24}$/.test(String(messageId))) {
+      return res.status(400).json({ error: 'Invalid message id' });
+    }
+    const scope = req.body?.scope === 'me' ? 'me' : 'all';
+    const message = await Message.findOne({ _id: messageId, conversationId: req.conversation._id });
+    if (!message) return res.status(404).json({ error: 'Message not found' });
+    const mine = String(message.senderId) === String(req.user._id);
+
+    if (scope === 'me') {
+      await Message.updateOne({ _id: message._id }, { $addToSet: { hiddenFor: req.user._id } });
+      if (global.io) {
+        global.io.to(`user:${req.user._id}`).emit('message:hidden', {
+          id: message._id,
+          conversationId: req.conversation._id,
+          userId: String(req.user._id),
+        });
+      }
+      return res.json({ success: true, scope: 'me', message: { id: message._id, hidden: true } });
+    }
+
+    if (!mine) {
+      return res.status(403).json({ error: 'You can only delete your own messages for everyone' });
+    }
+
+    if (!message.deletedAt) {
+      const deleter = req.user.username || req.user.name || 'user';
+      message.text = `[deleted by ${deleter}]`;
+      message.attachment = null;
+      message.deletedAt = new Date();
+      await message.save();
+      if (global.io) {
+        global.io.to(`conversation:${req.conversation._id}`).emit('message:deleted', {
+          id: message._id,
+          conversationId: req.conversation._id,
+          text: message.text,
+          attachment: null,
+          ts: message.createdAt,
+        });
+      }
+    }
+
+    res.json({ success: true, scope: 'all', message: { id: message._id, text: message.text, deleted: true } });
+  } catch (error) {
+    if (respondDriverError(res, error)) return;
+    logger.error('messaging', 'error deleting message', error);
+    res.status(500).json({ error: 'Failed to delete message' });
   }
 });
 
@@ -181,6 +307,9 @@ router.post('/conversations', auth, async (req, res) => {
     if (String(recipient._id) === String(req.user._id)) {
       return res.status(400).json({ error: 'Cannot start a conversation with yourself' });
     }
+    if (await isBlockedPair(req.user._id, recipient._id)) {
+      return res.status(403).json({ error: 'Messaging is unavailable between these accounts' });
+    }
 
     let conversation = await Conversation.findOne({
       participants: { $all: [req.user._id, recipient._id], $size: 2 },
@@ -213,10 +342,20 @@ router.post('/conversations', auth, async (req, res) => {
  */
 router.put('/conversations/:id/read', auth, requireParticipant, async (req, res) => {
   try {
-    await Message.updateMany(
+    const result = await Message.updateMany(
       { conversationId: req.conversation._id, senderId: { $ne: req.user._id }, readBy: { $ne: req.user._id } },
       { $push: { readBy: req.user._id } }
     );
+    // Only a reader who actually consumed new rows moves the Seen tick; the
+    // sender's open tab listens in the same room and marks its own bubbles.
+    if (result?.modifiedCount > 0 && global.io) {
+      global.io.to(`conversation:${req.conversation._id}`).emit('message:read', {
+        conversationId: String(req.conversation._id),
+        readerId: String(req.user._id),
+        count: result.modifiedCount,
+        ts: new Date(),
+      });
+    }
     res.json({ success: true, message: 'Marked as read' });
   } catch (error) {
     if (respondDriverError(res, error)) return;

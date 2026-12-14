@@ -5,6 +5,7 @@ const MallPointAccount = require('../models/MallPointAccount')
 const MallcoinSwap = require('../models/MallcoinSwap')
 const User = require('../models/user')
 const { createLimiter } = require('../middleware/rateLimiter')
+const { requireVerifiedWalletOwner } = require('../middleware/requireKyc')
 const { getChainUserPoints, getConversionWindow, mergePoints, buildConversionStatus } = require('../services/mallpointsService')
 const { getUserBadgeInfo } = require('../services/badgeService')
 const { creditMlcns, preflightMlcnsPayout, payoutMaxMlcns } = require('../services/faucetService')
@@ -239,6 +240,15 @@ router.post('/convert', async (req, res) => {
     })
     if (!ownsAddress) {
       return res.status(401).json({ error: 'invalid signature — unable to verify you control this wallet' })
+    }
+    // A conversion pays real MLCNS out of the liquidity pool against a balance
+    // this server holds, signed for by the key holder. Signature proves the
+    // wallet; it does not prove a person. Both are required now.
+    try {
+      await requireVerifiedWalletOwner(address)
+    } catch (error) {
+      if (error.code !== 'kyc_verification_required') throw error
+      return res.status(error.status).json({ error: error.code, message: error.message, details: error.details })
     }
 
     const acc = await MallPointAccount.findOne({ address })
@@ -634,6 +644,14 @@ router.post('/swap/quote', swapLimiter, async (req, res) => {
     const { address, mlcns } = req.body || {}
     const failure = swapSignatureFailure(req, mlcns)
     if (failure) return res.status(failure.status).json(failure.body)
+    // Asked before the nonce is spent, so an account that cannot settle is not
+    // left holding a quote it will be refused at the broadcast step.
+    try {
+      await requireVerifiedWalletOwner(address)
+    } catch (error) {
+      if (error.code !== 'kyc_verification_required') throw error
+      return res.status(error.status).json({ error: error.code, message: error.message, details: error.details })
+    }
     if (!(await claimSwapNonce(req.body?.signature))) {
       return res.status(401).json({ error: 'signature already used — please sign a fresh message' })
     }
@@ -661,6 +679,15 @@ router.post('/swap/settle', swapLimiter, async (req, res) => {
 
     const failure = swapSignatureFailure(req, row.mlcns)
     if (failure) return res.status(failure.status).json(failure.body)
+
+    // Same rule as /convert: the MLCNS leg is spent, so the holder of the
+    // receiving wallet has to be a verified account.
+    try {
+      await requireVerifiedWalletOwner(row.address)
+    } catch (error) {
+      if (error.code !== 'kyc_verification_required') throw error
+      return res.status(error.status).json({ error: error.code, message: error.message, details: error.details })
+    }
 
     const result = await settleSwapToPoints({ swapId, txHash, address: row.address })
     return res.json(result)

@@ -46,6 +46,14 @@ export default function WalletUnlockGate({
     if (!ok) setRefused(true);
   };
 
+  // Name the secret this device actually holds. A wallet enrolled with only a
+  // numeric PIN is not enrolled in a cipher, and promising it one reads as a
+  // lockout to the person standing at the gate.
+  const enrolled = store.getEnrolledWalletMethods();
+  const secretLabel = enrolled.length === 1
+    ? (enrolled[0] === 'pin' ? 'PIN' : 'cipher')
+    : enrolled.length >= 2 ? 'PIN or cipher' : 'cipher';
+
   return (
     <div>
       <div className="wo-hero">
@@ -54,7 +62,7 @@ export default function WalletUnlockGate({
         </div>
         <div className="wo-hero-body">
           <div className="wo-hero-title text-gradient">Unlock your wallet</div>
-          <div className="wo-hero-sub">This device holds the signing keys, so the wallet stays sealed until you confirm your cipher</div>
+          <div className="wo-hero-sub">This device holds the signing keys, so the wallet stays sealed until you confirm your {secretLabel}</div>
         </div>
       </div>
 
@@ -69,7 +77,7 @@ export default function WalletUnlockGate({
           <li>Send, swap, withdraw and Mallpoints actions</li>
         </ul>
         <p style={{ margin: '0 0 14px', fontSize: 12.5, color: 'var(--txt-3)', lineHeight: 1.6 }}>
-          Until then this page shows nothing — not a masked address, not a balance. Cancelling the cipher
+          Until then this page shows nothing — not a masked address, not a balance. Cancelling the {secretLabel}
           leaves it that way, and reloading locks it again.
         </p>
         {refused && (
@@ -82,7 +90,7 @@ export default function WalletUnlockGate({
         )}
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <button ref={buttonRef} className="btn btn-primary" onClick={retry} disabled={busy} style={{ gap: 6, display: 'inline-flex', alignItems: 'center' }}>
-            <Lock size={13} /> {busy ? 'Waiting for your cipher…' : 'Unlock with your cipher'}
+            <Lock size={13} /> {busy ? `Waiting for your ${secretLabel}…` : `Unlock with your ${secretLabel}`}
           </button>
           <button
             className="btn btn-ghost"

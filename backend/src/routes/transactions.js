@@ -6,17 +6,14 @@ const Transaction = require('../models/transaction')
 const { getTransactionQueue } = require('../mallwallet/queue/transactionQueue')
 const { asyncHandler } = require('../utils/errorHandler')
 const requireAuth = require('../middleware/requireAuth')
+const { requireVerifiedKyc } = require('../middleware/requireKyc')
 const { validateRequest, addressSchema, amountSchema } = require('../utils/validationSchemas')
-const { createUserLimiter } = require('../middleware/rateLimiter')
 const { decryptField } = require('../utils/fieldEncryption')
 
 const auth = requireAuth()
-
-const financialLimiter = createUserLimiter({
-  windowMs: 15 * 60 * 1000,
-  max: 20,
-  message: { error: 'rate_limit_exceeded', message: 'Too many financial operations. Please try again later.' }
-})
+// Queues client-signed bytes for the broadcaster, so the identity rule applies
+// here exactly as it does on /api/send.
+const requireVerifiedTx = requireVerifiedKyc({ transactions: true })
 
 // signedTx is mandatory. This route used to accept an unsigned {from,to,amount}
 // and fall back to signing MsgSend with the operator key, which let anyone who
@@ -64,7 +61,7 @@ function pubkeyToAddress(pubkeyBase64, prefix = process.env.CHAIN_PREFIX || proc
 
 router.post('/send',
   auth,
-  financialLimiter,
+  requireVerifiedTx,
   validateRequest(sendSchema),
   asyncHandler(async (req, res) => {
     const { from, to, amount, denom, signedTx, signerPubKey, signerAddress } = req.validatedBody

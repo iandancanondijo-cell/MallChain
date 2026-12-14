@@ -32,6 +32,7 @@ const Joi = require('joi');
 
 const auth = require('../middleware/auth');
 const { requireAdmin } = require('../middleware/adminAuth');
+const { requireVerifiedKyc } = require('../middleware/requireKyc');
 const { requireCategory } = require('../middleware/categoryAccess');
 const { limiters } = require('../middleware/rateLimiter');
 const MarketplaceOrder = require('../models/MarketplaceOrder');
@@ -48,6 +49,10 @@ const router = express.Router();
 const CHAIN_REST = config.chain.rest.replace(/\/$/, '');
 const ADDRESS_RE = MarketplaceOrder.ADDRESS_RE;
 const CHAIN_HASH_RE = /^[0-9A-Fa-f]{64}$/;
+
+// A checkout receipt is the account-side half of an escrow the buyer signed, so
+// it follows the same identity rule as POST /api/marketplace/escrow/broadcast.
+const requireVerifiedTx = requireVerifiedKyc({ transactions: true });
 
 const MAX_PAGE_SIZE = 50;
 
@@ -350,7 +355,7 @@ router.get('/:id', auth, limiters.standard, asyncHandler(async (req, res) => {
  *    is matched by its own fingerprint within RECEIPT_DEDUPE_WINDOW_MS;
  *  - the escrow cross-check below would otherwise be the only guard.
  */
-router.post('/', auth, limiters.standard, asyncHandler(async (req, res) => {
+router.post('/', auth, requireVerifiedTx, limiters.standard, asyncHandler(async (req, res) => {
   const { error, value } = createSchema.validate(req.body || {});
   if (error) throw new AppError(ErrorCodes.INVALID_REQUEST_FORMAT, error.details[0].message, 400);
 

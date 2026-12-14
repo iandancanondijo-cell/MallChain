@@ -2,10 +2,16 @@ const express = require('express');
 const router = express.Router();
 const txCtrl = require('../controllers/txController');
 const auth = require('../middleware/auth');
+const { requireVerifiedKyc } = require('../middleware/requireKyc');
 const { preventNoSQLInjection, sanitizeInputs, limitPayloadSize, validateQuery, schemas } = require('../middleware/inputValidation');
 const { classifyMessage, txTypeCatalogue } = require('../services/txTypes');
 const { getWalletBalanceAtHeight } = require('../services/mallcoinService');
 const Joi = require('joi');
+
+// Both POST routes below hand client-signed bytes to the broadcaster, so the
+// identity rule applies before the payload is read: no verified documents, no
+// transaction — at any amount.
+const requireVerifiedTx = requireVerifiedKyc({ transactions: true });
 
 /**
  * RFC3339 (or epoch seconds/milliseconds, which the raw RPC has also been seen
@@ -372,12 +378,14 @@ router.get('/:id', auth, preventNoSQLInjection, txCtrl.get);
 // base64 character, which would silently corrupt either field.
 router.post('/relay',
   auth,
+  requireVerifiedTx,
   limitPayloadSize(0.5),
   preventNoSQLInjection,
   txCtrl.relay
 );
 router.post('/', 
   auth,
+  requireVerifiedTx,
   limitPayloadSize(0.5),
   preventNoSQLInjection,
   sanitizeInputs,

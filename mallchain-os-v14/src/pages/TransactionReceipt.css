@@ -1,0 +1,139 @@
+/* #/receipt/<hash> — one chain transaction, readable. */
+.receipt-page {
+  min-height: 100vh;
+  padding: 28px 16px 60px;
+}
+.receipt-main { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+.receipt-back {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--txt-2);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 6px 4px;
+}
+.receipt-back:hover { color: var(--txt-1); }
+
+.receipt-card {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) * 1.5);
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.receipt-head { display: flex; align-items: flex-start; gap: 14px; }
+.receipt-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  background: var(--surface-2);
+  color: var(--txt-2);
+}
+.receipt-icon.is-confirmed { color: var(--green); background: rgba(46, 160, 67, 0.12); }
+.receipt-icon.is-failed { color: var(--error); background: rgba(220, 60, 60, 0.12); }
+.receipt-icon.is-pending { color: var(--gold); background: rgba(212, 160, 60, 0.12); }
+.receipt-head-text { min-width: 0; }
+.receipt-head h1 { font-size: 20px; font-weight: 800; color: var(--txt-1); line-height: 1.2; }
+.receipt-hash {
+  margin-top: 4px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  color: var(--txt-3);
+  overflow-wrap: anywhere;
+}
+
+.receipt-note { font-size: 14px; color: var(--txt-2); line-height: 1.5; }
+.receipt-note--error { color: var(--error); }
+
+.receipt-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+  margin: 0;
+}
+.receipt-facts div {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+.receipt-facts dt {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--txt-3);
+}
+.receipt-facts dd { margin: 4px 0 0; font-size: 14px; font-weight: 700; color: var(--txt-1); }
+
+.receipt-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--txt-3);
+}
+.receipt-memo, .receipt-rawlog {
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+.receipt-memo p { margin: 6px 0 0; font-size: 15px; color: var(--txt-1); line-height: 1.5; overflow-wrap: anywhere; }
+.receipt-rawlog pre {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--error);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.receipt-messages { display: flex; flex-direction: column; gap: 10px; }
+.receipt-messages h2 { font-size: 14px; font-weight: 800; color: var(--txt-1); }
+.receipt-message {
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+.receipt-message h3 { font-size: 13px; font-weight: 800; color: var(--section-accent, var(--txt-1)); }
+.receipt-message dl { margin: 8px 0 0; display: flex; flex-direction: column; gap: 7px; }
+.receipt-message dl div { display: flex; gap: 10px; align-items: baseline; }
+.receipt-message dt {
+  flex: none;
+  min-width: 120px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--txt-3);
+}
+.receipt-message dd { margin: 0; font-size: 13px; color: var(--txt-1); overflow-wrap: anywhere; }
+.receipt-message dl div:has(.receipt-wrap) { flex-direction: column; gap: 3px; }
+
+.receipt-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; }
+
+.receipt-spin { animation: receipt-spin 0.9s linear infinite; }
+@keyframes receipt-spin { to { transform: rotate(360deg); } }
+
+@media (max-width: 520px) {
+  .receipt-card { padding: 18px; }
+  .receipt-message dl div { flex-direction: column; gap: 2px; }
+  .receipt-message dt { min-width: 0; }
+}

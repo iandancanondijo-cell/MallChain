@@ -89,8 +89,10 @@
     color var(--duration-fast) var(--ease),
     transform var(--duration-fast) var(--ease);
 }
-/* 34px of chrome, 46px of target: the mark reads as a small brand-row control
-   but still clears the touch floor on a phone. */
+/* 34px of chrome, ~43px of target: the mark reads as a small brand-row control
+   but still clears the touch floor on a phone. The inset sits outside the
+   padding box, so the border costs 2px of it, and the neighbours in each brand
+   row (logo, drawer close) eat the corners — measured 43x43 live at 390px. */
 .theme-toggle::before {
   content: '';
   position: absolute;

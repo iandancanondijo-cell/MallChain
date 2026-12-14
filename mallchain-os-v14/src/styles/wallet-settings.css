@@ -726,6 +726,10 @@
   justify-content: center;
   z-index: 1000;
   animation: ws-modal-fade 0.25s var(--ease, ease);
+  /* viewport-fit=cover: this layer is fixed to the physical viewport, so without
+     the insets a tall dialog's buttons sit under the home indicator. */
+  padding: env(safe-area-inset-top) env(safe-area-inset-right)
+           env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
 
 @keyframes ws-modal-fade {
@@ -740,6 +744,12 @@
   padding: var(--space-6, 24px);
   max-width: 500px;
   width: 90%;
+  /* The overlay centres and cannot scroll, so a dialog taller than the viewport
+     lost its top with nothing to reach it — the same floor the design-system
+     .modal uses. */
+  max-height: min(86vh, 86dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   box-shadow: 0 16px 48px rgba(0, 0, 0, 0.45);
   animation: ws-modal-slide 0.3s var(--ease, ease);
 }

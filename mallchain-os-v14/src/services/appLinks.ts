@@ -85,8 +85,12 @@ export function appLink(route: string, query?: AppLinkQuery): string {
 const PENDING_KEY = 'mallchain.pending-app-link';
 const PENDING_TTL_MS = 15 * 60 * 1000;
 
-/** What makes a link an instruction rather than a page: a recipient, a code, an invite. */
-const INTENT_RE = /[?&](to|scan|ref)=/;
+/**
+ * What makes a link an instruction rather than a page: a recipient, a code, an
+ * invite, or a shared payment request link (`/pay/<token>`), which itself names
+ * the amount and the address that gets paid.
+ */
+const INTENT_RE = /[?&](to|scan|ref)=|\/pay\/[A-Za-z0-9_-]{16,64}$/;
 
 export function rememberAppIntent(hashPath: string): void {
   if (typeof sessionStorage === 'undefined') return;

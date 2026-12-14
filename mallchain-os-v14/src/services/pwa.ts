@@ -7,9 +7,16 @@
  * prompt — and stays inert everywhere else:
  *
  *  - Native shells load the same HTTPS origin, so they are already "installed";
- *    asking them to install a PWA would be nonsense.
+ *    asking them to install a PWA would be nonsense, and no worker is registered
+ *    inside them.
  *  - Development servers do not serve the hashed production shell, and a
  *    service worker there would cache Vite modules across HMR reloads.
+ *
+ * An installed PWA is the exception to "inert": it registers nothing (the tab it
+ * was installed from already did, and a registration belongs to the origin rather
+ * than the window) but it adopts that registration — the installed window is
+ * precisely where an update has to be noticed and applied. See
+ * adoptExistingRegistration.
  *
  * Nothing here touches wallet keys or account storage; the worker only caches
  * the public shell (see public/sw.js).
@@ -53,6 +60,7 @@ let registration: ServiceWorkerRegistration | null = null;
 let started = false;
 let reloading = false;
 let lastUpdateCheck = 0;
+let updateTimer: ReturnType<typeof setInterval> | null = null;
 
 const listeners = new Set<Listener>();
 
@@ -98,17 +106,65 @@ function onUpdateFound(worker: ServiceWorker | null): void {
   });
 }
 
+/** Point this module at a registration and start reporting what it is doing. */
+function attach(next: ServiceWorkerRegistration): void {
+  registration = next;
+  if (next.waiting && navigator.serviceWorker.controller) setState({ updateReady: true });
+  next.addEventListener('updatefound', () => onUpdateFound(next.installing ?? null));
+  // An update may already be installing from another window on this origin.
+  if (next.installing) onUpdateFound(next.installing);
+}
+
 async function register(): Promise<void> {
   try {
     const url = new URL(SERVICE_WORKER_URL, document.baseURI);
-    registration = await navigator.serviceWorker.register(url, { scope: './' });
-    if (registration.waiting && navigator.serviceWorker.controller) {
-      setState({ updateReady: true });
-    }
-    registration.addEventListener('updatefound', () => onUpdateFound(registration?.installing ?? null));
+    attach(await navigator.serviceWorker.register(url, { scope: './' }));
   } catch (error) {
     console.warn('[pwa] Service worker registration failed; the app still runs online.', error);
   }
+}
+
+/**
+ * Adopt the registration this origin already has instead of creating one.
+ *
+ * An installed app opens in its own window, but a service worker belongs to the
+ * origin, so the registration made by the tab it was installed from is already
+ * updating it. Without adopting that registration the installed window has no
+ * reading of its own: the update banner never appears, and Reload would fetch the
+ * page again while the new build stayed waiting underneath it.
+ */
+async function adoptExistingRegistration(): Promise<void> {
+  try {
+    const existing = await navigator.serviceWorker.getRegistration();
+    if (existing && !registration) attach(existing);
+  } catch {
+    // Nothing to adopt on this origin yet — the browser's own checks still run.
+  }
+}
+
+/** Ask the worker once for a newer build, at most every UPDATE_CHECK_INTERVAL. */
+function pollForShellUpdate(): void {
+  if (!registration) return;
+  const now = Date.now();
+  if (now - lastUpdateCheck < UPDATE_CHECK_INTERVAL) return;
+  lastUpdateCheck = now;
+  registration.update().catch(() => {});
+}
+
+/**
+ * Ask for a newer build right now, ignoring the throttle. Resolves with whether
+ * one is waiting, which is what the Settings row needs to answer a manual check.
+ */
+export async function checkShellUpdate(): Promise<boolean> {
+  if (!registration) await adoptExistingRegistration();
+  if (!registration) return false;
+  lastUpdateCheck = Date.now();
+  try {
+    await registration.update();
+  } catch {
+    // A failed check leaves whatever is already known standing.
+  }
+  return Boolean(registration.waiting) || state.updateReady;
 }
 
 /**
@@ -144,16 +200,17 @@ export function initPwa(): void {
 
   if (navigator.serviceWorker.controller) setState({ offlineReady: true });
   if (shouldRegister()) void register();
+  else if (!platform.native) void adoptExistingRegistration();
 
-  // Long-lived desktop windows rarely navigate, so poll for a new build when
-  // the app comes back to the foreground.
+  // Long-lived windows rarely navigate and may never lose focus, so the check is
+  // timed as well as tied to the app coming back to the foreground. A build that
+  // was published while the app sat open would otherwise wait for a restart.
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState !== 'visible' || !registration) return;
-    const now = Date.now();
-    if (now - lastUpdateCheck < UPDATE_CHECK_INTERVAL) return;
-    lastUpdateCheck = now;
-    registration.update().catch(() => {});
+    if (document.visibilityState !== 'visible') return;
+    if (!registration && !platform.native) void adoptExistingRegistration();
+    pollForShellUpdate();
   });
+  if (!platform.native) updateTimer = setInterval(pollForShellUpdate, UPDATE_CHECK_INTERVAL);
 }
 
 /** Show the browser install prompt. Resolves true when the user accepted. */
@@ -207,5 +264,7 @@ export function __resetPwaForTests(): void {
   started = false;
   reloading = false;
   lastUpdateCheck = 0;
+  if (updateTimer !== null) clearInterval(updateTimer);
+  updateTimer = null;
   listeners.clear();
 }

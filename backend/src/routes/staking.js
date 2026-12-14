@@ -1,8 +1,13 @@
 const express = require('express');
 const router = express.Router();
 const stakingCtrl = require('../controllers/stakingController');
+const requireAuth = require('../middleware/requireAuth');
+const { requireVerifiedKyc } = require('../middleware/requireKyc');
 const { createLimiter } = require('../middleware/rateLimiter');
 const { preventNoSQLInjection, limitPayloadSize } = require('../middleware/inputValidation');
+
+const auth = requireAuth();
+const requireVerifiedTx = requireVerifiedKyc({ transactions: true });
 
 const txLimiter = createLimiter({ windowMs: 60 * 1000, max: 30 });
 
@@ -11,7 +16,14 @@ const txLimiter = createLimiter({ windowMs: 60 * 1000, max: 30 });
 router.get('/summary/:address', preventNoSQLInjection, stakingCtrl.summary);
 
 // Broadcast a client-signed MsgStake/MsgUnstake (see mallchain-os-v14/src/services/stakingTx.ts)
+//
+// These three were reachable without a session at all: the signed bytes carry
+// their own authority on-chain, so the route had no reason to ask who was
+// uploading them. Requiring the account is what makes the identity rule apply —
+// the verdict is about a person, and a person is only known through a session.
 router.post('/broadcast',
+  auth,
+  requireVerifiedTx,
   txLimiter,
   limitPayloadSize(0.5),
   preventNoSQLInjection,
@@ -20,6 +32,8 @@ router.post('/broadcast',
 
 // Legacy aliases for older clients
 router.post('/stake',
+  auth,
+  requireVerifiedTx,
   txLimiter,
   limitPayloadSize(0.5),
   preventNoSQLInjection,
@@ -27,6 +41,8 @@ router.post('/stake',
 );
 
 router.post('/unstake',
+  auth,
+  requireVerifiedTx,
   txLimiter,
   limitPayloadSize(0.5),
   preventNoSQLInjection,

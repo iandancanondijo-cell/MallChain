@@ -7,6 +7,8 @@ import { normalizeSellPriceKes } from '../../services/marketPrice';
 import { withdrawalAmlApi, NATIVE_EARNINGS_SOURCES, type FundsSource } from '../../services/withdrawalAmlApi';
 import { buildSignedTxBytes, MallcoinTxError } from '../../services/mallcoinTx';
 import { requestMnemonic } from '../../services/mnemonicAccess';
+import { useTxGate } from '../../hooks/useTxGate';
+import WalletGateNotice from './WalletGateNotice';
 import { Tooltip } from '../../components/Tooltip';
 import { useLivePrice } from '../../hooks/useLivePrice';
 
@@ -122,6 +124,12 @@ export default function WalletWithdraw() {
   const st = store.state;
   const address = st.wallet.address;
   const balance = st.balances.MALL;
+
+  // A cash-out is the largest transaction a holder makes, so it carries the
+  // identity rule with the most visible warning: the notice sits on the step
+  // where the signature would be asked for.
+  const { gate: txGate, refresh: refreshTxGate } = useTxGate();
+  const txGateBlocked = txGate.blocked && txGate.state !== 'checking';
 
   const [config, setConfig] = useState<BuyConfig | null>(null);
   const [amount, setAmount] = useState('');
@@ -775,9 +783,11 @@ export default function WalletWithdraw() {
 
             {err && <div className="wo-card wo-card--error" style={{ padding: 12, marginBottom: 12 }}>{err}</div>}
 
+            <WalletGateNotice gate={txGate} onRetry={refreshTxGate} />
+
             <div style={{ display: 'flex', gap: 8 }}>
               <button className="btn btn-secondary" onClick={() => setStep('form')} disabled={busy}>Back</button>
-              <button className="btn btn-primary btn-block" onClick={confirmAndSell} disabled={busy} style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+              <button className="btn btn-primary btn-block" onClick={confirmAndSell} disabled={busy || txGateBlocked} style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
                 {busy ? <><span className="wo-spinner" /> Signing…</> : <><Shield size={14} /> Sign & submit cash-out</>}
               </button>
             </div>
@@ -821,9 +831,12 @@ export default function WalletWithdraw() {
             </div>
 
             {outcome === 'resign' && (
-              <button className="btn btn-primary" onClick={resignAndResubmit} disabled={busy} style={{ marginTop: 16, gap: 6, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
-                {busy ? <span className="wo-spinner" /> : <><Shield size={13} /> Re-sign</>}
-              </button>
+              <>
+                <WalletGateNotice gate={txGate} onRetry={refreshTxGate} />
+                <button className="btn btn-primary" onClick={resignAndResubmit} disabled={busy || txGateBlocked} style={{ marginTop: 16, gap: 6, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+                  {busy ? <span className="wo-spinner" /> : <><Shield size={13} /> Re-sign</>}
+                </button>
+              </>
             )}
 
             {/* What the platform can be held to: the references, and whether

@@ -57,10 +57,14 @@ jest.mock('../models/receiveIntent', () => ({
   findActive: jest.fn().mockResolvedValue(null),
   updateOne: jest.fn().mockResolvedValue({ modifiedCount: 0 }),
 }));
-jest.mock('../services/unverifiedSpendService', () => ({
-  reserveUnverifiedSpend: jest.fn(),
-  settleSpendReservation: jest.fn(),
-  releaseSpendReservation: jest.fn(),
+// Every broadcast route now hangs behind requireVerifiedKyc({ transactions:
+// true }), which reads models/kyc when an account has no kycLevel >= 2. This
+// suite has no Mongo (jest.config.js), so the collection is stubbed; the
+// fixtures below carry kycLevel: 2, so the gate short-circuits and the stub
+// only exists to keep the module loadable. The refused case is asserted
+// explicitly in 'an unverified account cannot broadcast'.
+jest.mock('../models/kyc', () => ({
+  findOne: jest.fn(() => ({ select: () => ({ sort: () => ({ lean: async () => null }) }) })),
 }));
 
 const axios = require('axios');
@@ -70,7 +74,7 @@ const { errorHandler } = require('../utils/errorHandler');
 const sendRoutes = require('../routes/send');
 const User = require('../models/user');
 const ReceiveIntent = require('../models/receiveIntent');
-const { reserveUnverifiedSpend, settleSpendReservation, releaseSpendReservation } = require('../services/unverifiedSpendService');
+const KYC = require('../models/kyc');
 
 // Real, checksum-valid mall1... bech32 addresses — addressSchema
 // (utils/validationSchemas.js) now does a real bech32 decode, not a regex,
@@ -104,6 +108,9 @@ function setupAuthAndWallet(walletAddress = ADDR_A) {
       _id: TEST_USER_ID,
       email: 'test@example.com',
       role: 'user',
+      // The transaction gate reads this: kycLevel >= 2 is the reviewed state the
+      // admin approve path writes, which is what lets a broadcast through.
+      kycLevel: 2,
       banned: false,
       walletAddress,
     }),
@@ -135,7 +142,12 @@ describe('sendController — real mall1... address flow (regression for a81288e)
     ReceiveIntent.findActive.mockResolvedValue(null);
     ReceiveIntent.updateOne.mockResolvedValue({ modifiedCount: 0 });
     ReceiveIntent.toMicro.mockImplementation((mlcns) => Math.round(Number(mlcns) * 1e6));
-    reserveUnverifiedSpend.mockResolvedValue({ reservationId: 'spend-1' });
+    // Same resetAllMocks problem as the receive-intent stub above: the
+    // transaction gate reads models/kyc for any fixture without kycLevel >= 2, so
+    // the chain has to be re-armed to "no document submitted" on every test.
+    KYC.findOne.mockImplementation(() => ({
+      select: () => ({ sort: () => ({ lean: async () => null }) }),
+    }));
     mallcoinService.getMarketPrice.mockResolvedValue({ buyPriceKes: 0.62, sellPriceKes: 0.58, fallback: false, source: 'onchain' });
     app = buildApp();
   });
@@ -165,7 +177,7 @@ describe('sendController — real mall1... address flow (regression for a81288e)
       );
     });
 
-    test('releases the reservation when signed transaction bytes are missing', async () => {
+    test('refuses to broadcast when signed transaction bytes are missing', async () => {
       setupAuthAndWallet();
       const res = await request(app).post('/api/send/mallcoins')
         .set(authHeader())
@@ -174,47 +186,37 @@ describe('sendController — real mall1... address flow (regression for a81288e)
       expect(res.status).toBe(400);
       expect(res.body.error.code).toBe('INVALID_REQUEST_FORMAT');
       expect(axios.post).not.toHaveBeenCalled();
-      expect(releaseSpendReservation).toHaveBeenCalledWith('spend-1');
-      expect(settleSpendReservation).not.toHaveBeenCalled();
     });
 
-    test('settles the spend reservation after a successful broadcast', async () => {
-      setupAuthAndWallet();
-      axios.post.mockResolvedValue({ data: { tx_response: { txhash: 'ABC123', code: 0 } } });
-      const res = await request(app).post('/api/send/mallcoins').set(authHeader())
-        .send({ from: ADDR_A, to: ADDR_B, amount: 100, txBytes: VALID_TX_BYTES });
-      expect(res.status).toBe(200);
-      expect(settleSpendReservation).toHaveBeenCalledWith('spend-1');
-    });
-
-    test('releases the reservation when the chain rejects the transaction', async () => {
+    test('reports the chain\'s rejection instead of pretending the transfer settled', async () => {
       setupAuthAndWallet();
       axios.post.mockResolvedValue({ data: { tx_response: { txhash: 'FAILED', code: 5, raw_log: 'insufficient funds' } } });
       const res = await request(app).post('/api/send/mallcoins').set(authHeader())
         .send({ from: ADDR_A, to: ADDR_B, amount: 100, txBytes: VALID_TX_BYTES });
       expect(res.status).toBe(400);
-      expect(releaseSpendReservation).toHaveBeenCalledWith('spend-1');
-      expect(settleSpendReservation).not.toHaveBeenCalled();
     });
 
-    test('does not broadcast when the allowance refuses the spend', async () => {
+    // The rule on this route is identity, not a ceiling. An account nobody has
+    // reviewed is refused before its signature is accepted, so the spend a
+    // monthly allowance used to meter down to KSh 99 is simply unavailable.
+    test('an unverified account cannot broadcast, whatever it signed', async () => {
       setupAuthAndWallet();
-      const error = Object.assign(new Error('Limit reached'), { code: 'unverified_monthly_spend_limit_reached', status: 403, expose: true, details: { remaining: 0 } });
-      reserveUnverifiedSpend.mockRejectedValue(error);
+      User.findById.mockReturnValue({
+        select: jest.fn().mockResolvedValue({
+          _id: TEST_USER_ID, email: 'test@example.com', role: 'user', banned: false, kycLevel: 1, walletAddress: ADDR_A,
+        }),
+      });
+
       const res = await request(app).post('/api/send/mallcoins').set(authHeader())
         .send({ from: ADDR_A, to: ADDR_B, amount: 100, txBytes: VALID_TX_BYTES });
+
       expect(res.status).toBe(403);
-      expect(res.body.error).toBe('unverified_monthly_spend_limit_reached');
-      expect(axios.post).not.toHaveBeenCalled();
-    });
-
-    test('fails closed when the MLCNS market quote cannot be verified', async () => {
-      setupAuthAndWallet();
-      mallcoinService.getMarketPrice.mockResolvedValue({ buyPriceKes: 0.62, sellPriceKes: 0.58, fallback: true, source: 'fallback' });
-      const res = await request(app).post('/api/send/mallcoins').set(authHeader())
-        .send({ from: ADDR_A, to: ADDR_B, amount: 100, txBytes: VALID_TX_BYTES });
-      expect(res.status).toBe(503);
-      expect(res.body.error).toBe('market_price_unverified');
+      expect(res.body).toMatchObject({
+        error: 'kyc_verification_required',
+        kycStatus: 'unverified',
+        verdict: 'not_submitted',
+        next: '/kyc',
+      });
       expect(axios.post).not.toHaveBeenCalled();
     });
 
@@ -275,6 +277,9 @@ describe('sendController — real mall1... address flow (regression for a81288e)
           email: 'test@example.com',
           role: 'user',
           banned: false,
+          // Verified, so this test answers the ownership question and not the
+          // identity one (which has its own case above).
+          kycLevel: 2,
         }),
       });
       User.findOne.mockReturnValue({
@@ -472,6 +477,48 @@ describe('sendController — real mall1... address flow (regression for a81288e)
       expect(res.body).toMatchObject({ success: true, status: 'confirmed' });
     });
 
+    test('returns the signed memo and messages so a receipt can be rendered', async () => {
+      const messages = [{
+        '@type': '/cosmos.bank.v1beta1.MsgSend',
+        from_address: 'mall1sender',
+        to_address: 'mall1receiver',
+        amount: [{ denom: 'mlcoin', amount: '250' }],
+      }];
+      axios.get.mockResolvedValue({
+        data: {
+          tx: {
+            body: {
+              messages,
+              memo: 'rent for December',
+              timeout_height: '0',
+              extension_options: [],
+              non_critical_extension_options: [],
+            },
+          },
+          tx_response: { code: 0, height: '101', timestamp: '2026-12-14T09:00:00Z' },
+        },
+      });
+
+      const res = await request(app).get('/api/send/status/ABC123ABC123ABC123ABC123ABC123ABC123ABC1');
+
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({
+        status: 'confirmed',
+        memo: 'rent for December',
+        messages,
+      });
+    });
+
+    test('omits memo and messages cleanly when the gateway does not include the tx body', async () => {
+      axios.get.mockResolvedValue({ data: { tx_response: { code: 0, height: '100' } } });
+
+      const res = await request(app).get('/api/send/status/ABC123ABC123ABC123ABC123ABC123ABC123ABC1');
+
+      expect(res.status).toBe(200);
+      expect(res.body.memo).toBe('');
+      expect(res.body.messages).toEqual([]);
+    });
+
     test('reports pending (not an error) when the chain has not indexed the tx yet', async () => {
       const err = new Error('Not Found');
       err.response = { status: 404 };
@@ -604,7 +651,6 @@ describe('sendController — real mall1... address flow (regression for a81288e)
       expect(res.status).toBe(400);
       expect(res.body.error).toBe('invalid_mall_address');
       expect(mallcoinService.getWalletBalance).not.toHaveBeenCalled();
-      expect(releaseSpendReservation).toHaveBeenCalledWith('spend-1');
     });
 
     test('rejects insufficient balance before forwarding to broadcast', async () => {
@@ -624,8 +670,6 @@ describe('sendController — real mall1... address flow (regression for a81288e)
       expect(res.status).toBe(400);
       expect(res.body.error).toBe('insufficient_mlcns');
       expect(axios.post).not.toHaveBeenCalled();
-      expect(releaseSpendReservation).toHaveBeenCalledWith('spend-1');
-      expect(settleSpendReservation).not.toHaveBeenCalled();
     });
 
     test('with sufficient balance and txBytes, delegates to the broadcast path', async () => {
@@ -645,8 +689,6 @@ describe('sendController — real mall1... address flow (regression for a81288e)
 
       expect(res.status).toBe(200);
       expect(res.body).toMatchObject({ success: true, txHash: 'MLCNS1' });
-      expect(settleSpendReservation).toHaveBeenCalledWith('spend-1');
-      expect(releaseSpendReservation).not.toHaveBeenCalled();
     });
 
     test('rejects a private-key sign-on-server request (removed for security)', async () => {
@@ -665,7 +707,6 @@ describe('sendController — real mall1... address flow (regression for a81288e)
 
       expect(res.status).toBe(400);
       expect(res.body.error).toBe('txBytes_required');
-      expect(releaseSpendReservation).toHaveBeenCalledWith('spend-1');
     });
   });
 });

@@ -72,11 +72,20 @@ const limiters = {
     message: { error: 'rate_limit_exceeded', message: 'Too many authentication attempts. Please try again later.' }
   }),
   
-  // Strict for financial operations
+  // Abuse ceiling for money routes, not a usage cap.
+  //
+  // Was 20 requests per 15 minutes, which a customer who buys, converts and
+  // sends in one sitting could exhaust and then be locked out of their own
+  // funds. What actually protects the chain now is the identity requirement in
+  // middleware/requireKyc.js — an unverified account cannot sign or broadcast at
+  // all — so this bucket only exists to stop a script from hammering the
+  // broadcast endpoint. 40/min per account is far above any real payment flow
+  // and still bounded, and it keys on the account rather than IP so it cannot
+  // be dodged with a proxy farm or shared by everyone behind one carrier NAT.
   financial: createLimiter({
     windowMs: 15 * 60 * 1000, // 15 minutes
-    max: 20, // 20 requests per 15 minutes
-    message: { error: 'rate_limit_exceeded', message: 'Too many financial operations. Please try again later.' }
+    max: 600, // 600 requests per 15 minutes ≈ 40/min per account
+    message: { error: 'rate_limit_exceeded', message: 'Too many requests. Please slow down and try again.' }
   })
 }
 

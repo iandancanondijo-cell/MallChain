@@ -1,7 +1,18 @@
 # Governance proposal draft — set badge_issuer and points_issuer
 
-Ready-to-sign. One command submits the proposal AND votes YES with the validator-owner key.
-Prepared 2026-12-11; verified against the live chain (`SIMULATE OK` on govfix-20261211, height ~249,231).
+Status: **SUBMITTED 2026-12-12** — proposal id **0** (first on the custom `x/governance`
+module). Submit tx `06B3EE56421369F10014331FFDB59F0ABFD8966146381984CA728D526D32F34A`,
+YES vote tx `A32D6BBCA9979333E351085B77D977ED42E56E296765B17B11181A9DF30C895C`.
+On-chain record verified via abci_query `/store/governance/key` with
+`p_proposals` + 8 zero bytes: the stored proposal holds both `MsgUpdateParams`
+messages naming the **new operator** `mall1wgygxu8lgalnvg76q8rjkzpy652s7salsxku7e`
+(see docs/key-rotation-runbook.md for why the issuer is a new wallet). Params take
+effect when the proposal executes, ~**2026-12-19T15:58Z**. Known gap: backend
+`GET /api/governance/proposal/0` answers `proposal_not_found` because it only
+queries the cosmos gov module — the custom module's store is invisible to it.
+
+The reference below is kept as-submitted for provenance (issuer address updated to
+the rotated wallet).
 
 ## Why this proposal exists
 

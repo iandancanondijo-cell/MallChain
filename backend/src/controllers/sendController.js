@@ -11,7 +11,6 @@ const { signAndBroadcastTransfer } = require('../services/mallcoinTxBuilder');
 const { recordTransferActivity } = require('../services/liquidityActivityService');
 const activityEvents = require('../services/activityEvents');
 const { config } = require('../config');
-const { settleSpendReservation, releaseSpendReservation } = require('../services/unverifiedSpendService');
 
 const CHAIN_RPC = process.env.CHAIN_RPC || 'http://localhost:26657';
 const CHAIN_REST = (config.chain.rest || 'http://localhost:1317').replace(/\/$/, '');
@@ -69,15 +68,6 @@ async function broadcastTx(txBytes, mode = 'BROADCAST_MODE_SYNC') {
   }
 }
 
-async function normalizeSpendTxBytes(req, txBytes) {
-  try {
-    return normalizeTxBytes(txBytes);
-  } catch (error) {
-    await releaseSpendReservation(req.spendReservation?.reservationId);
-    throw error;
-  }
-}
-
 /**
  * Send mallcoins from one wallet to another
  * POST /api/send/mallcoins
@@ -93,7 +83,7 @@ exports.sendMallcoins = async (req, res) => {
     throw new AppError(ErrorCodes.INVALID_REQUEST_FORMAT, 'Missing required fields: from, to, amount', 400);
   }
 
-  const normalizedTxBytes = await normalizeSpendTxBytes(req, txBytes);
+  const normalizedTxBytes = normalizeTxBytes(txBytes);
   const txBytesPreview = `${normalizedTxBytes.slice(0, 24)}... (len=${normalizedTxBytes.length})`;
   logger.debug('sendMallcoins', 'txBytes preview', { txBytesPreview });
 
@@ -103,7 +93,6 @@ exports.sendMallcoins = async (req, res) => {
 
   if (code && code !== 0) {
     const errorLog = chainResp.tx_response?.raw_log || chainResp.raw_log;
-    await releaseSpendReservation(req.spendReservation?.reservationId);
     logger.warn('sendMallcoins', 'Transaction failed on chain', { code, txHash, errorLog });
     throw new AppError(
       ErrorCodes.INVALID_TRANSACTION,
@@ -113,7 +102,6 @@ exports.sendMallcoins = async (req, res) => {
     );
   }
 
-  await settleSpendReservation(req.spendReservation?.reservationId);
   logger.info('sendMallcoins', 'Transaction broadcast successfully', { txHash, from, to, amount });
 
   // Pool-ledger coverage: every confirmed P2P MLCNS transfer lands in the
@@ -203,7 +191,7 @@ exports.processPayment = async (req, res) => {
     throw new AppError(ErrorCodes.INVALID_REQUEST_FORMAT, 'Missing required payment fields', 400);
   }
 
-  const normalizedTxBytes = await normalizeSpendTxBytes(req, txBytes);
+  const normalizedTxBytes = normalizeTxBytes(txBytes);
 
   const chainResp = await broadcastTx(normalizedTxBytes);
   const txHash = chainResp.tx_response?.txhash || chainResp.txhash;
@@ -211,7 +199,6 @@ exports.processPayment = async (req, res) => {
 
   if (code && code !== 0) {
     const errorLog = chainResp.tx_response?.raw_log || chainResp.raw_log;
-    await releaseSpendReservation(req.spendReservation?.reservationId);
     logger.warn('processPayment', 'Payment transaction failed', { code, txHash, errorLog });
     // The route throws, so the person sees the failure in the app — but only if
     // they are still looking at it. Wallet.withdrawal_failed already emails for
@@ -234,7 +221,6 @@ exports.processPayment = async (req, res) => {
     );
   }
 
-  await settleSpendReservation(req.spendReservation?.reservationId);
   logger.info('processPayment', 'Payment broadcast confirmed', { txHash, buyerAddress, sellerAddress, amountKES });
   // Same template-field fix as sendMallcoins. amountKES is the only amount
   // this route carries (the MLCNS figure is inside the opaque signed tx),
@@ -330,6 +316,10 @@ exports.getTransactionStatus = async (req, res) => {
   try {
     const txResp = await axios.get(txUrl, { timeout: 3000 });
     const tx = txResp.data?.tx_response || {};
+    // The gateway returns the decoded tx alongside its result: body.messages is
+    // what was signed (MsgSend fields, module messages) and memo is the note the
+    // sender wrote. A receipt page renders these instead of re-decoding bytes.
+    const body = txResp.data?.tx?.body || {};
     const status = tx.code === 0 ? 'confirmed' : 'failed';
 
     return res.json({
@@ -342,6 +332,8 @@ exports.getTransactionStatus = async (req, res) => {
       gasWanted: tx.gas_wanted,
       timestamp: tx.timestamp,
       rawLog: tx.raw_log,
+      memo: typeof body.memo === 'string' ? body.memo : '',
+      messages: Array.isArray(body.messages) ? body.messages : [],
       // Callers that need a specific message's response (e.g. the
       // escrow_id an x/marketplace MsgCreateEscrow emits) read it from
       // here rather than this endpoint knowing about any module's events.
@@ -496,7 +488,6 @@ exports.getMlcnsPrice = async (req, res) => {
  *   OR { from, to, amountMlcns, privateKey } — dev/server sign (NODE_ENV !== production only)
  */
 exports.transferMlcns = async (req, res) => {
-  let broadcastAttempted = false;
   try {
     const { from, to, amountMlcns, txBytes, privateKey, memo } = req.body || {};
 
@@ -531,7 +522,6 @@ exports.transferMlcns = async (req, res) => {
       // undefined and reject an otherwise-valid transfer.
       req.body = { from, to, amount, txBytes };
       req.validatedBody = req.body;
-      broadcastAttempted = true;
       return exports.sendMallcoins(req, res);
     }
 
@@ -549,12 +539,6 @@ exports.transferMlcns = async (req, res) => {
       message: err.message,
       log: err.rawLog,
     });
-  } finally {
-    if (!broadcastAttempted) {
-      await Promise.resolve(releaseSpendReservation(req.spendReservation?.reservationId)).catch((releaseError) => {
-        console.error('[MLCNS Transfer] spend reservation release failed:', releaseError);
-      });
-    }
   }
 };
 

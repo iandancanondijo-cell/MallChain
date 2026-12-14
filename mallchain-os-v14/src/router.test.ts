@@ -18,7 +18,6 @@ import {
   PUBLIC_ROUTE_PATHS,
   bootRedirectTarget,
   resolveVisiblePath,
-  canonicalizePath,
   requiresWalletUnlock,
   WALLET_UNLOCK_EXEMPT_PATHS,
 } from './router';
@@ -71,10 +70,25 @@ describe('anonymous (logged-out) routing', () => {
     expect(matchRoute('/explorer/329000', false, 'user').path).toBe('/explorer');
   });
 
+  test('a shared transaction receipt is public proof, not account data', () => {
+    const hash = 'ab'.repeat(32);
+    expect(isPublicRoute(`/receipt/${hash}`)).toBe(true);
+    expect(matchRoute(`/receipt/${hash}`, false, 'user').path).toBe('/receipt');
+    expect(PUBLIC_ROUTE_PATHS).toContain('/receipt');
+  });
+
   test('the marketing and self-service surfaces stay public', () => {
     for (const path of ['/landing', '/auth', '/login', '/dmca', '/run-node', '/wallet', '/wallet/connect']) {
       expect(matchRoute(path, false, 'user').path, `${path} should be public`).toBe(path);
     }
+  });
+
+  test('a shared payment request is readable before sign-in', () => {
+    // The payer may not have an account yet; the card (amount, note, pay-to
+    // address) must render, with sign-in only behind the pay action.
+    const token = 'ab'.repeat(18);
+    expect(isPublicRoute(`/pay/${token}`)).toBe(true);
+    expect(matchRoute(`/pay/${token}`, false, 'user').path).toBe('/pay');
   });
 
   test('account surfaces send a logged-out visitor to the one login portal', () => {
@@ -167,38 +181,6 @@ describe('authenticated routing', () => {
 
   test('an unknown path falls back to the dashboard rather than a blank page', () => {
     expect(matchRoute('/definitely-not-a-route', true, 'user').path).toBe('/');
-  });
-});
-
-describe('renamed surfaces keep answering at their old address', () => {
-  test('the private inbox address resolves to the open stream', () => {
-    // Messages became Community. A bookmark is not rewritten by a rename, and
-    // an unmatched hash falls through to the dashboard, so #/messaging would
-    // read as "go home" rather than showing the stream it used to.
-    expect(canonicalizePath('/messaging')).toBe('/community');
-    expect(matchRoute(canonicalizePath('/messaging'), true, 'user').path).toBe('/community');
-  });
-
-  test('the query string survives the rewrite', () => {
-    // Deep links carry intent (a section, a scroll target); dropping it would
-    // land the reader on the right page with the wrong thing open.
-    expect(canonicalizePath('/messaging?highlight=42')).toBe('/community?highlight=42');
-  });
-
-  test('aliases match whole paths only', () => {
-    // '/messaging-archive' is a different surface and must not be swept into
-    // the stream the way isPublicRoute refuses '/explorerx'.
-    expect(canonicalizePath('/messaging-archive')).toBe('/messaging-archive');
-    expect(canonicalizePath('/messaging/42')).toBe('/messaging/42');
-    expect(canonicalizePath('/community')).toBe('/community');
-    expect(canonicalizePath('')).toBe('');
-  });
-
-  test('the stream needs a session but not a special role', () => {
-    // Anyone signed in reads and posts; that is the whole point of the change.
-    expect(isPublicRoute('/community')).toBe(false);
-    expect(matchRoute('/community', false, 'user').path).toBe('/auth');
-    expect(matchRoute('/community', true, 'user').path).toBe('/community');
   });
 });
 

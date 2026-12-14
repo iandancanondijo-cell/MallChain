@@ -19,8 +19,9 @@ jest.mock('../models/WithdrawalRequest', () => ({
 }));
 jest.mock('../models/B2CPayout', () => ({ create: jest.fn(), findOne: jest.fn() }));
 jest.mock('../services/b2cPayoutService', () => ({ initiateB2CPayout: jest.fn() }));
-jest.mock('../services/unverifiedSpendService', () => ({
-  requireVerifiedWalletForCashout: jest.fn().mockResolvedValue({ _id: 'verified-owner', kycLevel: 2 }),
+jest.mock('../middleware/requireKyc', () => ({
+  requireVerifiedWalletOwner: jest.fn().mockResolvedValue({ _id: 'verified-owner', kycLevel: 2 }),
+  requireVerifiedKyc: () => (_req, _res, next) => next(),
 }));
 jest.mock('../services/liquidityActivityService', () => ({
   recordWithdrawLiquidityActivity: jest.fn().mockResolvedValue(undefined),

@@ -46,7 +46,7 @@ import { backfillWalletProtection, saveWalletCredential } from '../features/wall
 /** Verifications a session may mis-type before the wallet comes off this device. */
 const MAX_ATTEMPTS = 3;
 
-type Phase = 'wall' | 'legacy' | 'setup' | 'no_wallet' | 'cold_locked';
+type Phase = 'wall' | 'pin' | 'setup' | 'no_wallet' | 'cold_locked';
 
 export function CipherChallengeHost() {
   const [pending, setPending] = useState<MnemonicRequest | null>(null);
@@ -58,15 +58,20 @@ export function CipherChallengeHost() {
   const [lockedUntil, setLockedUntil] = useState<number | null>(null);
   const [remainingSeconds, setRemainingSeconds] = useState(0);
   const timerRef = useRef<number | null>(null);
-  // Held only between the legacy-PIN unlock and the cipher enrollment;
+  // Held only between the PIN unlock and the cipher enrollment;
   // dropped the moment the request resolves.
   const migrationMnemonicRef = useRef<string | null>(null);
   const migrationProofRef = useRef<{ secret: string; method: WalletProtectionMethod } | null>(null);
   const migrationAttemptRef = useRef<{ secret: string; key: string } | null>(null);
   // Snapshot of what this device holds, taken when the modal opens.
-  const deviceStateRef = useRef<{ hasCiphertext: boolean; isCipher: boolean; methods: WalletProtectionMethod[] }>({
+  const deviceStateRef = useRef<{
+    hasCiphertext: boolean; isCipher: boolean; hasPin: boolean; preferPin: boolean;
+    methods: WalletProtectionMethod[];
+  }>({
     hasCiphertext: false,
     isCipher: false,
+    hasPin: false,
+    preferPin: false,
     methods: [],
   });
 
@@ -81,9 +86,19 @@ export function CipherChallengeHost() {
       }
       const st = store.state.wallet;
       const methods = store.getEnrolledWalletMethods();
+      const hasCipher = methods.includes('cipher');
+      const hasPin = methods.includes('pin');
+      // Ask for the secret this device can actually produce. A wallet enrolled
+      // only with a numeric PIN must not be met by a glyph wall it cannot
+      // answer. Where both exist the wall opens first — the cipher is what the
+      // person engraved for this wallet — but its footer offers the PIN, and a
+      // correct PIN there unlocks on its own.
+      const preferPin = hasPin && !hasCipher;
       deviceStateRef.current = {
         hasCiphertext: methods.length > 0,
-        isCipher: methods.includes('cipher'),
+        isCipher: hasCipher,
+        hasPin,
+        preferPin,
         methods,
       };
       // Accounts predating secret-gating hold the phrase in plaintext with
@@ -96,7 +111,12 @@ export function CipherChallengeHost() {
         ? st.mnemonic
         : null;
       const coldLocked = store.isColdWallet() && !store.isColdWalletAttached();
-      setPhase(legacyPlaintext ? 'setup' : methods.length > 0 ? 'wall' : coldLocked ? 'cold_locked' : 'no_wallet');
+      const opening: Phase = legacyPlaintext
+        ? 'setup'
+        : methods.length === 0
+          ? coldLocked ? 'cold_locked' : 'no_wallet'
+          : preferPin ? 'pin' : 'wall';
+      setPhase(opening);
       setPending(req);
       setPin('');
       setError(null);
@@ -428,7 +448,13 @@ export function CipherChallengeHost() {
     setPending(null);
   };
 
-  const onLegacyPinSubmit = async () => {
+  /**
+   * A PIN keyed in at the challenge. Verifying it IS the unlock — the caller
+   * gets the phrase back and the pending action proceeds, exactly as a correct
+   * cipher does. Engraving a cipher on top is the separate, opt-in step
+   * (`migrateToCipher`), never something the PIN path imposes.
+   */
+  const onPinSubmit = async (migrateToCipher: boolean) => {
     if (pin.length < 4 || pin.length > 8 || !/^\d+$/.test(pin)) {
       setError('PIN must be 4-8 digits');
       return;
@@ -437,6 +463,15 @@ export function CipherChallengeHost() {
     setError(null);
     const ok = await verifyAndUnlock(pin);
     if (!ok) return;
+    if (!migrateToCipher) {
+      const mnemonic = migrationMnemonicRef.current;
+      migrationMnemonicRef.current = null;
+      migrationProofRef.current = null;
+      migrationAttemptRef.current = null;
+      pending.resolve(mnemonic);
+      setPending(null);
+      return;
+    }
     migrationProofRef.current = { secret: pin, method: 'pin' };
     setPhase('setup');
   };
@@ -551,12 +586,13 @@ export function CipherChallengeHost() {
     );
   }
 
-  if (phase === 'legacy') {
+  if (phase === 'pin') {
     return (
-      <Modal title="Unlock with your old PIN" onClose={cancel}>
+      <Modal title="Unlock with your PIN" onClose={cancel}>
         <div style={{ padding: '4px 4px 16px', display: 'flex', flexDirection: 'column', gap: 14 }}>
           <p style={{ fontSize: 13, color: 'var(--txt-3)', margin: 0 }}>
-            Enter the 4-8 digit PIN this wallet was secured with — next you'll choose your cipher glyphs. The PIN stays enrolled, and either method can unlock the wallet.
+            Enter the 4-8 digit PIN for this wallet. It opens the wallet on its own — taking a cipher afterwards
+            is optional, and your PIN stays enrolled either way.
           </p>
           <PINInput value={pin} onChange={setPin} error={!!error} autoFocus={true} />
           {error && (
@@ -564,10 +600,27 @@ export function CipherChallengeHost() {
               <AlertTriangle size={15} />{error}
             </div>
           )}
-          <div style={{ display: 'flex', gap: 10 }}>
-            <button className="btn btn-ghost" style={{ flex: 1 }} onClick={() => { setPhase('wall'); setError(null); }} disabled={busy}>Back to wall</button>
-            <button className="btn btn-primary" style={{ flex: 1 }} onClick={onLegacyPinSubmit} disabled={busy || !!lockedUntil || pin.length < 4}>
-              {busy ? 'Verifying…' : lockedUntil ? `Locked (${remainingSeconds}s)` : 'Unlock & switch'}
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+            {deviceStateRef.current.isCipher && (
+              <button className="btn btn-ghost" onClick={() => { setPhase('wall'); setError(null); }} disabled={busy}>
+                Use my cipher
+              </button>
+            )}
+            <button
+              className="btn btn-ghost"
+              style={{ flex: 1 }}
+              onClick={() => onPinSubmit(true)}
+              disabled={busy || !!lockedUntil || pin.length < 4}
+            >
+              Unlock and choose a cipher
+            </button>
+            <button
+              className="btn btn-primary"
+              style={{ flex: 1 }}
+              onClick={() => onPinSubmit(false)}
+              disabled={busy || !!lockedUntil || pin.length < 4}
+            >
+              {busy ? 'Verifying…' : lockedUntil ? `Locked (${remainingSeconds}s)` : 'Unlock'}
             </button>
           </div>
         </div>
@@ -606,19 +659,19 @@ export function CipherChallengeHost() {
           locked={!!lockedUntil}
           error={error || (lockedUntil ? `Locked — retry in ${remainingSeconds}s` : null)}
           footer={
-            !deviceStateRef.current.methods.includes('cipher') ? (
+            deviceStateRef.current.hasPin ? (
               <div style={{ fontSize: 12, color: 'var(--txt-3)', textAlign: 'center' }}>
-                Set up with a numeric PIN before?{' '}
+                Rather use your numeric PIN?{' '}
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm"
                   style={{ padding: '2px 8px', fontSize: 12 }}
-                  onClick={() => { setPhase('legacy'); setError(null); }}
+                  onClick={() => { setPhase('pin'); setError(null); }}
                   disabled={busy || !!lockedUntil}
                 >
-                  Unlock with your old PIN
+                  Unlock with your PIN
                 </button>
-                {' '}and add it as another unlock method.
+                {' '}It unlocks on its own — no cipher required.
               </div>
             ) : undefined
           }

@@ -21,6 +21,7 @@ export const Badge = React.forwardRef<HTMLSpanElement, BadgeProps>(
   ) => {
     const classes = [
       'badge',
+      'ui-badge',
       `badge-${color}`,
       dot && 'badge-dot',
       className,

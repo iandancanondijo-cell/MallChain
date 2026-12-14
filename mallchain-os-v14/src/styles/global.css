@@ -101,6 +101,23 @@
   --glass-blur: 0px;
   --glass-blur-heavy: 0px;
 
+  /* ── role aliases feature sheets were authored against ──
+     These names were never defined, so each var() was invalid at computed-value
+     time: panels (the whole API-key / e-mail / login-activity area) painted
+     transparent and their borders fell back to currentColor. Aliasing them onto
+     the theme ramp keeps every one of those surfaces correct in both palettes. */
+  --surface: var(--surface-0);
+  --surface-alt: var(--surface-2);
+  --outline: var(--border);
+  --line: var(--line-1);
+  --line-soft: var(--border-soft);
+  --bg-deep: var(--bg-0);
+  --txt: var(--txt-2);
+  --radius-md: var(--radius);
+  --green-dim: var(--success-dim);
+  --red-dark: var(--error-dim);
+  --duration-1000: 1000ms;
+
   /* ── layout ── */
   --sidebar-w: 252px;
   --topbar-h: 56px;
@@ -412,6 +429,7 @@ a:hover { color: var(--gold-2); text-decoration: underline; }
 :is(.side-group, .side-item)[data-tone="validators"]  { --tone: #1d4ed8; --tone-rgb: 29, 78, 216; }
 :is(.side-group, .side-item)[data-tone="explorer"]    { --tone: #0f766e; --tone-rgb: 15, 118, 110; }
 :is(.side-group, .side-item)[data-tone="ecosystem"]   { --tone: #5b21b6; --tone-rgb: 91, 33, 182; }
+:is(.side-group, .side-item)[data-tone="community"]   { --tone: #db2777; --tone-rgb: 219, 39, 119; }
 
 .side-group { padding: 6px 10px; }
 .side-group-title {
@@ -2093,6 +2111,12 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
     justify-content: center;
     gap: 3px;
     padding: 6px 2px;
+    /* "More" is a <button>; without this the UA paints buttonface behind that one
+       cell, so the last tab looks pressed on every phone screen. */
+    appearance: none;
+    background: transparent;
+    border: 0;
+    font: inherit;
     color: var(--txt-3);
     font-size: 10.5px;
     font-weight: 600;
@@ -2137,6 +2161,30 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
   .panel-close { min-width: 44px; min-height: 44px; display: flex; align-items: center; justify-content: center; }
   .toast .t-close { min-width: 44px; min-height: 44px; padding: 10px 8px; margin: -10px -8px -10px 0; }
   .check input { width: 20px; height: 20px; }
+  /* thumb-friendly hit areas, round 3 — what round 2 left under 44px on a Pixel:
+     notification filter chips (26–31px) and their search field (35px, which also
+     auto-zooms iOS below 16px), the mine-centre sub-nav (31px), settings
+     section pills (31px), inline Refresh/Open links (17–18px),
+     the wallet link (38px wide) and the Admin-panel chip (31×21). */
+  .nc-chips button { min-height: 44px; padding: 8px 14px; }
+  .nc-search input { min-height: 44px; font-size: 16px; }
+  .mc-subnav button { min-height: 44px; }
+  .ps-nav button { min-height: 44px; }
+  .tb-wallet { min-width: 44px; justify-content: center; }
+  /* On phones the admin chip keeps only its shield (the label is hidden to fit
+     the row), so it needs the icon-button floor rather than a text chip's. */
+  .topbar a.chip { min-height: 44px; min-width: 44px; justify-content: center; display: inline-flex; align-items: center; padding: 0 10px; }
+  .btn-sm, .btn--sm { min-width: 44px; }
+  /* Inline text links grow into the empty space around them instead of pushing
+     the line taller, which would re-flow every card header on the page. */
+  .sec-link { min-height: 44px; padding: 13px 6px; margin: -13px -6px; }
+  .nc-open { min-height: 44px; padding: 14px 0; margin: -14px 0; }
+  /* The real checkbox is a 1×1 visually-hidden input: the label is the control,
+     and on the compact notifications matrix that label is 32×18. The hit area is
+     extended to 44×44 around it so the track and knob keep their drawn size, and
+     ±6px stays inside the 42px column plus its 2px gap, so neighbouring switches
+     cannot steal each other's taps. */
+  .switch::after { content: ''; position: absolute; left: -6px; right: -6px; top: 50%; transform: translateY(-50%); min-height: 44px; }
   /* Generic dropdown panels keep min-width:320px, which is the entire
      viewport on 320px phones — drop the floor and clamp to the viewport.
      (tb-settings/tb-notifications already override themselves above.) */
@@ -2197,6 +2245,9 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
 
   .view-head { gap: 8px; margin-bottom: 14px; padding-bottom: 10px; }
   .view-head .sub { font-size: 11px; }
+  /* the head actions wrap onto their own line on a phone — margin-left:auto then
+     pushed them to the right edge and left a dead gutter on the left */
+  .nc-head-actions { margin-left: 0; width: 100%; }
 
   /* wallet hero: was a side-by-side flex; on phones the 32px balance overlapped the connect panel */
   .wallet-hero { flex-direction: column; gap: 16px; padding: 18px; }
@@ -2262,6 +2313,11 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
   .modal-close, .panel-close { min-width: 44px; }
   .toast .t-close { min-width: 44px; min-height: 44px; }
   .input, select.input, textarea.input { font-size: 16px; }
+  /* the round-3 set, repeated here so touch tablets and touch laptops get the
+     same floor as phones (they sit above the 767px breakpoint). */
+  .nc-chips button, .mc-subnav button, .ps-nav button { min-height: 44px; }
+  .nc-search input { min-height: 44px; font-size: 16px; }
+  .switch::after { content: ''; position: absolute; left: -6px; right: -6px; top: 50%; transform: translateY(-50%); min-height: 44px; }
 }
 
 /* ── inline text-styled button ── */
@@ -2604,6 +2660,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
 [data-section="validators"] .main { background: radial-gradient(800px 400px at 80% 20%, rgba(96, 165, 250, 0.03), transparent 60%), var(--bg-0); }
 [data-section="explorer"] .main { background: radial-gradient(800px 400px at 80% 20%, rgba(103, 232, 249, 0.03), transparent 60%), var(--bg-0); }
 [data-section="economy"] .main { background: radial-gradient(800px 400px at 80% 20%, rgba(45, 212, 191, 0.03), transparent 60%), var(--bg-0); }
+[data-section="community"] .main { background: radial-gradient(800px 400px at 80% 20%, rgba(190, 18, 60, 0.03), transparent 60%), var(--bg-0); }
 
 /* ── enhanced stat card value glow ── */
 .card-value.glow { text-shadow: 0 0 20px rgba(var(--section-accent-rgb), 0.25); }
@@ -2698,8 +2755,12 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
 :where(html[data-theme='light']) .tb-user:hover,
 :where(html[data-theme='light']) .wallet-addr-chip:hover,
 :where(html[data-theme='light']) .wallet-settings-btn:hover,
-:where(html[data-theme='light']) .seg:hover,
-:where(html[data-theme='light']) .nc-chips button:hover { background: var(--surface-2); }
+/* :not() on the two selectable groups: a selected chip/segment is also hovered
+   after a tap, and the wash used to overwrite its accent fill — white type on
+   cream. Touch devices keep :hover stuck until the next tap, so this read as an
+   invisible filter chip on phones. */
+:where(html[data-theme='light']) .seg:hover:not(.active),
+:where(html[data-theme='light']) .nc-chips button:hover:not(.on) { background: var(--surface-2); }
 :where(html[data-theme='light']) .wallet-action-tile--locked:hover { background: var(--surface-1); }
 :where(html[data-theme='light']) .tbl th { background: var(--surface-2); }
 :where(html[data-theme='light']) .banner-detail,

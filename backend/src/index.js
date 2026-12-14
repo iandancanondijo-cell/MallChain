@@ -86,6 +86,7 @@ const { csrfProtection } = require('./middleware/csrf')
 const { startPriceFeed, getLatestPriceSnapshot, getPriceFeedStatus, isSnapshotCurrent, buildSnapshot: buildPriceSnapshot } = require('./services/priceEngine');
 const { startMarketFeed, getRecentEvents } = require('./services/marketActivityFeed');
 const communityFeed = require('./services/communityFeed');
+const communityPresence = require('./services/communityPresence');
 const walletSyncService = require('./services/walletSync');
 const { initializeDefaultBurnPolicies, initializeDefaultDynamicThresholds } = require('./services/burnCalculator');
 
@@ -546,6 +547,8 @@ app.use('/uploads/products', express.static(path.join(__dirname, '..', 'uploads'
 app.use('/uploads/store', express.static(path.join(__dirname, '..', 'uploads', 'store')));
 app.use('/uploads/courses', express.static(path.join(__dirname, '..', 'uploads', 'courses')));
 app.use('/uploads/documents', express.static(path.join(__dirname, '..', 'uploads', 'documents')));
+app.use('/uploads/community', express.static(path.join(__dirname, '..', 'uploads', 'community')));
+app.use('/uploads/messages', express.static(path.join(__dirname, '..', 'uploads', 'messages')));
 
 // The same tree, reachable under /api as well. The SPA is frequently deployed
 // apart from this server, and its dev proxy forwards only /api — so a stored
@@ -561,30 +564,13 @@ app.use(
 
 app.use('/api/auth', authRoutes);
 
-// Proxy /rpc and /rest to local blockchain node for static-frontend deployments
-function proxyToNode(targetPort, pathPrefix) {
-  return (req, res) => {
-    const targetPath = req.originalUrl.replace(new RegExp(`^${pathPrefix}`), '') || '/';
-    const opts = {
-      hostname: '127.0.0.1',
-      port: targetPort,
-      path: targetPath,
-      method: req.method,
-      headers: { ...req.headers, host: '127.0.0.1' },
-    };
-    const proxy = http.request(opts, (upstream) => {
-      res.writeHead(upstream.statusCode, upstream.headers);
-      upstream.pipe(res);
-    });
-    proxy.on('error', (err) => {
-      logger.error('proxy', `Blockchain node proxy error (port ${targetPort})`, err);
-      res.status(502).json({ error: 'blockchain node unreachable' });
-    });
-    req.pipe(proxy);
-  };
-}
-app.use('/rpc', proxyToNode(26657, '/rpc'));
-app.use('/rest', proxyToNode(1317, '/rest'));
+// There is deliberately no /rpc or /rest mount here. Both used to forward any
+// request straight to the node (26657 / 1317) with no auth and no path filter,
+// which made the API an open proxy onto chain internals — arbitrary tx
+// broadcast, unchecked abci_query, and a same-origin route around every rule in
+// routes/*. Chain reads the product actually needs are the purpose-built,
+// validated endpoints under /api (tx history, explorer, network, economy), and
+// nothing in the app, the static bundle or the explorer called the proxies.
 
 const flagsRoutes = require('./routes/flags');
 app.use('/api/flags', flagsRoutes);
@@ -638,6 +624,8 @@ app.use('/api/messaging', messagingRoutes);
 // private threads private.
 const communityRoutes = require('./routes/community');
 app.use('/api/community', communityRoutes);
+const paymentRequestRoutes = require('./routes/paymentRequests');
+app.use('/api/payment-requests', maintenanceGuard('payment'), paymentRequestRoutes);
 app.use('/api/payment', maintenanceGuard('payment'), paymentRoutes);
 app.use('/api/buy', maintenanceGuard('buy'), buyRoutes);
 const badgeRoutes = require('./routes/badge');
@@ -1248,8 +1236,15 @@ io.on('connection', socket => {
   }
   activeIoConnections++
 
+  // A live authenticated socket is how the community review vote knows who is
+  // present. The id comes from the JWT verified in io.use() above, so a socket
+  // that never presented a valid token is counted as nobody. Registered once per
+  // socket and removed on close — a user with two tabs is still one voter.
+  if (socket.data.userId) communityPresence.add(socket.data.userId, socket.id)
+
   socket.on('disconnect', () => {
     activeIoConnections = Math.max(0, activeIoConnections - 1)
+    if (socket.data.userId) communityPresence.remove(socket.data.userId, socket.id)
   })
 
   logger.info('Socket connected', { socketId: socket.id, activeConnections: activeIoConnections })
@@ -1604,6 +1599,14 @@ io.on('connection', socket => {
     // accounts waiting on approval, then tallies it by stake weight when it
     // closes. Gated on REVIEW_CAPACITY_POLLS and skipped when DISABLE_CRON=1.
     startJob('reviewCapacityPoll');
+
+    // Every minute (see jobs/communityReviewSweep.js): new community posts spend
+    // twelve minutes in a live agree/disagree vote; a vote that crosses the
+    // majority is resolved on the request itself, so this sweep exists for the
+    // windows that simply lapse. The expiry rule is shared with the route
+    // (services/communityReview.js) so a missed live decision and a swept one
+    // cannot disagree.
+    startJob('communityReviewSweep');
 
     // Nightly KYC retention sweep (see jobs/kycRetentionCleanup.js): deletes
     // KYC records whose retention period has lapsed AND whose PII was already

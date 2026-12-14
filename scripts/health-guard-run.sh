@@ -33,8 +33,13 @@ GUARD="$REPO/scripts/health-guard.sh"
 # prefers the cwd of the process already serving :4000 over any hardcoded path), so
 # this wrapper only passes an override through when the operator sets one.
 #
-# Export SERVICES_ROOT=$PWD if you ever want the guard to follow a specific tree.
-if [ -n "${SERVICES_ROOT:-}" ]; then export SERVICES_ROOT; fi
+# Pin this repo as the serving tree (2026-12-14): without a default, a pass that
+# starts while no repo-based backend is alive falls back to the archived snapshot
+# and silently re-seeds production from it, undoing the cutover. An explicit
+# SERVICES_ROOT still wins, so the rollback is
+#   SERVICES_ROOT=/home/elle_bryson/Documents/mallchain-main-56caea3e.archived-20261202 ...
+SERVICES_ROOT=${SERVICES_ROOT:-$REPO}
+export SERVICES_ROOT
 MODE=${1:-cron}
 LOG=/tmp/health-guard-$MODE.log
 MAX_BYTES=2000000

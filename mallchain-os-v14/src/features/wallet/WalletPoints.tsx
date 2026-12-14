@@ -5,12 +5,19 @@ import { useStoreVersion, fmtNum, toast } from '../../components/ui';
 import { mallpointsApi, type MallpointsBalance, type MallpointsPrice } from '../../services/mallpointsApi';
 import { walletApi } from '../../services/walletApi';
 import { requestMnemonic } from '../../services/mnemonicAccess';
+import { useTxGate } from '../../hooks/useTxGate';
+import WalletGateNotice from './WalletGateNotice';
 
 /** Mallpoints balance + convert-to-Mallcoin (real API, gated by the on-chain conversion window). */
 export default function WalletPoints({ navigate }: { navigate: (p: string) => void }) {
   useStoreVersion();
   const st = store.state;
   const address = st.wallet.address;
+
+  // Converting spends Mallpoints and has the platform move Mallcoin, so it is a
+  // transaction under the identity rule like any other.
+  const { gate: txGate, refresh: refreshTxGate } = useTxGate();
+  const txGateBlocked = txGate.blocked && txGate.state !== 'checking';
 
   const [data, setData] = useState<MallpointsBalance | null>(null);
   // The rate a conversion actually settles at, read from the same oracle the
@@ -336,10 +343,12 @@ export default function WalletPoints({ navigate }: { navigate: (p: string) => vo
           </div>
         )}
 
+        <WalletGateNotice gate={txGate} onRetry={refreshTxGate} />
+
         <button
           className="btn btn-primary btn-block"
           onClick={doConvert}
-          disabled={converting || loading || !data || !status?.canConvert || selectedPoints <= 0}
+          disabled={txGateBlocked || converting || loading || !data || !status?.canConvert || selectedPoints <= 0}
           style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
         >
           {converting ? (

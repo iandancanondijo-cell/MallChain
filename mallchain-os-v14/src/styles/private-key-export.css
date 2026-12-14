@@ -469,8 +469,12 @@
   border: 1px solid var(--line-1);
   border-radius: 12px;
   padding: 2rem;
-  max-height: 90vh;
+  /* the design-system .modal already uses min(vh, dvh); this bare .modal was
+     left on plain vh, so the reveal-your-key dialog sized itself against the
+     tall layout viewport and its confirm button fell out of sight. */
+  max-height: min(90vh, 90dvh);
   overflow-y: auto;
+  overscroll-behavior: contain;
   box-shadow: 0 20px 40px rgba(0, 0, 0, 0.4);
   animation: slideUp 0.3s ease;
 }

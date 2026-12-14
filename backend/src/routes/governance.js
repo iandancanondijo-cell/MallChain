@@ -1,7 +1,12 @@
 const express = require('express');
 const router = express.Router();
 const governanceCtrl = require('../controllers/governanceController');
+const requireAuth = require('../middleware/requireAuth');
+const { requireVerifiedKyc } = require('../middleware/requireKyc');
 const { preventNoSQLInjection, limitPayloadSize } = require('../middleware/inputValidation');
+
+const auth = requireAuth();
+const requireVerifiedTx = requireVerifiedKyc({ transactions: true });
 
 // Task 8.6: Apply input validation to governance routes to prevent NoSQL injection and XSS
 // List proposals
@@ -11,13 +16,21 @@ router.get('/proposals', preventNoSQLInjection, governanceCtrl.listProposals);
 router.get('/proposal/:id', preventNoSQLInjection, governanceCtrl.getProposal);
 
 // Vote on proposal (broadcast signed tx)
+//
+// Both routes below were reachable with no session: a vote moves bonded stake,
+// so it is a transaction, and the identity rule reads it that way. Requiring
+// the account is new here — see the note on the same change in staking.js.
 router.post('/vote', 
+  auth,
+  requireVerifiedTx,
   limitPayloadSize(0.5),
   preventNoSQLInjection,
   governanceCtrl.vote
 );
 
 router.post('/broadcast', 
+  auth,
+  requireVerifiedTx,
   limitPayloadSize(0.5),
   preventNoSQLInjection,
   governanceCtrl.broadcast

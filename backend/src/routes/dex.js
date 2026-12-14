@@ -1,9 +1,14 @@
 const express = require('express');
 const router = express.Router();
 const dexCtrl = require('../controllers/dexController');
+const requireAuth = require('../middleware/requireAuth');
+const { requireVerifiedKyc } = require('../middleware/requireKyc');
 const { createLimiter } = require('../middleware/rateLimiter');
 const { preventNoSQLInjection, limitPayloadSize } = require('../middleware/inputValidation');
 const { rejectNonExecutableTx } = require('../services/chainCapability');
+
+const auth = requireAuth();
+const requireVerifiedTx = requireVerifiedKyc({ transactions: true });
 
 // x/dex REST wrapper. Reads are live against the chain; writes are not — the
 // module has no entry in app_config.go's moduleAccPerms, so its bank-moving
@@ -18,6 +23,8 @@ router.get('/pools/:poolId/liquidity/:address', preventNoSQLInjection, dexCtrl.g
 router.get('/pools/:poolId/estimate', preventNoSQLInjection, dexCtrl.estimateSwap);
 
 router.post('/broadcast',
+  auth,
+  requireVerifiedTx,
   txLimiter,
   limitPayloadSize(0.5),
   preventNoSQLInjection,

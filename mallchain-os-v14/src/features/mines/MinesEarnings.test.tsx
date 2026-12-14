@@ -298,7 +298,16 @@ describe('MinesEarnings daily bars split by what paid them', () => {
     });
     vi.mocked(minesApi.getEarningSources).mockResolvedValue({ ok: true, data: feed });
     render(<MinesEarnings />);
-    await screen.findByText('Every Mallpoint you received, by where it came from');
+    // The card's heading and day toggles are on screen from the first paint, so
+    // waiting on the heading released these tests before the ledger read answered
+    // and the assertions raced it — green alone, failing under parallel load. Once
+    // the feed lands the card states either the split (the stacked chart) or why
+    // there is nothing to split, so wait for one of those.
+    await waitFor(() => {
+      const stated = document.querySelectorAll('.chart-stack').length > 0
+        || /ledger has rows|no Mallpoints credit recorded at all/.test(document.body.textContent || '');
+      expect(stated).toBe(true);
+    });
   }
 
   test('one column per day, each stacked with the sources that paid it', async () => {

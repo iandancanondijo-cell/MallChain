@@ -7,6 +7,8 @@ import { governanceApi, type Proposal, type VotingPower } from '../../services/g
 import { getBlockchainStats } from '../../services/explorerApi';
 import { stakeMlcns, unstake, StakingTxError } from '../../services/stakingTx';
 import { requestMnemonic } from '../../services/mnemonicAccess';
+import { useTxGate } from '../../hooks/useTxGate';
+import WalletGateNotice from '../wallet/WalletGateNotice';
 import { Lock, Unlock, TrendingUp, Coins, History, Zap, AlertTriangle, Scale, Vote, Shield, ChevronRight } from 'lucide-react';
 
 /** x/staking's bond denom is a 6-decimal coin, same as MLCNS. */
@@ -47,6 +49,10 @@ export default function Staking() {
   const address = useStoreSlice(s => s.wallet.address);
   const pinEncryptedMnemonic = useStoreSlice(s => s.wallet.pinEncryptedMnemonic);
   const mallBalance = useStoreSlice(s => s.balances.MALL);
+
+  // Staking is a transaction, so it follows the same identity rule as a send.
+  const { gate: txGate, refresh: refreshTxGate } = useTxGate();
+  const txGateBlocked = txGate.blocked && txGate.state !== 'checking';
 
   const [summary, setSummary] = useState<StakingSummary | null>(null);
   const [loading, setLoading] = useState(false);
@@ -281,7 +287,8 @@ export default function Staking() {
               <button className="btn btn-ghost btn-sm" onClick={() => setAmt(String(mallBalance))}>Max</button>
             </div>
           </div>
-          <button className="btn btn-primary btn-block" onClick={delegate} disabled={busy || !!error}>
+          <WalletGateNotice gate={txGate} onRetry={refreshTxGate} />
+          <button className="btn btn-primary btn-block" onClick={delegate} disabled={busy || !!error || txGateBlocked}>
             {busy && <span className="spin" />} {error ? 'Service unavailable' : 'Stake'}
           </button>
           <div className="tiny mt" style={{ color: 'var(--txt-3)', lineHeight: 1.55 }}>
@@ -345,7 +352,7 @@ export default function Staking() {
                 </div>
                 <button
                   className="btn btn-ghost btn-sm"
-                  disabled={unstakingId === s.stakeId || (remaining !== null && !ready)}
+                  disabled={unstakingId === s.stakeId || (remaining !== null && !ready) || txGateBlocked}
                   title={remaining && remaining > 0 ? `Locked until block ${s.unlockHeight.toLocaleString()}` : undefined}
                   onClick={() => doUnstake(s.stakeId)}
                 >

@@ -1,7 +1,10 @@
 // POST /api/auth/link-wallet and POST /api/wallet/pin/set-pin both hang their
 // "verified identity first" rule off middleware/requireKyc.js, so this file is
 // the contract for that rule: who gets through, who gets refused, and what the
-// two restore exceptions actually allow.
+// two restore exceptions actually allow. The transaction gate — every route that
+// broadcasts or moves value — shares the verdict and the fail-closed behaviour
+// but not the restore exceptions or the wording, which is what the second block
+// pins down.
 const request = require('supertest');
 const express = require('express');
 
@@ -18,8 +21,10 @@ jest.mock('../models/kyc', () => {
 // wallet" exception therefore never fired.
 jest.mock('../models/user', () => {
   const findById = jest.fn();
+  const findOne = jest.fn();
   return {
     findById,
+    findOne,
     decryptUserPii: (doc) => {
       const stored = doc && doc.walletAddress;
       return { ...doc, walletAddress: typeof stored === 'string' && stored.startsWith('enc:') ? stored.slice(4) : stored };
@@ -27,11 +32,16 @@ jest.mock('../models/user', () => {
   };
 });
 
+// requireVerifiedWalletOwner looks the owner up by blind index, so the
+// derivation is stubbed to a readable form — the assertion below is about which
+// account is consulted, not about the HMAC.
+jest.mock('../utils/fieldEncryption', () => ({ blindIndex: (value) => `blind:${value}` }));
+
 jest.mock('../utils/logger', () => ({ info: jest.fn(), error: jest.fn(), warn: jest.fn() }));
 
 const KYC = require('../models/kyc');
 const User = require('../models/user');
-const { requireVerifiedKyc, verdictForAccount, verdictFromRecordStatus } = require('../middleware/requireKyc');
+const { requireVerifiedKyc, requireVerifiedWalletOwner, verdictForAccount, verdictFromRecordStatus } = require('../middleware/requireKyc');
 
 const ADDRESS = 'mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg';
 const OTHER = 'mall1sxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx1';
@@ -217,5 +227,116 @@ describe('verdictForAccount', () => {
     // An account-level flag cannot be folded in here, by definition: this form
     // has no User row to ask.
     expect(verdictFromRecordStatus('pending')).toBe('pending');
+  });
+});
+
+/**
+ * The transaction form of the same rule. The verdict and the failure mode are
+ * shared with the wallet gate — one account cannot be "verified" to the banner
+ * and unverified to a send — but the wording is about moving funds, and neither
+ * restore exception applies: a signature over money has no "this is already
+ * yours" reading, which is precisely what the old KSh 99 monthly allowance used
+ * to let an unverified account do.
+ */
+describe('requireVerifiedKyc({ transactions: true })', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    KYC.findOne.mockImplementation(() => kycRecord(null));
+    User.findById.mockReturnValue({ select: jest.fn().mockReturnValue({ lean: async () => null }) });
+  });
+
+  test.each([
+    [undefined, 'unverified'],
+    ['pending', 'pending'],
+    ['rejected', 'rejected'],
+  ])('a %s document refuses the broadcast with kycStatus:%s', async (status, kycStatus) => {
+    KYC.findOne.mockImplementation(() => kycRecord(status ? { status } : null));
+
+    const res = await request(appWith({ transactions: true })).post('/guarded').send({ amount: 500 });
+
+    expect(res.status).toBe(403);
+    expect(res.body).toMatchObject({ error: 'kyc_verification_required', kycStatus, next: '/kyc' });
+    expect(res.body.message).toMatch(/transact/i);
+    expect(res.body.message).not.toMatch(/connecting a wallet/i);
+  });
+
+  test('an approved record lets the transaction through', async () => {
+    KYC.findOne.mockImplementation(() => kycRecord({ status: 'approved' }));
+
+    const res = await request(appWith({ transactions: true })).post('/guarded').send({ amount: 500 });
+
+    expect(res.body).toEqual({ reached: true });
+  });
+
+  test('no amount is small enough to slip past the gate', async () => {
+    // The allowance this rule replaced let an unverified wallet spend KSh 99 per
+    // month; the point of removing it is that the threshold is now identity, so
+    // a trivial amount must be refused exactly as a large one is.
+    const res = await request(appWith({ transactions: true })).post('/guarded').send({ amount: 1 });
+
+    expect(res.status).toBe(403);
+  });
+
+  test('the wallet restore exceptions do not carry over to transactions', async () => {
+    User.findById.mockReturnValue({
+      select: jest.fn().mockReturnValue({ lean: async () => ({ walletAddress: `enc:${ADDRESS}` }) }),
+    });
+
+    const res = await request(appWith({ transactions: true, allowSameAddress: true, allowExistingWallet: true }))
+      .post('/guarded').send({ address: ADDRESS });
+
+    expect(res.status).toBe(403);
+  });
+
+  test('an unreadable verdict fails closed rather than broadcasting', async () => {
+    KYC.findOne.mockImplementation(() => { throw new Error('mongo unreachable'); });
+
+    const res = await request(appWith({ transactions: true })).post('/guarded').send({ amount: 10 });
+
+    expect(res.status).toBe(503);
+    expect(res.body.error).toBe('kyc_check_unavailable');
+  });
+});
+
+/**
+ * The counterparty check the route middleware cannot make: a cash-out drains an
+ * address, and the account that has to be reviewed is whoever the chain says
+ * holds it. POST /api/withdraw/mpesa is staff-filed and POST /api/buy/sell is a
+ * signature relay with no session, so neither can be gated on req.user.
+ */
+describe('requireVerifiedWalletOwner', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    KYC.findOne.mockImplementation(() => kycRecord(null));
+  });
+
+  function ownerQuery(owner) {
+    return { select: jest.fn().mockReturnValue({ lean: async () => owner }) };
+  }
+
+  test('refuses when the wallet\'s own owner has no reviewed identity', async () => {
+    User.findOne.mockReturnValue(ownerQuery({ _id: 'owner', kycLevel: 1 }));
+
+    await expect(requireVerifiedWalletOwner(ADDRESS)).rejects.toMatchObject({
+      code: 'kyc_verification_required',
+      status: 403,
+      expose: true,
+      details: { kycStatus: 'unverified', verdict: 'not_submitted', requiresVerification: true },
+    });
+    expect(User.findOne).toHaveBeenCalledWith({ walletAddress_blind: `blind:${ADDRESS}` });
+  });
+
+  test('lets a verified owner through and hands back the row it read', async () => {
+    User.findOne.mockReturnValue(ownerQuery({ _id: 'owner', kycLevel: 2 }));
+
+    await expect(requireVerifiedWalletOwner(ADDRESS)).resolves.toEqual({ _id: 'owner', kycLevel: 2 });
+    // kycLevel >= 2 settles the verdict without touching the KYC collection.
+    expect(KYC.findOne).not.toHaveBeenCalled();
+  });
+
+  test('an address nobody has linked is not verified', async () => {
+    User.findOne.mockReturnValue(ownerQuery(null));
+
+    await expect(requireVerifiedWalletOwner(OTHER)).rejects.toMatchObject({ code: 'kyc_verification_required' });
   });
 });

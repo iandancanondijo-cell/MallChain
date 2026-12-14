@@ -1,4 +1,6 @@
-.badge {
+/* Scoped to the shared Badge component (it renders `badge ui-badge`) — the bare
+   `.badge` rules here used to re-skin every hand-written badge in the app. */
+.ui-badge {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
@@ -6,7 +8,7 @@
   cursor: default;
 }
 
-.badge-dot::before {
+.ui-badge.badge-dot::before {
   animation: badge-dot-pulse 2s ease-in-out infinite;
 }
 
@@ -21,7 +23,7 @@
   }
 }
 
-.badge:focus-visible {
+.ui-badge:focus-visible {
   outline: 2px solid var(--gold);
   outline-offset: 2px;
 }

@@ -42,6 +42,8 @@
 import { io, Socket } from 'socket.io-client';
 import { config } from './config';
 import { normalizeNotification, type AppNotification } from './notificationWire';
+import type { CommunityPost, CommunityPoll } from './communityApi';
+import type { DeletedMessage, HiddenMessage, IncomingMessage, MessageRead } from './messagingApi';
 
 /**
  * Wallet data structure received from socket events
@@ -201,42 +203,6 @@ export interface PriceData {
  * bell panel used to do.
  */
 export type NotificationData = AppNotification;
-
-/**
- * One post in the open Community stream (see backend/src/services/communityFeed.js).
- *
- * Deliberately has no `mine` field: the room broadcasts to every subscriber
- * including the author's other tabs, so the client compares `authorId` to its
- * own account id instead of trusting a server-side answer about who is reading.
- * `liked` is the one per-viewer field — the server fills it on REST reads and
- * the join primer; a live push cannot know the reader, so its rows say
- * `liked: false` and the count in `likes` stays the shared truth.
- */
-export interface CommunityPostData {
-  id: string;
-  text: string;
-  ts: string;
-  authorId: string;
-  author: string;
-  avatarUrl: string | null;
-  /** The author deleted their account — the post stays, the name reads "Deleted account". */
-  deleted: boolean;
-  likes: number;
-  liked: boolean;
-}
-
-/**
- * One message in a p2p conversation (see backend/src/routes/messaging.js).
- * `senderId` rather than `from`: the room reaches both participants' tabs, so
- * me/them is decided client-side by comparing against the signed-in account.
- */
-export interface ChatMessageData {
-  id: string;
-  conversationId: string;
-  senderId: string;
-  text: string;
-  ts: string;
-}
 
 /**
  * Which origin the websocket handshake should be opened against.
@@ -436,105 +402,48 @@ class SocketManager {
       this.emit('notification', notification);
     });
 
-    // Community stream — the backlog primer on join, then one row per post and
-    // per removal. Kept as three events so a listener can replace the list,
-    // prepend one post, or drop one post without diffing.
-    this.socket.on('community:feed', (posts: CommunityPostData[]) => {
+    // Community stream (backend/src/services/communityFeed.js). The join replies
+    // with a backlog primer; live rows arrive one at a time afterwards. A
+    // broadcast row carries `liked`/`bookmarked`/`reposted` = false because the
+    // server cannot know who is listening — pages keep their own viewer state
+    // and only take the counters/text from these payloads.
+    this.socket.on('community:feed', (posts: CommunityPost[]) => {
       this.emit('community:feed', posts);
     });
-
-    this.socket.on('community:post', (post: CommunityPostData) => {
+    this.socket.on('community:post', (post: CommunityPost) => {
       this.emit('community:post', post);
     });
-
-    this.socket.on('community:remove', (data: { id: string }) => {
-      this.emit('community:remove', data);
+    this.socket.on('community:remove', (payload: { id: string }) => {
+      this.emit('community:remove', payload);
+    });
+    this.socket.on('community:like', (payload: { id: string; likes: number }) => {
+      this.emit('community:like', payload);
+    });
+    this.socket.on('community:poll', (payload: { id: string; poll: CommunityPoll }) => {
+      this.emit('community:poll', payload);
+    });
+    // Engagement rewards and tips move counters the timeline shows, so both are
+    // passed through even though only the server ever originates them.
+    this.socket.on('community:reward', (payload: { id: string; rewardPoints: number }) => {
+      this.emit('community:reward', payload);
+    });
+    this.socket.on('community:tip', (payload: { id: string; tips: { total: number } }) => {
+      this.emit('community:tip', payload);
     });
 
-    // A like is announced as a count, never as who liked: every open feed
-    // updates the number without a refetch, and each reader keeps their own
-    // heart state from their own toggles.
-    this.socket.on('community:like', (data: { id: string; likes: number }) => {
-      this.emit('community:like', data);
+    // Direct messages (routes/messaging.js broadcasts to conversation:<id>).
+    this.socket.on('message:new', (payload: IncomingMessage) => {
+      this.emit('message:new', payload);
     });
-
-    // An account was erased: its posts stay, but rows shaped with the old
-    // name have to relabel to "Deleted account" in place.
-    this.socket.on('community:anonymize', (data: { authorId: string }) => {
-      this.emit('community:anonymize', data);
+    this.socket.on('message:deleted', (payload: DeletedMessage) => {
+      this.emit('message:deleted', payload);
     });
-
-    // One message in an open p2p thread (routes/messaging.js → 'message:new').
-    this.socket.on('message:new', (message: ChatMessageData) => {
-      this.emit('message:new', message);
+    this.socket.on('message:hidden', (payload: HiddenMessage) => {
+      this.emit('message:hidden', payload);
     });
-  }
-
-  /**
-   * Room subscriptions follow "record intent, emit when connected": the room
-   * is always recorded in `subscriptions`, but the emit only fires when the
-   * socket is up. Components routinely call these right after connect(),
-   * while the handshake is still in flight — silently dropping the intent
-   * then meant the room was never joined AND resubscribeAll() replayed an
-   * empty set after every reconnect (observed live: "Re-subscribing to
-   * 0 rooms" with the blocks panel frozen for the whole session).
-   *
-   * Joining the Community stream is where that matters most: the backend
-   * answers the join with the backlog page, so holding the emit until connect
-   * is what lets a page mounted mid-handshake still show rows.
-   */
-  subscribeCommunity(): void {
-    const room = 'community:feed';
-    if (this.subscriptions.has(room)) return;
-    this.subscriptions.add(room);
-    if (this.socket?.connected) this.socket.emit('subscribe:community');
-  }
-
-  /** The backlog page sent in reply to a join. */
-  onCommunityFeed(callback: (posts: CommunityPostData[]) => void): () => void {
-    return this.on('community:feed', callback);
-  }
-
-  onCommunityPost(callback: (post: CommunityPostData) => void): () => void {
-    return this.on('community:post', callback);
-  }
-
-  /** Fires for author removal and moderator removal alike. */
-  onCommunityRemove(callback: (data: { id: string }) => void): () => void {
-    return this.on('community:remove', callback);
-  }
-
-  onCommunityLike(callback: (data: { id: string; likes: number }) => void): () => void {
-    return this.on('community:like', callback);
-  }
-
-  onCommunityAnonymize(callback: (data: { authorId: string }) => void): () => void {
-    return this.on('community:anonymize', callback);
-  }
-
-  /**
-   * Join one p2p thread's room while it is open (the backend refuses anyone
-   * who is not a participant). Recorded like every other room so a reconnect
-   * re-joins it instead of leaving the thread silently frozen.
-   */
-  subscribeConversation(conversationId: string): void {
-    if (!conversationId) return;
-    const room = `conversation:${conversationId}`;
-    if (this.subscriptions.has(room)) return;
-    this.subscriptions.add(room);
-    if (this.socket?.connected) this.socket.emit('subscribe:conversation', conversationId);
-  }
-
-  unsubscribeConversation(conversationId: string): void {
-    if (!conversationId) return;
-    const room = `conversation:${conversationId}`;
-    if (!this.subscriptions.has(room)) return;
-    this.subscriptions.delete(room);
-    if (this.socket?.connected) this.socket.emit('unsubscribe:conversation', conversationId);
-  }
-
-  onMessageNew(callback: (message: ChatMessageData) => void): () => void {
-    return this.on('message:new', callback);
+    this.socket.on('message:read', (payload: MessageRead) => {
+      this.emit('message:read', payload);
+    });
   }
 
   /**
@@ -645,6 +554,34 @@ class SocketManager {
   }
 
   /**
+   * Join the community room. The join itself answers with `community:feed` —
+   * a backlog primer — so a page may subscribe before or after its REST fetch.
+   * Safe to call repeatedly; the room is recorded once.
+   */
+  subscribeCommunity(): void {
+    const room = 'community:feed';
+    if (this.subscriptions.has(room)) return;
+    this.subscriptions.add(room);
+    if (this.socket?.connected) this.socket.emit('subscribe:community');
+  }
+
+  /** Join one DM thread's room so `message:new` pushes arrive while it is open. */
+  subscribeConversation(conversationId: string): void {
+    if (!conversationId) return;
+    const room = `conversation:${conversationId}`;
+    if (this.subscriptions.has(room)) return;
+    this.subscriptions.add(room);
+    if (this.socket?.connected) this.socket.emit('subscribe:conversation', conversationId);
+  }
+
+  unsubscribeConversation(conversationId: string): void {
+    if (!conversationId) return;
+    const room = `conversation:${conversationId}`;
+    if (!this.subscriptions.delete(room)) return;
+    if (this.socket?.connected) this.socket.emit('unsubscribe:conversation', conversationId);
+  }
+
+  /**
    * Task 5.8: Re-subscribe to all previously subscribed rooms on reconnection
    */
   private resubscribeAll(): void {
@@ -657,16 +594,16 @@ class SocketManager {
         this.socket?.emit('subscribe:wallet', address);
       } else if (room.startsWith('user:')) {
         this.socket?.emit('subscribe:user', room.replace('user:', ''));
+      } else if (room.startsWith('conversation:')) {
+        this.socket?.emit('subscribe:conversation', room.slice('conversation:'.length));
+      } else if (room === 'community:feed') {
+        this.socket?.emit('subscribe:community');
       } else if (room === 'market:feed') {
         this.socket?.emit('subscribe:market');
       } else if (room === 'price:updates') {
         this.socket?.emit('subscribe:price');
       } else if (room === 'blocks:live') {
         this.socket?.emit('subscribe:blocks');
-      } else if (room === 'community:feed') {
-        this.socket?.emit('subscribe:community');
-      } else if (room.startsWith('conversation:')) {
-        this.socket?.emit('subscribe:conversation', room.replace('conversation:', ''));
       }
     }
   }

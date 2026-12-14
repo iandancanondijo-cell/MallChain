@@ -69,6 +69,11 @@ describe('CipherChallengeHost', () => {
     // trail would otherwise still be sitting in the feed here.
     store.state.user.authed = true;
     store.state.user.id = 'cipher-test-user';
+    // requestMnemonic() checks the transaction gate before it offers the wall, so
+    // an account this fixture leaves unverified would never reach the UI under
+    // test. kycLevel 2 is the value both decideTxGate and the backend's
+    // requireKyc.js treat as settled, which keeps the wall on screen.
+    store.state.user.kycLevel = 2;
     // The feed's POST is the server's business, not the wall's. Left unstubbed
     // it would race the shared fetch mock below for an unrelated reason.
     vi.spyOn(notificationsApi, 'send').mockResolvedValue({
@@ -366,6 +371,97 @@ describe('CipherChallengeHost', () => {
     await expect(granted).resolves.toBe(PHRASE);
     await waitFor(() => expect(store.getActiveWalletMethod()).toBe('cipher'));
     expect(store.readPersistedWalletSecrets()?.activeProtectionMethod).toBe('cipher');
+  }, 30000);
+
+  it('unlocks a PIN-only device at the PIN field, without engraving a cipher', async () => {
+    // The reported bug had two halves: a wallet secured only with a numeric PIN
+    // was met by the glyph wall it could not answer, and the fallback that did
+    // verify the PIN then threw the unlock away and demanded a cipher.
+    const pinHash = await hashPin('24681357');
+    const encrypted = await encryptMnemonic(PHRASE, '24681357');
+    const w = store.state.wallet;
+    w.mnemonic = '';
+    w.address = 'mallchain1qlegacylegacylegacylegacylegxk3';
+    w.credentials = { pin: { hash: pinHash.hash!, encryptedMnemonic: encrypted.encrypted! } };
+    w.pinHash = pinHash.hash!;
+    w.pinEncryptedMnemonic = encrypted.encrypted!;
+    w.secretMode = '';
+    w.activeProtectionMethod = 'pin';
+    w.protectionVersion = 2;
+    w.linkedOnServer = true;
+    store.commit();
+
+    const enrollments: Array<{ method?: string }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/verify-pin')) {
+        return jsonResponse(200, { ok: true, valid: true, locked: false, method: 'pin', methods: ['pin'], activeMethod: 'pin', protectionVersion: 2 });
+      }
+      if (url.includes('/pin/set-pin') || url.includes('/rotate')) {
+        enrollments.push(JSON.parse(String(init?.body)));
+        return jsonResponse(200, { ok: true, methods: ['pin'], activeMethod: 'pin', protectionVersion: 3, hasSecretSet: true });
+      }
+      return jsonResponse(200, { ok: true, csrfToken: 'test-csrf' });
+    }));
+
+    render(<CipherChallengeHost />);
+    const granted = requestMnemonic();
+
+    await screen.findByText(/Enter the 4-8 digit PIN for this wallet/i);
+    expect(screen.queryByText(/Tap the glyphs of the cipher/i)).toBeNull();
+
+    fireEvent.change(screen.getByLabelText(/PIN entry/i), { target: { value: '24681357' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Unlock$/i }));
+
+    // Unlocking is not enrolling: the action proceeds with the phrase and no
+    // second secret is imposed on a person who never asked for one.
+    await expect(granted).resolves.toBe(PHRASE);
+    expect(screen.queryByText(/Choose your cipher/i)).toBeNull();
+    expect(enrollments.filter((e) => e.method === 'cipher')).toHaveLength(0);
+    expect(store.getActiveWalletMethod()).toBe('pin');
+  }, 30000);
+
+  it('offers the PIN as an equal way through the cipher wall', async () => {
+    const pinHash = await hashPin('13579246');
+    const cipherHash = await hashPin('riverstone19');
+    const pinEncrypted = await encryptMnemonic(PHRASE, '13579246');
+    const cipherEncrypted = await encryptMnemonic(PHRASE, 'riverstone19');
+    const w = store.state.wallet;
+    w.mnemonic = '';
+    w.address = 'mallchain1qlegacylegacylegacylegacylegxk3';
+    w.credentials = {
+      pin: { hash: pinHash.hash!, encryptedMnemonic: pinEncrypted.encrypted! },
+      cipher: { hash: cipherHash.hash!, encryptedMnemonic: cipherEncrypted.encrypted! },
+    };
+    w.pinHash = pinHash.hash!;
+    w.pinEncryptedMnemonic = pinEncrypted.encrypted!;
+    w.secretMode = '';
+    w.activeProtectionMethod = 'cipher';
+    w.protectionVersion = 2;
+    w.linkedOnServer = true;
+    store.commit();
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => (
+      String(input).includes('/verify-pin')
+        ? jsonResponse(200, { ok: true, valid: true, locked: false, method: 'pin', methods: ['pin', 'cipher'], activeMethod: 'cipher', protectionVersion: 2 })
+        : jsonResponse(200, { ok: true, csrfToken: 'test-csrf' })
+    )));
+
+    render(<CipherChallengeHost />);
+    const granted = requestMnemonic();
+    await screen.findByText(/Tap the glyphs of the cipher/i);
+
+    // The wall's PIN escape used to be hidden whenever a cipher was enrolled —
+    // which is every wallet that ever took one — so both secrets meant only one
+    // of them was actually usable here.
+    fireEvent.click(screen.getByRole('button', { name: /Unlock with your PIN/i }));
+    await screen.findByText(/Enter the 4-8 digit PIN for this wallet/i);
+
+    fireEvent.change(screen.getByLabelText(/PIN entry/i), { target: { value: '13579246' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Unlock$/i }));
+
+    await expect(granted).resolves.toBe(PHRASE);
+    expect(store.getActiveWalletMethod()).toBe('pin');
   }, 30000);
 
   it('offers create-or-connect rather than an import for a device that holds no keys', async () => {

@@ -1,6 +1,8 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { MANIFEST_PATH } from './appUpdate';
+import { PRIMARY_APK, buildReleaseManifest, readAndroidVersions } from '../../scripts/app-release-manifest.mjs';
 
 /**
  * The manifest is a contract with the browser, not a comment: a wrong icon path
@@ -75,5 +77,56 @@ describe('installable app assets', () => {
     expect(sw).toContain('SKIP_WAITING');
     // No never-cleaned caches: stale shells are deleted on activate.
     expect(sw).toContain('caches.delete(name)');
+  });
+
+  it('finishes an update on its own when nobody has the app open', () => {
+    // The gap this closes: an installed PWA that is launched once a week should
+    // not spend every launch showing an "update available" prompt. With no
+    // window to interrupt, the new worker takes over during install.
+    const install = /self\.addEventListener\('install'[\s\S]*?\n\}\);/.exec(read('public/sw.js'))?.[0] ?? '';
+    expect(install).toContain("self.clients.matchAll({ type: 'window'");
+    expect(install).toContain('includeUncontrolled: true');
+    expect(install).toContain('if (watching.length === 0) await self.skipWaiting()');
+    // A worker with someone looking must not swap the shell under them.
+    expect(install).toContain('if (!self.registration.active) return');
+    expect(install.indexOf('if (watching.length === 0)')).toBeGreaterThan(install.indexOf('matchAll'));
+  });
+});
+
+describe('release manifest', () => {
+  it('points the landing page at the package the generator stages', () => {
+    const manifest = buildReleaseManifest({
+      staged: [{ name: PRIMARY_APK, bytes: 25_165_824, sha256: 'a'.repeat(64) }],
+      android: { versionName: '14.0.2', versionCode: 140002 },
+      webVersion: '14.0.2',
+    });
+
+    expect(manifest.android?.url).toBe(`/downloads/app/${PRIMARY_APK}`);
+    // The download section advertises the file the generator stages, so a rename
+    // on either side shows up here instead of as a 404 for a customer.
+    expect(read('src/pages/Landing.tsx')).toContain(`'${manifest.android!.url}'`);
+    expect(manifest.schema).toBe(1);
+    expect(manifest.webVersion).toBe('14.0.2');
+  });
+
+  it('writes latest.json exactly where the running app reads it from', () => {
+    // The two ends of one contract held in two files: the staging script chooses a
+    // directory under dist/, the client resolves MANIFEST_PATH against its own
+    // base. Move either one and the in-app check quietly reports nothing published.
+    const staging = read('scripts/stage-app-downloads.mjs');
+    const dir = /const dest = path\.join\(dist,\s*(.+?)\);/.exec(staging)?.[1] ?? '';
+    const from = dir.split(',').map((segment) => segment.trim().replace(/^'|'$/g, '')).join('/');
+    expect(`${from}/latest.json`).toBe(MANIFEST_PATH);
+    expect(staging).toContain("path.join(dest, 'latest.json')");
+  });
+
+  it('reads the Android versions out of the real gradle file', () => {
+    const android = readAndroidVersions(read('android/app/build.gradle'));
+    // Without this the staging script would silently publish `android: null`.
+    expect(android).not.toBeNull();
+    const version = JSON.parse(read('package.json')).version;
+    expect(android!.versionName).toBe(version);
+    const [major, minor, patch] = version.split('.').map(Number);
+    expect(android!.versionCode).toBe(major * 10000 + minor * 100 + patch);
   });
 });

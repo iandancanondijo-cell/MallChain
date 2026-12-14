@@ -60,6 +60,29 @@ describe('WalletUnlockGate', () => {
     expect(document.body.textContent).not.toContain('120');
   });
 
+  test('names the secret this device actually holds instead of promising a cipher', () => {
+    store.state.wallet.credentials = { pin: { hash: 'pin-hash', encryptedMnemonic: 'encrypted-blob' } };
+    store.state.wallet.activeProtectionMethod = 'pin';
+    store.commit();
+
+    renderGate();
+
+    expect(screen.getByRole('button', { name: /Unlock with your PIN/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Unlock with your cipher/ })).not.toBeInTheDocument();
+  });
+
+  test('a device enrolled with both secrets is offered both in its own words', () => {
+    store.state.wallet.credentials = {
+      pin: { hash: 'pin-hash', encryptedMnemonic: 'encrypted-blob' },
+      cipher: { hash: 'cipher-hash', encryptedMnemonic: 'encrypted-blob' },
+    };
+    store.commit();
+
+    renderGate();
+
+    expect(screen.getByRole('button', { name: /Unlock with your PIN or cipher/ })).toBeInTheDocument();
+  });
+
   test('cancelling the cipher leaves the wallet sealed', async () => {
     vi.mocked(requestMnemonic).mockResolvedValue(null);
     renderGate();

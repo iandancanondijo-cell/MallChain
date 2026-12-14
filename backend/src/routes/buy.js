@@ -49,7 +49,7 @@ const {
   userIdForAddress,
 } = require('../services/activityEvents');
 const { isPoolCapReached, getPoolCapStatus } = require('../services/liquidityPoolCapService');
-const { requireVerifiedWalletForCashout } = require('../services/unverifiedSpendService');
+const { requireVerifiedWalletOwner } = require('../middleware/requireKyc');
 
 const {
   apiBaseUrl: SAFARICOM_API,
@@ -518,10 +518,40 @@ async function handleReservedCredit({ quoteId, walletAddress, creditMlcns }) {
 
   const mlcnsAmount = Number(purchase.amount || 0);
   const creditAddress = purchase.walletAddress;
-  const result = await creditMlcns(creditAddress, mlcnsAmount);
+  let result;
+  try {
+    result = await creditMlcns(creditAddress, mlcnsAmount);
+  } catch (creditErr) {
+    // Roll the atomic claim back to 'confirmed' so a retry can re-enter this
+    // flow: without this, a payout failure (faucet unfunded, chain down)
+    // wedged the record at 'processing' forever and every later retry died
+    // on payment_not_confirmed — a paid order nobody could complete without
+    // a manual Mongo repair. Only pre-broadcast failures and broadcast
+    // rejections reach this path; a broadcast that actually lands but times
+    // out before confirmation is indistinguishable here, so a retry is
+    // throttled by creditMlcns's own per-address cooldown.
+    await MallcoinPurchase.updateOne(
+      { quoteId, status: 'processing' },
+      {
+        $set: {
+          status: 'confirmed',
+          creditError: creditErr.message || String(creditErr),
+          creditFailedAt: new Date(),
+        },
+      }
+    );
+    await recordBuyLiquidityActivity('credit_failed', purchase, {
+      status: 'failed',
+      reason: creditErr.message || String(creditErr),
+      note: 'On-chain MLCNS credit failed; purchase rolled back to confirmed for retry.',
+    }).catch(() => {});
+    throw creditErr;
+  }
 
   purchase.txHash = result.transfer?.txHash;
   purchase.status = 'credited';
+  purchase.creditError = undefined;
+  purchase.creditFailedAt = undefined;
   purchase.liquidityAdded = false;
   purchase.liquidityPoolId = undefined;
   purchase.liquidityError = undefined;
@@ -809,7 +839,7 @@ router.get('/sell/preview', async (req, res) => {
     let cashoutVerification = { verified: false, required: true };
     if (sellerAddress) {
       try {
-        await requireVerifiedWalletForCashout(sellerAddress);
+        await requireVerifiedWalletOwner(sellerAddress);
         cashoutVerification = { verified: true, required: false };
       } catch (error) {
         if (error.code !== 'kyc_verification_required') throw error;
@@ -891,7 +921,7 @@ router.post('/sell', limiters.financial, validate(schemas.sell), async (req, res
     const { sellerAddress, amount, txBytes, phone } = req.validatedBody;
 
     try {
-      await requireVerifiedWalletForCashout(sellerAddress);
+      await requireVerifiedWalletOwner(sellerAddress);
     } catch (error) {
       if (error.code === 'kyc_verification_required') {
         return res.status(error.status).json({ error: error.code, message: error.message, details: error.details });
@@ -1076,7 +1106,7 @@ router.post('/sell/:saleId/resign', limiters.financial, async (req, res) => {
     // 29-day clock would be a one-time submission check instead of a real
     // block on the cash-out.
     try {
-      await requireVerifiedWalletForCashout(withdrawal.walletAddress || sale.sellerAddress);
+      await requireVerifiedWalletOwner(withdrawal.walletAddress || sale.sellerAddress);
     } catch (error) {
       if (error.code === 'kyc_verification_required') {
         return res.status(error.status).json({ error: error.code, message: error.message, details: error.details });

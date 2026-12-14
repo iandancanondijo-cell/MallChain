@@ -7,6 +7,7 @@ import { Secp256k1HdWallet, makeSignDoc } from '@cosmjs/amino';
 import { toBase64, toUtf8 } from '@cosmjs/encoding';
 import { api } from './api';
 import { type ApiResult } from './api';
+import { describeKycRejection } from './txGate';
 import { chain } from './config';
 
 export interface ConversionStatus {
@@ -131,13 +132,13 @@ class MallpointsApi {
     const signDoc = makeSignDoc([msg], { gas: '0', amount: [] }, '', '', 0, 0);
     const { signature } = await wallet.signAmino(address, signDoc);
 
-    return api.post<ConvertResult>('/api/mallpoints/convert', {
+    return describeKycRejection(await api.post<ConvertResult>('/api/mallpoints/convert', {
       address,
       timestamp,
       pubKey: signature.pub_key.value,
       signature: signature.signature,
       ...(points != null ? { points: Math.floor(points) } : {}),
-    });
+    }));
   }
 }
 

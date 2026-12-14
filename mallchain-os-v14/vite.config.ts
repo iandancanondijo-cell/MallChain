@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 
@@ -60,7 +62,20 @@ function guardProductionApiUrl() {
 // Hash-based routing: the app runs from any static host (no server rewrites needed).
 
 /**
- * `/api` plus the Socket.IO endpoint, proxied to the local backend.
+ * The build's own version, inlined so the running app can state it.
+ *
+ * `scripts/stage-app-downloads.mjs` stamps this same package.json version into
+ * the release manifest the Android shell compares itself against, so a bundle
+ * and a published APK can only ever disagree if a release was cut from a tree
+ * that was not bumped — which `appVersion.test.ts` fails the suite for.
+ */
+const packageVersion = ((): string => {
+  const raw = JSON.parse(readFileSync(fileURLToPath(new URL('./package.json', import.meta.url)), 'utf8'));
+  return raw.version;
+})();
+
+/**
+ * `/api`, `/uploads` and the Socket.IO endpoint, proxied to the local backend.
  *
  * The socket entry matters: `src/services/socket.ts` connects to the same
  * origin this app is served from whenever `VITE_API_BASE_URL` is unset (the
@@ -69,9 +84,18 @@ function guardProductionApiUrl() {
  * socket could never connect locally, so every realtime surface — the
  * "Connected" badge, live blocks, live price, push notifications — was dead in
  * development no matter what the backend was doing.
+ *
+ * `/uploads` is the backend's own file tree (avatars, KYC proofs, community
+ * media). In production it is served from the same origin as the bundle; in
+ * dev it otherwise falls through to the SPA's index.html and every <img> shows
+ * a broken glyph.
  */
 const localProxy = {
   '/api': {
+    target: 'http://localhost:4000',
+    changeOrigin: true,
+  },
+  '/uploads': {
     target: 'http://localhost:4000',
     changeOrigin: true,
   },
@@ -83,6 +107,7 @@ const localProxy = {
 };
 
 export default defineConfig({
+  define: { __APP_VERSION__: JSON.stringify(packageVersion) },
   plugins: [react(), guardProductionApiUrl()],
   base: './',
   server: {

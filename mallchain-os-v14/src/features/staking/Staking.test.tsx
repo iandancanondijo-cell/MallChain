@@ -77,6 +77,13 @@ describe('Staking', () => {
     store.state.wallet.address = ADDRESS;
     store.state.wallet.pinEncryptedMnemonic = 'encrypted-blob';
     store.state.balances.MALL = 500;
+    // Staking moves value, so the page refuses to offer the cipher wall on an
+    // unverified identity (services/txGate.ts). These cases are about the signing
+    // call, so the fixture starts as the account that is allowed to sign:
+    // kycLevel 2 is what decideTxGate short-circuits on, so no status read.
+    store.state.user.authed = true;
+    store.state.user.id = 'staking-test-user';
+    store.state.user.kycLevel = 2;
     store.commit();
   });
 

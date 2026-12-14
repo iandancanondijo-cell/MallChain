@@ -5,6 +5,23 @@ const axios = require('axios');
 jest.mock('axios');
 jest.mock('../services/stakingService');
 
+// POST /broadcast, /stake and /unstake now require a session and a verified
+// identity (routes/staking.js). Both gates stay real here: this double only
+// stands in for the token lookup that would need Mongo and Redis, and
+// mockState carries the account the next request is treated as. Plain
+// functions, not jest.fn, so resetAllMocks() below cannot disarm them.
+const mockState = { user: { _id: 'user-1', kycLevel: 2 } };
+jest.mock('../middleware/requireAuth', () => () => (req, res, next) => {
+  if (!mockState.user) return res.status(401).json({ error: 'auth required' });
+  req.user = mockState.user;
+  return next();
+});
+jest.mock('../models/kyc', () => ({
+  findOne: () => ({
+    select: () => ({ sort: () => ({ lean: async () => null }) }),
+  }),
+}));
+
 const { getStakingSummary } = require('../services/stakingService');
 const { errorHandler } = require('../utils/errorHandler');
 const stakingRouter = require('../routes/staking');
@@ -24,6 +41,7 @@ describe('staking routes', () => {
 
   beforeEach(() => {
     jest.resetAllMocks();
+    mockState.user = { _id: 'user-1', kycLevel: 2 };
   });
 
   describe('GET /summary/:address', () => {
@@ -127,6 +145,31 @@ describe('staking routes', () => {
       // controller deliberately turns into a 400 carrying the chain's raw_log.
       expect(res.body.error.message).toBe('Internal server error. Please try again later.');
       expect(res.body.error.code).toBe('INTERNAL_ERROR');
+    });
+
+    test('an unverified account is refused before the bytes reach the node', async () => {
+      mockState.user = { _id: 'user-1', kycLevel: 1 };
+
+      const res = await request(app)
+        .post('/api/staking/broadcast')
+        .send({ txBytes: 'deadbeef' });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error).toBe('kyc_verification_required');
+      expect(res.body.verdict).toBe('not_submitted');
+      expect(res.body.next).toBe('/kyc');
+      expect(axios.post).not.toHaveBeenCalled();
+    });
+
+    test('no session, no broadcast', async () => {
+      mockState.user = null;
+
+      const res = await request(app)
+        .post('/api/staking/broadcast')
+        .send({ txBytes: 'deadbeef' });
+
+      expect(res.status).toBe(401);
+      expect(axios.post).not.toHaveBeenCalled();
     });
 
     test('rejects a payload over the size limit', async () => {

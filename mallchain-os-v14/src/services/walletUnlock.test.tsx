@@ -43,7 +43,11 @@ function renderGate() {
 /** What services/auth.ts linkWallet does at sign-in: prove the phrase. */
 async function signInProducesPhrase(): Promise<void> {
   await act(async () => {
-    await requestMnemonic();
+    // The same purpose auth.ts declares. A sign-in link is not a transaction: the
+    // server gates it with its own narrower rule, so an owner who has not verified
+    // must still be able to restore their own address — and the transaction gate
+    // this file is not about stays out of the way.
+    await requestMnemonic({ purpose: 'wallet_link' });
   });
 }
 

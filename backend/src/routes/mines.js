@@ -64,12 +64,18 @@ function pick(obj, fields) {
 }
 
 const _requireAuth = requireAuth();
+const { requireVerifiedKyc } = require('../middleware/requireKyc');
 function minesAuth(req, res, next) {
   _requireAuth(req, res, () => {
     req.userId = req.user?._id?.toString();
     next();
   });
 }
+
+// Funding a campaign escrows budget_mlpts out of the creator's own Mallpoints
+// balance, so it is a transaction: earning (opening a task, submitting proof)
+// stays open to an unverified account, spending does not.
+const requireVerifiedTx = requireVerifiedKyc({ transactions: true });
 
 function ok(data) { return { ok: true, data }; }
 function fail(err, context = {}) {
@@ -782,7 +788,7 @@ router.post('/campaigns', requireAdmin, async (req, res) => {
 // never trusted from the client — so a creator can't just declare an
 // arbitrary payout. budget_mlpts is escrowed out of the creator's balance
 // immediately so a campaign can never promise more than it can pay.
-router.post('/campaigns/create', minesAuth, async (req, res) => {
+router.post('/campaigns/create', minesAuth, requireVerifiedTx, async (req, res) => {
   const { platform, activity_type, content_link, description, directive, multiplier, budget_mlpts } = req.body || {};
 
   const platformDef = PLATFORMS[platform];

@@ -26,6 +26,8 @@ import { Repeat, AlertTriangle, CheckCircle2, Droplets, Zap, Info, Clock, ArrowR
 import { store } from '../../store/store';
 import { useStoreVersion, fmtNum, toast } from '../../components/ui';
 import { requestMnemonic } from '../../services/mnemonicAccess';
+import { useTxGate } from '../../hooks/useTxGate';
+import WalletGateNotice from './WalletGateNotice';
 import { swapApi, type SwapQuote, type SwapRecord, type SwapStatus } from '../../services/swapApi';
 import { sendMallcoinTransfer } from '../../services/mallcoinTx';
 import { walletApi } from '../../services/walletApi';
@@ -90,6 +92,13 @@ export default function WalletSwap({ navigate }: { navigate: (p: string) => void
   useStoreVersion();
   const st = store.state;
   const address = st.wallet.address;
+
+  // A swap moves Mallcoin out of the wallet, so it carries the same identity
+  // rule as a send: the notice shows before the wall is offered, and the server
+  // (requireVerifiedWalletOwner on /api/mallpoints/swap/*) is what actually stops
+  // the value from moving.
+  const { gate: txGate, refresh: refreshTxGate } = useTxGate();
+  const txGateBlocked = txGate.blocked && txGate.state !== 'checking';
 
   const [status, setStatus] = useState<SwapStatus | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -532,11 +541,12 @@ export default function WalletSwap({ navigate }: { navigate: (p: string) => void
                     quote, so the only correct next action is to re-settle that hash.
                     Offering Confirm alongside it would invite a second transfer for
                     points the first one already bought. */}
+                <WalletGateNotice gate={txGate} onRetry={refreshTxGate} />
                 {recoverable ? (
                   <button
                     className="btn btn-primary btn-block"
                     style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
-                    disabled={busy}
+                    disabled={busy || txGateBlocked}
                     onClick={async () => {
                       const mnemonic = await requestMnemonic();
                       if (!mnemonic) return;
@@ -554,7 +564,7 @@ export default function WalletSwap({ navigate }: { navigate: (p: string) => void
                     <button
                       className="btn btn-primary btn-block"
                       onClick={quote && !quoteExpired ? doSwap : doQuote}
-                      disabled={busy || (!quote && (!Number.isFinite(amountNum) || amountNum <= 0 || tooSmall || unaffordable)) || quoteExpired}
+                      disabled={txGateBlocked || busy || (!quote && (!Number.isFinite(amountNum) || amountNum <= 0 || tooSmall || unaffordable)) || quoteExpired}
                       style={{ gap: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
                     >
                       {phase === 'quoting' && <><span className="wo-spinner" /> Pricing your quote…</>}

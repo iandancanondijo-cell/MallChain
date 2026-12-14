@@ -20,9 +20,9 @@ import {
   Home, Bell, Wallet, Send, Download, Repeat, History, List,
   ShoppingBag, Layers, Scale, Vote, SlidersHorizontal, Compass, Megaphone,
   CheckCircle, DollarSign, Trophy, BarChart3, ShieldCheck, Lock, Shield,
-  ClipboardEdit, User, Users, Search, Link as LinkIcon, FileCode,
+  ClipboardEdit, User, Search, Link as LinkIcon, FileCode,
   Code, Briefcase, Settings as SettingsIcon, PieChart, GraduationCap, Sparkles, Server, X,
-  ChevronDown,
+  ChevronDown, MessageCircle, Mail, Bookmark,
 } from 'lucide-react';
 import { store, type AppState } from '../store/store';
 import { useStoreVersion } from './ui';
@@ -55,6 +55,17 @@ const GROUPS: NavGroup[] = [
     items: [
       { label: 'Dashboard', path: '/', icon: Home },
       { label: 'Notifications', path: '/notifications', icon: Bell },
+    ],
+  },
+  {
+    title: 'Community',
+    tone: 'community',
+    items: [
+      { label: 'Home', path: '/community', icon: MessageCircle },
+      { label: 'Explore', path: '/community/explore', icon: Search },
+      { label: 'Activity', path: '/community/notifications', icon: Bell },
+      { label: 'Messages', path: '/community/messages', icon: Mail },
+      { label: 'Bookmarks', path: '/community/bookmarks', icon: Bookmark },
     ],
   },
   {
@@ -132,7 +143,6 @@ const GROUPS: NavGroup[] = [
     title: 'Ecosystem',
     tone: 'ecosystem',
     items: [
-      { label: 'Community', path: '/community', icon: Users },
       { label: 'EDU', path: '/edu', icon: GraduationCap },
       { label: 'Referrals', path: '/referrals', icon: LinkIcon },
       { label: 'Smart Contracts', path: '/contracts', icon: FileCode },

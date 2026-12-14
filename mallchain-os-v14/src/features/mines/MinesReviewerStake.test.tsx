@@ -67,7 +67,12 @@ const PROFILE = (over: Partial<ReviewerProfile> = {}): ReviewerProfile => ({
 async function mount(profile: ReviewerProfile) {
   vi.mocked(minesApi.getReviewerProfile).mockResolvedValue({ ok: true, data: profile } as never);
   render(<MinesReviewerStake />);
-  await waitFor(() => expect(screen.getByText('Validator approval')).toBeTruthy());
+  // Wait for a figure the page can only state from the server's profile. The card
+  // labels ("Validator approval", "Seat expires") are on screen from the first
+  // paint, so waiting on one of them released these tests while every value was
+  // still '—' and the assertions below raced the fetch — green alone, flaky under
+  // load. The term sentence appears once term_days is known, i.e. once loaded.
+  await waitFor(() => expect(screen.getByText(/held for a 19-day term/)).toBeTruthy());
 }
 
 beforeEach(() => {

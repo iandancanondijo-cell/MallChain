@@ -1,4 +1,8 @@
-.btn-spinner {
+/* Scoped to the shared Button component (it renders `btn ui-btn`). These rules
+   used to target the bare design-system classes, so every hand-written .btn in
+   the app inherited the press/transition/disabled treatment once any route
+   imported this sheet. */
+.ui-btn .btn-spinner {
   display: inline-block;
   width: 13px;
   height: 13px;
@@ -8,7 +12,7 @@
   animation: btn-spin 0.7s linear infinite;
 }
 
-.btn-icon {
+.ui-btn .btn-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -17,7 +21,7 @@
   flex-shrink: 0;
 }
 
-.btn.loading {
+.ui-btn.loading {
   pointer-events: none;
   opacity: 0.7;
 }
@@ -28,28 +32,28 @@
   }
 }
 
-.btn:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
-.btn { transition: all var(--duration-300) var(--ease); }
-.btn:active:not(:disabled) { transform: scale(0.97); }
+.ui-btn:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+.ui-btn { transition: all var(--duration-300) var(--ease); }
+.ui-btn:active:not(:disabled) { transform: scale(0.97); }
 
-.btn-primary:hover:not(:disabled) {
+.ui-btn.btn-primary:hover:not(:disabled) {
   transform: translateY(-2px);
   box-shadow: 0 8px 24px rgba(243, 186, 47, 0.4);
 }
-.btn-ghost:hover:not(:disabled) {
+.ui-btn.btn-ghost:hover:not(:disabled) {
   transform: translateY(-1px);
   box-shadow: 0 4px 12px rgba(243, 186, 47, 0.15);
 }
-.btn-danger:hover:not(:disabled) {
+.ui-btn.btn-danger:hover:not(:disabled) {
   transform: translateY(-1px);
   box-shadow: 0 4px 12px rgba(248, 113, 113, 0.15);
 }
-.btn-success:hover:not(:disabled) {
+.ui-btn.btn-success:hover:not(:disabled) {
   transform: translateY(-1px);
   box-shadow: 0 4px 12px rgba(74, 222, 128, 0.15);
 }
 
-.btn:disabled {
+.ui-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
   transform: none !important;

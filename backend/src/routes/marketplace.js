@@ -28,12 +28,22 @@
 const express = require('express');
 const router = express.Router();
 const escrowController = require('../controllers/marketplaceEscrowController');
+const requireAuth = require('../middleware/requireAuth');
+const { requireVerifiedKyc } = require('../middleware/requireKyc');
 const { rejectNonExecutableTx } = require('../services/chainCapability');
+
+const auth = requireAuth();
+const requireVerifiedTx = requireVerifiedKyc({ transactions: true });
 
 router.use('/catalog', require('./marketplaceCatalog'));
 router.use('/orders', require('./marketplaceOrders'));
 
-router.post('/escrow/broadcast', rejectNonExecutableTx, escrowController.broadcast);
+// The settlement a buyer signs. This route had no session requirement at all —
+// the escrow messages are pre-broadcast rejected today (rejectNonExecutableTx),
+// so nothing depended on it, but a checkout cannot be open to an unverified
+// identity once the module is registered. The account is asked for first so the
+// refusal reads as the identity rule rather than as a chain-capability note.
+router.post('/escrow/broadcast', auth, requireVerifiedTx, rejectNonExecutableTx, escrowController.broadcast);
 router.get('/escrow/:id', escrowController.getEscrow);
 router.get('/escrow', escrowController.listEscrows);
 

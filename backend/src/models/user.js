@@ -55,6 +55,10 @@ const UserSchema = new Schema({
   // resolves it against config.apiBaseUrl. null until the user uploads one.
   avatarUrl: { type: String, default: null },
 
+  // The short self-description shown on a Community profile. Plain text, capped
+  // at 160 characters by PATCH /api/community/me.
+  bio: { type: String, maxlength: 160, default: null },
+
   // The on-chain wallet this account has linked (see POST /api/auth/link-wallet).
   // Wallets are otherwise purely client-side/self-custodied — this is the
   // only place a login identity is associated with an address, needed so

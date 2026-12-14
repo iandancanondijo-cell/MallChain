@@ -107,6 +107,24 @@ export interface ApiResult<T = unknown> {
   serverMessage?: string;
   /** Present when the server answered 429 — the parsed Retry-After header (seconds) plus the failure message, so callers can surface a real countdown instead of a generic error. Requires the backend CORS `exposedHeaders` to include Retry-After. */
   rateLimit?: RateLimitInfo;
+  /**
+   * Present when the server answered 403 `kyc_verification_required` — the
+   * account's published verdict and where the client should send it next. Both
+   * shapes the backend uses are normalised here: the route middleware answers with
+   * `verdict`/`kycStatus`/`message`/`next` at the top level
+   * (backend/src/middleware/requireKyc.js requireVerifiedKyc), while
+   * requireVerifiedWalletOwner throws them inside `details`. Reading them off the
+   * response instead of re-deriving them is what keeps a refusal and the
+   * dashboard banner telling one account the same story.
+   */
+  kyc?: KycRejection;
+}
+
+export interface KycRejection {
+  verdict?: string;
+  kycStatus?: string;
+  message?: string;
+  next?: string;
 }
 
 export interface RateLimitInfo {
@@ -131,8 +149,9 @@ export class RateLimitError extends Error {
 }
 
 /**
- * Global "PIN entry locked" gate. WalletSend sets it when the send routes
- * answer 429 (financialLimiter); <CipherChallengeHost/> consults it so the cipher
+ * Global "cipher entry locked" gate. WalletSend sets it when a route answers 429
+ * (see `limiters.financial` in backend/src/middleware/rateLimiter.js);
+ * <CipherChallengeHost/> consults it so the cipher
  * UI neither opens nor accepts input while the cool-down runs — the user's
  * explicit requirement — and a mistyped-PIN attempt can't be burned against
  * the 3-attempt budget while the real problem is rate limiting.
@@ -410,6 +429,28 @@ class Api {
             message: errorMessage || 'Too many requests. Please try again later.',
           };
         }
+        // 403 kyc_verification_required: carry the verdict through. A refusal that
+        // arrives mid-flow (the account was approved, then revoked, and this tab
+        // cached the approval) has to render the server's own sentence, not the
+        // generic "transaction failed" one.
+        const rawKyc = (json as {
+          verdict?: unknown; kycStatus?: unknown; message?: unknown; next?: unknown;
+          details?: { verdict?: unknown; kycStatus?: unknown; requiresVerification?: boolean };
+        } | null);
+        const kyc: KycRejection | undefined = rawKyc && (
+          errorMessage === 'kyc_verification_required' || rawKyc.details?.requiresVerification === true
+        )
+          ? {
+            verdict: typeof rawKyc.verdict === 'string'
+              ? rawKyc.verdict
+              : typeof rawKyc.details?.verdict === 'string' ? rawKyc.details.verdict : undefined,
+            kycStatus: typeof rawKyc.kycStatus === 'string'
+              ? rawKyc.kycStatus
+              : typeof rawKyc.details?.kycStatus === 'string' ? rawKyc.details.kycStatus : undefined,
+            ...(typeof rawKyc.message === 'string' ? { message: rawKyc.message } : {}),
+            ...(typeof rawKyc.next === 'string' ? { next: rawKyc.next } : {}),
+          }
+          : undefined;
         const errorResult = {
           ok: false,
           code: res.status,
@@ -422,6 +463,7 @@ class Api {
             ? { serverCode: (json as { code: string }).code }
             : {}),
           ...(rateLimit ? { rateLimit } : {}),
+          ...(kyc ? { kyc } : {}),
         };
         
         // Log error for debugging (don't show toast for all errors - let caller decide)
@@ -485,8 +527,8 @@ class Api {
   /**
    * DELETE request helper — same contract as post(), for REST endpoints that
    * expect DELETE. `body` is optional and only sent when given: express.json()
-   * parses a DELETE body fine, and endpoints like DELETE /api/community/posts/:id
-   * carry a moderation reason that has nowhere else to go.
+   * parses a DELETE body fine, for endpoints that carry a reason or note there
+   * because it has nowhere else to go.
    */
   del<T = unknown>(path: string, body?: unknown): Promise<ApiResult<T>> {
     return this.request<T>(path, { method: 'DELETE', body: body === undefined ? undefined : JSON.stringify(body) });

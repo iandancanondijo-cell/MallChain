@@ -1,7 +1,8 @@
 import { useState, type ReactNode } from 'react';
 import { InfoRow } from './Shell';
+import { AppUpdateRow } from './AppUpdateRow';
 import { usePwaState } from '../../../hooks/usePwa';
-import { promptInstall } from '../../../services/pwa';
+import { applyUpdate, checkShellUpdate, promptInstall } from '../../../services/pwa';
 import { platform, type PlatformKind } from '../../../services/platform';
 
 const NATIVE_LABEL: Partial<Record<PlatformKind, string>> = {
@@ -24,7 +25,11 @@ const NATIVE_LABEL: Partial<Record<PlatformKind, string>> = {
 export function AppInstallRows() {
   const pwa = usePwaState();
   const [busy, setBusy] = useState(false);
+  const [shellCheck, setShellCheck] = useState<boolean | null>(null);
   const nativeLabel = NATIVE_LABEL[platform.kind];
+  // The banner can be dismissed and a manual check can find a build the banner never
+  // announced, so the row watches both readings, not only the pushed one.
+  const updateWaiting = pwa.updateReady || shellCheck === true;
 
   let installValue: ReactNode;
   let installNote: string;
@@ -82,6 +87,49 @@ export function AppInstallRows() {
         value={pwa.offlineReady ? 'Ready' : pwa.supported ? 'Preparing' : 'Not available'}
         tone={pwa.offlineReady ? 'ok' : 'muted'}
       />
+      {/*
+        A newer build is normally announced by the banner, which a person can put
+        off. Without this row a dismissed banner leaves no way to take the update
+        until the app is closed and reopened, and no way at all to ask whether one
+        exists. Native shells have no worker of their own, so there is nothing here
+        to reload — AppUpdateRow is the row that means something to them.
+      */}
+      {!platform.native && (
+        <InfoRow
+          label="Web build"
+          note={
+            updateWaiting
+              ? 'a newer version is already downloaded and waiting. Reloading applies it; your sign-in, wallet and settings are stored apart from the app files and stay as they are.'
+              : shellCheck === false
+                ? 'checked just now: this is the version this site is serving.'
+                : 'the app looks for a newer version about every half hour; a build published while the window is closed is applied at the next launch without asking.'
+          }
+          value={
+            updateWaiting
+              ? (
+                <button type="button" className="btn btn-primary btn-sm" onClick={applyUpdate}>
+                  Reload to update
+                </button>
+              )
+              : (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    setShellCheck(await checkShellUpdate());
+                    setBusy(false);
+                  }}
+                >
+                  {busy ? 'Checking…' : 'Check for update'}
+                </button>
+              )
+          }
+          tone={updateWaiting ? 'warn' : 'muted'}
+        />
+      )}
+      <AppUpdateRow />
     </>
   );
 }

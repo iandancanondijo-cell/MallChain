@@ -15,6 +15,10 @@ vi.mock('../../store/store', () => ({
     state: {
       wallet: { address: 'mall1nma8m9jl3e5mscr0rrn93hq43thw7ve6xfee4f' },
       balances: { MALL: 10, MLPTS: 40 },
+      // The swap spends, so the page consults the transaction gate on mount.
+      // kycLevel 2 is the state requireKyc.js and decideTxGate both short-circuit
+      // on, which settles the gate without a network read in this file.
+      user: { id: 'swap-test-user', authed: true, kycLevel: 2 },
     },
     commit: vi.fn(),
   },
@@ -347,10 +351,14 @@ describe('swap — the on-chain market stays honest', () => {
 
     render(<WalletSwap navigate={() => {}} />);
 
-    expect(await screen.findByText('On-chain market (x/dex)')).toBeTruthy();
-    expect(screen.getByText('Pools on chain')).toBeTruthy();
-    expect(screen.getByText('0')).toBeTruthy();
-    expect(screen.getByText('Open')).toBeTruthy();
+    // The panel's heading is on screen from the first paint, so it is not a loaded
+    // signal: the pool count reads "Reading…" and trading "Checking chain…" until
+    // both chain calls answer. Assert on the figures.
+    await waitFor(() => {
+      expect(screen.getByText('Pools on chain')).toBeTruthy();
+      expect(screen.getByText('0')).toBeTruthy();
+      expect(screen.getByText('Open')).toBeTruthy();
+    });
     expect(screen.queryByText(/mlcoin \/ stake/)).toBeNull();
   });
 
@@ -367,7 +375,11 @@ describe('swap — the on-chain market stays honest', () => {
 
     render(<WalletSwap navigate={() => {}} />);
 
-    expect(await screen.findByText('Checking chain…')).toBeTruthy();
+    // "Checking chain…" is what the row says before anything has been read too, so
+    // waiting on it alone proves nothing: wait for the pool count to land, which
+    // shows the section answered, then state that trading stayed unstated.
+    expect(await screen.findByText('0')).toBeTruthy();
+    expect(screen.getByText('Checking chain…')).toBeTruthy();
     expect(screen.queryByText('Open')).toBeNull();
   });
 });

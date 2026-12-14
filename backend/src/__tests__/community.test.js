@@ -25,11 +25,13 @@ const mockAudit = [];
 const mockHidden = new Set();
 const mockSeq = { n: 1 };
 const mockPageSizes = [];
+const mockSettings = new Map();
+const mockBlocks = [];
 let mockAuthors = [];
 
 jest.mock('../models/CommunityPost', () => ({
   create: jest.fn(async (input) => {
-    if (input.text.length > 800) {
+    if (String(input.text || '').length > 800) {
       const err = new Error('Path `text` is longer than the maximum allowed length of `800`.');
       err.name = 'ValidationError';
       throw err;
@@ -37,8 +39,21 @@ jest.mock('../models/CommunityPost', () => ({
     const doc = {
       _id: String(mockSeq.n++).padStart(24, '0'),
       authorId: input.authorId,
-      text: input.text,
+      text: input.text ?? '',
+      parentId: input.parentId ?? null,
+      rootId: input.rootId ?? null,
+      repostOf: input.repostOf ?? null,
+      media: input.media ?? [],
+      hashtags: input.hashtags ?? [],
+      poll: input.poll ?? null,
+      status: input.status ?? 'published',
+      review: input.review ?? null,
+      rewardPoints: input.rewardPoints ?? 0,
       likes: [],
+      bookmarks: [],
+      reposts: [],
+      replyCount: 0,
+      quoteCount: 0,
       removed: false,
       removedBy: null,
       removedReason: null,
@@ -57,12 +72,24 @@ jest.mock('../models/CommunityPost', () => ({
   findById: jest.fn(async (id) => {
     const doc = mockPosts.find((p) => p._id === id);
     if (!doc) return null;
-    const clone = { ...doc };
+    const clone = { ...doc, markModified: () => {} };
     // The clone carries the edits back to the stored row, whatever they are —
-    // removal flags and like lists both go through this one save.
+    // removal flags, like lists, bookmarks and poll votes all go through this
+    // one save.
     clone.save = async () => {
       Object.assign(doc, {
         likes: clone.likes,
+        bookmarks: clone.bookmarks,
+        reposts: clone.reposts,
+        poll: clone.poll,
+        replyCount: clone.replyCount,
+        quoteCount: clone.quoteCount,
+        text: clone.text,
+        media: clone.media,
+        hashtags: clone.hashtags,
+        status: clone.status,
+        review: clone.review,
+        rewardPoints: clone.rewardPoints,
         removed: clone.removed,
         removedBy: clone.removedBy,
         removedReason: clone.removedReason,
@@ -71,6 +98,14 @@ jest.mock('../models/CommunityPost', () => ({
       return doc;
     };
     return clone;
+  }),
+  findOne: jest.fn(async (filter = {}) => {
+    const doc = mockPosts.find((p) => (
+      String(p.authorId) === String(filter.authorId)
+      && String(p.repostOf) === String(filter.repostOf)
+      && (filter.text === undefined || p.text === filter.text)
+    ));
+    return doc ? { ...doc } : null;
   }),
   find: jest.fn((filter = {}) => {
     const chain = {
@@ -85,8 +120,35 @@ jest.mock('../models/CommunityPost', () => ({
         try {
           let rows = mockPosts.filter((p) => {
             if (filter.removed !== undefined && p.removed !== filter.removed) return false;
-            if (filter.authorId !== undefined && String(p.authorId) !== String(filter.authorId)) return false;
+            if (filter.status !== undefined) {
+              const status = p.status || 'published';
+              if (typeof filter.status === 'string' && status !== filter.status) return false;
+              if (filter.status.$nin && filter.status.$nin.includes(status)) return false;
+            }
+            if (filter.authorId !== undefined) {
+              if (typeof filter.authorId === 'object' && filter.authorId.$in) {
+                if (!filter.authorId.$in.map(String).includes(String(p.authorId))) return false;
+              } else if (typeof filter.authorId === 'object' && filter.authorId.$nin) {
+                if (filter.authorId.$nin.map(String).includes(String(p.authorId))) return false;
+              } else if (String(p.authorId) !== String(filter.authorId)) {
+                return false;
+              }
+            }
+            if (filter['review.endsAt'] && filter['review.endsAt'].$lte) {
+              const endsAt = p.review?.endsAt ? new Date(p.review.endsAt) : null;
+              if (!endsAt || endsAt > filter['review.endsAt'].$lte) return false;
+            }
             if (filter.createdAt && filter.createdAt.$lt && !(p.createdAt < filter.createdAt.$lt)) return false;
+            if (filter.parentId !== undefined) {
+              if (filter.parentId === null) {
+                if (p.parentId) return false;
+              } else if (String(p.parentId) !== String(filter.parentId)) {
+                return false;
+              }
+            }
+            if (filter._id && filter._id.$in) {
+              if (!filter._id.$in.map(String).includes(String(p._id))) return false;
+            }
             return true;
           });
           rows = [...rows].sort((a, b) => b.createdAt - a.createdAt);
@@ -99,17 +161,173 @@ jest.mock('../models/CommunityPost', () => ({
     };
     return chain;
   }),
+  updateOne: jest.fn(async (filter, update) => {
+    const doc = mockPosts.find((p) => String(p._id) === String(filter._id));
+    if (doc && update.$inc) {
+      for (const [key, value] of Object.entries(update.$inc)) {
+        doc[key] = Number(doc[key] || 0) + value;
+      }
+    }
+    return { acknowledged: true, modifiedCount: doc ? 1 : 0 };
+  }),
+  deleteOne: jest.fn(async (filter) => {
+    const index = mockPosts.findIndex((p) => String(p._id) === String(filter._id));
+    if (index >= 0) mockPosts.splice(index, 1);
+    return { deletedCount: index >= 0 ? 1 : 0 };
+  }),
   updateMany: jest.fn(async (filter, update) => {
     const rows = mockPosts.filter((p) => String(p.authorId) === String(filter.authorId));
     rows.forEach((p) => Object.assign(p, update.$set));
     return { modifiedCount: rows.length };
   }),
+  countDocuments: jest.fn(async (filter = {}) => mockPosts.filter((p) => (
+    (filter.removed === undefined || p.removed === filter.removed)
+    && (filter.parentId === undefined || String(p.parentId) === String(filter.parentId))
+    && (filter.authorId === undefined || String(p.authorId) === String(filter.authorId))
+  )).length),
+  aggregate: jest.fn(async () => []),
+}));
+
+// Tips have their own suite; the feed only asks this model for the viewer's own
+// totals, so an empty answer is the honest default here.
+jest.mock('../models/CommunityTip', () => ({
+  aggregate: jest.fn(async () => []),
+}));
+
+jest.mock('../models/CommunityFollow', () => ({
+  find: jest.fn(() => ({
+    select: () => ({ lean: () => Promise.resolve([]) }),
+  })),
+  findOne: jest.fn(async () => null),
+  create: jest.fn(async (input) => ({ ...input })),
+  deleteOne: jest.fn(async () => ({ deletedCount: 1 })),
+  deleteMany: jest.fn(async () => ({ deletedCount: 2 })),
+  countDocuments: jest.fn(async () => 0),
+  exists: jest.fn(async () => false),
+  aggregate: jest.fn(async () => []),
+}));
+
+jest.mock('../models/CommunityBlock', () => ({
+  find: jest.fn((filter = {}) => {
+    const chain = {
+      _limit: null,
+      select: () => chain,
+      sort: () => chain,
+      limit: (max) => { chain._limit = max; return chain; },
+      lean: () => {
+        let rows = mockBlocks.slice();
+        if (filter.$or) {
+          rows = rows.filter((row) => filter.$or.some((cond) => (
+            Object.entries(cond).every(([key, value]) => String(row[key]) === String(value))
+          )));
+        } else if (filter.blockerId !== undefined) {
+          rows = rows.filter((row) => String(row.blockerId) === String(filter.blockerId));
+        }
+        return Promise.resolve(rows.map((row) => ({ ...row })));
+      },
+    };
+    return chain;
+  }),
+  findOne: jest.fn(async (filter) => (
+    mockBlocks.find((row) => String(row.blockerId) === String(filter.blockerId)
+      && String(row.blockedId) === String(filter.blockedId)) || null
+  )),
+  exists: jest.fn(async (filter) => {
+    if (filter.$or) {
+      return mockBlocks.some((row) => filter.$or.some((cond) => (
+        Object.entries(cond).every(([key, value]) => String(row[key]) === String(value))
+      ))) || null;
+    }
+    return mockBlocks.some((row) => Object.entries(filter).every(([key, value]) => (
+      String(row[key]) === String(value)
+    ))) || null;
+  }),
+  create: jest.fn(async (input) => {
+    const row = {
+      _id: String(mockSeq.n++).padStart(24, '0'),
+      blockerId: String(input.blockerId),
+      blockedId: String(input.blockedId),
+      createdAt: new Date(),
+    };
+    mockBlocks.push(row);
+    return row;
+  }),
+  deleteOne: jest.fn(async (filter) => {
+    const index = mockBlocks.findIndex((row) => String(row._id) === String(filter._id));
+    if (index >= 0) mockBlocks.splice(index, 1);
+    return { deletedCount: index >= 0 ? 1 : 0 };
+  }),
+}));
+
+jest.mock('../models/UserSettings', () => ({
+  findOne: jest.fn((filter = {}) => {
+    const chain = {
+      select: () => chain,
+      lean: () => Promise.resolve(mockSettings.get(String(filter.userId)) || null),
+    };
+    return chain;
+  }),
+  findOneAndUpdate: jest.fn(async (filter, update) => {
+    const key = String(filter.userId);
+    const current = mockSettings.get(key) || {
+      userId: key,
+      privacy: { showBalance: false, balanceHiddenFrom: [] },
+    };
+    for (const [path, value] of Object.entries(update.$set || {})) {
+      const [root, field] = path.split('.');
+      current[root] = { ...(current[root] || {}), [field]: value };
+    }
+    mockSettings.set(key, current);
+    return current;
+  }),
+}));
+
+jest.mock('../models/CommunityEvent', () => ({
+  create: jest.fn(async (input) => ({ ...input })),
+  find: jest.fn(() => ({
+    sort: () => ({ limit: () => ({ lean: () => Promise.resolve([]) }) }),
+  })),
+  countDocuments: jest.fn(async () => 0),
+  updateMany: jest.fn(async () => ({ modifiedCount: 0 })),
 }));
 
 jest.mock('../models/user', () => ({
-  find: jest.fn(() => ({
-    select: () => ({ lean: () => Promise.resolve(mockAuthors) }),
-  })),
+  find: jest.fn((filter = {}) => {
+    const chain = {
+      _limit: null,
+      select: () => chain,
+      sort: () => chain,
+      limit: (max) => { chain._limit = max; return chain; },
+      lean: () => chain,
+      then: (resolve) => {
+        let rows = mockAuthors.filter((author) => {
+          if (!filter || !filter._id) return true;
+          if (filter._id.$in) return filter._id.$in.map(String).includes(String(author._id));
+          if (filter._id.$nin) return !filter._id.$nin.map(String).includes(String(author._id));
+          return String(author._id) === String(filter._id);
+        });
+        if (chain._limit) rows = rows.slice(0, chain._limit);
+        resolve(rows.map((author) => ({ ...author })));
+      },
+    };
+    return chain;
+  }),
+  findById: jest.fn((id) => {
+    const user = mockAuthors.find((author) => String(author._id) === String(id)) || null;
+    const clone = user ? { ...user } : null;
+    if (clone) clone.save = async () => Object.assign(user, clone);
+    return {
+      select: () => ({
+        lean: () => Promise.resolve(user ? { ...user } : null),
+        then: (resolve) => resolve(clone),
+      }),
+      lean: () => Promise.resolve(user ? { ...user } : null),
+      then: (resolve) => resolve(clone),
+    };
+  }),
+  // The real model decrypts encrypted PII at read time; these fixtures are plain.
+  decryptUserPii: jest.fn((user) => user),
+  exists: jest.fn(async () => true),
 }));
 
 jest.mock('../models/Conversation', () => ({
@@ -135,6 +353,26 @@ jest.mock('../services/auditChainService', () => ({
   }),
 }));
 
+// The review service's notification and the reward pipeline have their own
+// suites; here they must simply not reach a database.
+jest.mock('../services/notify', () => ({ notify: jest.fn(async () => {}) }));
+
+jest.mock('../services/communityRewards', () => ({
+  RATES: { like: 0.02, reply: 0.1, repost: 0.1, quote: 0.15 },
+  PER_POST_CAP: 2,
+  DAILY_CAP: 10,
+  award: jest.fn(async () => null),
+}));
+
+jest.mock('../services/mallcoinService', () => ({
+  getWalletBalance: jest.fn(async (address) => ({
+    address,
+    balance: '5000000',
+    balanceDisplay: 5,
+    exists: true,
+  })),
+}));
+
 jest.mock('../middleware/auth', () => {
   const auth = (req, res, next) => {
     const id = req.headers['x-test-user'];
@@ -146,10 +384,14 @@ jest.mock('../middleware/auth', () => {
 });
 
 const CommunityPost = require('../models/CommunityPost');
+const CommunityFollow = require('../models/CommunityFollow');
+const User = require('../models/user');
 const Conversation = require('../models/Conversation');
 const Message = require('../models/Message');
 const routes = require('../routes/community');
 const feed = require('../services/communityFeed');
+const presence = require('../services/communityPresence');
+const { notify } = require('../services/notify');
 const { createUserLimiter } = jest.requireActual('../middleware/rateLimiter');
 
 function app() {
@@ -168,8 +410,16 @@ function captureSocket() {
   return sent;
 }
 
-function post(text, who) {
-  return request(app()).post('/api/community/posts').set('x-test-user', who).send({ text });
+function post(text, who, { role } = {}) {
+  const req = request(app()).post('/api/community/posts').set('x-test-user', who);
+  if (role) req.set('x-test-role', role);
+  return req.send({ text });
+}
+
+// A moderator's post skips the review queue, which is how the tests that are
+// about publication rather than about the queue itself stay focused.
+function postLive(text, who) {
+  return post(text, who, { role: 'admin' });
 }
 
 beforeEach(() => {
@@ -178,6 +428,9 @@ beforeEach(() => {
   mockSeq.n = 1;
   mockPageSizes.length = 0;
   mockHidden.clear();
+  mockSettings.clear();
+  mockBlocks.length = 0;
+  presence.reset();
   mockAuthors = [
     { _id: 'userA', username: 'ada', name: 'Ada Lovelace', avatarUrl: '/uploads/avatars/ada.png' },
     { _id: 'userB', username: 'grace', name: 'Grace Hopper', avatarUrl: null },
@@ -220,7 +473,11 @@ describe('GET /api/community/posts — one list for every member', () => {
 
     const huge = await request(app()).get('/api/community/posts?limit=100000').set('x-test-user', 'userA');
     expect(huge.status).toBe(200);
-    expect(CommunityPost.find).toHaveBeenLastCalledWith({ removed: false });
+    expect(CommunityPost.find).toHaveBeenLastCalledWith({
+      removed: false,
+      status: { $nin: ['pending', 'rejected'] },
+      parentId: null,
+    });
 
     const negative = await request(app()).get('/api/community/posts?limit=-5').set('x-test-user', 'userA');
     expect(negative.status).toBe(200);
@@ -278,14 +535,18 @@ describe('author identity in the read model', () => {
     const res = await request(app()).get('/api/community/posts').set('x-test-user', 'userB');
     const row = res.body.posts[0];
     // The DM vocabulary this surface left behind stays out: no `mine`, no
-    // `from`, no recipient, no read receipt. `liked`/`likes` are the reader's
-    // own mark on a number everyone shares — the one per-viewer field there is.
+    // `from`, no recipient, no read receipt. `liked`/`bookmarked`/`reposted`
+    // are the reader's own marks on numbers everyone shares — the per-viewer
+    // fields there are — plus the thread and poll structure the timeline needs.
     expect(row).not.toHaveProperty('mine');
     expect(row).not.toHaveProperty('from');
     expect(row).not.toHaveProperty('recipient');
     expect(row).not.toHaveProperty('readBy');
     expect(Object.keys(row).sort()).toEqual([
-      'author', 'authorId', 'avatarUrl', 'deleted', 'id', 'liked', 'likes', 'text', 'ts',
+      'author', 'authorId', 'avatarUrl', 'bookmarked', 'deleted', 'hashtags', 'id',
+      'kind', 'liked', 'likes', 'media', 'parentId', 'poll', 'quotes', 'replies',
+      'repostOf', 'reposted', 'reposts', 'review', 'rewardPoints', 'rootId',
+      'status', 'text', 'tips', 'ts', 'username',
     ]);
   });
 });
@@ -371,7 +632,7 @@ describe('POST /api/community/posts — say something to everyone', () => {
   // shared author would trip the 6-per-minute cap in an unrelated later test.
   test('the response body and the broadcast are the identical object', async () => {
     const sent = captureSocket();
-    const res = await post('first', 'firstPoster');
+    const res = await postLive('first', 'firstPoster');
 
     expect(res.status).toBe(201);
     // JSON is the comparison the wire actually makes: the route hands socket.io
@@ -512,7 +773,7 @@ describe('the per-account posting limit', () => {
 describe('DELETE /api/community/posts/:id — withdrawal and moderation', () => {
   test('the author withdraws their own post without owing a reason', async () => {
     const sent = captureSocket();
-    const created = await post('take it back', 'withdrawingAuthor');
+    const created = await postLive('take it back', 'withdrawingAuthor');
     const id = created.body.post.id;
 
     const res = await request(app())
@@ -613,5 +874,343 @@ describe('the private inbox stays private', () => {
     expect(Conversation.countDocuments).not.toHaveBeenCalled();
     expect(Message.find).not.toHaveBeenCalled();
     expect(Message.countDocuments).not.toHaveBeenCalled();
+  });
+});
+
+describe('GET /api/community/suggested — people, not placeholders', () => {
+  const User = require('../models/user');
+  const CommunityFollow = require('../models/CommunityFollow');
+
+  function namedChain(rows) {
+    const chain = {
+      sort: () => chain,
+      limit: () => chain,
+      select: () => chain,
+      lean: () => Promise.resolve(rows),
+    };
+    return chain;
+  }
+
+  test('skips an identity-less row and names the real account beside it', async () => {
+    CommunityFollow.aggregate.mockResolvedValueOnce([
+      { _id: 'walletShell', followers: 3 },
+      { _id: 'userA', followers: 1 },
+    ]);
+    User.find.mockReturnValueOnce(namedChain([
+      { _id: 'walletShell', username: null, name: null },
+      { _id: 'userA', username: 'ada', name: 'Ada Lovelace' },
+    ]));
+
+    const res = await request(app()).get('/api/community/suggested').set('x-test-user', 'viewer');
+
+    expect(res.status).toBe(200);
+    expect(res.body.users).toHaveLength(1);
+    expect(res.body.users[0]).toMatchObject({ id: 'userA', name: 'ada', followers: 1 });
+    expect(res.body.users.some((user) => user.name === 'Member')).toBe(false);
+  });
+
+  test('falls back to the newest named accounts when the graph is empty', async () => {
+    CommunityFollow.aggregate.mockResolvedValueOnce([]);
+    User.find.mockReturnValueOnce(namedChain([
+      { _id: 'userB', username: 'grace', name: 'Grace Hopper' },
+      { _id: 'userC', username: null, name: '  Regan Omondi  ' },
+      { _id: 'walletShell', username: null, name: null },
+    ]));
+
+    const res = await request(app()).get('/api/community/suggested').set('x-test-user', 'viewer');
+
+    expect(res.status).toBe(200);
+    expect(res.body.users.map((user) => user.name)).toEqual(['grace', 'Regan Omondi']);
+  });
+});
+
+// Real Mongo-shaped ids: blocks and presence only engage for usable ids, and
+// these cases are about the gates actually running rather than being skipped.
+const AUTHOR = 'aaaaaaaaaaaaaaaaaaaaaaaa';
+const VIEWER = 'bbbbbbbbbbbbbbbbbbbbbbbb';
+const THIRD = 'cccccccccccccccccccccccc';
+
+function pendingPost(authorId, text = 'under review', endsInMs = 10 * 60 * 1000) {
+  return CommunityPost.create({
+    authorId,
+    text,
+    status: 'pending',
+    review: { endsAt: new Date(Date.now() + endsInMs), agree: [], disagree: [] },
+  });
+}
+
+function vote(postId, who, choice) {
+  return request(app())
+    .post(`/api/community/posts/${postId}/community-vote`)
+    .set('x-test-user', who)
+    .send({ vote: choice });
+}
+
+describe('the pre-publication review window', () => {
+  test('a new top-level post waits for the room instead of entering the stream', async () => {
+    const res = await post('a thought for the room', AUTHOR);
+
+    expect(res.status).toBe(201);
+    expect(res.body.post).toMatchObject({ status: 'pending', kind: 'post' });
+    expect(res.body.review).toMatchObject({ needed: 2 });
+    expect(res.body.post.review).toMatchObject({ agree: 0, disagree: 0, myVote: null });
+
+    const stream = await request(app()).get('/api/community/posts').set('x-test-user', VIEWER);
+    expect(stream.body.posts).toEqual([]);
+  });
+
+  test('the author sees their own pending posts; the room sees the queue', async () => {
+    const mine = await pendingPost(AUTHOR, 'mine');
+    await pendingPost(THIRD, 'theirs');
+
+    const own = await request(app()).get('/api/community/pending').set('x-test-user', AUTHOR);
+    expect(own.body.posts.map((row) => row.id)).toEqual([mine._id]);
+
+    const queue = await request(app()).get('/api/community/review').set('x-test-user', AUTHOR);
+    expect(queue.body.posts.map((row) => row.text)).toEqual(['theirs']);
+  });
+
+  test('only an account with a live socket may vote', async () => {
+    const row = await pendingPost(AUTHOR);
+
+    const offline = await vote(row._id, VIEWER, 'agree');
+    expect(offline.status).toBe(403);
+    expect(offline.body.code).toBe('online_only');
+
+    presence.add(VIEWER, 'socket-1');
+    const online = await vote(row._id, VIEWER, 'agree');
+    expect(online.status).toBe(200);
+    expect(online.body).toMatchObject({ agree: 1, disagree: 0, status: 'pending' });
+  });
+
+  test('the author cannot vote on their own window', async () => {
+    presence.add(AUTHOR, 'socket-author');
+    const row = await pendingPost(AUTHOR);
+
+    const res = await vote(row._id, AUTHOR, 'agree');
+    expect(res.status).toBe(403);
+    expect(res.body.error).toBe('You cannot vote on your own post');
+  });
+
+  test('a majority of agrees publishes at once and tells the author', async () => {
+    presence.add(VIEWER, 'socket-1');
+    presence.add(THIRD, 'socket-2');
+    const row = await pendingPost(AUTHOR);
+
+    const first = await vote(row._id, VIEWER, 'agree');
+    expect(first.body.status).toBe('pending');
+
+    const second = await vote(row._id, THIRD, 'agree');
+    expect(second.body).toMatchObject({ status: 'published', agree: 2, needed: 2 });
+
+    const stream = await request(app()).get('/api/community/posts').set('x-test-user', THIRD);
+    expect(stream.body.posts.map((row2) => row2.id)).toEqual([row._id]);
+    expect(notify).toHaveBeenCalledWith(AUTHOR, expect.objectContaining({
+      kind: 'system',
+      title: 'Your post is live',
+    }));
+  });
+
+  test('a majority of disagrees rejects it and the author is told the room voted it down', async () => {
+    presence.add(VIEWER, 'socket-1');
+    presence.add(THIRD, 'socket-2');
+    const row = await pendingPost(AUTHOR);
+
+    await vote(row._id, VIEWER, 'disagree');
+    const second = await vote(row._id, THIRD, 'disagree');
+
+    expect(second.body).toMatchObject({ status: 'rejected', disagree: 2 });
+    const stream = await request(app()).get('/api/community/posts').set('x-test-user', THIRD);
+    expect(stream.body.posts).toEqual([]);
+    expect(notify).toHaveBeenCalledWith(AUTHOR, expect.objectContaining({
+      title: 'The community voted against your post',
+    }));
+  });
+
+  test('a window that closes undecided is rejected rather than published silently', async () => {
+    presence.add(VIEWER, 'socket-1');
+    const row = await pendingPost(AUTHOR, 'ran out', -1000);
+
+    const res = await vote(row._id, VIEWER, 'agree');
+    expect(res.status).toBe(409);
+    expect(mockPosts.find((p) => p._id === row._id).status).toBe('rejected');
+  });
+
+  test('replies and quotes skip the queue; moderators do too', async () => {
+    const root = await CommunityPost.create({ authorId: AUTHOR, text: 'root' });
+    const reply = await request(app())
+      .post('/api/community/posts')
+      .set('x-test-user', VIEWER)
+      .send({ text: 'a reply', parentId: root._id });
+    expect(reply.status).toBe(201);
+    expect(reply.body.post.status).toBe('published');
+    expect(reply.body.review).toBeNull();
+
+    const announcement = await postLive('announcement', THIRD);
+    expect(announcement.body.post.status).toBe('published');
+    expect(announcement.body.review).toBeNull();
+  });
+});
+
+describe('blocking', () => {
+  test('a block hides the pair from each other in the stream and severs the connection', async () => {
+    mockAuthors = [
+      { _id: AUTHOR, username: 'ada', name: 'Ada', avatarUrl: null },
+      { _id: VIEWER, username: 'grace', name: 'Grace', avatarUrl: null },
+      { _id: THIRD, username: 'linus', name: 'Linus', avatarUrl: null },
+    ];
+    await CommunityPost.create({ authorId: AUTHOR, text: 'from ada' });
+
+    const on = await request(app()).post(`/api/community/users/${AUTHOR}/block`).set('x-test-user', VIEWER);
+    expect(on.body).toEqual({ success: true, blocked: true });
+    expect(CommunityFollow.deleteMany).toHaveBeenCalled();
+
+    const hidden = await request(app()).get('/api/community/posts').set('x-test-user', VIEWER);
+    expect(hidden.body.posts).toEqual([]);
+    const unaffected = await request(app()).get('/api/community/posts').set('x-test-user', THIRD);
+    expect(unaffected.body.posts.map((row) => row.text)).toEqual(['from ada']);
+
+    const profile = await request(app()).get(`/api/community/users/${AUTHOR}`).set('x-test-user', VIEWER);
+    expect(profile.body.user).toMatchObject({ isBlocked: true, balance: null });
+
+    const off = await request(app()).post(`/api/community/users/${AUTHOR}/block`).set('x-test-user', VIEWER);
+    expect(off.body).toEqual({ success: true, blocked: false });
+    const restored = await request(app()).get('/api/community/posts').set('x-test-user', VIEWER);
+    expect(restored.body.posts.map((row) => row.text)).toEqual(['from ada']);
+  });
+
+  test('a blocked account cannot vote on the blocker\'s pending post, even while online', async () => {
+    mockBlocks.push({ _id: 'block-1', blockerId: AUTHOR, blockedId: VIEWER, createdAt: new Date() });
+    presence.add(VIEWER, 'socket-1');
+    const row = await pendingPost(AUTHOR);
+
+    const res = await vote(row._id, VIEWER, 'agree');
+    expect(res.status).toBe(404);
+  });
+
+  test('the block list names who the viewer blocked, and self/invalid targets are refused', async () => {
+    mockAuthors = [{ _id: AUTHOR, username: 'ada', name: 'Ada', avatarUrl: null }];
+    await request(app()).post(`/api/community/users/${AUTHOR}/block`).set('x-test-user', VIEWER);
+
+    const list = await request(app()).get('/api/community/blocks').set('x-test-user', VIEWER);
+    expect(list.body.users).toEqual([
+      expect.objectContaining({ id: AUTHOR, name: 'ada' }),
+    ]);
+
+    expect((await request(app()).post(`/api/community/users/${VIEWER}/block`).set('x-test-user', VIEWER)).status).toBe(400);
+    expect((await request(app()).post('/api/community/users/not-an-id/block').set('x-test-user', VIEWER)).status).toBe(400);
+  });
+});
+
+describe('balance sharing', () => {
+  beforeEach(() => {
+    mockAuthors = [{
+      _id: AUTHOR,
+      username: 'ada',
+      name: 'Ada',
+      avatarUrl: null,
+      mlpts_balance: 12.5,
+      walletAddress: 'mall1testwalletaddressxxxxxxxxxxxxxxxxxxxxxxx',
+    }];
+  });
+
+  const profileAs = (viewer) => request(app()).get(`/api/community/users/${AUTHOR}`).set('x-test-user', viewer);
+
+  test('a connection sees the balance when the account opted in', async () => {
+    mockSettings.set(AUTHOR, { userId: AUTHOR, privacy: { showBalance: true, balanceHiddenFrom: [] } });
+    CommunityFollow.exists.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+
+    const res = await profileAs(VIEWER);
+    expect(res.body.user).toMatchObject({
+      sharesBalance: true,
+      connection: true,
+      balance: { mlpts: 12.5, mlcns: 5 },
+    });
+  });
+
+  test('opting in is not enough without a connection, and a per-person opt-out wins', async () => {
+    mockSettings.set(AUTHOR, { userId: AUTHOR, privacy: { showBalance: true, balanceHiddenFrom: [] } });
+
+    const stranger = await profileAs(VIEWER);
+    expect(stranger.body.user.balance).toBeNull();
+
+    CommunityFollow.exists.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    mockSettings.set(AUTHOR, { userId: AUTHOR, privacy: { showBalance: true, balanceHiddenFrom: [VIEWER] } });
+    const excluded = await profileAs(VIEWER);
+    expect(excluded.body.user.balance).toBeNull();
+  });
+
+  test('the switch off keeps the balance private even from a connection', async () => {
+    mockSettings.set(AUTHOR, { userId: AUTHOR, privacy: { showBalance: false, balanceHiddenFrom: [] } });
+    CommunityFollow.exists.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+
+    const res = await profileAs(VIEWER);
+    expect(res.body.user).toMatchObject({ sharesBalance: false, balance: null });
+  });
+
+  test('the owner always sees their own balance', async () => {
+    mockSettings.set(AUTHOR, { userId: AUTHOR, privacy: { showBalance: false, balanceHiddenFrom: [] } });
+
+    const res = await profileAs(AUTHOR);
+    expect(res.body.user).toMatchObject({ isSelf: true, balance: { mlpts: 12.5, mlcns: 5 } });
+  });
+
+  test('the sharing switch and its per-person list are written from one endpoint', async () => {
+    mockAuthors = [...mockAuthors, { _id: VIEWER, username: 'grace', name: 'Grace', avatarUrl: null }];
+    const put = await request(app())
+      .put('/api/community/me/balance-sharing')
+      .set('x-test-user', AUTHOR)
+      .send({ enabled: true, hiddenFrom: [VIEWER, 'not-an-id'] });
+    expect(put.body).toMatchObject({ enabled: true, hiddenFrom: [VIEWER] });
+
+    const get = await request(app()).get('/api/community/me/balance-sharing').set('x-test-user', AUTHOR);
+    expect(get.body.enabled).toBe(true);
+  });
+});
+
+describe('profile details and registration import', () => {
+  beforeEach(() => {
+    mockAuthors = [{
+      _id: AUTHOR,
+      username: 'ada',
+      name: 'Ada Lovelace',
+      avatarUrl: '/uploads/avatars/ada.png',
+      bio: null,
+      createdAt: new Date('2026-01-02T00:00:00Z'),
+    }];
+  });
+
+  test('name, username and bio are edited together and validated', async () => {
+    User.exists.mockResolvedValueOnce(false);
+    const res = await request(app())
+      .patch('/api/community/me')
+      .set('x-test-user', AUTHOR)
+      .send({ bio: 'Countess of computing', name: 'Ada L.', username: 'Ada_New' });
+
+    expect(res.body).toEqual({
+      success: true,
+      bio: 'Countess of computing',
+      name: 'Ada L.',
+      username: 'ada_new',
+    });
+
+    const bad = await request(app())
+      .patch('/api/community/me')
+      .set('x-test-user', AUTHOR)
+      .send({ username: 'no spaces allowed' });
+    expect(bad.status).toBe(400);
+  });
+
+  test('the account endpoint offers exactly the fields a profile may import', async () => {
+    const res = await request(app()).get('/api/community/me/account').set('x-test-user', AUTHOR);
+
+    expect(res.body.account).toMatchObject({
+      name: 'Ada Lovelace',
+      username: 'ada',
+      avatarUrl: '/uploads/avatars/ada.png',
+      bio: null,
+    });
+    // Encrypted PII is not a social profile field.
+    expect(Object.keys(res.body.account).sort()).toEqual(['avatarUrl', 'bio', 'joinedAt', 'name', 'username']);
   });
 });

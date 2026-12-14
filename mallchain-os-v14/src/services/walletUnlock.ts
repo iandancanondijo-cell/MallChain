@@ -76,7 +76,10 @@ export function isWalletUnlocked(): boolean {
  */
 export async function unlockWalletSession(): Promise<boolean> {
   if (isWalletUnlocked()) return true;
-  const mnemonic = await requestMnemonic();
+  // `view`: opening the wallet surface shows balances and what was received,
+  // which stays reachable on an unverified account — the identity rule is on
+  // spending, and each spending action gates itself.
+  const mnemonic = await requestMnemonic({ purpose: 'view' });
   if (!mnemonic) return false;
   const binding = currentBinding();
   if (!binding) return false;

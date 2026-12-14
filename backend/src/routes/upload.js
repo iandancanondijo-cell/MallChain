@@ -29,6 +29,8 @@ const uploadDirs = {
   products: path.join(__dirname, '..', '..', 'uploads', 'products'),
   courses: path.join(__dirname, '..', '..', 'uploads', 'courses'),
   store: path.join(__dirname, '..', '..', 'uploads', 'store'),
+  community: path.join(__dirname, '..', '..', 'uploads', 'community'),
+  messages: path.join(__dirname, '..', '..', 'uploads', 'messages'),
 };
 
 Object.values(uploadDirs).forEach(dir => {
@@ -136,6 +138,56 @@ const uploadProductImages = multer({
   },
 });
 
+// Community post/poll media. GIFs are allowed here and nowhere else: a timeline
+// image is a picture someone shares, not a document or a product shot.
+const communityStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => cb(null, uploadDirs.community),
+  filename: (req, file, cb) => {
+    const userId = req.user?._id || 'unknown';
+    cb(null, `${userId}-${Date.now()}-${sanitizeFilename(file.originalname)}`);
+  },
+});
+
+const uploadCommunityImage = multer({
+  storage: communityStorage,
+  limits: { fileSize: 8 * 1024 * 1024 }, // 8MB
+  fileFilter: (_req, file, cb) => {
+    const allowed = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+    if (!allowed.includes(file.mimetype)) {
+      return cb(Object.assign(
+        new Error('Only JPG, PNG, WebP, or GIF files are accepted'),
+        { code: 'UPLOAD_MIMETYPE' },
+      ));
+    }
+    cb(null, true);
+  },
+});
+
+// Direct-message images. A DM is private, so this is its own directory:
+// routes/messaging.js only accepts attachment URLs under /uploads/messages/.
+const messageStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => cb(null, uploadDirs.messages),
+  filename: (req, file, cb) => {
+    const userId = req.user?._id || 'unknown';
+    cb(null, `${userId}-${Date.now()}-${sanitizeFilename(file.originalname)}`);
+  },
+});
+
+const uploadMessageImage = multer({
+  storage: messageStorage,
+  limits: { fileSize: 8 * 1024 * 1024 }, // 8MB
+  fileFilter: (_req, file, cb) => {
+    const allowed = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+    if (!allowed.includes(file.mimetype)) {
+      return cb(Object.assign(
+        new Error('Only JPG, PNG, WebP, or GIF files are accepted'),
+        { code: 'UPLOAD_MIMETYPE' },
+      ));
+    }
+    cb(null, true);
+  },
+});
+
 // ============================================================================
 // ROUTES
 // ============================================================================
@@ -219,6 +271,54 @@ router.post(
       ok: true,
       files: urls,
       count: urls.length,
+    });
+  }
+);
+
+/**
+ * POST /api/upload/community
+ * Upload one image for a Community post or poll.
+ * Authentication: Required
+ *
+ * The route exists as its own mount point because routes/community.js accepts
+ * media only under /uploads/community/: the reply is the URL a post may carry.
+ */
+router.post(
+  '/community',
+  auth,
+  limiters.standard,
+  uploadCommunityImage.single('file'),
+  multerErrors('Image', 8),
+  (req, res) => {
+    if (!req.file) return res.status(400).json({ error: 'No file provided' });
+    res.json({
+      url: `/uploads/community/${req.file.filename}`,
+      filename: req.file.filename,
+      size: req.file.size,
+    });
+  }
+);
+
+/**
+ * POST /api/upload/message
+ * Upload one image to attach to a direct message.
+ * Authentication: Required
+ *
+ * Its own mount point for the same reason as /community: routes/messaging.js
+ * accepts attachment URLs only under /uploads/messages/.
+ */
+router.post(
+  '/message',
+  auth,
+  limiters.standard,
+  uploadMessageImage.single('file'),
+  multerErrors('Image', 8),
+  (req, res) => {
+    if (!req.file) return res.status(400).json({ error: 'No file provided' });
+    res.json({
+      url: `/uploads/messages/${req.file.filename}`,
+      name: req.file.originalname,
+      size: req.file.size,
     });
   }
 );

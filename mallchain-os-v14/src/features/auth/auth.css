@@ -722,7 +722,7 @@
   }
 
   .auth-root .switch-icon {
-    height: 40px;
+    height: 44px;
   }
 
   .auth-root .chkcard {
@@ -731,6 +731,21 @@
   }
 
   .auth-root .row { font-size: 13px; }
+
+  /* The sign-in label is a whole control (its checkbox is 18px), and the two
+     links are the only way out of a failed login, so they get the touch floor.
+     The links pad and un-pad themselves so the row height and the sentence
+     flow stay exactly as they were. */
+  .auth-root .chk { min-height: 44px; }
+
+  .auth-root .row a,
+  .auth-root .alt a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 0 6px;
+    margin: 0 -6px;
+  }
 
   .auth-root .auth-brand { left: 12px; top: 12px; gap: 10px; }
 

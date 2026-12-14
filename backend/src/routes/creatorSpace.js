@@ -6,6 +6,7 @@ const User = require('../models/user')
 const Campaign = require('../models/Campaign')
 const WalletTransaction = require('../models/WalletTransaction')
 const auth = require('../middleware/auth')
+const { requireVerifiedKyc } = require('../middleware/requireKyc')
 const logger = require('../utils/logger')
 const { syncMallPointAccount } = require('../services/mallpointsService')
 
@@ -24,8 +25,12 @@ function creatorAuth(req, res, next) {
 // Separate from Mines (which is for mining/social tasks)
 // Creators spend Mallpoints to create content campaigns
 
+// Creating a campaign escrows budget_mlpts out of the creator's balance, which
+// is a move of value and therefore needs a verified identity in front of it.
+const requireVerifiedTx = requireVerifiedKyc({ transactions: true })
+
 // POST /api/creator-space/campaigns/create - create a content campaign
-router.post('/campaigns/create', creatorAuth, async (req, res) => {
+router.post('/campaigns/create', creatorAuth, requireVerifiedTx, async (req, res) => {
   const session = await mongoose.startSession()
 
   try {

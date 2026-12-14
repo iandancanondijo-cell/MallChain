@@ -49,6 +49,17 @@ jest.mock('../models/user', () => ({
   decryptUserPii: (u) => u || {},
 }));
 
+// The transaction gate reads a KYC document whenever kycLevel < 2. Doubled to
+// "nothing submitted" so an unverified fixture answers 403 rather than the
+// 503 an unreachable database would produce.
+jest.mock('../models/kyc', () => ({
+  findOne: jest.fn(() => ({
+    select: jest.fn(() => ({
+      sort: jest.fn(() => ({ lean: jest.fn().mockResolvedValue(null) })),
+    })),
+  })),
+}));
+
 jest.mock('../middleware/rateLimiter', () => ({
   limiters: {
     lenient: (_req, _res, next) => next(),
@@ -162,7 +173,11 @@ function releaseTx(overrides = {}) {
 }
 
 function buildApp(user = { _id: 'user-1', walletAddress: BUYER, role: 'user' }) {
-  mockState.user = user;
+  // kycLevel: 2 satisfies the transaction gate POST / now runs before the
+  // handler (middleware/requireKyc.js short-circuits on it, so no KYC read is
+  // needed). The tests below are about receipt shape, not identity, so they all
+  // start verified; a caller passes kycLevel explicitly to exercise the gate.
+  mockState.user = { kycLevel: 2, ...user };
   require('../middleware/auth').mockImplementation((req, _res, next) => {
     req.user = mockState.user;
     next();
@@ -233,6 +248,23 @@ describe('POST /api/marketplace/orders', () => {
       expect.stringContaining('/marketplace/marketplace/v1/escrow/7'),
       expect.any(Object)
     );
+  });
+
+  test('an unverified buyer is refused before the escrow is read or written', async () => {
+    // The receipt is the account-side half of an escrow the buyer signed, so it
+    // follows the transaction identity rule. Nothing must be recorded for an
+    // account that is not allowed to transact, and the chain must not be asked
+    // about an escrow this request will never own.
+    const app = buildApp({ _id: 'user-1', walletAddress: BUYER, role: 'user', kycLevel: 1 });
+
+    const res = await request(app).post('/api/marketplace/orders').send(orderBody());
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toBe('kyc_verification_required');
+    expect(res.body.verdict).toBe('not_submitted');
+    expect(res.body.next).toBe('/kyc');
+    expect(MarketplaceOrder.create).not.toHaveBeenCalled();
+    expect(axios.get).not.toHaveBeenCalled();
   });
 
   test('rejects a total the escrow does not hold and writes nothing', async () => {

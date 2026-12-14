@@ -1,0 +1,195 @@
+/* #/pay/<token> — the page behind a shared payment request link.
+   Deliberately self-colored (dark ink on a translucent panel) so the same card
+   reads correctly inside the signed-in shell and on the public guest route. */
+
+.pay-page {
+  min-height: 100vh;
+  color: #f3f1ea;
+  background:
+    radial-gradient(circle at 50% -10%, rgba(250, 204, 21, 0.1), transparent 30rem),
+    linear-gradient(180deg, #070914 0%, #04050d 36rem);
+}
+
+.pay-main {
+  display: flex;
+  justify-content: center;
+  width: min(560px, calc(100% - 32px));
+  margin: 0 auto;
+  padding: 56px 0 72px;
+}
+
+.pay-card {
+  width: 100%;
+  padding: 28px;
+  border-radius: 18px;
+  border: 1px solid rgba(243, 241, 234, 0.14);
+  background: rgba(11, 14, 25, 0.82);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.35);
+  text-align: center;
+}
+
+.pay-card--state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  color: #a4a8b8;
+}
+.pay-card--state h1 { margin: 6px 0 0; font-size: 20px; color: #f3f1ea; }
+.pay-card--state p { margin: 0 0 8px; font-size: 14px; line-height: 1.6; }
+
+.pay-state-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 54px;
+  height: 54px;
+  margin: 0 auto 6px;
+  border-radius: 50%;
+  color: #ffc83d;
+  background: rgba(255, 200, 61, 0.12);
+}
+.pay-state-icon--paid { color: #5cf2c0; background: rgba(92, 242, 192, 0.12); }
+.pay-state-icon--closed { color: #a4a8b8; background: rgba(164, 168, 184, 0.12); }
+
+.pay-kicker {
+  margin: 12px 0 0;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: #ffc83d;
+}
+
+.pay-title {
+  margin: 8px 0 0;
+  font-size: clamp(19px, 3vw, 24px);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: #f3f1ea;
+}
+
+.pay-amount {
+  margin: 14px 0 0;
+  font-size: clamp(38px, 8vw, 54px);
+  font-weight: 800;
+  letter-spacing: -0.045em;
+  color: #f3f1ea;
+}
+.pay-amount--muted { color: #a4a8b8; }
+
+.pay-memo {
+  margin: 6px 0 0;
+  font-size: 15px;
+  color: #a4a8b8;
+}
+
+.pay-copy {
+  margin: 14px 0 18px;
+  font-size: 14px;
+  line-height: 1.65;
+  color: #a4a8b8;
+}
+
+.pay-facts {
+  display: grid;
+  gap: 1px;
+  margin: 22px 0 0;
+  border: 1px solid rgba(243, 241, 234, 0.12);
+  border-radius: 12px;
+  overflow: hidden;
+  background: rgba(243, 241, 234, 0.1);
+}
+.pay-fact {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 11px 14px;
+  background: #0b0e19;
+  font-size: 13px;
+}
+.pay-fact-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #a4a8b8;
+  white-space: nowrap;
+}
+.pay-fact-value {
+  color: #f3f1ea;
+  font-weight: 600;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pay-fact-value.mono { font-family: var(--font-mono, monospace); font-weight: 500; }
+
+.pay-hint {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  margin-top: 16px;
+  padding: 11px 13px;
+  border-radius: 10px;
+  border: 1px solid rgba(92, 242, 192, 0.28);
+  background: rgba(92, 242, 192, 0.07);
+  color: #c9d5d0;
+  font-size: 12px;
+  line-height: 1.6;
+  text-align: left;
+}
+.pay-hint svg { flex-shrink: 0; margin-top: 2px; color: #5cf2c0; }
+
+.pay-actions {
+  display: grid;
+  gap: 10px;
+  margin-top: 20px;
+}
+.pay-note {
+  font-size: 13px;
+  line-height: 1.6;
+  color: #a4a8b8;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(243, 241, 234, 0.06);
+}
+.pay-note svg { color: #ffc83d; }
+
+.pay-foot {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #a4a8b8;
+}
+.pay-foot a { color: #ffc83d; }
+
+.pay-refresh { justify-self: center; margin-top: 16px; }
+
+.pay-spin { animation: pay-rotate 0.9s linear infinite; }
+@keyframes pay-rotate { to { transform: rotate(360deg); } }
+
+/* The generic buttons assume the dashboard's light-on-dark tokens; inside this
+   always-dark card they need their own contrast. */
+.pay-card .btn-primary {
+  color: #04050d;
+  background: #ffc83d;
+  border-color: #ffc83d;
+}
+.pay-card .btn-primary:hover { background: #ffd463; border-color: #ffd463; }
+.pay-card .btn-ghost {
+  color: #f3f1ea;
+  border: 1px solid rgba(243, 241, 234, 0.22);
+  background: transparent;
+}
+.pay-card .btn-ghost:hover { border-color: rgba(255, 200, 61, 0.55); color: #ffc83d; }
+
+@media (max-width: 480px) {
+  .pay-main { padding: 28px 0 48px; }
+  .pay-card { padding: 20px; }
+  .pay-fact { flex-direction: column; align-items: flex-start; gap: 2px; }
+  .pay-fact-value { text-align: left; }
+}

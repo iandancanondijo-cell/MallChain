@@ -19,6 +19,7 @@ export const Card = React.forwardRef<HTMLDivElement, CardProps>(
   ) => {
     const classes = [
       'card',
+      'ui-card',
       variant !== 'default' && `card-${variant}`,
       className,
     ]

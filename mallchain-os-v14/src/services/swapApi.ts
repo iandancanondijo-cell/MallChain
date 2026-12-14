@@ -18,6 +18,7 @@
 import { Secp256k1HdWallet, makeSignDoc } from '@cosmjs/amino';
 import { toBase64, toUtf8 } from '@cosmjs/encoding';
 import { api, type ApiResult } from './api';
+import { describeKycRejection } from './txGate';
 import { chain } from './config';
 
 /** Must match backend/src/mallwallet/security/verifyAdr036.js's swapMessage() exactly. */
@@ -158,7 +159,7 @@ class SwapApi {
     if (!mnemonic) return { ok: false, error: 'Wallet is locked — unlock it to sign this quote' };
     try {
       const signed = await sign(address, mnemonic, mlcns);
-      return await api.post<SwapQuote>('/api/mallpoints/swap/quote', { address, mlcns, ...signed });
+      return describeKycRejection(await api.post<SwapQuote>('/api/mallpoints/swap/quote', { address, mlcns, ...signed }));
     } catch (err) {
       return { ok: false, error: (err as Error).message || 'Unable to sign the swap quote' };
     }
@@ -179,12 +180,12 @@ class SwapApi {
   }): Promise<ApiResult<SwapSettleResult>> {
     try {
       const signed = await sign(opts.address, opts.mnemonic, opts.mlcnsForSignature);
-      return await api.post<SwapSettleResult>('/api/mallpoints/swap/settle', {
+      return describeKycRejection(await api.post<SwapSettleResult>('/api/mallpoints/swap/settle', {
         swapId: opts.swapId,
         txHash: opts.txHash,
         address: opts.address,
         ...signed,
-      });
+      }));
     } catch (err) {
       return { ok: false, error: (err as Error).message || 'Unable to sign the swap settle' };
     }

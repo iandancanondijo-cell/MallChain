@@ -1,46 +1,22 @@
 {
-  "assetBytes": 3436013,
-  "assetFiles": 122,
+  "assetBytes": 4421169,
+  "assetFiles": 156,
   "distPath": "/home/elle_bryson/Documents/MarketplaceBlockchain-Mallchain/mallchain-os-v14/dist",
   "entryAssets": {
-    "assets/api-Mm1mrVZY.js": {
-      "bytes": 10176,
-      "sha256": "e0ae333421945fefa3881578c916c9546829b6e592d9627758eead752f0301ec"
+    "assets/index-D6jzT1vP.js": {
+      "bytes": 263123,
+      "sha256": "0f0b1e6683426fc6541bbe4260303241610e4d073da562386ad2c121c572ec28"
     },
-    "assets/index-BN1IsOhE.css": {
-      "bytes": 161875,
-      "sha256": "c1f1267084426e0426ddcd571b35ef68f901a48560ede7d0a5123a9c1b432fe7"
-    },
-    "assets/index-BWn3eMf9.js": {
-      "bytes": 476183,
-      "sha256": "a71c0440121b100306fd71f5288126019344efb9beffd2d503b161232d39edcd"
-    },
-    "assets/jsx-runtime-B74pBk57.js": {
-      "bytes": 435,
-      "sha256": "ce96b629ef2238668db41ee3d2e978176e3b0d4ccc82e168f263b007b69786bc"
-    },
-    "assets/mnemonicAccess-DsVjEuvj.js": {
-      "bytes": 165,
-      "sha256": "dc88683639e9f535d580a049cfe8c9f3ae64844dd38cae551ee0a4309f6a89bc"
-    },
-    "assets/react-DVplv7_D.js": {
-      "bytes": 7876,
-      "sha256": "b477cf87b92eb35c3d14031d93f9180ccda284e29277c5af7f4386afc1c81edc"
-    },
-    "assets/rolldown-runtime-B0Z9INg1.js": {
-      "bytes": 901,
-      "sha256": "5e9b0d884d2ebb14e241ab38b43e41efb61bce2e74d71507b0b95b264fba4047"
-    },
-    "assets/ui-DcAz219g.js": {
-      "bytes": 20033,
-      "sha256": "88a4328cc63729dc7439ee51c6f7b252e10dd7b6116970edc9b6eaeba5cf5707"
+    "assets/index-fi9bnJLe.css": {
+      "bytes": 110776,
+      "sha256": "9374ffe7bd3c5e79ecda047e1fc0c9d4da2f53a432fdeff81a666260b7932230"
     }
   },
-  "generatedAt": "2026-12-10T03:18:16+00:00",
-  "gitDirtyPaths": 48,
-  "gitRev": "2d05c34fde54ae11383b74562d9da5cce297e77a",
+  "generatedAt": "2026-12-12T15:03:27+00:00",
+  "gitDirtyPaths": 37,
+  "gitRev": "ded29bbc07a23361eb62c131d89a9e7452b6a329",
   "indexHtml": {
-    "bytes": 4013,
-    "sha256": "34b8c72680ba9c84e6091cd9df41d58c776e330ff2800bfaa6a1a9e1620a5534"
+    "bytes": 16254,
+    "sha256": "00f220e6b35f14b3a9b7e3d19f7f452b9f2dfb06725c4e0d28cb79d0dfa8c6cc"
   }
 }

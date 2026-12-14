@@ -1,14 +1,23 @@
 /**
- * Shared identity verdict and the opt-in KYC middleware for actions that
- * require it (currently career applications and legacy guarded routes).
+ * Shared identity verdict and the gate for actions that require it.
  *
- * Wallet access does not use this middleware: ordinary wallet use is open to
- * signed-in accounts. Cash-outs and cross-account links call kycVerdict at
- * their action boundary so verification remains available without blocking
- * signup, wallet creation, mining, or purchases.
+ * Two doors, from one verdict:
+ *   transactions: true  — the action moves value. Every route that broadcasts or
+ *                         signs (see routes/send.js and the money routers) runs
+ *                         an account through this first, so nothing reaches the
+ *                         chain on an unverified identity. Receiving does not:
+ *                         an address can be paid, and its balance read, whether
+ *                         or not the owner has submitted documents.
+ *   (no option)         — connecting a wallet, which may allow a restore of the
+ *                         account's own address via the exceptions below.
+ * Cash-outs additionally call requireVerifiedWalletOwner at their action
+ * boundary, because the address being drained can belong to an account other
+ * than the caller.
  *
- * The verdict is read from the same two sources the rest of the product treats
- * derives `kycStatus` from the latest non-draft KYC record plus `User.kycLevel`:
+ * Signup, wallet creation, mining and purchases stay open.
+ *
+ * The verdict is read from the same two sources the rest of the product already
+ * treats as identity: the latest non-draft KYC record plus `User.kycLevel`:
  *   approved  — KYC doc with status 'approved', or kycLevel >= 2 (what the
  *               admin approval path writes, routes/adminPanel.js:509)
  *   rejected  — latest verdict is 'rejected'
@@ -129,29 +138,35 @@ async function hasVerifiedKyc(user) {
  * client keys behaviour off `error` and shows `message`, and routes the user to
  * the KYC flow on its own when `kycStatus` says nothing is submitted yet.
  *
- * Options — the restore exceptions, see WalletGate.ts's `restoreOnly`:
- *   allowSameAddress   an unverified account may re-link the exact address the
- *                      server already holds for it (POST /api/auth/link-wallet)
+ * Options:
+ *   transactions      the action moves value (send, stake, swap, withdraw, an
+ *                     order, a reward claim). Same verdict, same fail-closed
+ *                     behaviour, different words: nothing here is about linking
+ *                     a wallet, and there is no restore exception — a signature
+ *                     over someone else's funds has no "already yours" reading.
+ *   allowSameAddress  an unverified account may re-link the exact address the
+ *                     server already holds for it (POST /api/auth/link-wallet)
  *   allowExistingWallet
- *                      an unverified account that already has any linked address
- *                      may set/rotate its cipher (POST /api/wallet/pin/set-pin),
- *                      which carries no address of its own
+ *                     an unverified account that already has any linked address
+ *                     may set/rotate its cipher (POST /api/wallet/pin/set-pin),
+ *                     which carries no address of its own
  *
- * Both exist for the same hole: the cipher wall disconnects the local wallet
- * after three wrong attempts (store.disconnectWalletAfterFailedVerifications),
- * so the owner has to come back through the create/import flow. Without the
- * exception, the verification rule — written to stop *new* wallet relationships
- * on unverified accounts — would be the reason an existing customer could not
- * reach their own funds. Neither exception lets an address the account did not
- * already hold be attached, so the money rule still holds.
+ * The wallet exceptions exist for the same hole: the cipher wall disconnects the
+ * local wallet after three wrong attempts
+ * (store.disconnectWalletAfterFailedVerifications), so the owner has to come back
+ * through the create/import flow. Without the exception, the verification rule —
+ * written to stop *new* wallet relationships on unverified accounts — would be
+ * the reason an existing customer could not reach their own funds. Neither
+ * exception lets an address the account did not already hold be attached.
  */
 function requireVerifiedKyc(options = {}) {
+  const isTransaction = !!options.transactions;
   return async (req, res, next) => {
     try {
       const { verified, kycStatus, verdict } = await kycVerdict(req.user);
       if (verified) return next();
 
-      if (options.allowSameAddress || options.allowExistingWallet) {
+      if (!isTransaction && (options.allowSameAddress || options.allowExistingWallet)) {
         // Read the address fresh rather than trusting req.user: requireAuth
         // serves it from a Redis-cached copy, and "this address is already
         // yours" is exactly the claim that must not be answered from a stale
@@ -179,13 +194,21 @@ function requireVerifiedKyc(options = {}) {
         }
       }
 
-      const copy = {
+      const copy = (isTransaction ? {
+        unverified: 'Verify your identity before transacting. Upload your documents under KYC — it takes a few minutes, and a reviewer answers on record. Your balance and anything sent to you stay visible and reachable meanwhile.',
+        pending: 'Your identity documents are with a reviewer. Transactions unlock as soon as that verification is approved.',
+        rejected: 'The last identity verification was rejected. Re-submit your documents to transact.',
+      } : {
         unverified: 'Verify your identity before connecting a wallet. Upload your documents under KYC — it takes a few minutes, and a reviewer answers on record.',
         pending: 'Your identity documents are with a reviewer. A wallet can be connected as soon as that verification is approved.',
         rejected: 'The last identity verification was rejected. Re-submit your documents, then connect a wallet.',
-      }[kycStatus] || 'Verify your identity before connecting a wallet.';
+      })[kycStatus] || (isTransaction
+        ? 'Verify your identity before transacting.'
+        : 'Verify your identity before connecting a wallet.');
 
-      logger.info('kyc', 'Wallet action blocked pending verification', {
+      logger.info('kyc', isTransaction
+        ? 'Transaction blocked pending verification'
+        : 'Wallet action blocked pending verification', {
         userId: String((req.user && (req.user._id || req.user.id)) || ''),
         kycStatus,
         path: req.path,
@@ -221,8 +244,50 @@ function requireVerifiedKyc(options = {}) {
   };
 }
 
+/**
+ * The wallet-address form of the same rule, for the *counterparty* of a move of
+ * value. A route middleware can only speak for `req.user`, but a cash-out, a
+ * Mallpoints conversion or a swap settles against whichever account the chain
+ * says owns the address being drawn on — which on the staff-filed path
+ * (POST /api/withdraw/mpesa), the seller-settlement paths in routes/buy.js and
+ * the signature-authenticated routes in routes/mallpoints.js is not the caller.
+ * Those handlers call this before any value moves, and it throws rather than
+ * answering, so the caller decides how to render the refusal.
+ *
+ * An address with no linked account is refused too: nobody has claimed it, so
+ * nobody has been verified for it.
+ *
+ * Returns the owner row so the caller can reuse the read it already paid for.
+ */
+async function requireVerifiedWalletOwner(walletAddress) {
+  // Required here rather than at module load: models/user.js pulls in the
+  // encryption stack, and this middleware is loaded by route files that mount
+  // long before some of those modules finish initialising.
+  const User = require('../models/user');
+  const { blindIndex } = require('../utils/fieldEncryption');
+
+  const owner = await User.findOne({ walletAddress_blind: blindIndex(walletAddress) })
+    .select('_id kycLevel')
+    .lean();
+  const verdict = await kycVerdict(owner);
+  if (!verdict.verified) {
+    const error = new Error('Verify your identity before moving funds from this wallet. Transactions unlock as soon as a reviewer approves your documents.');
+    error.code = 'kyc_verification_required';
+    error.status = 403;
+    error.expose = true;
+    error.details = {
+      kycStatus: verdict.kycStatus,
+      verdict: verdict.verdict,
+      requiresVerification: true,
+    };
+    throw error;
+  }
+  return owner;
+}
+
 module.exports = {
   requireVerifiedKyc,
+  requireVerifiedWalletOwner,
   hasVerifiedKyc,
   kycVerdict,
   KYC_VERDICT,

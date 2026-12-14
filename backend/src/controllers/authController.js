@@ -317,6 +317,7 @@ function toPublicUser(user) {
     // created in this browser and reported "Unknown" for every linked one.
     walletLinkedAt: user.walletLinkedAt || null,
     avatarUrl: user.avatarUrl || null,
+    bio: user.bio || null,
     role: user.role || 'user',
     creator_level: String(user.creator_level ?? 0),
     mlpts_balance: Number(user.mlpts_balance || 0),

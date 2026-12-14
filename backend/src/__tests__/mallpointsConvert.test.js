@@ -52,8 +52,23 @@ jest.mock('../models/MallPointAccount', () => ({
 // transaction as the MallPointAccount debit — the real model would buffer
 // against a never-connected mongoose instance and time the test out.
 jest.mock('../models/user', () => ({
-  findOne: jest.fn(() => ({ session: jest.fn(() => Promise.resolve(null)) })),
+  // Two shapes on one object: the balance debit reads
+  // findOne(...).session(tx) while the identity gate reads
+  // findOne(...).select('_id kycLevel').lean() (middleware/requireKyc.js
+  // requireVerifiedWalletOwner). The implementation is set in beforeEach,
+  // because clearAllMocks() does not restore a chain a test replaced.
+  findOne: jest.fn(),
   updateOne: jest.fn().mockResolvedValue({}),
+}));
+// Only consulted when the owner's kycLevel is below 2.
+jest.mock('../models/kyc', () => ({
+  findOne: jest.fn(() => ({
+    select: jest.fn(() => ({
+      sort: jest.fn(() => ({
+        lean: jest.fn(() => Promise.resolve(null)),
+      })),
+    })),
+  })),
 }));
 jest.mock('../services/mallpointsService', () => ({
   getChainUserPoints: jest.fn(),
@@ -103,6 +118,18 @@ const mallpointsRouter = require('../routes/mallpoints');
 const address = 'mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg';
 const validBody = { address, timestamp: new Date().toISOString(), pubKey: 'fake-pubkey-b64', signature: 'fake-signature-b64' };
 
+// One User collection answering both shapes this route reads: the identity gate
+// wants findOne().select('_id kycLevel').lean() and the profile debit wants
+// findOne().session(tx). kycLevel 2 is what the admin approval path writes and
+// it settles the verdict on its own (middleware/requireKyc.js:117); a lower
+// level falls through to the KYC document, mocked above as 'nothing submitted'.
+function userCollection(profile = null, kycLevel = 2) {
+  return () => ({
+    session: jest.fn(async () => profile),
+    select: jest.fn(() => ({ lean: jest.fn(async () => ({ _id: 'user-1', kycLevel })) })),
+  });
+}
+
 describe('POST /api/mallpoints/convert', () => {
   let app;
 
@@ -139,6 +166,7 @@ describe('POST /api/mallpoints/convert', () => {
     getUserBadgeInfo.mockResolvedValue({ exists: false });
     buildConversionStatus.mockReturnValue({ canConvert: true, reason: null });
     verifyConvertSignature.mockReturnValue(true);
+    User.findOne.mockImplementation(userCollection());
     // Default: the payout path can pay. Cases that need a refusal set their own.
     preflightMlcnsPayout.mockResolvedValue(null);
   });
@@ -211,6 +239,26 @@ describe('POST /api/mallpoints/convert', () => {
     expect(res.status).toBe(400);
     expect(creditMlcns).not.toHaveBeenCalled();
     expect(recordLiquidityActivity).not.toHaveBeenCalled();
+  });
+
+  test('refuses an unverified wallet owner even with a valid signature and an open window', async () => {
+    // The conversion pays MLCNS out of the platform's own supply against
+    // whoever holds the points, so it is a transaction and needs a verified
+    // identity — and it needs it *after* the ADR-036 signature, because the
+    // signature only proves control of the key, not who is behind it. The
+    // points account must not even be read: a refusal that arrives after the
+    // balance lookup is a refusal that could still race a debit.
+    mockAccount(100);
+    User.findOne.mockImplementation(userCollection(null, 1));
+
+    const res = await request(app).post('/api/mallpoints/convert').send(validBody);
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toBe('kyc_verification_required');
+    expect(res.body.details.verdict).toBe('not_submitted');
+    expect(res.body.pointsDeducted).not.toBe(true);
+    expect(MallPointAccount.findOne).not.toHaveBeenCalled();
+    expect(creditMlcns).not.toHaveBeenCalled();
   });
 
   test('restores the points balance if the MLCNS credit itself fails', async () => {
@@ -301,9 +349,7 @@ describe('POST /api/mallpoints/convert', () => {
     test('restores the profile MLPTS balance, not just the points account, when the payout fails', async () => {
       mockAccount(50);
       getMarketPrice.mockResolvedValue({ midPriceKes: 0.6 });
-      User.findOne.mockImplementation(() => ({
-        session: jest.fn(async () => ({ _id: 'user-1', walletAddress: address })),
-      }));
+      User.findOne.mockImplementation(userCollection({ _id: 'user-1', walletAddress: address }));
       creditMlcns.mockRejectedValue(new Error('broadcast failed'));
 
       const res = await request(app).post('/api/mallpoints/convert').send(validBody);
@@ -336,9 +382,9 @@ describe('POST /api/mallpoints/convert', () => {
       mockAccount(balance);
       // The profile debit has to follow the chosen amount too, or GATE 61's
       // MallPointAccount ↔ User.mlpts_balance parity breaks on partials.
-      User.findOne.mockImplementation(() => ({
-        session: jest.fn(async () => ({ _id: 'user-1', walletAddress: address, mlpts_balance: balance })),
-      }));
+      User.findOne.mockImplementation(userCollection(
+        { _id: 'user-1', walletAddress: address, mlpts_balance: balance }
+      ));
       creditMlcns.mockResolvedValue({ txHash: '0xpartial' });
 
       const res = await request(app).post('/api/mallpoints/convert')

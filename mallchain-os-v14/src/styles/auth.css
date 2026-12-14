@@ -381,14 +381,14 @@ select.input {
     min-height: 80px;
   }
 
-  .btn {
+  .auth-container .btn {
     width: 100%;
     padding: 11px 14px;
     font-size: 14px;
     border-radius: 8px;
   }
 
-  .btn-primary {
+  .auth-container .btn-primary {
     margin-bottom: 8px;
   }
 
@@ -418,13 +418,13 @@ select.input {
   }
 
   /* Stack form elements vertically on mobile */
-  .form-actions {
+  .auth-container .form-actions {
     display: flex;
     flex-direction: column;
     gap: 8px;
   }
 
-  .form-actions .btn {
+  .auth-container .form-actions .btn {
     width: 100%;
   }
 
@@ -494,7 +494,7 @@ select.input {
     min-height: 85px;
   }
 
-  .btn {
+  .auth-container .btn {
     padding: 10px 15px;
     font-size: 13px;
     border-radius: 9px;
@@ -561,13 +561,13 @@ select.input {
     margin-top: 16px;
   }
 
-  .form-actions {
+  .auth-container .form-actions {
     display: flex;
     gap: 10px;
     margin-top: 14px;
   }
 
-  .form-actions .btn {
+  .auth-container .form-actions .btn {
     flex: 1;
   }
 }
@@ -600,7 +600,7 @@ select.input {
     min-height: 90px;
   }
 
-  .btn {
+  .auth-container .btn {
     padding: 9px 16px;
     font-size: 13px;
     border-radius: 10px;
@@ -667,17 +667,17 @@ select.input {
     margin-top: 16px;
   }
 
-  .form-actions {
+  .auth-container .form-actions {
     display: flex;
     gap: 10px;
     margin-top: 16px;
   }
 
-  .form-actions .btn {
+  .auth-container .form-actions .btn {
     flex: 1;
   }
 
-  .form-actions .btn-primary {
+  .auth-container .form-actions .btn-primary {
     flex: 1.2;
   }
 }
@@ -874,7 +874,7 @@ select.input {
     border-radius: 18px;
   }
 
-  .btn {
+  .auth-container .btn {
     border-radius: 8px;
     font-size: 13px;
   }

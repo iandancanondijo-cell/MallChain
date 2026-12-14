@@ -51,6 +51,13 @@ self.addEventListener('install', (event) => {
       const cache = await caches.open(CACHE);
       // One missing optional file must not fail the whole install.
       await Promise.allSettled(CORE.map((url) => cache.add(new Request(url, { cache: 'reload' }))));
+      // Update with nobody looking: take over immediately, so the next launch is
+      // this build and no prompt is ever shown. A minimised window still counts as
+      // a client, and there the page decides when to swap — a waiting build is
+      // activated by the Reload the banner offers, never under an open send.
+      if (!self.registration.active) return;
+      const watching = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      if (watching.length === 0) await self.skipWaiting();
     })(),
   );
 });

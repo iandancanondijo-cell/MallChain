@@ -18,6 +18,7 @@ const AddressBook = lazy(() => import('./pages/AddressBook'));
 const SecuritySettings = lazy(() => import('./pages/SecuritySettings'));
 const TransactionHistory = lazy(() => import('./pages/TransactionHistory'));
 const BlockchainExplorer = lazy(() => import('./pages/BlockchainExplorer'));
+const TransactionReceipt = lazy(() => import('./pages/TransactionReceipt'));
 const MallpointsPurchase = lazy(() => import('./pages/MallpointsPurchase'));
 const Dmca = lazy(() => import('./pages/Dmca'));
 const PublicDocumentPage = lazy(() => import('./pages/PublicPages'));
@@ -31,6 +32,8 @@ const WalletHub = lazy(() => import('./features/wallet/WalletHub'));
 const WalletFlow = lazy(() => import('./features/wallet/WalletFlow'));
 const WalletSend = lazy(() => import('./features/wallet/WalletSend'));
 const WalletReceive = lazy(() => import('./features/wallet/WalletReceive'));
+const WalletRequest = lazy(() => import('./features/wallet/WalletRequest'));
+const PayRequest = lazy(() => import('./features/wallet/PayRequest'));
 const WalletSwap = lazy(() => import('./features/wallet/WalletSwap'));
 const WalletHistory = lazy(() => import('./features/wallet/WalletHistory'));
 const WalletBuy = lazy(() => import('./features/wallet/WalletBuy'));
@@ -54,7 +57,6 @@ const ValidatorsHome = lazy(() => import('./features/validators/ValidatorsHome')
 const ValidatorsApply = lazy(() => import('./features/validators/ValidatorsApply'));
 const ValidatorsLeaderboard = lazy(() => import('./features/validators/ValidatorsLeaderboard'));
 const ValidatorsProfile = lazy(() => import('./features/validators/ValidatorsProfile'));
-const Community = lazy(() => import('./features/community/Community'));
 const Referrals = lazy(() => import('./features/referrals/Referrals'));
 const Admin = lazy(() => import('./features/admin/advanced/AdminApp'));
 const Settings = lazy(() => import('./features/settings/Settings'));
@@ -64,6 +66,14 @@ const RunANode = lazy(() => import('./features/node/RunANode'));
 const Economy = lazy(() => import('./features/economy/Economy'));
 const Edu = lazy(() => import('./features/edu/Edu'));
 const SearchResults = lazy(() => import('./features/search/SearchResults'));
+const CommunityHome = lazy(() => import('./features/community/CommunityHome'));
+const CommunityExplore = lazy(() => import('./features/community/CommunityExplore'));
+const CommunityNotifications = lazy(() => import('./features/community/CommunityNotifications'));
+const CommunityBookmarks = lazy(() => import('./features/community/CommunityBookmarks'));
+const CommunityMessages = lazy(() => import('./features/community/CommunityMessages'));
+const CommunityPostPage = lazy(() => import('./features/community/CommunityPostPage'));
+const CommunityProfilePage = lazy(() => import('./features/community/CommunityProfilePage'));
+const CommunityTagPage = lazy(() => import('./features/community/CommunityTagPage'));
 
 /* misc views — named exports from one shared module, so each gets its own .then() to pick the right export */
 const Careers = lazy(() => import('./features/careers/Careers'));
@@ -72,11 +82,22 @@ const NotificationsView = lazy(() => import('./features/misc/MiscViews').then(m 
 const Help = lazy(() => import('./features/help/HelpCenter'));
 
 /* routes: specific-before-generic */
+export interface RouteParams {
+  /** The full path being rendered, query string stripped. */
+  path: string;
+  /** Segments after the route's own path — e.g. /community/u/abc → ['abc']. */
+  rest: string[];
+  /** The raw query string, so a page can read ?q=/?c= without re-parsing the hash. */
+  query: URLSearchParams;
+}
+
 export interface RouteDef {
   path: string;
   /** Rendered as `${title} · Mallchain` on document.title (see App.tsx) — every route gets an accurate, announced page title instead of the one static <title> in index.html never changing. */
   title: string;
-  render: (navigate: (p: string) => void) => React.ReactNode;
+  render: (navigate: (p: string) => void, params?: RouteParams) => React.ReactNode;
+  /** Filled in by matchRoute(); absent on the static table. */
+  params?: RouteParams;
 }
 
 export const ROUTES: RouteDef[] = [
@@ -96,6 +117,10 @@ export const ROUTES: RouteDef[] = [
   { path: '/transactions', title: 'Transaction History', render: () => <TransactionHistory /> },
   { path: '/wallet/send', title: 'Send', render: () => <WalletSend /> },
   { path: '/wallet/receive', title: 'Receive', render: () => <WalletReceive /> },
+  { path: '/wallet/request', title: 'Request Payment', render: (n) => <WalletRequest navigate={n} /> },
+  /* the page behind a shared payment-request link — public, so a payer without
+     an account can see what is being asked before signing in */
+  { path: '/pay', title: 'Payment Request', render: (n, p) => <PayRequest navigate={n} token={p?.rest[0] || ''} /> },
   { path: '/wallet/swap', title: 'Swap', render: (n) => <WalletSwap navigate={n} /> },
   { path: '/wallet/history', title: 'Wallet History', render: () => <WalletHistory /> },
   { path: '/wallet/buy', title: 'Buy Mallcoin', render: (n) => <WalletBuy navigate={n} /> },
@@ -127,11 +152,13 @@ export const ROUTES: RouteDef[] = [
   { path: '/validators/apply', title: 'Become a Validator', render: (n) => <ValidatorsApply navigate={n} /> },
   { path: '/validators/profile', title: 'Validator Profile', render: () => <ValidatorsProfile /> },
   { path: '/validators', title: 'Validators', render: (n) => <ValidatorsHome navigate={n} /> },
-  /* explorer / community / referrals / admin / settings / profile / misc */
+  /* explorer / referrals / admin / settings / profile / misc */
   { path: '/explorer', title: 'Blockchain Explorer', render: () => <BlockchainExplorer /> },
+  /* one transaction, decoded from its signed body — public because a receipt
+     is proof of payment, not account data */
+  { path: '/receipt', title: 'Transaction Receipt', render: (n, p) => <TransactionReceipt navigate={n} hash={p?.rest[0] || ''} /> },
   { path: '/economy', title: 'Economy', render: () => <Economy /> },
   { path: '/edu', title: 'EDU', render: () => <Edu /> },
-  { path: '/community', title: 'Community', render: () => <Community /> },
   { path: '/referrals', title: 'Referrals', render: () => <Referrals /> },
   { path: '/admin', title: 'Admin', render: () => <Admin /> },
   { path: '/settings', title: 'Profile & Settings', render: () => <Settings /> },
@@ -141,6 +168,17 @@ export const ROUTES: RouteDef[] = [
   { path: '/careers', title: 'Careers', render: () => <Careers /> },
   { path: '/learning', title: 'Learning', render: () => <Learning /> },
   { path: '/notifications', title: 'Notifications', render: () => <NotificationsView /> },
+  /* community — the X-style social surface (backend: routes/community.js).
+     Parameterised pages ride the prefix fallback: /community/post/abc renders
+     the /community/post entry with rest = ['abc']. */
+  { path: '/community/explore', title: 'Explore', render: (n, p) => <CommunityExplore navigate={n} initialQuery={p?.query.get('q') || ''} /> },
+  { path: '/community/notifications', title: 'Activity', render: (n) => <CommunityNotifications navigate={n} /> },
+  { path: '/community/bookmarks', title: 'Bookmarks', render: (n) => <CommunityBookmarks navigate={n} /> },
+  { path: '/community/messages', title: 'Messages', render: (n, p) => <CommunityMessages navigate={n} initialConversationId={p?.query.get('c') || undefined} /> },
+  { path: '/community/post', title: 'Post', render: (n, p) => <CommunityPostPage navigate={n} id={p?.rest[0] || ''} /> },
+  { path: '/community/u', title: 'Profile', render: (n, p) => <CommunityProfilePage navigate={n} userId={p?.rest[0] || ''} /> },
+  { path: '/community/tag', title: 'Topic', render: (n, p) => <CommunityTagPage navigate={n} tag={p?.rest[0] || ''} /> },
+  { path: '/community', title: 'Community', render: (n) => <CommunityHome navigate={n} /> },
   { path: '/help', title: 'Help Center', render: () => <Help /> },
   { path: '/search', title: 'Search', render: (n) => <SearchResults navigate={n} /> },
   { path: '/dmca', title: 'DMCA Policy', render: () => <Dmca /> },
@@ -159,12 +197,10 @@ const ADMIN_ROUTES = ['/admin'];
  * Addresses a surface used to answer at, mapped to where it lives now.
  *
  * Bookmarks and browser-history entries outlive a rename, and an unmatched hash
- * falls through to the dashboard — so without this, #/messaging silently becomes
- * "go home" instead of showing the stream it used to.
+ * falls through to the dashboard — so an alias keeps an old address showing the
+ * page it used to instead of reading as "go home".
  */
-export const PATH_ALIASES: Record<string, string> = {
-  '/messaging': '/community',
-};
+export const PATH_ALIASES: Record<string, string> = {};
 
 /** The canonical form of a hash path, query string preserved. */
 export function canonicalizePath(raw: string): string {
@@ -195,10 +231,17 @@ export const PUBLIC_ROUTE_PATHS = [
   // destination kept, not handed a Send page whose code they cannot spend.
   '/wallet',
   '/wallet/connect',
+  // A shared payment request names its own amount and pay-to address, and the
+  // payer may not have an account yet — the card must be readable first, with
+  // sign-in only needed at the moment of paying.
+  '/pay',
   '/run-node',
   // Read-only chain data and catalog discovery answer anonymously. Transaction,
   // order, listing and shop actions keep their own account/wallet gates.
   '/explorer',
+  // A shared transaction receipt is the same class of public chain data: a
+  // payer can hand it to someone without an account as proof of settlement.
+  '/receipt',
   '/marketplace',
   // Public reading routes use their own document shell and must remain
   // readable before account acceptance, KYC or geographic gates.
@@ -295,8 +338,16 @@ export function resolveVisiblePath(
   return bootRedirectTarget(path, authed, sessionLapsed) ?? path;
 }
 
+/** Copy the table entry and attach the segments that followed its path. */
+function withParams(route: RouteDef, cleanPath: string, query: URLSearchParams): RouteDef {
+  const base = route.path.split('/').filter(Boolean).length;
+  const rest = cleanPath.split('/').filter(Boolean).slice(base);
+  return { ...route, params: { path: cleanPath, rest, query } };
+}
+
 export function matchRoute(path: string, isAuthenticated: boolean = true, role: string = 'user'): RouteDef {
   const clean = path.split('?')[0];
+  const query = new URLSearchParams(path.includes('?') ? path.slice(path.indexOf('?') + 1) : '');
 
   // Public routes that don't require authentication — see PUBLIC_ROUTE_PATHS.
   const isAdmin = role === 'admin' || role === 'superadmin';
@@ -318,7 +369,7 @@ export function matchRoute(path: string, isAuthenticated: boolean = true, role: 
     if (!isAuthenticated && !isPublicRoute(clean)) {
       return { path: '/auth', title: 'Sign in', render: (n) => <AuthPage /> };
     }
-    return denyIfAdminOnly(clean) || exact;
+    return denyIfAdminOnly(clean) || withParams(exact, clean, query);
   }
 
   /* prefix fallback: /mines/campaign/x → mines home, etc. */
@@ -328,7 +379,7 @@ export function matchRoute(path: string, isAuthenticated: boolean = true, role: 
     if (!isAuthenticated && !isPublicRoute(byPrefix.path)) {
       return { path: '/auth', title: 'Sign in', render: (n) => <AuthPage /> };
     }
-    return denyIfAdminOnly(byPrefix.path) || byPrefix;
+    return denyIfAdminOnly(byPrefix.path) || withParams(byPrefix, clean, query);
   }
 
   // Default: if unauthenticated, go to login; otherwise dashboard

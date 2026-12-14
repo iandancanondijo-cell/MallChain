@@ -6,6 +6,7 @@
 import { api } from './api';
 import { type ApiResult } from './api';
 import { normalizeMarketPrices, normalizeSellPriceKes } from './marketPrice';
+import { describeKycRejection } from './txGate';
 
 export interface BuyConfig {
   ok: boolean;
@@ -325,12 +326,12 @@ class BuyApi {
     txBytes: string;
     phone: string;
   }): Promise<ApiResult<SellResult>> {
-    return api.post<SellResult>('/api/buy/sell', params);
+    return describeKycRejection(await api.post<SellResult>('/api/buy/sell', params));
   }
 
   /** Re-signs a withdrawal that went stale while held in the liquidity queue (status `resign_required`). */
   async resign(saleId: string, txBytes: string): Promise<ApiResult<{ ok: boolean; saleId: string; withdrawalId: string; status: string }>> {
-    return api.post(`/api/buy/sell/${saleId}/resign`, { txBytes });
+    return describeKycRejection(await api.post(`/api/buy/sell/${saleId}/resign`, { txBytes }));
   }
 
   async getSellStatus(saleId: string): Promise<ApiResult<SellStatus>> {

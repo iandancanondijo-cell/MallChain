@@ -14,6 +14,7 @@ jest.mock('../models/Message', () => ({
   countDocuments: jest.fn(),
   create: jest.fn(),
   updateMany: jest.fn(),
+  updateOne: jest.fn(),
 }));
 jest.mock('../middleware/auth', () =>
   jest.fn((req, res, next) => {
@@ -143,6 +144,49 @@ describe('messaging routes', () => {
     expect(res.status).toBe(400);
   });
 
+  test('POST /conversations/:id/messages accepts an image with no text', async () => {
+    const conversation = { _id: 'conv1', participants: ['me1', 'them1'], save: jest.fn().mockResolvedValue(undefined) };
+    Conversation.findById.mockResolvedValue(conversation);
+    Message.create.mockResolvedValue({ _id: 'msg2', text: '', createdAt: new Date() });
+    const emit = jest.fn();
+    global.io = { to: jest.fn(() => ({ emit })) };
+
+    const res = await request(app)
+      .post('/api/messaging/conversations/conv1/messages')
+      .send({ attachment: { url: '/uploads/messages/me1-123-photo.jpg', name: 'photo.jpg', size: 1234 } });
+
+    expect(res.status).toBe(200);
+    expect(Message.create).toHaveBeenCalledWith(expect.objectContaining({
+      conversationId: 'conv1',
+      senderId: 'me1',
+      text: '',
+      attachment: { url: '/uploads/messages/me1-123-photo.jpg', name: 'photo.jpg', size: 1234 },
+    }));
+    expect(emit).toHaveBeenCalledWith('message:new', expect.objectContaining({
+      attachment: { url: '/uploads/messages/me1-123-photo.jpg', name: 'photo.jpg', size: 1234 },
+    }));
+    expect(res.body.message.attachment.url).toBe('/uploads/messages/me1-123-photo.jpg');
+  });
+
+  test('POST /conversations/:id/messages refuses an attachment outside the messages directory', async () => {
+    Conversation.findById.mockResolvedValue({ _id: 'conv1', participants: ['me1', 'them1'] });
+
+    const res = await request(app)
+      .post('/api/messaging/conversations/conv1/messages')
+      .send({ attachment: { url: '/uploads/documents/someones-kyc.pdf' } });
+
+    expect(res.status).toBe(400);
+    expect(Message.create).not.toHaveBeenCalled();
+  });
+
+  test('POST /conversations/:id/messages still requires text when no attachment is sent', async () => {
+    Conversation.findById.mockResolvedValue({ _id: 'conv1', participants: ['me1', 'them1'] });
+
+    const res = await request(app).post('/api/messaging/conversations/conv1/messages').send({});
+
+    expect(res.status).toBe(400);
+  });
+
   test('GET /conversations returns unread counts and last message per conversation', async () => {
     Conversation.find.mockReturnValue({
       sort: jest.fn().mockReturnThis(),
@@ -179,6 +223,44 @@ describe('messaging routes', () => {
     expect(res.body[0]).toMatchObject({ name: 'Deleted account', username: null, avatarUrl: null, deleted: true });
   });
 
+  test('GET /conversations/:id reads only messages the caller has not hidden', async () => {
+    Conversation.findById.mockResolvedValue({ _id: 'conv1', participants: ['me1', 'them1'] });
+    const lean = jest.fn().mockResolvedValue([
+      { _id: 'msg1', senderId: 'them1', text: 'kept', createdAt: new Date(), deletedAt: null },
+    ]);
+    Message.find.mockReturnValue({ sort: jest.fn().mockReturnThis(), limit: jest.fn().mockReturnThis(), lean });
+
+    const res = await request(app).get('/api/messaging/conversations/conv1');
+
+    expect(res.status).toBe(200);
+    expect(Message.find).toHaveBeenCalledWith({ conversationId: 'conv1', hiddenFor: { $ne: 'me1' } });
+    expect(res.body.messages).toEqual([
+      expect.objectContaining({ id: 'msg1', from: 'them', text: 'kept', deleted: false }),
+    ]);
+  });
+
+  test('GET /conversations/:id returns attachments and whether the other side has read an own message', async () => {
+    Conversation.findById.mockResolvedValue({ _id: 'conv1', participants: ['me1', 'them1'] });
+    const lean = jest.fn().mockResolvedValue([
+      {
+        _id: 'msg1', senderId: 'me1', text: '', createdAt: new Date(), deletedAt: null,
+        attachment: { url: '/uploads/messages/me1-1-photo.jpg', name: 'photo.jpg', size: 99 },
+        readBy: ['me1', 'them1'],
+      },
+      { _id: 'msg2', senderId: 'me1', text: 'are you there?', createdAt: new Date(), deletedAt: null, readBy: ['me1'] },
+    ]);
+    Message.find.mockReturnValue({ sort: jest.fn().mockReturnThis(), limit: jest.fn().mockReturnThis(), lean });
+
+    const res = await request(app).get('/api/messaging/conversations/conv1');
+
+    expect(res.status).toBe(200);
+    expect(res.body.messages[0]).toMatchObject({
+      from: 'me', text: '', seen: true,
+      attachment: { url: '/uploads/messages/me1-1-photo.jpg', name: 'photo.jpg', size: 99 },
+    });
+    expect(res.body.messages[1]).toMatchObject({ from: 'me', seen: false, attachment: null });
+  });
+
   test('PUT /conversations/:id/read marks only the counterpart\'s messages as read', async () => {
     Conversation.findById.mockResolvedValue({ _id: 'conv1', participants: ['me1', 'them1'] });
     Message.updateMany.mockResolvedValue({});
@@ -190,5 +272,128 @@ describe('messaging routes', () => {
       { conversationId: 'conv1', senderId: { $ne: 'me1' }, readBy: { $ne: 'me1' } },
       { $push: { readBy: 'me1' } }
     );
+  });
+
+  test('PUT /conversations/:id/read tells the open thread the messages were seen', async () => {
+    Conversation.findById.mockResolvedValue({ _id: 'conv1', participants: ['me1', 'them1'] });
+    Message.updateMany.mockResolvedValue({ modifiedCount: 2 });
+    const emit = jest.fn();
+    global.io = { to: jest.fn(() => ({ emit })) };
+
+    const res = await request(app).put('/api/messaging/conversations/conv1/read');
+
+    expect(res.status).toBe(200);
+    expect(global.io.to).toHaveBeenCalledWith('conversation:conv1');
+    expect(emit).toHaveBeenCalledWith('message:read', expect.objectContaining({
+      conversationId: 'conv1', readerId: 'me1', count: 2,
+    }));
+  });
+
+  test('PUT /conversations/:id/read stays quiet when nothing new was read', async () => {
+    Conversation.findById.mockResolvedValue({ _id: 'conv1', participants: ['me1', 'them1'] });
+    Message.updateMany.mockResolvedValue({ modifiedCount: 0 });
+    const emit = jest.fn();
+    global.io = { to: jest.fn(() => ({ emit })) };
+
+    const res = await request(app).put('/api/messaging/conversations/conv1/read');
+
+    expect(res.status).toBe(200);
+    expect(emit).not.toHaveBeenCalled();
+  });
+
+  describe('DELETE /conversations/:id/messages/:messageId', () => {
+    const MESSAGE_ID = 'a1b2c3d4e5f60718293a4b60';
+
+    test('delete-for-everyone wipes the sender\'s text, names the deleter, and pushes message:deleted', async () => {
+      Conversation.findById.mockResolvedValue({ _id: 'conv1', participants: ['me1', 'them1'] });
+      const save = jest.fn().mockResolvedValue(undefined);
+      const fixture = {
+        _id: MESSAGE_ID,
+        senderId: 'me1',
+        text: 'secret plan',
+        attachment: { url: '/uploads/messages/me1-1-photo.jpg', name: 'photo.jpg', size: 9 },
+        deletedAt: null,
+        createdAt: new Date('2026-01-01T00:00:00Z'),
+        save,
+      };
+      Message.findOne.mockResolvedValue(fixture);
+      const emit = jest.fn();
+      global.io = { to: jest.fn(() => ({ emit })) };
+
+      const res = await request(app).delete(`/api/messaging/conversations/conv1/messages/${MESSAGE_ID}`).send({ scope: 'all' });
+
+      expect(res.status).toBe(200);
+      expect(Message.findOne).toHaveBeenCalledWith({ _id: MESSAGE_ID, conversationId: 'conv1' });
+      expect(save).toHaveBeenCalled();
+      // The fixture user has no username/name, so the placeholder falls back to "user".
+      expect(res.body.message).toMatchObject({ id: MESSAGE_ID, text: '[deleted by user]', deleted: true });
+      // Deleting for everyone removes the image too, not only the text.
+      expect(fixture.attachment).toBeNull();
+      expect(global.io.to).toHaveBeenCalledWith('conversation:conv1');
+      expect(emit).toHaveBeenCalledWith('message:deleted', expect.objectContaining({
+        id: MESSAGE_ID, conversationId: 'conv1', text: '[deleted by user]', attachment: null,
+      }));
+    });
+
+    test('delete-for-me hides the message for the caller only', async () => {
+      Conversation.findById.mockResolvedValue({ _id: 'conv1', participants: ['me1', 'them1'] });
+      Message.findOne.mockResolvedValue({ _id: MESSAGE_ID, senderId: 'them1', text: 'from the other side', deletedAt: null });
+      Message.updateOne.mockResolvedValue({});
+      const emit = jest.fn();
+      global.io = { to: jest.fn(() => ({ emit })) };
+
+      const res = await request(app).delete(`/api/messaging/conversations/conv1/messages/${MESSAGE_ID}`).send({ scope: 'me' });
+
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({ success: true, scope: 'me', message: { id: MESSAGE_ID, hidden: true } });
+      expect(Message.updateOne).toHaveBeenCalledWith({ _id: MESSAGE_ID }, { $addToSet: { hiddenFor: 'me1' } });
+      // Pushed to the caller's own room, not the shared conversation room.
+      expect(global.io.to).toHaveBeenCalledWith('user:me1');
+      expect(emit).toHaveBeenCalledWith('message:hidden', expect.objectContaining({
+        id: MESSAGE_ID, conversationId: 'conv1', userId: 'me1',
+      }));
+    });
+
+    test('refuses to delete-for-everyone the other side\'s message', async () => {
+      Conversation.findById.mockResolvedValue({ _id: 'conv1', participants: ['me1', 'them1'] });
+      const save = jest.fn();
+      Message.findOne.mockResolvedValue({ _id: MESSAGE_ID, senderId: 'them1', text: 'theirs', save });
+
+      const res = await request(app).delete(`/api/messaging/conversations/conv1/messages/${MESSAGE_ID}`);
+
+      expect(res.status).toBe(403);
+      expect(save).not.toHaveBeenCalled();
+    });
+
+    test('is a no-op success when the message is already deleted', async () => {
+      Conversation.findById.mockResolvedValue({ _id: 'conv1', participants: ['me1', 'them1'] });
+      const save = jest.fn();
+      Message.findOne.mockResolvedValue({
+        _id: MESSAGE_ID, senderId: 'me1', text: '[deleted by user]', deletedAt: new Date(), save,
+      });
+
+      const res = await request(app).delete(`/api/messaging/conversations/conv1/messages/${MESSAGE_ID}`);
+
+      expect(res.status).toBe(200);
+      expect(save).not.toHaveBeenCalled();
+    });
+
+    test('404s for a message outside this conversation', async () => {
+      Conversation.findById.mockResolvedValue({ _id: 'conv1', participants: ['me1', 'them1'] });
+      Message.findOne.mockResolvedValue(null);
+
+      const res = await request(app).delete(`/api/messaging/conversations/conv1/messages/${MESSAGE_ID}`);
+
+      expect(res.status).toBe(404);
+    });
+
+    test('400s for a malformed message id', async () => {
+      Conversation.findById.mockResolvedValue({ _id: 'conv1', participants: ['me1', 'them1'] });
+
+      const res = await request(app).delete('/api/messaging/conversations/conv1/messages/not-an-id');
+
+      expect(res.status).toBe(400);
+      expect(Message.findOne).not.toHaveBeenCalled();
+    });
   });
 });
