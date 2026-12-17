@@ -20,7 +20,7 @@
   --l-mint: #0f7a54;
   --l-paper: var(--txt-1);
   --l-dim: var(--txt-2);
-  --l-line: rgba(28, 24, 16, 0.14);
+  --l-line: color-mix(in srgb, var(--l-paper) 14%, transparent);
 
   width: 100%;
   min-height: 100vh;
@@ -2123,18 +2123,21 @@
 }
 
 .landing-page.landing-page .landing-mobile-menu {
-  background: rgba(246, 243, 236, 0.98);
+  /* follow the active palette: the hard-coded paper tint left light-theme
+     link text on a paper panel in dark mode */
+  background: var(--l-bg);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
+  box-shadow: var(--shadow-md);
 }
 
 .landing-page.landing-page .landing-nav-links .lk:hover {
   color: var(--l-paper);
 }
 
-/* primary buttons: white type on the accent gradient, warm shadow */
+/* primary buttons: ink type on the accent gradient, warm shadow */
 .landing-page.landing-page .bt {
-  color: #ffffff;
+  color: var(--gold-ink);
   background: linear-gradient(100deg, var(--accent), var(--accent-2));
   box-shadow: var(--shadow-gold);
 }
