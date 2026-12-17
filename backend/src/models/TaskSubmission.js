@@ -61,6 +61,22 @@ const TaskSubmissionSchema = new Schema({
   created_at: { type: Date, default: Date.now },
   completed_at: { type: Date },
   rejection_note: { type: String },
+
+  // One appeal per rejection. Filing an appeal reopens the row to the admin
+  // queue (`status: manual_review`, `assignment_status: admin_review`) so it is
+  // not auto-assigned back to the reviewer pool, and the admin's next decision
+  // resolves it to overturned/upheld so the outcome stays on the record.
+  appeal: {
+    type: new Schema({
+      status: { type: String, enum: ['open', 'overturned', 'upheld'], default: 'open' },
+      reason: { type: String, required: true, maxlength: 500 },
+      requestedAt: { type: Date, default: Date.now },
+      reviewedAt: { type: Date, default: null },
+      reviewedBy: { type: Schema.Types.Mixed, default: null },
+      decisionNote: { type: String, default: null },
+    }, { _id: false }),
+    default: null,
+  },
 }, {
   timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' }
 });
@@ -68,5 +84,6 @@ const TaskSubmissionSchema = new Schema({
 TaskSubmissionSchema.index({ status: 1, created_at: -1 });
 TaskSubmissionSchema.index({ miner_id: 1, created_at: -1 });
 TaskSubmissionSchema.index({ assignment_status: 1 });
+TaskSubmissionSchema.index({ 'appeal.status': 1 });
 
 module.exports = mongoose.models.TaskSubmission || mongoose.model('TaskSubmission', TaskSubmissionSchema);

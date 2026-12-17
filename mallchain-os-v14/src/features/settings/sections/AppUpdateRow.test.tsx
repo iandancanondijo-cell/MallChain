@@ -2,7 +2,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { AppUpdateRow } from './AppUpdateRow';
-import { appUpdateCheckApplies, checkAppUpdate, type AppUpdateReport } from '../../../services/appUpdate';
+import {
+  appUpdateCheckApplies,
+  checkAppUpdate,
+  openInstallPermission,
+  updateInstalledApp,
+  type AppUpdateReport,
+} from '../../../services/appUpdate';
 
 vi.mock('../../../services/appUpdate', async (importOriginal) => {
   const real = await importOriginal<typeof import('../../../services/appUpdate')>();
@@ -12,6 +18,8 @@ vi.mock('../../../services/appUpdate', async (importOriginal) => {
     getAppUpdateReport: vi.fn(() => null),
     checkAppUpdate: vi.fn(),
     resetAppUpdate: vi.fn(),
+    updateInstalledApp: vi.fn(),
+    openInstallPermission: vi.fn(async () => true),
   };
 });
 
@@ -45,6 +53,8 @@ const release = {
 
 beforeEach(() => {
   vi.mocked(checkAppUpdate).mockReset();
+  vi.mocked(updateInstalledApp).mockReset();
+  vi.mocked(openInstallPermission).mockClear();
   // A default so a stray call resolves instead of blowing up on undefined; the
   // per-test mocks below still win.
   vi.mocked(checkAppUpdate).mockResolvedValue(report({ state: 'checking' }));
@@ -52,17 +62,66 @@ beforeEach(() => {
 });
 
 describe('Android package row', () => {
-  it('says what to download when the phone is behind, and does not claim to have installed it', async () => {
+  it('updates the installed app in place and reports download progress without claiming it finished', async () => {
     vi.mocked(checkAppUpdate).mockResolvedValue(report({ state: 'available', release, installedVersion: '14.0.1' }));
+    vi.mocked(updateInstalledApp).mockImplementation(async (_release, onProgress) => {
+      onProgress?.({ percent: 45, received: 11_000_000, total: 25_165_824 });
+      return { status: 'installing', versionName: '14.0.2' };
+    });
     render(<AppUpdateRow />);
 
     expect(await screen.findByText('Android app update')).toBeTruthy();
-    const link = screen.getByRole('link', { name: 'Download 14.0.2 (24 MB)' });
-    expect(link.getAttribute('href')).toBe('https://mallchain.network/downloads/app/mallchain-android.apk');
-    // Leaving the WebView is the only way an APK can be fetched at all.
-    expect(link.getAttribute('target')).toBe('_blank');
     expect(screen.getByText(/This phone is running 14.0.1/)).toBeTruthy();
-    expect(screen.getByText(/Android will ask to allow installs from this site/)).toBeTruthy();
+    expect(screen.getByText(/replaces the installed app in place and keeps your sign-in and wallet/)).toBeTruthy();
+    // No external download is offered while the in-place updater is available.
+    expect(screen.queryByRole('link')).toBeNull();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Update to 14.0.2' }));
+
+    await waitFor(() => expect(updateInstalledApp).toHaveBeenCalledWith(release, expect.any(Function)));
+    expect(await screen.findByText('Confirm in Android installer')).toBeTruthy();
+    expect(screen.getByText(/Android's installer is opening/)).toBeTruthy();
+    expect(screen.queryByText(/Up to date/)).toBeNull();
+  });
+
+  it('explains how to allow app installs when Android requires the permission', async () => {
+    vi.mocked(checkAppUpdate).mockResolvedValue(report({ state: 'available', release, installedVersion: '14.0.1' }));
+    vi.mocked(updateInstalledApp).mockResolvedValue({ status: 'permission_required' });
+    render(<AppUpdateRow />);
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Update to 14.0.2' }));
+
+    const allow = await screen.findByRole('button', { name: 'Allow app updates' });
+    expect(screen.getByText(/turn on Allow from this source/)).toBeTruthy();
+    await userEvent.click(allow);
+    expect(openInstallPermission).toHaveBeenCalledTimes(1);
+    // The retry control stays available after the person returns from settings.
+    expect(screen.getByRole('button', { name: 'Try update again' })).toBeTruthy();
+  });
+
+  it('falls back to the download link when this installed build has no native updater', async () => {
+    vi.mocked(checkAppUpdate).mockResolvedValue(report({ state: 'available', release, installedVersion: '14.0.1' }));
+    vi.mocked(updateInstalledApp).mockResolvedValue({ status: 'unavailable' });
+    render(<AppUpdateRow />);
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Update to 14.0.2' }));
+
+    const link = await screen.findByRole('link', { name: 'Download 14.0.2 (24 MB)' });
+    expect(link.getAttribute('href')).toBe('https://mallchain.network/downloads/app/mallchain-android.apk');
+    expect(link.getAttribute('target')).toBe('_blank');
+    expect(screen.getByText(/cannot update itself yet/)).toBeTruthy();
+  });
+
+  it('reports a failed update without pretending anything changed', async () => {
+    vi.mocked(checkAppUpdate).mockResolvedValue(report({ state: 'available', release, installedVersion: '14.0.1' }));
+    vi.mocked(updateInstalledApp).mockResolvedValue({ status: 'error', message: 'The downloaded package failed its integrity check.' });
+    render(<AppUpdateRow />);
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Update to 14.0.2' }));
+
+    expect(await screen.findByText(/failed its integrity check/)).toBeTruthy();
+    expect(screen.getByText(/Nothing on your phone changed/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Try update again' })).toBeTruthy();
   });
 
   it('says it is current when the published package is the one running', async () => {
@@ -74,6 +133,7 @@ describe('Android package row', () => {
 
     expect(await screen.findByText('Up to date')).toBeTruthy();
     expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Update to/ })).toBeNull();
   });
 
   it('offers the package to a browser on Android without claiming anything about an installed app', async () => {

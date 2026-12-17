@@ -9,6 +9,7 @@ import { stakeMlcns, unstake, StakingTxError } from '../../services/stakingTx';
 import { requestMnemonic } from '../../services/mnemonicAccess';
 import { useTxGate } from '../../hooks/useTxGate';
 import WalletGateNotice from '../wallet/WalletGateNotice';
+import ValidatorStaking from './ValidatorStaking';
 import { Lock, Unlock, TrendingUp, Coins, History, Zap, AlertTriangle, Scale, Vote, Shield, ChevronRight } from 'lucide-react';
 
 /** x/staking's bond denom is a 6-decimal coin, same as MLCNS. */
@@ -363,6 +364,9 @@ export default function Staking() {
           })}
         </div>
       </div>
+
+      {/* Real x/staking validator delegation: delegate, undelegate, redelegate. */}
+      <ValidatorStaking onChanged={load} />
 
       {/* Staking and governance are two halves of one coin, so the page that
           takes the stake has to say what weight it actually buys. */}

@@ -176,6 +176,26 @@ describe('the code id read back from a store transaction', () => {
     expect(decodeCodeIdFromDataBase64(b64([0x08, ...varint(BigInt('9007199254740993'))]))).toBe('9007199254740993');
   });
 
+  it('reads the id out of the TxMsgData Any wrapper the chain actually emits', () => {
+    const any = [
+      ...lenDelim(1, utf8('/marketplace.wasm.types.v1.MsgStoreCodeResponse')),
+      ...lenDelim(2, [0x08, 41]),
+    ];
+    expect(decodeCodeIdFromDataBase64(b64(lenDelim(2, any)))).toBe('41');
+    // Captured from a real store on the local test chain (code_id = 1).
+    expect(
+      decodeCodeIdFromDataBase64('EjUKLy9tYXJrZXRwbGFjZS53YXNtLnR5cGVzLnYxLk1zZ1N0b3JlQ29kZVJlc3BvbnNlEgIIAQ==')
+    ).toBe('1');
+  });
+
+  it('ignores a wrapped response for a different message', () => {
+    const any = [
+      ...lenDelim(1, utf8('/marketplace.wasm.types.v1.MsgInstantiateContractResponse')),
+      ...lenDelim(2, [0x08, 41]),
+    ];
+    expect(decodeCodeIdFromDataBase64(b64(lenDelim(2, any)))).toBeNull();
+  });
+
   it('refuses anything that is not a code-id message rather than guessing', () => {
     expect(decodeCodeIdFromDataBase64(undefined)).toBeNull();
     expect(decodeCodeIdFromDataBase64(null)).toBeNull();

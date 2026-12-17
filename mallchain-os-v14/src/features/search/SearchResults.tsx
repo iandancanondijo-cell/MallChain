@@ -42,7 +42,13 @@ export default function SearchResults({ navigate }: { navigate: (p: string) => v
   }, [q]);
 
   const totalResults =
-    (data?.blocks.length || 0) + (data?.txs.length || 0) + (data?.validators.length || 0) + (data?.campaigns.length || 0);
+    (data?.blocks.length || 0) +
+    (data?.txs.length || 0) +
+    (data?.validators.length || 0) +
+    (data?.campaigns.length || 0) +
+    (data?.listings?.length || 0) +
+    (data?.posts?.length || 0) +
+    (data?.eduResources?.length || 0);
 
   return (
     <div>
@@ -55,7 +61,7 @@ export default function SearchResults({ navigate }: { navigate: (p: string) => v
         <div className="empty-state">
           <div className="es-ico">🔍</div>
           <div className="es-t">Nothing to search yet</div>
-          <div className="es-m">Use the search bar in the top bar — you can look up campaigns, block heights, transaction hashes, or validators.</div>
+          <div className="es-m">Use the search bar in the top bar — you can look up campaigns, marketplace listings, community posts, EDU resources, block heights, transaction hashes, or validators.</div>
         </div>
       )}
 
@@ -71,7 +77,7 @@ export default function SearchResults({ navigate }: { navigate: (p: string) => v
         <div className="empty-state">
           <div className="es-ico">🕳️</div>
           <div className="es-t">No results for "{q}"</div>
-          <div className="es-m">Try a campaign name, an exact block height, a full transaction hash, or a validator name/address.</div>
+          <div className="es-m">Try a campaign name, a marketplace listing, a community post, an EDU resource, an exact block height, a full transaction hash, or a validator name/address.</div>
         </div>
       )}
 
@@ -84,7 +90,7 @@ export default function SearchResults({ navigate }: { navigate: (p: string) => v
                 <div><b>Block #{b.block.height}</b></div>
                 <div style={{ fontSize: 12, color: 'var(--txt-2)' }}>{b.block.txCount} txs · proposer {b.block.proposer?.slice(0, 12) || '—'}…</div>
               </div>
-              <button className="btn btn-ghost btn-sm" onClick={() => navigate('/explorer')}>View in explorer →</button>
+              <button className="btn btn-ghost btn-sm" onClick={() => navigate(`/explorer?height=${b.block.height}`)}>View block →</button>
             </div>
           ))}
         </div>
@@ -101,7 +107,7 @@ export default function SearchResults({ navigate }: { navigate: (p: string) => v
                   {t.transaction.success ? 'Success' : 'Failed'} · block #{t.transaction.height}
                 </div>
               </div>
-              <button className="btn btn-ghost btn-sm" onClick={() => navigate('/explorer')}>View in explorer →</button>
+              <button className="btn btn-ghost btn-sm" onClick={() => navigate(`/receipt/${t.transaction.txHash}`)}>View receipt →</button>
             </div>
           ))}
         </div>
@@ -117,6 +123,57 @@ export default function SearchResults({ navigate }: { navigate: (p: string) => v
                 <div style={{ fontSize: 12, color: 'var(--txt-2)' }}>{v.commission}% commission · {v.status.replace('BOND_STATUS_', '')}</div>
               </div>
               <button className="btn btn-ghost btn-sm" onClick={() => navigate('/validators')}>View →</button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {q && !loading && !error && data && (data.listings?.length ?? 0) > 0 && (
+        <div className="card mb card-glow bg-gradient-card card-hover" style={{ padding: 16 }}>
+          <div style={{ fontWeight: 600, marginBottom: 10 }}>Marketplace listings</div>
+          {data.listings.map((l) => (
+            <div key={l.id} style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 0', borderTop: '1px solid var(--line-1)' }}>
+              <div>
+                <div><b>{l.title}</b></div>
+                <div style={{ fontSize: 12, color: 'var(--txt-2)' }}>
+                  {l.kind || 'product'} · {l.category || 'other'}
+                  {l.price != null ? ` · ${fmtNum(Number(l.price))}` : ''}
+                  {l.sellerName ? ` · ${l.sellerName}` : ''}
+                </div>
+              </div>
+              <button className="btn btn-ghost btn-sm" onClick={() => navigate('/marketplace')}>View →</button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {q && !loading && !error && data && (data.posts?.length ?? 0) > 0 && (
+        <div className="card mb card-glow bg-gradient-card card-hover" style={{ padding: 16 }}>
+          <div style={{ fontWeight: 600, marginBottom: 10 }}>Community posts</div>
+          {data.posts.map((p) => (
+            <div key={p.id} style={{ display: 'flex', justifyContent: 'space-between', gap: 12, padding: '8px 0', borderTop: '1px solid var(--line-1)' }}>
+              <div style={{ fontSize: 13, lineHeight: 1.5, whiteSpace: 'pre-wrap' }}>
+                {p.text.length > 220 ? `${p.text.slice(0, 220)}…` : p.text}
+              </div>
+              <button className="btn btn-ghost btn-sm" onClick={() => navigate(`/community/post/${p.id}`)}>View →</button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {q && !loading && !error && data && (data.eduResources?.length ?? 0) > 0 && (
+        <div className="card mb card-glow bg-gradient-card card-hover" style={{ padding: 16 }}>
+          <div style={{ fontWeight: 600, marginBottom: 10 }}>EDU resources</div>
+          {data.eduResources.map((r) => (
+            <div key={r.id} style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 0', borderTop: '1px solid var(--line-1)' }}>
+              <div>
+                <div><b>{r.title}</b></div>
+                <div style={{ fontSize: 12, color: 'var(--txt-2)' }}>
+                  {r.category || 'general'}
+                  {r.authorName ? ` · ${r.authorName}` : ''}
+                </div>
+              </div>
+              <button className="btn btn-ghost btn-sm" onClick={() => navigate('/edu')}>View →</button>
             </div>
           ))}
         </div>

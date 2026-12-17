@@ -11,15 +11,18 @@
  *
  * The honesty rule that runs through it: a field the seller left out renders
  * as "Not stated", never as a plausible default and never as a blank row that
- * looks like a bug. `rating` is the exception and stays absent entirely —
- * there is no review model anywhere in the platform, so a star here would be
- * invented.
+ * looks like a bug. A rating is shown only when real buyer reviews exist — the
+ * backend computes it from the reviews collection and omits it otherwise, so
+ * the storefront never invents a star.
  */
-import type { ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Modal } from '../../components/ui';
 import { MediaGallery, FALLBACK_GLYPH } from './ProductMedia';
 import { resolveAssetUrl } from '../../services/assets';
-import { formatMarketplaceToken, type ChainAnchor } from '../../services/marketplaceCatalog';
+import {
+  formatMarketplaceToken, marketplaceCatalog,
+  type ChainAnchor, type ListingReview, type ReviewSummary, type ReviewsViewer,
+} from '../../services/marketplaceCatalog';
 import {
   SERVICE_LOCATION_LABELS, SERVICE_RECURRENCE_LABELS, SERVICE_SCHEDULING_LABELS,
   durationLabel, leadTimeLabel, unitLabel,
@@ -77,6 +80,284 @@ function date(value?: string | null): string {
   if (!value) return 'Not stated';
   const d = new Date(value);
   return Number.isNaN(d.getTime()) ? 'Not stated' : d.toLocaleString();
+}
+
+function starText(value: number): string {
+  const clamped = Math.max(0, Math.min(5, Math.round(value)));
+  return '★'.repeat(clamped) + '☆'.repeat(5 - clamped);
+}
+
+function StarPicker({ value, onChange, disabled }: {
+  value: number;
+  onChange: (n: number) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <span className="row" style={{ gap: 2 }} role="group" aria-label="Star rating">
+      {[1, 2, 3, 4, 5].map((n) => (
+        <button
+          key={n}
+          type="button"
+          className="btn btn-ghost btn-sm"
+          aria-label={`${n} star${n === 1 ? '' : 's'}`}
+          aria-pressed={value === n}
+          disabled={disabled}
+          onClick={() => onChange(n)}
+          style={{ padding: '0 4px', color: n <= value ? 'var(--gold)' : undefined }}
+        >{n <= value ? '★' : '☆'}</button>
+      ))}
+    </span>
+  );
+}
+
+/**
+ * Reviews for one listing: public reading, posting only for a signed-in buyer
+ * with an order for it, and editing/deleting only for the author. The server
+ * owns all of those rules; this view mirrors the viewer state it was given
+ * instead of guessing from local cart contents, which are not proof of an order.
+ */
+function ReviewsSection({ listingId }: { listingId: string }) {
+  const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [error, setError] = useState('');
+  const [reviews, setReviews] = useState<ListingReview[]>([]);
+  const [summary, setSummary] = useState<ReviewSummary | null>(null);
+  const [viewer, setViewer] = useState<ReviewsViewer | null>(null);
+  const [rating, setRating] = useState(0);
+  const [comment, setComment] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [formError, setFormError] = useState('');
+  const [editingId, setEditingId] = useState('');
+  const [editRating, setEditRating] = useState(0);
+  const [editComment, setEditComment] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+    setState('loading');
+    setError('');
+    setEditingId('');
+    setFormError('');
+    marketplaceCatalog.listReviews(listingId).then((res) => {
+      if (cancelled) return;
+      if (!res.ok || !res.data) {
+        setError(res.error || 'Could not load reviews.');
+        setState('error');
+        return;
+      }
+      setReviews(res.data.reviews || []);
+      setSummary(res.data.summary || null);
+      setViewer(res.data.viewer || null);
+      setState('ready');
+    });
+    return () => { cancelled = true; };
+  }, [listingId]);
+
+  async function submitReview() {
+    if (rating < 1) {
+      setFormError('Pick a star rating first.');
+      return;
+    }
+    setBusy(true);
+    setFormError('');
+    const res = await marketplaceCatalog.submitReview(listingId, { rating, comment });
+    setBusy(false);
+    if (!res.ok || !res.data) {
+      setFormError(res.error || 'Could not save your review.');
+      return;
+    }
+    const review = res.data.review;
+    setReviews((prev) => [review, ...prev.filter((r) => r.id !== review.id)]);
+    setSummary(res.data.summary);
+    setViewer((prev) => ({
+      signedIn: prev?.signedIn ?? true,
+      hasPurchased: prev?.hasPurchased ?? true,
+      canReview: false,
+      myReview: review,
+    }));
+    setRating(0);
+    setComment('');
+  }
+
+  async function saveEdit(reviewId: string) {
+    if (editRating < 1) {
+      setFormError('Pick a star rating first.');
+      return;
+    }
+    setBusy(true);
+    setFormError('');
+    const res = await marketplaceCatalog.updateReview(listingId, reviewId, {
+      rating: editRating,
+      comment: editComment,
+    });
+    setBusy(false);
+    if (!res.ok || !res.data) {
+      setFormError(res.error || 'Could not update your review.');
+      return;
+    }
+    const updated = res.data.review;
+    setReviews((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+    setSummary(res.data.summary);
+    setViewer((prev) => (prev ? { ...prev, myReview: updated } : prev));
+    setEditingId('');
+  }
+
+  async function removeReview(reviewId: string) {
+    setBusy(true);
+    setFormError('');
+    const res = await marketplaceCatalog.deleteReview(listingId, reviewId);
+    setBusy(false);
+    if (!res.ok || !res.data) {
+      setFormError(res.error || 'Could not delete the review.');
+      return;
+    }
+    setReviews((prev) => prev.filter((r) => r.id !== reviewId));
+    setSummary(res.data.summary);
+    setViewer((prev) => (prev
+      ? { ...prev, canReview: prev.hasPurchased, myReview: null }
+      : prev));
+    if (editingId === reviewId) setEditingId('');
+  }
+
+  function beginEdit(review: ListingReview) {
+    setEditingId(review.id);
+    setEditRating(review.rating);
+    setEditComment(review.comment || '');
+    setFormError('');
+  }
+
+  const count = summary?.count ?? 0;
+  const average = summary?.average ?? null;
+  const myReview = viewer?.myReview ?? null;
+  const displayReviews = myReview && !reviews.some((r) => r.id === myReview.id)
+    ? [myReview, ...reviews]
+    : reviews;
+
+  return (
+    <>
+      <div style={{ fontWeight: 800, margin: '14px 0 6px' }}>Reviews</div>
+      {state === 'loading' && <div className="tiny muted">Loading reviews…</div>}
+      {state === 'error' && (
+        <div className="tiny muted">Reviews could not be loaded: {error}</div>
+      )}
+      {state === 'ready' && (
+        <>
+          {count > 0 && average !== null ? (
+            <div className="row" style={{ gap: 14, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 }}>
+              <div>
+                <b className="gold">★ {average.toFixed(1)}</b>{' '}
+                <span className="tiny muted">from {count} review{count === 1 ? '' : 's'}</span>
+              </div>
+              <div className="tiny muted">
+                {[5, 4, 3, 2, 1].map((n) => `${n}★ ${summary?.distribution?.[String(n)] ?? 0}`).join(' · ')}
+              </div>
+            </div>
+          ) : (
+            <div className="tiny muted" style={{ marginBottom: 8 }}>No reviews yet.</div>
+          )}
+
+          {displayReviews.length > 0 && (
+            <table className="tbl">
+              <tbody>
+                {displayReviews.map((r) => (
+                  <tr key={r.id}>
+                    <td className="muted" style={{ whiteSpace: 'nowrap', verticalAlign: 'top' }}>
+                      <b>{r.reviewerName || 'Buyer'}</b>
+                      {r.mine && <span className="chip" style={{ marginLeft: 6 }}>You</span>}
+                      <div className="tiny muted">{date(r.createdAt)}</div>
+                    </td>
+                    <td>
+                      {r.mine && editingId === r.id ? (
+                        <div>
+                          <StarPicker value={editRating} onChange={setEditRating} disabled={busy} />
+                          <textarea
+                            aria-label="Edit review comment"
+                            value={editComment}
+                            maxLength={1000}
+                            rows={2}
+                            disabled={busy}
+                            onChange={(e) => setEditComment(e.target.value)}
+                            style={{ width: '100%', marginTop: 6 }}
+                          />
+                          {formError && <div className="tiny" style={{ color: '#c0392b', marginTop: 4 }}>{formError}</div>}
+                          <div className="row" style={{ gap: 6, marginTop: 6 }}>
+                            <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => saveEdit(r.id)}>
+                              {busy ? 'Saving…' : 'Save review'}
+                            </button>
+                            <button
+                              className="btn btn-ghost btn-sm"
+                              disabled={busy}
+                              onClick={() => { setEditingId(''); setFormError(''); }}
+                            >Cancel</button>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <div>
+                            <span aria-label={`${r.rating} out of 5 stars`}>{starText(r.rating)}</span>
+                            {r.verifiedPurchase
+                              ? <span className="chip green" style={{ marginLeft: 8 }}>Verified purchase</span>
+                              : <span className="chip" style={{ marginLeft: 8 }}>Purchase not verified</span>}
+                          </div>
+                          {r.comment
+                            ? <div style={{ marginTop: 4 }}>{r.comment}</div>
+                            : <div className="tiny muted" style={{ marginTop: 4 }}>No comment.</div>}
+                          {r.mine && (
+                            <div className="row" style={{ gap: 6, marginTop: 6 }}>
+                              <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => beginEdit(r)}>
+                                Edit your review
+                              </button>
+                              <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => removeReview(r.id)}>
+                                Delete review
+                              </button>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+
+          {viewer?.canReview && (
+            <div style={{ marginTop: 10 }}>
+              <div style={{ fontWeight: 700, marginBottom: 4 }}>Leave a review</div>
+              <StarPicker value={rating} onChange={setRating} disabled={busy} />
+              <textarea
+                aria-label="Review comment"
+                placeholder="What was buying or booking this like?"
+                value={comment}
+                maxLength={1000}
+                rows={3}
+                disabled={busy}
+                onChange={(e) => setComment(e.target.value)}
+                style={{ width: '100%', marginTop: 6 }}
+              />
+              {formError && editingId === '' && (
+                <div className="tiny" style={{ color: '#c0392b', marginTop: 4 }}>{formError}</div>
+              )}
+              <button
+                className="btn btn-primary btn-sm"
+                style={{ marginTop: 6 }}
+                disabled={busy}
+                onClick={submitReview}
+              >{busy ? 'Saving…' : 'Post review'}</button>
+            </div>
+          )}
+          {viewer && !viewer.signedIn && (
+            <div className="tiny muted" style={{ marginTop: 8 }}>
+              Sign in after buying this listing to leave a review.
+            </div>
+          )}
+          {viewer?.signedIn && !viewer.hasPurchased && (
+            <div className="tiny muted" style={{ marginTop: 8 }}>
+              Only buyers with an order for this listing can review it.
+            </div>
+          )}
+        </>
+      )}
+    </>
+  );
 }
 
 export default function ListingDetail({
@@ -294,6 +575,8 @@ export default function ListingDetail({
           </table>
         </>
       )}
+
+      <ReviewsSection listingId={product.id} />
 
       <div style={{ fontWeight: 800, margin: '14px 0 6px' }}>Who you are buying from</div>
       <table className="tbl">

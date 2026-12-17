@@ -113,7 +113,7 @@ export default function CommunityExplore({
                   <Avatar name={person.name} avatarUrl={person.avatarUrl} id={person.id} size={44} />
                   <span>
                     <strong>{person.name}</strong>
-                    {person.username && <small>@{person.username}</small>}
+                    {person.username && person.username !== person.name && <small>@{person.username}</small>}
                     {person.bio && <em>{person.bio}</em>}
                   </span>
                 </a>

@@ -106,7 +106,7 @@ router.post('/resolve', auth, resolveLimiter, async (req, res) => {
       const choice = owner ? visibility.get(String(owner._id)) : undefined;
       const discoverable = choice === undefined || choice === 'public';
       if (owner && discoverable) {
-        const displayName = (owner.username || owner.name || '').trim() || null;
+        const displayName = (owner.username || '').trim() || null;
         data[address] = { displayName, avatarUrl: owner.avatarUrl || null };
       } else {
         data[address] = null;

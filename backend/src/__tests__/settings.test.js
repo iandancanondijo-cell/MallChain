@@ -85,6 +85,17 @@ describe('settings routes', () => {
     expect(existing.security.notAllowedField).toBeUndefined();
   });
 
+  test('PUT / persists sanitized learning progress', async () => {
+    const existing = fakeSettings({ learning: { completed: [] } });
+    UserSettings.findOne.mockResolvedValue(existing);
+
+    const res = await request(app).put('/api/settings').send({ learning: { completed: [2, 0, 2, -1, '3', 'x', 100] } });
+
+    expect(res.status).toBe(200);
+    expect(existing.learning.completed).toEqual([0, 2, 3]);
+    expect(existing.save).toHaveBeenCalled();
+  });
+
   test('POST /reset deletes and recreates default settings', async () => {
     UserSettings.deleteOne.mockResolvedValue({});
     UserSettings.findOne.mockResolvedValue(null);

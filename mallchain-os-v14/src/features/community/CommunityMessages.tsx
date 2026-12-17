@@ -16,6 +16,7 @@ import {
   type MessageRead,
 } from '../../services/messagingApi';
 import { socketManager } from '../../services/socket';
+import { resolveAssetUrl } from '../../services/assets';
 import { store } from '../../store/store';
 import {
   Avatar, CommunityHeader, CommunityLayout, EmptyStream, StreamLoading, timeAgo,
@@ -279,7 +280,7 @@ export default function CommunityMessages({
                   <strong>{conversation.name}</strong>
                   {conversation.lastMessage && <time>{timeAgo(conversation.lastMessage.ts)}</time>}
                 </span>
-                {conversation.username && <small>@{conversation.username}</small>}
+                {conversation.username && conversation.username !== conversation.name && <small>@{conversation.username}</small>}
                 <span className="cm-dm-preview">
                   {conversation.lastMessage
                     ? `${conversation.lastMessage.mine ? 'You: ' : ''}${conversation.lastMessage.text
@@ -325,10 +326,10 @@ export default function CommunityMessages({
                       </button>
                     )}
                     <div className={'cm-bubble' + (message.from === 'me' ? ' cm-bubble--me' : '') + (message.deleted ? ' cm-bubble--deleted' : '')}>
-                      {!message.deleted && message.attachment?.url && (
+                      {!message.deleted && message.attachment?.url && resolveAssetUrl(message.attachment.url) && (
                         <img
                           className="cm-bubble-img"
-                          src={message.attachment.url}
+                          src={resolveAssetUrl(message.attachment.url)!.url}
                           alt={message.attachment.name || 'Attached image'}
                           loading="lazy"
                         />
@@ -348,9 +349,9 @@ export default function CommunityMessages({
                 <div ref={endRef} />
               </div>
               <div className="cm-dm-compose-wrap">
-                {attachment && (
+                {attachment && resolveAssetUrl(attachment.url) && (
                   <div className="cm-attach-preview">
-                    <img src={attachment.url} alt="" />
+                    <img src={resolveAssetUrl(attachment.url)!.url} alt="" />
                     <span>{attachment.name || 'Image'}</span>
                     <button
                       type="button"

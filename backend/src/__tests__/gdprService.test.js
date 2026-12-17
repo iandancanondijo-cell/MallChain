@@ -44,6 +44,8 @@ jest.mock('../models/B2CPayout', () => mockModel());
 jest.mock('../models/LiquidityPoolActivity', () => mockModel());
 jest.mock('../models/LiquidityReconciliation', () => mockModel());
 jest.mock('../models/AuditLog', () => mockModel());
+jest.mock('../models/TaskSubmission', () => mockModel());
+jest.mock('../models/MinesReviewer', () => mockModel());
 jest.mock('../services/communityFeed', () => ({ publish: jest.fn() }));
 
 const KYC = require('../models/kyc');
@@ -60,6 +62,8 @@ const UserSettings = require('../models/UserSettings');
 const ApiKey = require('../models/devhubApiKey');
 const Contract = require('../models/Contract');
 const AuditLog = require('../models/AuditLog');
+const TaskSubmission = require('../models/TaskSubmission');
+const MinesReviewer = require('../models/MinesReviewer');
 const communityFeed = require('../services/communityFeed');
 
 const { blindIndex } = require('../utils/fieldEncryption');
@@ -99,6 +103,26 @@ describe('gdprService.exportUserData', () => {
 
     expect(data.account.password).toBeUndefined();
     expect(data.account.email).toBe('real@example.com');
+  });
+
+  test('includes mining submissions and reviewer records matched across Mixed id shapes', async () => {
+    const user = buildUser();
+    TaskSubmission.find.mockReturnValue({ lean: jest.fn().mockResolvedValue([{ _id: 'sub-1', miner_id: 'user-1' }]) });
+    MinesReviewer.find.mockReturnValue({ lean: jest.fn().mockResolvedValue([{ _id: 'rev-1', validator_id: 'user-1' }]) });
+
+    const data = await exportUserData(user);
+
+    expect(TaskSubmission.find).toHaveBeenCalledWith({
+      miner_id: { $in: ['user-1', 'mall1realaddress'] },
+    });
+    expect(MinesReviewer.find).toHaveBeenCalledWith({
+      $or: [
+        { validator_id: { $in: ['user-1', 'mall1realaddress'] } },
+        { validator_address: 'mall1realaddress' },
+      ],
+    });
+    expect(data.taskSubmissions).toHaveLength(1);
+    expect(data.minesReviewer).toHaveLength(1);
   });
 });
 
@@ -220,10 +244,39 @@ describe('gdprService.eraseUserData', () => {
     );
   });
 
+  test('redacts task submission content and reviewer email/moniker, keeping the rows', async () => {
+    const user = buildUser();
+    await eraseUserData(user);
+
+    expect(TaskSubmission.updateMany).toHaveBeenCalledWith(
+      { miner_id: { $in: ['user-1', 'mall1realaddress'] } },
+      { $set: { title: '[erased]', description: '[erased]', proof_url: '', rejection_note: '[erased]' } }
+    );
+    expect(TaskSubmission.deleteMany).not.toHaveBeenCalled();
+    expect(MinesReviewer.updateMany).toHaveBeenCalledWith(
+      {
+        $or: [
+          { validator_id: { $in: ['user-1', 'mall1realaddress'] } },
+          { validator_address: 'mall1realaddress' },
+        ],
+      },
+      { $set: { email: '[erased]', moniker: '[erased]' } }
+    );
+    expect(MinesReviewer.deleteMany).not.toHaveBeenCalled();
+  });
+
   test('does not throw if the user has no walletAddress or phone at all', async () => {
     const user = buildUser({ phone: undefined, walletAddress: undefined });
 
     await expect(eraseUserData(user)).resolves.toEqual(expect.objectContaining({ ok: true }));
     expect(BadgePurchase.updateMany).not.toHaveBeenCalled();
+    expect(TaskSubmission.updateMany).toHaveBeenCalledWith(
+      { miner_id: { $in: ['user-1'] } },
+      expect.any(Object)
+    );
+    expect(MinesReviewer.updateMany).toHaveBeenCalledWith(
+      { validator_id: { $in: ['user-1'] } },
+      expect.any(Object)
+    );
   });
 });

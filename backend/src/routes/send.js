@@ -197,6 +197,12 @@ router.get('/mlcns/price',
   asyncHandler(sendCtrl.getMlcnsPrice)
 );
 
+router.get('/stable-quote', 
+  readLimiter,
+  preventNoSQLInjection,
+  asyncHandler(sendCtrl.getStableQuote)
+);
+
 router.get('/mlcns/validate/:address', 
   readLimiter,
   preventNoSQLInjection,
@@ -215,6 +221,58 @@ router.post('/mlcns/transfer',
   enforceReceiveIntent,
   settleReceiveIntent,
   asyncHandler(sendCtrl.transferMlcns)
+);
+
+/**
+ * Sponsored gas (pay-in-MLPTS paymaster).
+ * GET  /api/send/gas/sponsor/:address -> sponsor status and active allowance
+ * POST /api/send/gas/sponsor          -> grant (or reuse) a fee allowance,
+ *                                        charging MLPTS from the caller's account.
+ */
+router.get('/gas/sponsor/:address',
+  readLimiter,
+  preventNoSQLInjection,
+  asyncHandler(async (req, res) => {
+    const { address } = req.params;
+    if (!/^mall1[a-z0-9]{38,58}$/.test(address)) {
+      return res.status(400).json({ success: false, error: 'invalid_address', message: 'Invalid Mallchain address format' });
+    }
+    const gasSponsor = require('../services/gasSponsorService');
+    const status = await gasSponsor.getSponsorStatus(address);
+    return res.json({ success: true, ...status });
+  })
+);
+
+router.post('/gas/sponsor',
+  requireAuth(),
+  requireVerifiedTx,
+  requireWalletOwnership('address'),
+  limiters.financial,
+  limitPayloadSize(0.5),
+  preventNoSQLInjection,
+  sanitizeInputs,
+  validate(schemas.gasSponsor),
+  asyncHandler(async (req, res) => {
+    const gasSponsor = require('../services/gasSponsorService');
+    const body = req.validatedBody || req.body || {};
+    try {
+      const result = await gasSponsor.grantFeeAllowance({
+        userId: req.user._id,
+        walletAddress: body.address,
+      });
+      return res.json({ success: true, ...result });
+    } catch (err) {
+      if (err instanceof gasSponsor.GasSponsorError) {
+        return res.status(err.status).json({
+          success: false,
+          error: err.code,
+          message: err.message,
+          ...(err.details || {}),
+        });
+      }
+      throw err;
+    }
+  })
 );
 
 /**

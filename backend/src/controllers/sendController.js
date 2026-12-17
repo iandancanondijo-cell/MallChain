@@ -1,4 +1,5 @@
 const axios = require('axios');
+const mongoose = require('mongoose');
 const logger = require('../utils/logger');
 const { AppError, ErrorCodes } = require('../utils/errorHandler');
 const {
@@ -8,6 +9,7 @@ const {
   isValidAddress,
 } = require('../services/mallcoinService');
 const { signAndBroadcastTransfer } = require('../services/mallcoinTxBuilder');
+const { requireVerifiedMarketPrice } = require('../services/marketPriceContract');
 const { recordTransferActivity } = require('../services/liquidityActivityService');
 const activityEvents = require('../services/activityEvents');
 const { config } = require('../config');
@@ -68,6 +70,80 @@ async function broadcastTx(txBytes, mode = 'BROADCAST_MODE_SYNC') {
   }
 }
 
+exports.broadcastTx = broadcastTx;
+
+/**
+ * Off-chain guardrails check before broadcasting a transfer.
+ *
+ * - frozen wallet           -> 423 wallet_frozen (never broadcast)
+ * - outside guardrails      -> 202 held: the signed tx is stored off-chain in
+ *                               a 24-hour cooling-off hold (HeldTransfer) and
+ *                               released by jobs/heldTransferReleaseJob.js
+ * - within guardrails       -> null (proceed with the ordinary broadcast)
+ *
+ * Fails open: when the guard store is unreachable or errors, the transfer
+ * proceeds so a guardrails outage cannot block money movement. Skipped when
+ * mongoose is not connected (unit tests / pre-DB boot).
+ */
+async function applyWalletGuard({ req, from, recipients, isBatch, totalAmount, txBytes, memo }) {
+  if (mongoose.connection.readyState !== 1) return null;
+  const userId = req.user?._id || req.user?.id;
+  if (!userId || !from) return null;
+  try {
+    const guardrails = require('../services/walletGuardrailsService');
+    const impact = await guardrails.evaluateImpact({ userId, walletAddress: from, amount: totalAmount });
+    if (!impact.allowed || impact.frozen) {
+      return {
+        status: 423,
+        body: {
+          success: false,
+          error: 'wallet_frozen',
+          message: impact.message,
+          frozenUntil: impact.frozenUntil,
+        },
+      };
+    }
+    if (impact.requiresCoolingOff) {
+      const held = await guardrails.createHeldTransfer({
+        userId,
+        walletAddress: from,
+        recipients,
+        isBatch,
+        txBytes,
+        memo,
+        reasons: impact.reasons,
+      });
+      logger.info('sendMallcoins', 'transfer placed in cooling-off hold', {
+        from,
+        totalAmount,
+        holdId: String(held._id || held.id),
+        releaseAt: held.releaseAt,
+        reasons: impact.reasons,
+      });
+      return {
+        status: 202,
+        held: true,
+        body: {
+          success: true,
+          held: true,
+          holdId: String(held._id || held.id),
+          heldUntil: held.releaseAt,
+          amount: totalAmount,
+          reasons: impact.reasons,
+          coolingOffHours: impact.coolingOffHours,
+          message: impact.message,
+        },
+      };
+    }
+    return null;
+  } catch (err) {
+    logger.warn('sendMallcoins', 'wallet guard check skipped (non-fatal)', {
+      error: err?.message || String(err),
+    });
+    return null;
+  }
+}
+
 /**
  * Send mallcoins from one wallet to another
  * POST /api/send/mallcoins
@@ -76,16 +152,50 @@ async function broadcastTx(txBytes, mode = 'BROADCAST_MODE_SYNC') {
 exports.sendMallcoins = async (req, res) => {
   const body = req.validatedBody || req.body;
   const { from, to, amount, txBytes } = body;
+  const isBatch = Array.isArray(body.recipients) && body.recipients.length > 0;
+  const recipients = isBatch
+    ? body.recipients.map((r) => ({ to: r.to, amount: Number(r.amount) }))
+    : [{ to, amount: Number(amount) }];
+  const totalAmount = recipients.reduce((sum, r) => sum + r.amount, 0);
 
-  logger.info('sendMallcoins', 'Processing mallcoin transfer', { from, to, amount });
+  logger.info('sendMallcoins', 'Processing mallcoin transfer', isBatch
+    ? { from, recipients: recipients.length, totalAmount }
+    : { from, to, amount });
 
-  if (!from || !to || !amount) {
-    throw new AppError(ErrorCodes.INVALID_REQUEST_FORMAT, 'Missing required fields: from, to, amount', 400);
+  if (!from || !recipients.length || recipients.some((r) => !r.to || !Number.isFinite(r.amount) || r.amount <= 0)) {
+    throw new AppError(
+      ErrorCodes.INVALID_REQUEST_FORMAT,
+      isBatch
+        ? 'Missing or invalid fields: from, recipients[{to, amount}]'
+        : 'Missing required fields: from, to, amount',
+      400
+    );
+  }
+
+  const fromNormalized = String(from).trim().toLowerCase();
+  if (recipients.some((r) => String(r.to).trim().toLowerCase() === fromNormalized)) {
+    throw new AppError(ErrorCodes.INVALID_REQUEST_FORMAT, 'You cannot send to your own wallet address.', 400, {
+      code: 'cannot_send_to_self',
+    });
   }
 
   const normalizedTxBytes = normalizeTxBytes(txBytes);
   const txBytesPreview = `${normalizedTxBytes.slice(0, 24)}... (len=${normalizedTxBytes.length})`;
   logger.debug('sendMallcoins', 'txBytes preview', { txBytesPreview });
+
+  const guardDecision = await applyWalletGuard({
+    req,
+    from,
+    recipients,
+    isBatch,
+    totalAmount,
+    txBytes: normalizedTxBytes,
+    memo: body.memo || '',
+  });
+  if (guardDecision) {
+    if (guardDecision.held) res.locals.guardHeld = true;
+    return res.status(guardDecision.status).json(guardDecision.body);
+  }
 
   const chainResp = await broadcastTx(normalizedTxBytes);
   const txHash = chainResp.tx_response?.txhash || chainResp.txhash;
@@ -102,31 +212,58 @@ exports.sendMallcoins = async (req, res) => {
     );
   }
 
-  logger.info('sendMallcoins', 'Transaction broadcast successfully', { txHash, from, to, amount });
+  logger.info('sendMallcoins', 'Transaction broadcast successfully', isBatch
+    ? { txHash, from, recipients: recipients.length, totalAmount }
+    : { txHash, from, to, amount });
+
+  // Guardrails bucket debit: the send has settled on-chain, so earmark it
+  // against the wallet's virtual buckets (safe-to-spend first, then
+  // essentials, then savings). Fire-and-forget — a guard write failure must
+  // never fail a settled transfer.
+  const guardUserId = req.user?._id || req.user?.id;
+  if (guardUserId && txHash && mongoose.connection.readyState === 1) {
+    try {
+      require('../services/walletGuardrailsService')
+        .recordSend({ userId: guardUserId, walletAddress: from, amount: totalAmount })
+        .catch((guardErr) => logger.warn('sendMallcoins', 'guard bucket debit failed (non-fatal)', {
+          txHash,
+          error: guardErr?.message || String(guardErr),
+        }));
+    } catch (guardErr) {
+      logger.warn('sendMallcoins', 'guard bucket hook failed (non-fatal)', {
+        txHash,
+        error: guardErr?.message || String(guardErr),
+      });
+    }
+  }
 
   // Pool-ledger coverage: every confirmed P2P MLCNS transfer lands in the
   // liquidity activity ledger as an informational row (affectsReserves:
   // false — peer-to-peer movement shifts no fiat into or out of the pool).
   // Fire-and-forget: a ledger write failure must never fail a settled
-  // transfer; the miss is logged instead.
+  // transfer; the miss is logged instead. Batch tx: one row per recipient.
   const transferActorId = req.user?._id || req.user?.id;
-  try {
-    Promise.resolve(recordTransferActivity({
-      from,
-      to,
-      amountMlcns: amount,
-      txHash,
-      userId: transferActorId ? String(transferActorId) : undefined,
-      stage: 'p2p_transfer_broadcasted',
-    })).catch((ledgerErr) => logger.warn('sendMallcoins', 'pool-activity ledger write failed (non-fatal)', {
-      txHash,
-      error: ledgerErr.message || String(ledgerErr),
-    }));
-  } catch (hookErr) {
-    logger.warn('sendMallcoins', 'pool-activity ledger hook failed (non-fatal)', {
-      txHash,
-      error: hookErr?.message || String(hookErr),
-    });
+  for (const recipient of recipients) {
+    try {
+      Promise.resolve(recordTransferActivity({
+        from,
+        to: recipient.to,
+        amountMlcns: recipient.amount,
+        txHash,
+        userId: transferActorId ? String(transferActorId) : undefined,
+        stage: 'p2p_transfer_broadcasted',
+      })).catch((ledgerErr) => logger.warn('sendMallcoins', 'pool-activity ledger write failed (non-fatal)', {
+        txHash,
+        to: recipient.to,
+        error: ledgerErr.message || String(ledgerErr),
+      }));
+    } catch (hookErr) {
+      logger.warn('sendMallcoins', 'pool-activity ledger hook failed (non-fatal)', {
+        txHash,
+        to: recipient.to,
+        error: hookErr?.message || String(hookErr),
+      });
+    }
   }
 
   // Wallet-activity emails for both holders. The previous call passed the
@@ -137,9 +274,9 @@ exports.sendMallcoins = async (req, res) => {
   const senderId = req.user?._id || req.user?.id;
   if (senderId && txHash) {
     activityEvents.emitTransferSent(senderId.toString(), {
-      amount,
+      amount: isBatch ? totalAmount : amount,
       asset: 'MLCNS',
-      recipient_display: activityEvents.displayAddress(to),
+      recipient_display: isBatch ? `${recipients.length} recipients` : activityEvents.displayAddress(to),
       transaction_status: 'broadcasted',
       tx_hash_short: `${String(txHash).slice(0, 12)}…`,
       // Without an eventId the engine's dedup cannot fire at all (it falls back
@@ -151,19 +288,32 @@ exports.sendMallcoins = async (req, res) => {
     }).catch(() => {});
   }
   if (txHash) {
-    activityEvents.userIdForAddress(to)
-      .then((recipientId) => {
-        if (!recipientId) return;
-        return activityEvents.emitTransferReceived(recipientId, {
-          amount,
-          asset: 'MLCNS',
-          sender_display: activityEvents.displayAddress(from),
-          reference_id: txHash,
-          eventId: `transfer.received:${txHash}:${recipientId}`,
-          referenceId: txHash,
-        }).catch(() => {});
-      })
-      .catch(() => {});
+    for (const recipient of recipients) {
+      activityEvents.userIdForAddress(recipient.to)
+        .then((recipientId) => {
+          if (!recipientId) return;
+          return activityEvents.emitTransferReceived(recipientId, {
+            amount: recipient.amount,
+            asset: 'MLCNS',
+            sender_display: activityEvents.displayAddress(from),
+            reference_id: txHash,
+            eventId: `transfer.received:${txHash}:${recipientId}`,
+            referenceId: txHash,
+          }).catch(() => {});
+        })
+        .catch(() => {});
+    }
+  }
+  if (isBatch) {
+    return res.json({
+      success: true,
+      txHash,
+      from,
+      amount: totalAmount,
+      recipients,
+      network: config.chain.id,
+      denom: 'MLCNS',
+    });
   }
   return res.json({
     success: true,
@@ -189,6 +339,11 @@ exports.processPayment = async (req, res) => {
 
   if (!buyerAddress || !sellerAddress || !amountKES) {
     throw new AppError(ErrorCodes.INVALID_REQUEST_FORMAT, 'Missing required payment fields', 400);
+  }
+  if (String(buyerAddress).trim().toLowerCase() === String(sellerAddress).trim().toLowerCase()) {
+    throw new AppError(ErrorCodes.INVALID_REQUEST_FORMAT, 'You cannot pay your own wallet address.', 400, {
+      code: 'cannot_send_to_self',
+    });
   }
 
   const normalizedTxBytes = normalizeTxBytes(txBytes);
@@ -479,6 +634,62 @@ exports.getMlcnsPrice = async (req, res) => {
     });
   } catch (err) {
     return res.status(503).json({ error: 'price_unavailable', message: err.message });
+  }
+};
+
+/**
+ * GET /api/send/stable-quote?amountKes=500
+ * Convert an exact KES amount to the MLCNS amount worth that much at the
+ * verified oracle midpoint, so a "send exactly KSh X" transfer can be built
+ * without guessing a price. Refuses fallback/default prices — a quote that
+ * may move real value must come from a live on-chain read.
+ */
+exports.getStableQuote = async (req, res) => {
+  const amountKes = Number(req.query.amountKes);
+  if (!Number.isFinite(amountKes) || amountKes <= 0) {
+    return res.status(400).json({
+      success: false,
+      error: 'invalid_amount',
+      message: 'amountKes must be a positive number',
+    });
+  }
+  if (amountKes > 10_000_000) {
+    return res.status(400).json({
+      success: false,
+      error: 'invalid_amount',
+      message: 'amountKes must be at most 10,000,000',
+    });
+  }
+  try {
+    const market = requireVerifiedMarketPrice(await getMarketPrice());
+    const amountMlcns = Math.round((amountKes / market.midPriceKes) * 1e6) / 1e6;
+    if (!Number.isFinite(amountMlcns) || amountMlcns <= 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'invalid_amount',
+        message: 'amountKes is too small to convert',
+      });
+    }
+    const quotedAt = new Date();
+    return res.json({
+      success: true,
+      amountKes,
+      amountMlcns,
+      rateKesPerMlcns: market.midPriceKes,
+      market: {
+        buyPriceKes: market.buyPriceKes,
+        sellPriceKes: market.sellPriceKes,
+        midPriceKes: market.midPriceKes,
+      },
+      quotedAt: quotedAt.toISOString(),
+      expiresAt: new Date(quotedAt.getTime() + 60_000).toISOString(),
+    });
+  } catch (err) {
+    return res.status(503).json({
+      success: false,
+      error: 'price_unavailable',
+      message: err.message || 'Unable to verify the current market price right now.',
+    });
   }
 };
 

@@ -16,7 +16,13 @@ func NewMsgServerImpl(k Keeper) types.MsgServer {
 	return &msgServer{Keeper: k}
 }
 
+func NewArbitrationServerImpl(k Keeper) types.ArbitrationServer {
+	return &msgServer{Keeper: k}
+}
+
 var _ types.MsgServer = msgServer{}
+
+var _ types.ArbitrationServer = msgServer{}
 
 func (m msgServer) CreateEscrow(ctx context.Context, msg *types.MsgCreateEscrow) (*types.MsgCreateEscrowResponse, error) {
 	if err := msg.ValidateBasic(); err != nil {
@@ -73,4 +79,18 @@ func (m msgServer) OpenDispute(ctx context.Context, msg *types.MsgOpenDispute) (
 	}
 
 	return &types.MsgOpenDisputeResponse{}, nil
+}
+
+func (m msgServer) ResolveDispute(ctx context.Context, msg *types.MsgResolveDispute) (*types.MsgResolveDisputeResponse, error) {
+	if err := msg.ValidateBasic(); err != nil {
+		return nil, err
+	}
+
+	sdkCtx := sdk.UnwrapSDKContext(ctx)
+
+	if err := m.Keeper.ResolveDispute(sdkCtx, msg.EscrowId, msg.Arbiter, msg.Resolution, msg.Note); err != nil {
+		return nil, err
+	}
+
+	return &types.MsgResolveDisputeResponse{}, nil
 }

@@ -194,8 +194,14 @@ describe('POST /reviewer/stake — the approval half', () => {
       .send({ amount: 100 });
 
     expect(res.status).toBe(200);
+    // Stake debits the earned bucket only: the atomic guard is an $expr on
+    // mlpts_balance - mlpts_purchased_balance, and purchased points are not
+    // touched by the $inc.
+    const stakeFilter = User.findOneAndUpdate.mock.calls[0][0];
+    expect(stakeFilter).toMatchObject({ _id: 'reviewer-1' });
+    expect(stakeFilter.$expr).toBeTruthy();
     expect(User.findOneAndUpdate).toHaveBeenCalledWith(
-      { _id: 'reviewer-1', mlpts_balance: { $gte: 100 } },
+      stakeFilter,
       { $inc: { mlpts_balance: -100 } },
       expect.any(Object)
     );

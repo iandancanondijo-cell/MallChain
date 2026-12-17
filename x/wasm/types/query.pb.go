@@ -221,11 +221,149 @@ func (m *QueryAllContractsResponse) GetPaginationKey() []byte {
 	return nil
 }
 
+type QueryParamsRequest struct {
+}
+
+func (m *QueryParamsRequest) Reset()         { *m = QueryParamsRequest{} }
+func (m *QueryParamsRequest) String() string { return proto.CompactTextString(m) }
+func (*QueryParamsRequest) ProtoMessage()    {}
+func (*QueryParamsRequest) Descriptor() ([]byte, []int) {
+	return fileDescriptor_603e9a655a038f8a, []int{4}
+}
+func (m *QueryParamsRequest) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *QueryParamsRequest) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_QueryParamsRequest.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *QueryParamsRequest) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_QueryParamsRequest.Merge(m, src)
+}
+func (m *QueryParamsRequest) XXX_Size() int {
+	return m.Size()
+}
+func (m *QueryParamsRequest) XXX_DiscardUnknown() {
+	xxx_messageInfo_QueryParamsRequest.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_QueryParamsRequest proto.InternalMessageInfo
+
+type QueryParamsResponse struct {
+	MaxCodeSizeBytes   uint64 `protobuf:"varint,1,opt,name=max_code_size_bytes,json=maxCodeSizeBytes,proto3" json:"max_code_size_bytes"`
+	ExecutionTimeoutMs uint64 `protobuf:"varint,2,opt,name=execution_timeout_ms,json=executionTimeoutMs,proto3" json:"execution_timeout_ms"`
+	DefaultGasLimit    uint64 `protobuf:"varint,3,opt,name=default_gas_limit,json=defaultGasLimit,proto3" json:"default_gas_limit"`
+	InstantiateCost    uint64 `protobuf:"varint,4,opt,name=instantiate_cost,json=instantiateCost,proto3" json:"instantiate_cost"`
+	ExecuteBaseCost    uint64 `protobuf:"varint,5,opt,name=execute_base_cost,json=executeBaseCost,proto3" json:"execute_base_cost"`
+	ExecuteExportCost  uint64 `protobuf:"varint,6,opt,name=execute_export_cost,json=executeExportCost,proto3" json:"execute_export_cost"`
+	QueryCost          uint64 `protobuf:"varint,7,opt,name=query_cost,json=queryCost,proto3" json:"query_cost"`
+	PerCallGasCost     uint64 `protobuf:"varint,8,opt,name=per_call_gas_cost,json=perCallGasCost,proto3" json:"per_call_gas_cost"`
+}
+
+func (m *QueryParamsResponse) Reset()         { *m = QueryParamsResponse{} }
+func (m *QueryParamsResponse) String() string { return proto.CompactTextString(m) }
+func (*QueryParamsResponse) ProtoMessage()    {}
+func (*QueryParamsResponse) Descriptor() ([]byte, []int) {
+	return fileDescriptor_603e9a655a038f8a, []int{5}
+}
+func (m *QueryParamsResponse) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *QueryParamsResponse) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_QueryParamsResponse.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *QueryParamsResponse) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_QueryParamsResponse.Merge(m, src)
+}
+func (m *QueryParamsResponse) XXX_Size() int {
+	return m.Size()
+}
+func (m *QueryParamsResponse) XXX_DiscardUnknown() {
+	xxx_messageInfo_QueryParamsResponse.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_QueryParamsResponse proto.InternalMessageInfo
+
+func (m *QueryParamsResponse) GetMaxCodeSizeBytes() uint64 {
+	if m != nil {
+		return m.MaxCodeSizeBytes
+	}
+	return 0
+}
+
+func (m *QueryParamsResponse) GetExecutionTimeoutMs() uint64 {
+	if m != nil {
+		return m.ExecutionTimeoutMs
+	}
+	return 0
+}
+
+func (m *QueryParamsResponse) GetDefaultGasLimit() uint64 {
+	if m != nil {
+		return m.DefaultGasLimit
+	}
+	return 0
+}
+
+func (m *QueryParamsResponse) GetInstantiateCost() uint64 {
+	if m != nil {
+		return m.InstantiateCost
+	}
+	return 0
+}
+
+func (m *QueryParamsResponse) GetExecuteBaseCost() uint64 {
+	if m != nil {
+		return m.ExecuteBaseCost
+	}
+	return 0
+}
+
+func (m *QueryParamsResponse) GetExecuteExportCost() uint64 {
+	if m != nil {
+		return m.ExecuteExportCost
+	}
+	return 0
+}
+
+func (m *QueryParamsResponse) GetQueryCost() uint64 {
+	if m != nil {
+		return m.QueryCost
+	}
+	return 0
+}
+
+func (m *QueryParamsResponse) GetPerCallGasCost() uint64 {
+	if m != nil {
+		return m.PerCallGasCost
+	}
+	return 0
+}
+
 func init() {
 	proto.RegisterType((*QueryContractRequest)(nil), "marketplace.wasm.types.v1.QueryContractRequest")
 	proto.RegisterType((*QueryContractResponse)(nil), "marketplace.wasm.types.v1.QueryContractResponse")
 	proto.RegisterType((*QueryAllContractsRequest)(nil), "marketplace.wasm.types.v1.QueryAllContractsRequest")
 	proto.RegisterType((*QueryAllContractsResponse)(nil), "marketplace.wasm.types.v1.QueryAllContractsResponse")
+	proto.RegisterType((*QueryParamsRequest)(nil), "marketplace.wasm.types.v1.QueryParamsRequest")
+	proto.RegisterType((*QueryParamsResponse)(nil), "marketplace.wasm.types.v1.QueryParamsResponse")
 }
 
 func init() {
@@ -233,34 +371,52 @@ func init() {
 }
 
 var fileDescriptor_603e9a655a038f8a = []byte{
-	// 432 bytes of a gzipped FileDescriptorProto
-	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xe2, 0x52, 0xcd, 0x4d, 0x2c, 0xca,
-	0x4e, 0x2d, 0x29, 0xc8, 0x49, 0x4c, 0x4e, 0xd5, 0x2f, 0x4f, 0x2c, 0xce, 0xd5, 0x2f, 0xa9, 0x2c,
-	0x48, 0x2d, 0xd6, 0x2f, 0x33, 0xd4, 0x2f, 0x2c, 0x4d, 0x2d, 0xaa, 0xd4, 0x2b, 0x28, 0xca, 0x2f,
-	0xc9, 0x17, 0x92, 0x44, 0x52, 0xa6, 0x07, 0x52, 0xa6, 0x07, 0x56, 0xa6, 0x57, 0x66, 0x28, 0x25,
-	0x92, 0x9e, 0x9f, 0x9e, 0x0f, 0x56, 0xa5, 0x0f, 0x62, 0x41, 0x34, 0x48, 0xc9, 0xa4, 0xe7, 0xe7,
-	0xa7, 0xe7, 0xa4, 0xea, 0x27, 0x16, 0x64, 0xea, 0x27, 0xe6, 0xe5, 0xe5, 0x97, 0x24, 0x96, 0x64,
-	0xe6, 0xe7, 0x15, 0x43, 0x64, 0x95, 0x2a, 0xb8, 0x44, 0x02, 0x41, 0xa6, 0x3b, 0xe7, 0xe7, 0x95,
-	0x14, 0x25, 0x26, 0x97, 0x04, 0xa5, 0x16, 0x96, 0xa6, 0x16, 0x97, 0x08, 0xd9, 0x73, 0x09, 0x24,
-	0x43, 0x85, 0xe2, 0x13, 0x53, 0x52, 0x8a, 0x52, 0x8b, 0x8b, 0x25, 0x18, 0x15, 0x18, 0x35, 0x38,
-	0x9d, 0x44, 0x5e, 0xdd, 0x93, 0xc7, 0x90, 0x0b, 0xe2, 0x87, 0x89, 0x38, 0x42, 0x04, 0x84, 0xe4,
-	0xb9, 0x58, 0xc1, 0xce, 0x96, 0x60, 0x52, 0x60, 0xd4, 0xe0, 0x71, 0xe2, 0x7c, 0x75, 0x4f, 0x1e,
-	0x22, 0x10, 0x04, 0xa1, 0x94, 0x1c, 0xb9, 0x44, 0xd1, 0x6c, 0x2e, 0x2e, 0xc8, 0xcf, 0x2b, 0x4e,
-	0x15, 0xd2, 0xe0, 0xe2, 0x28, 0x82, 0xb2, 0xc1, 0x56, 0xf2, 0x38, 0xf1, 0xbc, 0xba, 0x27, 0x0f,
-	0x17, 0x0b, 0x82, 0xb3, 0x94, 0x42, 0xb9, 0x24, 0xc0, 0x46, 0x38, 0xe6, 0xe4, 0xc0, 0x4c, 0x29,
-	0x86, 0x79, 0xc0, 0x92, 0x8b, 0xaf, 0x20, 0x31, 0x3d, 0x33, 0x0f, 0xec, 0xdb, 0xf8, 0xec, 0xd4,
-	0x4a, 0xa8, 0x59, 0x42, 0xaf, 0xee, 0xc9, 0xa3, 0xc9, 0x04, 0xf1, 0x22, 0xf8, 0xde, 0xa9, 0x95,
-	0x4a, 0xcd, 0x8c, 0x5c, 0x92, 0x58, 0xcc, 0x85, 0x3a, 0x4f, 0x9b, 0x8b, 0x13, 0xe6, 0x57, 0x50,
-	0x90, 0x30, 0x6b, 0x70, 0x3a, 0xf1, 0xbe, 0xba, 0x27, 0x8f, 0x10, 0x0c, 0x42, 0x30, 0xb1, 0xb8,
-	0x82, 0x89, 0x48, 0x57, 0x18, 0x5d, 0x65, 0xe2, 0x62, 0x05, 0xbb, 0x42, 0x68, 0x39, 0x23, 0x17,
-	0x07, 0xcc, 0x1d, 0x42, 0xfa, 0x7a, 0x38, 0x13, 0x80, 0x1e, 0xb6, 0x98, 0x94, 0x32, 0x20, 0x5e,
-	0x03, 0x34, 0x58, 0x2d, 0x9a, 0x2e, 0x3f, 0x99, 0xcc, 0x64, 0x24, 0x64, 0xa0, 0x8f, 0x91, 0x24,
-	0xcb, 0x0c, 0xf5, 0x61, 0x9e, 0xd3, 0xaf, 0x46, 0x4f, 0x04, 0xb5, 0x42, 0x0b, 0x19, 0xb9, 0x78,
-	0x90, 0x03, 0x4d, 0xc8, 0x98, 0x90, 0xe5, 0x58, 0xa2, 0x4e, 0xca, 0x84, 0x34, 0x4d, 0x50, 0x57,
-	0xab, 0x81, 0x5d, 0xad, 0x20, 0x24, 0x87, 0xd7, 0xd5, 0xc5, 0x4e, 0x46, 0x27, 0x1e, 0xc9, 0x31,
-	0x5e, 0x78, 0x24, 0xc7, 0xf8, 0xe0, 0x91, 0x1c, 0xe3, 0x84, 0xc7, 0x72, 0x0c, 0x17, 0x1e, 0xcb,
-	0x31, 0xdc, 0x78, 0x2c, 0xc7, 0x10, 0x25, 0x81, 0xac, 0xb1, 0x02, 0x29, 0x0f, 0x26, 0xb1, 0x81,
-	0x33, 0x8b, 0x31, 0x20, 0x00, 0x00, 0xff, 0xff, 0x9c, 0x1e, 0x6b, 0xe2, 0xa4, 0x03, 0x00, 0x00,
+	// 716 bytes of a gzipped FileDescriptorProto
+	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x94, 0x55, 0x4d, 0x6f, 0xd3, 0x40,
+	0x10, 0xad, 0xdb, 0xb4, 0x34, 0xab, 0xb4, 0x69, 0xb7, 0xa9, 0x48, 0x03, 0xd8, 0x55, 0x10, 0x28,
+	0x12, 0xaa, 0xdd, 0x0f, 0x0e, 0x70, 0x82, 0x38, 0x82, 0x4a, 0x7c, 0x48, 0xb0, 0xc0, 0x85, 0x8b,
+	0xb5, 0x75, 0x96, 0xc8, 0xaa, 0xed, 0x75, 0xbd, 0x9b, 0x92, 0x14, 0x71, 0x81, 0x2b, 0x07, 0x24,
+	0x7e, 0x01, 0x27, 0x24, 0x7e, 0x09, 0xc7, 0x4a, 0x5c, 0x38, 0x59, 0xa8, 0xed, 0xc9, 0xbf, 0x02,
+	0x79, 0xd7, 0x6e, 0xd2, 0xc4, 0xd0, 0x72, 0xca, 0xe6, 0xbd, 0x99, 0xb7, 0x6f, 0x36, 0x33, 0x13,
+	0x70, 0xc3, 0xc3, 0xe1, 0x2e, 0xe1, 0x81, 0x8b, 0x6d, 0x62, 0xbc, 0xc5, 0xcc, 0x33, 0x78, 0x3f,
+	0x20, 0xcc, 0xd8, 0xdf, 0x30, 0xf6, 0xba, 0x24, 0xec, 0xeb, 0x41, 0x48, 0x39, 0x85, 0x2b, 0x43,
+	0x61, 0x7a, 0x12, 0xa6, 0x8b, 0x30, 0x7d, 0x7f, 0xa3, 0x56, 0xe9, 0xd0, 0x0e, 0x15, 0x51, 0x46,
+	0x72, 0x92, 0x09, 0xb5, 0xab, 0x1d, 0x4a, 0x3b, 0x2e, 0x31, 0x70, 0xe0, 0x18, 0xd8, 0xf7, 0x29,
+	0xc7, 0xdc, 0xa1, 0x3e, 0x93, 0x6c, 0xbd, 0x07, 0x2a, 0xcf, 0x13, 0xf5, 0x16, 0xf5, 0x79, 0x88,
+	0x6d, 0x8e, 0xc8, 0x5e, 0x97, 0x30, 0x0e, 0xef, 0x81, 0x05, 0x3b, 0x85, 0x2c, 0xdc, 0x6e, 0x87,
+	0x84, 0xb1, 0xaa, 0xb2, 0xaa, 0x34, 0x8a, 0x66, 0x25, 0x8e, 0xb4, 0x31, 0x0e, 0x95, 0x33, 0xa4,
+	0x29, 0x01, 0xa8, 0x81, 0x69, 0x61, 0xbb, 0x3a, 0xb9, 0xaa, 0x34, 0x4a, 0x66, 0x31, 0x8e, 0x34,
+	0x09, 0x20, 0xf9, 0x51, 0x6f, 0x82, 0xe5, 0x91, 0x9b, 0x59, 0x40, 0x7d, 0x46, 0x60, 0x03, 0xcc,
+	0x86, 0xe9, 0x59, 0x5c, 0x59, 0x32, 0x4b, 0x71, 0xa4, 0x9d, 0x62, 0xe8, 0xf4, 0x54, 0x7f, 0x05,
+	0xaa, 0x42, 0xa2, 0xe9, 0xba, 0x99, 0x0a, 0xcb, 0x0a, 0xb8, 0x0b, 0xe6, 0x03, 0xdc, 0x71, 0x7c,
+	0x51, 0xad, 0xb5, 0x4b, 0xfa, 0xa9, 0x16, 0x8c, 0x23, 0x6d, 0x84, 0x41, 0x73, 0x83, 0xef, 0x8f,
+	0x49, 0xbf, 0xfe, 0x51, 0x01, 0x2b, 0x39, 0xba, 0xa9, 0xbd, 0x5b, 0xa0, 0x98, 0xd5, 0x9a, 0x3c,
+	0xc9, 0x54, 0xa3, 0x68, 0xce, 0xc5, 0x91, 0x36, 0x00, 0xd1, 0xe0, 0x98, 0xe3, 0x62, 0xf2, 0xa2,
+	0x2e, 0x2a, 0x00, 0x0a, 0x13, 0xcf, 0x70, 0x88, 0xbd, 0xac, 0xac, 0xfa, 0xf7, 0x02, 0x58, 0x3a,
+	0x03, 0xa7, 0xae, 0x1e, 0x82, 0x25, 0x0f, 0xf7, 0x2c, 0x9b, 0xb6, 0x89, 0xc5, 0x9c, 0x03, 0x62,
+	0xed, 0xf4, 0x39, 0x91, 0x3f, 0x59, 0xc1, 0xbc, 0x1c, 0x47, 0x5a, 0x1e, 0x8d, 0x16, 0x3c, 0xdc,
+	0x6b, 0xd1, 0x36, 0x79, 0xe1, 0x1c, 0x10, 0x33, 0x41, 0xe0, 0x23, 0x50, 0x21, 0x3d, 0x62, 0x77,
+	0x85, 0x2b, 0xee, 0x78, 0x84, 0x76, 0xb9, 0xe5, 0x31, 0x61, 0xbb, 0x60, 0x56, 0xe3, 0x48, 0xcb,
+	0xe5, 0x11, 0x3c, 0x45, 0x5f, 0x4a, 0xf0, 0x29, 0x83, 0x4d, 0xb0, 0xd8, 0x26, 0x6f, 0x70, 0xd7,
+	0xe5, 0x56, 0x07, 0x33, 0xcb, 0x75, 0x3c, 0x87, 0x57, 0xa7, 0x84, 0xd0, 0x72, 0x1c, 0x69, 0xe3,
+	0x24, 0x2a, 0xa7, 0xd0, 0x36, 0x66, 0x4f, 0x12, 0x20, 0x69, 0x43, 0xc7, 0x67, 0x1c, 0xfb, 0xdc,
+	0xc1, 0x9c, 0x58, 0x36, 0x65, 0xbc, 0x5a, 0x10, 0x0a, 0xa2, 0x0d, 0x47, 0x39, 0x54, 0x1e, 0x42,
+	0x5a, 0x94, 0xf1, 0xc4, 0x83, 0x74, 0x46, 0xac, 0x1d, 0xcc, 0x52, 0x85, 0xe9, 0x81, 0x87, 0x31,
+	0x12, 0x95, 0x53, 0xc8, 0xc4, 0x4c, 0x4a, 0x6c, 0x83, 0xa5, 0x2c, 0x8a, 0xf4, 0x02, 0x1a, 0x72,
+	0x29, 0x32, 0x33, 0x78, 0xda, 0x1c, 0x1a, 0x65, 0xca, 0x0f, 0x04, 0x26, 0x84, 0xd6, 0x00, 0x10,
+	0xad, 0x2f, 0xf3, 0x2f, 0x89, 0xfc, 0xf9, 0x38, 0xd2, 0x86, 0x50, 0x54, 0xdc, 0x93, 0x33, 0xc1,
+	0x38, 0xbc, 0x0f, 0x16, 0x03, 0x12, 0x5a, 0x36, 0x76, 0x5d, 0xf1, 0x44, 0x22, 0x6b, 0x76, 0x60,
+	0x7d, 0x8c, 0x44, 0xf3, 0x01, 0x09, 0x5b, 0xd8, 0x75, 0xb7, 0x31, 0x4b, 0x14, 0x36, 0x4f, 0xa6,
+	0xc0, 0xb4, 0x68, 0x16, 0xf8, 0x4d, 0x01, 0xb3, 0x59, 0x2b, 0x43, 0x43, 0xff, 0xeb, 0x0e, 0xd1,
+	0xf3, 0x96, 0x41, 0x6d, 0xfd, 0xe2, 0x09, 0xe9, 0x64, 0xde, 0xf9, 0xf0, 0xf3, 0xe4, 0xcb, 0xe4,
+	0x26, 0x5c, 0x37, 0xc6, 0xb6, 0xda, 0xfe, 0x86, 0x91, 0xcd, 0x87, 0xf1, 0x6e, 0x74, 0x8f, 0xbc,
+	0x87, 0x5f, 0x15, 0x50, 0x1a, 0x9e, 0x3b, 0xb8, 0x75, 0xde, 0xe5, 0x39, 0xd3, 0x5f, 0xbb, 0xfd,
+	0x7f, 0x49, 0xa9, 0xeb, 0x9b, 0xc2, 0xf5, 0x2a, 0x54, 0xff, 0xe9, 0x9a, 0xc1, 0x4f, 0x0a, 0x98,
+	0x91, 0xf3, 0x07, 0xd7, 0xce, 0xbb, 0xe8, 0xcc, 0xf8, 0xd6, 0xf4, 0x8b, 0x86, 0xa7, 0x8e, 0xae,
+	0x0b, 0x47, 0xd7, 0xe0, 0x95, 0x5c, 0x47, 0x81, 0x08, 0x36, 0x37, 0x7f, 0x1c, 0xa9, 0xca, 0xe1,
+	0x91, 0xaa, 0xfc, 0x3e, 0x52, 0x95, 0xcf, 0xc7, 0xea, 0xc4, 0xe1, 0xb1, 0x3a, 0xf1, 0xeb, 0x58,
+	0x9d, 0x78, 0x5d, 0x1d, 0xce, 0xea, 0x0d, 0xfd, 0xab, 0xec, 0xcc, 0x88, 0xf5, 0xbf, 0xf5, 0x27,
+	0x00, 0x00, 0xff, 0xff, 0x84, 0xf7, 0x31, 0xbc, 0x76, 0x06, 0x00, 0x00,
 }
 
 // Reference imports to suppress errors if they are not otherwise used.
@@ -279,6 +435,8 @@ type QueryClient interface {
 	Contract(ctx context.Context, in *QueryContractRequest, opts ...grpc.CallOption) (*QueryContractResponse, error)
 	// AllContracts lists all stored contract instances.
 	AllContracts(ctx context.Context, in *QueryAllContractsRequest, opts ...grpc.CallOption) (*QueryAllContractsResponse, error)
+	// Params returns the wasm module's governance-controlled limits and gas costs.
+	Params(ctx context.Context, in *QueryParamsRequest, opts ...grpc.CallOption) (*QueryParamsResponse, error)
 }
 
 type queryClient struct {
@@ -307,12 +465,23 @@ func (c *queryClient) AllContracts(ctx context.Context, in *QueryAllContractsReq
 	return out, nil
 }
 
+func (c *queryClient) Params(ctx context.Context, in *QueryParamsRequest, opts ...grpc.CallOption) (*QueryParamsResponse, error) {
+	out := new(QueryParamsResponse)
+	err := c.cc.Invoke(ctx, "/marketplace.wasm.types.v1.Query/Params", in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // QueryServer is the server API for Query service.
 type QueryServer interface {
 	// Contract executes a read-only query against a contract instance.
 	Contract(context.Context, *QueryContractRequest) (*QueryContractResponse, error)
 	// AllContracts lists all stored contract instances.
 	AllContracts(context.Context, *QueryAllContractsRequest) (*QueryAllContractsResponse, error)
+	// Params returns the wasm module's governance-controlled limits and gas costs.
+	Params(context.Context, *QueryParamsRequest) (*QueryParamsResponse, error)
 }
 
 // UnimplementedQueryServer can be embedded to have forward compatible implementations.
@@ -324,6 +493,9 @@ func (*UnimplementedQueryServer) Contract(ctx context.Context, req *QueryContrac
 }
 func (*UnimplementedQueryServer) AllContracts(ctx context.Context, req *QueryAllContractsRequest) (*QueryAllContractsResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method AllContracts not implemented")
+}
+func (*UnimplementedQueryServer) Params(ctx context.Context, req *QueryParamsRequest) (*QueryParamsResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method Params not implemented")
 }
 
 func RegisterQueryServer(s grpc1.Server, srv QueryServer) {
@@ -366,6 +538,24 @@ func _Query_AllContracts_Handler(srv interface{}, ctx context.Context, dec func(
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Query_Params_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(QueryParamsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(QueryServer).Params(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/marketplace.wasm.types.v1.Query/Params",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(QueryServer).Params(ctx, req.(*QueryParamsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 var Query_serviceDesc = _Query_serviceDesc
 var _Query_serviceDesc = grpc.ServiceDesc{
 	ServiceName: "marketplace.wasm.types.v1.Query",
@@ -378,6 +568,10 @@ var _Query_serviceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "AllContracts",
 			Handler:    _Query_AllContracts_Handler,
+		},
+		{
+			MethodName: "Params",
+			Handler:    _Query_Params_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
@@ -520,6 +714,92 @@ func (m *QueryAllContractsResponse) MarshalToSizedBuffer(dAtA []byte) (int, erro
 	return len(dAtA) - i, nil
 }
 
+func (m *QueryParamsRequest) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *QueryParamsRequest) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *QueryParamsRequest) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	return len(dAtA) - i, nil
+}
+
+func (m *QueryParamsResponse) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *QueryParamsResponse) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *QueryParamsResponse) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.PerCallGasCost != 0 {
+		i = encodeVarintQuery(dAtA, i, uint64(m.PerCallGasCost))
+		i--
+		dAtA[i] = 0x40
+	}
+	if m.QueryCost != 0 {
+		i = encodeVarintQuery(dAtA, i, uint64(m.QueryCost))
+		i--
+		dAtA[i] = 0x38
+	}
+	if m.ExecuteExportCost != 0 {
+		i = encodeVarintQuery(dAtA, i, uint64(m.ExecuteExportCost))
+		i--
+		dAtA[i] = 0x30
+	}
+	if m.ExecuteBaseCost != 0 {
+		i = encodeVarintQuery(dAtA, i, uint64(m.ExecuteBaseCost))
+		i--
+		dAtA[i] = 0x28
+	}
+	if m.InstantiateCost != 0 {
+		i = encodeVarintQuery(dAtA, i, uint64(m.InstantiateCost))
+		i--
+		dAtA[i] = 0x20
+	}
+	if m.DefaultGasLimit != 0 {
+		i = encodeVarintQuery(dAtA, i, uint64(m.DefaultGasLimit))
+		i--
+		dAtA[i] = 0x18
+	}
+	if m.ExecutionTimeoutMs != 0 {
+		i = encodeVarintQuery(dAtA, i, uint64(m.ExecutionTimeoutMs))
+		i--
+		dAtA[i] = 0x10
+	}
+	if m.MaxCodeSizeBytes != 0 {
+		i = encodeVarintQuery(dAtA, i, uint64(m.MaxCodeSizeBytes))
+		i--
+		dAtA[i] = 0x8
+	}
+	return len(dAtA) - i, nil
+}
+
 func encodeVarintQuery(dAtA []byte, offset int, v uint64) int {
 	offset -= sovQuery(v)
 	base := offset
@@ -589,6 +869,48 @@ func (m *QueryAllContractsResponse) Size() (n int) {
 	l = len(m.PaginationKey)
 	if l > 0 {
 		n += 1 + l + sovQuery(uint64(l))
+	}
+	return n
+}
+
+func (m *QueryParamsRequest) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	return n
+}
+
+func (m *QueryParamsResponse) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if m.MaxCodeSizeBytes != 0 {
+		n += 1 + sovQuery(uint64(m.MaxCodeSizeBytes))
+	}
+	if m.ExecutionTimeoutMs != 0 {
+		n += 1 + sovQuery(uint64(m.ExecutionTimeoutMs))
+	}
+	if m.DefaultGasLimit != 0 {
+		n += 1 + sovQuery(uint64(m.DefaultGasLimit))
+	}
+	if m.InstantiateCost != 0 {
+		n += 1 + sovQuery(uint64(m.InstantiateCost))
+	}
+	if m.ExecuteBaseCost != 0 {
+		n += 1 + sovQuery(uint64(m.ExecuteBaseCost))
+	}
+	if m.ExecuteExportCost != 0 {
+		n += 1 + sovQuery(uint64(m.ExecuteExportCost))
+	}
+	if m.QueryCost != 0 {
+		n += 1 + sovQuery(uint64(m.QueryCost))
+	}
+	if m.PerCallGasCost != 0 {
+		n += 1 + sovQuery(uint64(m.PerCallGasCost))
 	}
 	return n
 }
@@ -978,6 +1300,258 @@ func (m *QueryAllContractsResponse) Unmarshal(dAtA []byte) error {
 				m.PaginationKey = []byte{}
 			}
 			iNdEx = postIndex
+		default:
+			iNdEx = preIndex
+			skippy, err := skipQuery(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthQuery
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *QueryParamsRequest) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowQuery
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: QueryParamsRequest: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: QueryParamsRequest: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		default:
+			iNdEx = preIndex
+			skippy, err := skipQuery(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthQuery
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *QueryParamsResponse) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowQuery
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: QueryParamsResponse: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: QueryParamsResponse: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field MaxCodeSizeBytes", wireType)
+			}
+			m.MaxCodeSizeBytes = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowQuery
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.MaxCodeSizeBytes |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 2:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ExecutionTimeoutMs", wireType)
+			}
+			m.ExecutionTimeoutMs = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowQuery
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.ExecutionTimeoutMs |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 3:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field DefaultGasLimit", wireType)
+			}
+			m.DefaultGasLimit = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowQuery
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.DefaultGasLimit |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 4:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field InstantiateCost", wireType)
+			}
+			m.InstantiateCost = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowQuery
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.InstantiateCost |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 5:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ExecuteBaseCost", wireType)
+			}
+			m.ExecuteBaseCost = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowQuery
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.ExecuteBaseCost |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 6:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ExecuteExportCost", wireType)
+			}
+			m.ExecuteExportCost = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowQuery
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.ExecuteExportCost |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 7:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field QueryCost", wireType)
+			}
+			m.QueryCost = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowQuery
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.QueryCost |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 8:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field PerCallGasCost", wireType)
+			}
+			m.PerCallGasCost = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowQuery
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.PerCallGasCost |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
 		default:
 			iNdEx = preIndex
 			skippy, err := skipQuery(dAtA[iNdEx:])

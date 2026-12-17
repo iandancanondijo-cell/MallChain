@@ -1,12 +1,14 @@
 [package]
-name = "mgp20-contract"
+name = "mgp20-jar"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.79"
+description = "Mallchain tip jar: an MGP-20 contract wallet that settles tips from pre-authorised allowances"
+license = "Apache-2.0"
 
 [lib]
-crate-type = ["cdylib"]
+# cdylib for the chain, rlib so `cargo test` can exercise the handlers off-chain.
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-cosmwasm-std = "2.0"
-cosmwasm-schema = "2.0"
-serde = { version = "1.0", features = ["derive"] }
+mallchain-sdk = { path = "../../sdk" }

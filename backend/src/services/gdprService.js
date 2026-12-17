@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const User = require('../models/user');
 const KYC = require('../models/kyc');
 const UserSettings = require('../models/UserSettings');
@@ -19,11 +20,39 @@ const B2CPayout = require('../models/B2CPayout');
 const LiquidityPoolActivity = require('../models/LiquidityPoolActivity');
 const LiquidityReconciliation = require('../models/LiquidityReconciliation');
 const AuditLog = require('../models/AuditLog');
+const TaskSubmission = require('../models/TaskSubmission');
+const MinesReviewer = require('../models/MinesReviewer');
 const communityFeed = require('./communityFeed');
 const logger = require('../utils/logger');
 const { blindIndex, decryptField } = require('../utils/fieldEncryption');
 
 const REDACTED = '[erased]';
+
+/**
+ * TaskSubmission.miner_id and MinesReviewer.validator_id are Schema.Types.Mixed:
+ * current writers always store the account id as a string, but the schemas
+ * allow either a string id, an ObjectId, or (legacy miner_id rows) the linked
+ * wallet address. Match all three shapes so a record can never be missed just
+ * because of how it was stored; wallet addresses are unique per account, so
+ * including one cannot pull in another user's rows.
+ */
+function identityIdsFor(user, walletAddress) {
+  const idString = String(user._id);
+  const ids = [idString];
+  if (mongoose.isValidObjectId(idString)) ids.push(new mongoose.Types.ObjectId(idString));
+  if (walletAddress) ids.push(walletAddress);
+  return ids;
+}
+
+function minesReviewerFilterFor(identityIds, walletAddress) {
+  if (!walletAddress) return { validator_id: { $in: identityIds } };
+  return {
+    $or: [
+      { validator_id: { $in: identityIds } },
+      { validator_address: walletAddress },
+    ],
+  };
+}
 
 /**
  * Gathers every record this codebase links to a given user — by userId
@@ -32,13 +61,6 @@ const REDACTED = '[erased]';
  * docs/compliance/gdpr.md for the full model inventory this was built
  * from). Read-only — used for both the self-service export endpoint and as
  * a preview of what an erasure request is about to touch.
- *
- * Known gap: TaskSubmission.miner_id / MinesReviewer.validator_id use a
- * Mixed type that can hold either a Mongo _id or a wallet address
- * inconsistently across call sites — automatically matching those correctly
- * needs more certainty about which is which than the schema itself
- * guarantees, so they're deliberately left out rather than risk silently
- * matching (or erasing) the wrong records. See docs/compliance/gdpr.md.
  */
 async function gatherUserData(user) {
   const userId = user._id;
@@ -57,6 +79,7 @@ async function gatherUserData(user) {
     return or.length ? { $or: or } : null;
   };
 
+  const identityIds = identityIdsFor(user, walletAddress);
   const [
     kyc,
     settings,
@@ -70,6 +93,8 @@ async function gatherUserData(user) {
     messages,
     communityPosts,
     badgeIssuances,
+    taskSubmissions,
+    minesReviewer,
   ] = await Promise.all([
     KYC.find({ userId }).lean(),
     UserSettings.findOne({ userId }).lean(),
@@ -83,6 +108,8 @@ async function gatherUserData(user) {
     Message.find({ senderId: userId }).lean(),
     CommunityPost.find({ authorId: userId }).lean(),
     walletAddress ? BadgeIssuance.find({ walletAddress }).lean() : [],
+    TaskSubmission.find({ miner_id: { $in: identityIds } }).lean(),
+    MinesReviewer.find(minesReviewerFilterFor(identityIds, walletAddress)).lean(),
   ]);
 
   const financial = {};
@@ -137,6 +164,8 @@ async function gatherUserData(user) {
     messages,
     communityPosts,
     badgeIssuances,
+    taskSubmissions,
+    minesReviewer,
     financial,
   };
 }
@@ -194,6 +223,25 @@ async function eraseUserData(user) {
   );
 
   await Message.updateMany({ senderId: userId }, { $set: { text: '[message deleted by user]' } });
+
+  // Mining records are kept as earnings/financial history (reward_amount,
+  // status, tallies), but the user-authored submission text, rejection note,
+  // and proof screenshot reference are direct content and go. The reviewer row
+  // is likewise kept for stake/term/earnings accounting while its denormalized
+  // email and moniker (copied from the account at stake time) are redacted.
+  // miner_id / validator_id / validator_address stay as pseudonymous references
+  // to the anonymized account, matching the financial models above.
+  const identityIds = identityIdsFor(user, walletAddress);
+  await Promise.all([
+    TaskSubmission.updateMany(
+      { miner_id: { $in: identityIds } },
+      { $set: { title: REDACTED, description: REDACTED, proof_url: '', rejection_note: REDACTED } }
+    ),
+    MinesReviewer.updateMany(
+      minesReviewerFilterFor(identityIds, walletAddress),
+      { $set: { email: REDACTED, moniker: REDACTED } }
+    ),
+  ]);
 
   // Community posts survive erasure exactly as they were written — the platform
   // owner's rule is that taking an account away must not destroy what that

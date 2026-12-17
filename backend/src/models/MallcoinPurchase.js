@@ -24,6 +24,8 @@ const MallcoinPurchaseSchema = new mongoose.Schema({
   lpTokens: { type: Number, default: 0 },
   liquidityPoolId: { type: Number },
   liquidityError: { type: String },
+  creditError: { type: String },
+  creditFailedAt: { type: Date },
   reason: { type: String }, // failure reason
   createdAt: { type: Date, default: Date.now },
   expiresAt: { type: Date, default: () => new Date(Date.now() + 10 * 60 * 1000) }, // 10 min

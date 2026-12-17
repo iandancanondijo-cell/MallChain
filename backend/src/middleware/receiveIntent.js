@@ -24,51 +24,65 @@ function enforceReceiveIntent(req, res, next) {
   (async () => {
     try {
       const body = req.validatedBody || req.body || {};
-      const to = body.to;
-      // /mallcoins carries `amount`; /mlcns/transfer carries `amountMlcns`.
-      const amount = Number(body.amount ?? body.amountMlcns);
-      if (!to || !ADDRESS_RE.test(to) || !Number.isFinite(amount) || amount <= 0) return next();
+      // /mallcoins carries `amount` (or `recipients: [{to, amount}]` for a
+      // batch tx); /mlcns/transfer carries `amountMlcns`.
+      const entries = Array.isArray(body.recipients) && body.recipients.length
+        ? body.recipients.map((r) => ({ to: r.to, amount: Number(r.amount) }))
+        : [{ to: body.to, amount: Number(body.amount ?? body.amountMlcns) }];
+      const eligible = entries.filter(
+        (e) => e.to && ADDRESS_RE.test(e.to) && Number.isFinite(e.amount) && e.amount > 0
+      );
+      if (!eligible.length) return next();
 
-      const intent = await ReceiveIntent.findActive(to);
-      if (!intent) return next();
+      const matched = [];
+      for (const entry of eligible) {
+        const intent = await ReceiveIntent.findActive(entry.to);
+        if (!intent) continue;
 
-      const attemptedMicro = ReceiveIntent.toMicro(amount);
-      if (attemptedMicro === intent.microAmount) {
-        req.receiveIntent = intent;
-        return next();
+        const attemptedMicro = ReceiveIntent.toMicro(entry.amount);
+        if (attemptedMicro === intent.microAmount) {
+          matched.push(intent);
+          continue;
+        }
+
+        // Anti-cheat: the stated amount was not honored — fail BOTH sessions.
+        await ReceiveIntent.updateOne({ _id: intent._id }, {
+          $set: {
+            status: 'failed',
+            failure: {
+              reason: 'amount_mismatch',
+              attemptedAmountMlcns: entry.amount,
+              senderAddress: body.from || null,
+              at: new Date(),
+            },
+          },
+          $push: {
+            attempts: {
+              from: body.from || null,
+              amountMlcns: entry.amount,
+              microAmount: attemptedMicro,
+              expectedMicro: intent.microAmount,
+              reason: 'amount_mismatch',
+              at: new Date(),
+            },
+          },
+        }).catch(() => {});
+
+        return res.status(409).json({
+          success: false,
+          error: 'receive_amount_mismatch',
+          message: `The receiver stated exactly ${intent.amountMlcns} MLCNS for payments to this address — ${entry.amount} MLCNS was attempted. This receive session has failed for both parties; the receiver must activate a new receive session (or send the exact stated amount).`,
+          expected: { amountMlcns: intent.amountMlcns, note: intent.note || null },
+          attempted: entry.amount,
+          intentId: String(intent._id),
+        });
       }
 
-      // Anti-cheat: the stated amount was not honored — fail BOTH sessions.
-      await ReceiveIntent.updateOne({ _id: intent._id }, {
-        $set: {
-          status: 'failed',
-          failure: {
-            reason: 'amount_mismatch',
-            attemptedAmountMlcns: amount,
-            senderAddress: body.from || null,
-            at: new Date(),
-          },
-        },
-        $push: {
-          attempts: {
-            from: body.from || null,
-            amountMlcns: amount,
-            microAmount: attemptedMicro,
-            expectedMicro: intent.microAmount,
-            reason: 'amount_mismatch',
-            at: new Date(),
-          },
-        },
-      }).catch(() => {});
-
-      return res.status(409).json({
-        success: false,
-        error: 'receive_amount_mismatch',
-        message: `The receiver stated exactly ${intent.amountMlcns} MLCNS for payments to this address — ${amount} MLCNS was attempted. This receive session has failed for both parties; the receiver must activate a new receive session (or send the exact stated amount).`,
-        expected: { amountMlcns: intent.amountMlcns, note: intent.note || null },
-        attempted: amount,
-        intentId: String(intent._id),
-      });
+      if (matched.length) {
+        req.receiveIntents = matched;
+        req.receiveIntent = matched[0];
+      }
+      return next();
     } catch (err) {
       // Fail-open on infrastructure errors: a broken intent lookup must not
       // block ordinary wallet→wallet transfers. The intent stays untouched,
@@ -87,13 +101,19 @@ function enforceReceiveIntent(req, res, next) {
  * the actual status code.
  */
 function settleReceiveIntent(req, res, next) {
-  if (req.receiveIntent) {
+  const intents = req.receiveIntents || (req.receiveIntent ? [req.receiveIntent] : []);
+  if (intents.length) {
     res.on('finish', () => {
-      if (res.statusCode < 300) {
-        ReceiveIntent.updateOne(
-          { _id: req.receiveIntent._id, status: 'active' },
-          { $set: { status: 'satisfied', satisfiedAt: new Date() } },
-        ).catch(() => {});
+      // A 202 cooling-off hold (res.locals.guardHeld) has NOT settled the
+      // transfer — the signed tx is still off-chain in the guard queue — so it
+      // must not satisfy the receiver's stated-amount intent yet.
+      if (res.statusCode < 300 && !res.locals?.guardHeld) {
+        for (const intent of intents) {
+          ReceiveIntent.updateOne(
+            { _id: intent._id, status: 'active' },
+            { $set: { status: 'satisfied', satisfiedAt: new Date() } },
+          ).catch(() => {});
+        }
       }
     });
   }

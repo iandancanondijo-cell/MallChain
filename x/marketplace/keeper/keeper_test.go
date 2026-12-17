@@ -57,6 +57,8 @@ func (m mockBankKeeper) SendCoinsFromModuleToAccount(ctx context.Context, module
 	return nil
 }
 
+var testArbiterAddr = sdk.AccAddress([]byte("market_arbiter_addr_____")).String()
+
 func newTestKeeper(t *testing.T) (keeper.Keeper, mockBankKeeper, sdk.Context) {
 	t.Helper()
 	storeKey := storetypes.NewKVStoreKey(mp.StoreKey)
@@ -69,6 +71,7 @@ func newTestKeeper(t *testing.T) (keeper.Keeper, mockBankKeeper, sdk.Context) {
 		storeService,
 		cdc,
 		bank,
+		sdk.AccAddress([]byte("market_arbiter_addr_____")).Bytes(),
 	)
 
 	return k, bank, ctx
@@ -225,4 +228,98 @@ func TestGetAllEscrows(t *testing.T) {
 	escrows, err := k.GetAllEscrows(ctx)
 	assert.NoError(t, err)
 	assert.Empty(t, escrows)
+}
+
+func disputedEscrow(t *testing.T) (keeper.Keeper, mockBankKeeper, sdk.Context, string, string, string) {
+	t.Helper()
+	k, bank, ctx := newTestKeeper(t)
+	buyer := sdk.AccAddress([]byte("test_buyer_addr__________")).String()
+	seller := sdk.AccAddress([]byte("test_seller_addr_________")).String()
+	bank.balances[buyer] = sdk.NewCoins(sdk.NewCoin("uatom", math.NewInt(1000)))
+	escrowID, err := k.CreateEscrow(ctx, buyer, seller, "1000", "uatom", "Disputed escrow", 3600)
+	require.NoError(t, err)
+	require.NoError(t, k.OpenDispute(ctx, escrowID, buyer))
+	return k, bank, ctx, escrowID, buyer, seller
+}
+
+func TestResolveDisputeReleaseSeller(t *testing.T) {
+	k, bank, ctx, escrowID, _, seller := disputedEscrow(t)
+
+	err := k.ResolveDispute(ctx, escrowID, testArbiterAddr, mp.DISPUTE_RESOLUTION_RELEASE_SELLER, "goods delivered")
+	require.NoError(t, err)
+
+	escrow, err := k.GetEscrow(ctx, escrowID)
+	require.NoError(t, err)
+	assert.Equal(t, mp.StatusReleased, escrow.Status)
+	assert.Equal(t, "0", escrow.LockedFunds)
+	assert.Equal(t, "1000uatom", bank.balances[seller].String())
+	assert.True(t, bank.balances["module_"+mp.ModuleName].IsZero())
+
+	// A resolved escrow cannot be resolved a second time.
+	err = k.ResolveDispute(ctx, escrowID, testArbiterAddr, mp.DISPUTE_RESOLUTION_REFUND_BUYER, "")
+	assert.ErrorIs(t, err, mp.ErrInvalidStatus)
+}
+
+func TestResolveDisputeRefundBuyer(t *testing.T) {
+	k, bank, ctx, escrowID, buyer, _ := disputedEscrow(t)
+
+	err := k.ResolveDispute(ctx, escrowID, testArbiterAddr, mp.DISPUTE_RESOLUTION_REFUND_BUYER, "never arrived")
+	require.NoError(t, err)
+
+	escrow, err := k.GetEscrow(ctx, escrowID)
+	require.NoError(t, err)
+	assert.Equal(t, mp.StatusRefunded, escrow.Status)
+	assert.Equal(t, "0", escrow.LockedFunds)
+	assert.Equal(t, "1000uatom", bank.balances[buyer].String())
+	assert.True(t, bank.balances["module_"+mp.ModuleName].IsZero())
+}
+
+func TestResolveDisputeOnlyArbiter(t *testing.T) {
+	k, _, ctx, escrowID, buyer, seller := disputedEscrow(t)
+
+	for _, caller := range []string{buyer, seller} {
+		err := k.ResolveDispute(ctx, escrowID, caller, mp.DISPUTE_RESOLUTION_RELEASE_SELLER, "")
+		assert.ErrorIs(t, err, mp.ErrUnauthorized)
+	}
+
+	escrow, err := k.GetEscrow(ctx, escrowID)
+	require.NoError(t, err)
+	assert.Equal(t, mp.StatusDisputed, escrow.Status)
+}
+
+func TestResolveDisputeRequiresDisputeStatus(t *testing.T) {
+	k, bank, ctx := newTestKeeper(t)
+	buyer := sdk.AccAddress([]byte("test_buyer_addr__________")).String()
+	seller := sdk.AccAddress([]byte("test_seller_addr_________")).String()
+	bank.balances[buyer] = sdk.NewCoins(sdk.NewCoin("uatom", math.NewInt(1000)))
+	escrowID, err := k.CreateEscrow(ctx, buyer, seller, "1000", "uatom", "Held escrow", 3600)
+	require.NoError(t, err)
+
+	err = k.ResolveDispute(ctx, escrowID, testArbiterAddr, mp.DISPUTE_RESOLUTION_RELEASE_SELLER, "")
+	assert.ErrorIs(t, err, mp.ErrInvalidStatus)
+}
+
+func TestResolveDisputeRejectsUnsupportedResolution(t *testing.T) {
+	k, _, ctx, escrowID, _, _ := disputedEscrow(t)
+
+	err := k.ResolveDispute(ctx, escrowID, testArbiterAddr, mp.DISPUTE_RESOLUTION_UNSPECIFIED, "")
+	assert.ErrorIs(t, err, mp.ErrInvalidRequest)
+
+	err = k.ResolveDispute(ctx, escrowID, testArbiterAddr, mp.DisputeResolution(99), "")
+	assert.ErrorIs(t, err, mp.ErrInvalidRequest)
+}
+
+func TestResolveDisputeRollsBackOnBankFailure(t *testing.T) {
+	k, bank, ctx, escrowID, _, _ := disputedEscrow(t)
+	// Drain the module escrow balance so the payout fails after the status
+	// write; the whole record must return to disputed.
+	delete(bank.balances, "module_"+mp.ModuleName)
+
+	err := k.ResolveDispute(ctx, escrowID, testArbiterAddr, mp.DISPUTE_RESOLUTION_RELEASE_SELLER, "")
+	require.Error(t, err)
+
+	escrow, err := k.GetEscrow(ctx, escrowID)
+	require.NoError(t, err)
+	assert.Equal(t, mp.StatusDisputed, escrow.Status)
+	assert.Equal(t, "1000", escrow.LockedFunds)
 }

@@ -92,6 +92,8 @@ const CommunityPostSchema = new Schema({
   // Total MLPTS readers have tipped the author, mirrored from
   // models/CommunityTip.js for the same reason: the feed never sums a ledger.
   tipPoints: { type: Number, default: 0, min: 0 },
+  // Total MLCNS tipped on-chain, same mirror for the on-chain rail.
+  tipMlcns: { type: Number, default: 0, min: 0 },
   removed: { type: Boolean, default: false },
   removedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
   removedReason: { type: String, default: null },

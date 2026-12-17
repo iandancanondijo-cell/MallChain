@@ -8,8 +8,12 @@ import (
 	"marketplace/x/wasm/types"
 )
 
-func (k Keeper) GetGasConfig(_ context.Context) (types.GasConfig, error) {
-	return types.DefaultGasConfig(), nil
+func (k Keeper) GetGasConfig(ctx context.Context) (types.GasConfig, error) {
+	params, err := k.GetParams(ctx)
+	if err != nil {
+		return types.GasConfig{}, err
+	}
+	return params.GasConfig, nil
 }
 
 func (k Keeper) consumeSDKGas(sdkCtx sdk.Context, gasUsed uint64, descriptor string) error {

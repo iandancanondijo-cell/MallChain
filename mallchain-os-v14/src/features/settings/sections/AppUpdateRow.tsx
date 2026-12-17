@@ -5,21 +5,32 @@ import {
   checkAppUpdate,
   formatPackageSize,
   getAppUpdateReport,
+  openInstallPermission,
   resetAppUpdate,
+  updateInstalledApp,
+  type AndroidRelease,
   type AppUpdateReport,
 } from '../../../services/appUpdate';
 import { APP_VERSION } from '../../../services/appVersion';
 
+type UpdatePhase =
+  | { kind: 'idle' }
+  | { kind: 'starting' }
+  | { kind: 'downloading'; percent: number }
+  | { kind: 'installing'; versionName: string }
+  | { kind: 'permission'; versionName: string }
+  | { kind: 'unavailable' }
+  | { kind: 'error'; message: string };
+
 /**
  * The Android package row for the "This device" card.
  *
- * A web build updates itself on the next load; an installed APK does not, and the
- * only way it changes is a person downloading the new file. So this row states the
- * published release and whether the running package is behind it, and hands over a
- * link — it never installs anything, and never implies it did.
- *
- * The link opens in a new window because a WebView cannot display an APK: leaving
- * the app for the browser is the correct outcome, not a failure of the link.
+ * An installed shell that carries the native AppUpdater plugin updates in place:
+ * the package is downloaded inside the app and Android's installer replaces the
+ * app under the same identity, keeping its data and sign-in. A shell built
+ * before that plugin existed cannot, so it falls back to the ordinary download
+ * link. Either way the row never claims the update finished — Android shows its
+ * own confirmation and restarts the app after installing.
  */
 export function AppUpdateRow() {
   // One verdict per render, read before the hooks: gating the effect and the
@@ -27,6 +38,7 @@ export function AppUpdateRow() {
   const applies = appUpdateCheckApplies();
   const [report, setReport] = useState<AppUpdateReport | null>(getAppUpdateReport());
   const [busy, setBusy] = useState(false);
+  const [phase, setPhase] = useState<UpdatePhase>({ kind: 'idle' });
 
   useEffect(() => {
     if (!applies) return undefined;
@@ -37,9 +49,40 @@ export function AppUpdateRow() {
 
   const recheck = async () => {
     setBusy(true);
+    setPhase({ kind: 'idle' });
     resetAppUpdate();
     setReport(await checkAppUpdate(true));
     setBusy(false);
+  };
+
+  const startUpdate = async (release: AndroidRelease) => {
+    setPhase({ kind: 'starting' });
+    const outcome = await updateInstalledApp(release, (progress) => {
+      setPhase((current) => (
+        current.kind === 'starting' || current.kind === 'downloading'
+          ? { kind: 'downloading', percent: progress.percent }
+          : current
+      ));
+    });
+    switch (outcome.status) {
+      case 'installing':
+        setPhase({ kind: 'installing', versionName: outcome.versionName });
+        break;
+      case 'permission_required':
+        setPhase({ kind: 'permission', versionName: release.versionName });
+        break;
+      case 'unavailable':
+        setPhase({ kind: 'unavailable' });
+        break;
+      case 'busy':
+        setPhase({ kind: 'error', message: 'An update is already downloading. Wait for it to finish, then try again.' });
+        break;
+      case 'up_to_date':
+        setPhase({ kind: 'error', message: `This phone is already running ${release.versionName}.` });
+        break;
+      default:
+        setPhase({ kind: 'error', message: outcome.message });
+    }
   };
 
   if (!applies) return null;
@@ -57,15 +100,110 @@ export function AppUpdateRow() {
   ) : null;
 
   switch (report.state) {
-    case 'available':
+    case 'available': {
+      if (phase.kind === 'starting') {
+        return (
+          <InfoRow
+            label="Android app update"
+            note={`Preparing ${release!.versionName} for this phone. The package is verified before Android installs it.`}
+            value="Starting update…"
+            tone="warn"
+          />
+        );
+      }
+      if (phase.kind === 'downloading') {
+        const label = phase.percent >= 0 ? `Downloading ${phase.percent}%` : 'Downloading…';
+        return (
+          <InfoRow
+            label="Android app update"
+            note={`Downloading ${release!.versionName}${size ? ` (${size})` : ''} inside the app. Keep Mallchain open until the installer appears; your sign-in and wallet stay as they are.`}
+            value={label}
+            tone="warn"
+          />
+        );
+      }
+      if (phase.kind === 'installing') {
+        return (
+          <InfoRow
+            label="Android app update"
+            note={`Android's installer is opening. Confirm the update to replace the installed app with ${phase.versionName} in place; your sign-in and wallet stay as they are, and Mallchain reopens when it finishes.`}
+            value="Confirm in Android installer"
+            tone="warn"
+          />
+        );
+      }
+      if (phase.kind === 'permission') {
+        return (
+          <InfoRow
+            label="Android app update"
+            note={`Android needs permission to let Mallchain install its own update. Open the permission screen, turn on Allow from this source, then come back and tap Update to ${phase.versionName}. Your sign-in and wallet stay as they are.`}
+            value={(
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => void openInstallPermission()}
+                >
+                  Allow app updates
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => void startUpdate(release!)}
+                >
+                  Try update again
+                </button>
+              </div>
+            )}
+            tone="warn"
+          />
+        );
+      }
+      if (phase.kind === 'unavailable') {
+        return (
+          <InfoRow
+            label="Android app update"
+            note={`This installed build cannot update itself yet. Download and open ${release!.versionName} once; Android updates the app in place and keeps your sign-in and wallet. Later releases update from here without leaving Mallchain.`}
+            value={download ?? `Update to ${release!.versionName}`}
+            tone="warn"
+          />
+        );
+      }
+      if (phase.kind === 'error') {
+        return (
+          <InfoRow
+            label="Android app update"
+            note={`${phase.message} Nothing on your phone changed; the app is still ${report.installedVersion ?? 'the installed version'}.`}
+            value={(
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => void startUpdate(release!)}
+              >
+                Try update again
+              </button>
+            )}
+            tone="bad"
+          />
+        );
+      }
       return (
         <InfoRow
           label="Android app update"
-          note={`This phone is running ${report.installedVersion}; the package published here is ${release!.versionName}${size ? `, ${size}` : ''}. Downloading and opening it replaces the app and keeps your sign-in and wallet — Android will ask to allow installs from this site.`}
-          value={download ?? `Update to ${release!.versionName}`}
+          note={`This phone is running ${report.installedVersion}; the package published here is ${release!.versionName}${size ? `, ${size}` : ''}. Updating replaces the installed app in place and keeps your sign-in and wallet — Android will ask you to confirm.`}
+          value={(
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => void startUpdate(release!)}
+            >
+              Update to {release!.versionName}
+            </button>
+          )}
           tone="warn"
         />
       );
+    }
     case 'current':
       return (
         <InfoRow

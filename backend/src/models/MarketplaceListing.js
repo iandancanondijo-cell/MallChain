@@ -60,9 +60,10 @@ function hasAtMostSixDecimals(value) {
  *    and brand cannot show them.
  *
  * Deliberately absent, because nothing produces the data:
- *  - ratings/reviews: there is no review model or submission route anywhere in
- *    the platform, so a rating here would be a fabricated number. The UI omits
- *    the star line unless a real aggregate ever exists.
+ *  - ratings/reviews on the listing document itself: reviews live in their own
+ *    collection (models/MarketplaceReview.js) and are joined at read time, so
+ *    the catalog emits a rating only when real reviews exist (see
+ *    routes/marketplaceCatalog.js and services/marketplaceRatings.js).
  *  - stock reservations: quantity is the seller's own claim, not a lock. Two
  *    buyers can check out the same listing; the seller refunds the second via
  *    MsgRefundBuyer. True inventory holding needs a chain-side module and is

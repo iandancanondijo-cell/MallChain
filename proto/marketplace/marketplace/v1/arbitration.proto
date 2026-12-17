@@ -1,0 +1,48 @@
+syntax = "proto3";
+
+package marketplace.marketplace.v1;
+
+option go_package = "marketplace/x/marketplace/types";
+
+import "cosmos/msg/v1/msg.proto";
+
+// DisputeResolution is the outcome an arbiter orders for a disputed escrow.
+// It is deliberately binary: the arbiter either side with the seller (the
+// escrow pays out) or with the buyer (the escrow is refunded). Splits are not
+// supported because a partial payout would leave the escrow unresolved.
+enum DisputeResolution {
+  DISPUTE_RESOLUTION_UNSPECIFIED = 0;
+  DISPUTE_RESOLUTION_RELEASE_SELLER = 1;
+  DISPUTE_RESOLUTION_REFUND_BUYER = 2;
+}
+
+// Arbitration is the dispute-resolution message service for x/marketplace.
+//
+// Resolution is authority-gated: arbiter must be the module's configured
+// arbitration authority (the governance module account in app wiring), so a
+// disputed escrow can only be closed by a passed governance decision. The
+// buyer and seller retain their existing self-service paths (buyer releases
+// after the dispute window, seller refunds at any time); this message is the
+// third path that actually decides a dispute neither side will resolve.
+service Arbitration {
+  option (cosmos.msg.v1.service) = true;
+
+  // ResolveDispute settles a disputed escrow in the arbiter's chosen
+  // direction. Only a disputed escrow can be resolved, and only once: after
+  // settlement the escrow's status is released or refunded.
+  rpc ResolveDispute(MsgResolveDispute) returns (MsgResolveDisputeResponse);
+}
+
+// MsgResolveDispute is the arbiter's decision on a disputed escrow.
+message MsgResolveDispute {
+  option (cosmos.msg.v1.signer) = "arbiter";
+
+  string escrow_id = 1;
+  string arbiter = 2;
+  DisputeResolution resolution = 3;
+  // note is free text recorded with the resolution (the arbiter's reasoning)
+  // and bounded by the keeper.
+  string note = 4;
+}
+
+message MsgResolveDisputeResponse {}

@@ -594,8 +594,8 @@ a:hover { color: var(--gold-2); text-decoration: underline; }
 .tb-user:hover { background: rgba(28, 24, 16, 0.05); }
 /* The name line is a long account label (or a long e-mail's local part);
    let it ellipsis instead of widening the whole topbar past the viewport. */
-.tb-user > div { min-width: 0; max-width: 220px; }
-.tb-user > div > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tb-user .tb-user-meta { min-width: 0; max-width: 220px; }
+.tb-user .tb-user-meta > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mobile-bottom-nav { display: none; }
 .avatar {
   width: 32px; height: 32px; border-radius: 50%;
@@ -2201,7 +2201,8 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
      onto a second sticky row instead of pushing page width past the
      viewport. */
   .topbar { gap: 8px; flex-wrap: wrap; row-gap: 6px; }
-  .tb-user > div { display: none; }
+  .tb-user { flex: none; }
+  .tb-user .tb-user-meta { display: none; }
   .tb-admin-label { display: none; }
   .socket-text, .socket-count { display: none; }
   .tb-settings-panel,
@@ -2267,10 +2268,17 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
    wrapping nor the drawer. */
 @media (min-width: 768px) and (max-width: 1100px) {
   .topbar { gap: 8px; }
-  .tb-search { flex-basis: 120px; max-width: 300px; }
+  /* The inline search + admin label are the two widest items; on a 768px
+     viewport they squeezed the account block into a clipped sliver. Swap the
+     search field for its icon button and drop the admin label (the shield
+     still links to the panel). */
+  .tb-search { display: none; }
+  .tb-search-trigger { display: flex; }
+  .tb-admin-label { display: none; }
   .socket-text, .socket-count { display: none; }
   .tb-wallet .lbl { display: none; }
-  .tb-user > div { max-width: 132px; }
+  .tb-user { flex: none; }
+  .tb-user .tb-user-meta { max-width: 132px; }
 }
 
 @media (max-width: 480px) {
@@ -2298,7 +2306,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
 @media (max-width: 400px) {
   .topbar .socket-status { display: none; }
   .tb-wallet { padding: 6px 8px; }
-  .topbar { gap: 6px; }
+  .topbar { gap: 4px; }
 }
 
 /* Touch laptops and tablets keep the same accessible target floor as phones. */

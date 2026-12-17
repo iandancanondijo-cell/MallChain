@@ -66,6 +66,59 @@ export interface RewardRates {
   mallpointPriceKes: number;
 }
 
+export interface EduCertificate {
+  code: string;
+  hash: string;
+  issuedAt: string;
+  chain: {
+    status: 'pending' | 'registered' | 'failed';
+    recordId?: string;
+    error?: string;
+  };
+}
+
+export interface EduEnrollment {
+  id: string;
+  courseId: string;
+  status: 'enrolled' | 'completed';
+  completedResourceIds: string[];
+  enrolledAt: string;
+  completedAt: string | null;
+  certificate: EduCertificate | null;
+}
+
+export interface EduCourseSummary {
+  id: string;
+  authorId: string;
+  authorName: string;
+  title: string;
+  description: string;
+  category: EduCategory;
+  resourceCount: number;
+  enrollmentCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EduCourseDetail extends EduCourseSummary {
+  resources: EduResource[];
+  enrollment: EduEnrollment | null;
+}
+
+export interface EduCertificateVerify {
+  code: string;
+  hash: string;
+  recipientName: string;
+  courseId: string;
+  courseTitle: string;
+  issuedAt: string;
+  completedAt: string;
+  valid: boolean;
+  onChainVerified: boolean;
+  reason?: string;
+  chain: EduCertificate['chain'];
+}
+
 export interface ViewTrackResponse {
   rewarded: boolean;
   reason?: string;
@@ -161,5 +214,43 @@ export const eduApi = {
   /** Fetch the current reward rates for display. */
   async getRewardRates(): Promise<ApiResult<{ rates: RewardRates }>> {
     return api.get<{ rates: RewardRates }>('/api/edu/rewards/rates');
+  },
+
+  async listCourses(opts: { page?: number; limit?: number; category?: EduCategory } = {}): Promise<ApiResult<{ courses: EduCourseSummary[]; pagination: { page: number; limit: number; total: number; pages: number } }>> {
+    const params = new URLSearchParams();
+    if (opts.page) params.set('page', String(opts.page));
+    if (opts.limit) params.set('limit', String(opts.limit));
+    if (opts.category) params.set('category', opts.category);
+    const qs = params.toString();
+    return api.get(`/api/edu/courses${qs ? `?${qs}` : ''}`);
+  },
+
+  async getCourse(id: string): Promise<ApiResult<{ course: EduCourseDetail }>> {
+    return api.get<{ course: EduCourseDetail }>(`/api/edu/courses/${id}`);
+  },
+
+  async createCourse(input: { title: string; description?: string; category: EduCategory; resourceIds: string[] }): Promise<ApiResult<{ course: EduCourseSummary }>> {
+    return api.post<{ course: EduCourseSummary }>('/api/edu/courses', {
+      title: input.title,
+      description: input.description || '',
+      category: input.category,
+      resourceIds: input.resourceIds,
+    });
+  },
+
+  async removeCourse(id: string): Promise<ApiResult<{ ok: true }>> {
+    return api.del<{ ok: true }>(`/api/edu/courses/${id}`);
+  },
+
+  async enrollCourse(id: string): Promise<ApiResult<{ enrollment: EduEnrollment }>> {
+    return api.post<{ enrollment: EduEnrollment }>(`/api/edu/courses/${id}/enroll`, {});
+  },
+
+  async completeCourseResource(courseId: string, resourceId: string): Promise<ApiResult<{ enrollment: EduEnrollment; certificateIssued: boolean }>> {
+    return api.post<{ enrollment: EduEnrollment; certificateIssued: boolean }>(`/api/edu/courses/${courseId}/progress`, { resourceId });
+  },
+
+  async verifyCertificate(code: string): Promise<ApiResult<{ certificate: EduCertificateVerify }>> {
+    return api.get<{ certificate: EduCertificateVerify }>(`/api/edu/certificates/${encodeURIComponent(code)}`);
   },
 };

@@ -3,14 +3,26 @@ const mongoose = require('mongoose');
 const { bech32 } = require('bech32');
 const auth = require('../middleware/auth');
 const Contact = require('../models/Contact');
+const User = require('../models/user');
+const UserSettings = require('../models/UserSettings');
+const { createLimiter } = require('../middleware/rateLimiter');
 const { encryptField, decryptField, blindIndex } = require('../utils/fieldEncryption');
 const logger = require('../utils/logger');
 
 const router = express.Router();
 const MAX_CONTACTS = 500;
 const NETWORKS = new Set(['mainnet', 'devnet', 'testnet']);
+const E164_PATTERN = /^\+[1-9]\d{1,14}$/;
 
 router.use(auth);
+
+// Phone-number resolution is enumerable by design, so it gets its own tighter
+// per-account budget instead of sharing the contact list's generous one.
+const resolveLimiter = createLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  message: { ok: false, error: 'Too many phone lookups. Please try again later.' },
+});
 
 function normalizeAddress(value) {
   if (typeof value !== 'string') return null;
@@ -62,8 +74,51 @@ router.get('/', async (req, res) => {
   }
 });
 
-router.post('/', async (req, res) => {
+// Resolve a verified, opt-in phone number to a payable wallet address.
+//
+// This is the human-addressing path for "pay by phone number": the recipient
+// must have verified the number in Settings AND switched on phonePaymentsEnabled,
+// so no account is discoverable by phone unless it chose to be. Ambiguous
+// numbers (two opt-in accounts sharing one phone) are refused rather than
+// guessed between. Exact match only; the number itself is never echoed back.
+router.get('/resolve', resolveLimiter, async (req, res) => {
   try {
+    const phone = typeof req.query.phone === 'string' ? req.query.phone.trim() : '';
+    if (!E164_PATTERN.test(phone)) {
+      return fail(res, 400, 'Phone number must be in E.164 format (e.g. +254712345678)');
+    }
+
+    const matches = await UserSettings.find({
+      'contactInfo.phoneNumber': phone,
+      'contactInfo.phoneVerified': true,
+      'contactInfo.phonePaymentsEnabled': true,
+    }).select('userId').limit(2).lean();
+
+    if (matches.length === 0) {
+      return fail(res, 404, 'No Mallchain account accepts payments at this phone number');
+    }
+    if (matches.length > 1) {
+      return fail(res, 409, 'This phone number matches more than one account; use a wallet address instead');
+    }
+
+    const user = await User.findById(matches[0].userId);
+    if (!user || user.banned || user.erasedAt) {
+      return fail(res, 404, 'No Mallchain account accepts payments at this phone number');
+    }
+    const plain = typeof User.decryptUserPii === 'function' ? User.decryptUserPii(user) : user;
+    const address = normalizeAddress(decryptField(plain.walletAddress));
+    if (!address) {
+      return fail(res, 404, 'This account has no usable wallet address');
+    }
+
+    return res.json({ ok: true, data: { address } });
+  } catch (error) {
+    logger.error('contacts', 'resolve failed', error);
+    return fail(res, 500, 'Could not resolve phone number');
+  }
+});
+
+router.post('/', async (req, res) => {  try {
     const parsed = validateContact(req.body);
     if (parsed.error) return fail(res, 400, parsed.error);
     if (await Contact.countDocuments({ userId: req.user._id }) >= MAX_CONTACTS) {

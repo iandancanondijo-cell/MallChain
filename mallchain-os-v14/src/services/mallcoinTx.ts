@@ -17,7 +17,8 @@ import { SignMode } from 'cosmjs-types/cosmos/tx/signing/v1beta1/signing';
 import { api, RateLimitError } from './api';
 import { chain } from './config';
 import { estimateGas } from './gasEstimation';
-import { broadcastWithRetry } from './broadcastWithRetry';
+import { broadcastWithRetry, TransferHeldError } from './broadcastWithRetry';
+export { TransferHeldError };
 import { TxVerificationRequiredError } from './txGate';
 import { waitForConfirmation, TxConfirmationError } from './txConfirmation';
 import { MSG_TRANSFER_MALLCOIN, createMlcoinRegistry } from './mlcoinProto';
@@ -55,14 +56,37 @@ async function fetchAccountInfo(address: string): Promise<AccountInfo> {
   return { accountNumber: res.data.accountNumber, sequence: res.data.sequence };
 }
 
-/** Derives the signing wallet from a stored mnemonic and signs a MsgTransferMallcoin, fully offline. */
+export interface BatchRecipientInput {
+  toAddress: string;
+  amountMlcns: number;
+}
+
+/** Derives the signing wallet from a stored mnemonic and signs one MsgTransferMallcoin (or one message per recipient for a batch), fully offline. */
 export async function buildSignedTxBytes(opts: {
   mnemonic: string;
   fromAddress: string;
-  toAddress: string;
-  amountMlcns: number;
+  toAddress?: string;
+  amountMlcns?: number;
+  recipients?: BatchRecipientInput[];
   memo?: string;
+  /** Sponsor address whose on-chain fee allowance pays the gas fee (x/feegrant). */
+  feeGranter?: string;
 }): Promise<string> {
+  const recipients: BatchRecipientInput[] = opts.recipients?.length
+    ? opts.recipients
+    : opts.toAddress !== undefined && opts.amountMlcns !== undefined
+      ? [{ toAddress: opts.toAddress, amountMlcns: opts.amountMlcns }]
+      : [];
+  if (!recipients.length) {
+    throw new MallcoinTxError('At least one recipient is required.');
+  }
+  if (recipients.some((r) => !r.toAddress || !Number.isFinite(r.amountMlcns) || r.amountMlcns <= 0)) {
+    throw new MallcoinTxError('Every recipient needs a valid address and a positive amount.');
+  }
+  if (recipients.some((r) => r.toAddress.trim().toLowerCase() === opts.fromAddress.trim().toLowerCase())) {
+    throw new MallcoinTxError('You cannot send to your own wallet address.');
+  }
+
   const wallet = await DirectSecp256k1HdWallet.fromMnemonic(opts.mnemonic, { prefix: chain.addressPrefix });
   const [account] = await wallet.getAccounts();
   if (account.address !== opts.fromAddress) {
@@ -71,15 +95,16 @@ export async function buildSignedTxBytes(opts: {
 
   const { accountNumber, sequence } = await fetchAccountInfo(opts.fromAddress);
 
-  const amountUnits = Math.floor(opts.amountMlcns * 10 ** MLCNS_DECIMALS).toString();
   const registry = createMlcoinRegistry();
   const bodyBytes = registry.encodeTxBody({
-    messages: [
-      {
-        typeUrl: MSG_TRANSFER_MALLCOIN,
-        value: { creator: opts.fromAddress, to: opts.toAddress, amount: amountUnits },
+    messages: recipients.map((recipient) => ({
+      typeUrl: MSG_TRANSFER_MALLCOIN,
+      value: {
+        creator: opts.fromAddress,
+        to: recipient.toAddress,
+        amount: Math.floor(recipient.amountMlcns * 10 ** MLCNS_DECIMALS).toString(),
       },
-    ],
+    })),
     memo: opts.memo || '',
   });
 
@@ -91,7 +116,7 @@ export async function buildSignedTxBytes(opts: {
     [{ pubkey, sequence: BigInt(sequence) }],
     placeholderFee.amount,
     Number(placeholderFee.gas),
-    undefined,
+    opts.feeGranter,
     undefined,
     SignMode.SIGN_MODE_DIRECT
   );
@@ -111,7 +136,7 @@ export async function buildSignedTxBytes(opts: {
     [{ pubkey, sequence: BigInt(sequence) }],
     fee.amount,
     Number(fee.gas),
-    undefined,
+    opts.feeGranter,
     undefined,
     SignMode.SIGN_MODE_DIRECT
   );
@@ -148,6 +173,7 @@ export async function sendMallcoinTransfer(opts: {
   toAddress: string;
   amountMlcns: number;
   memo?: string;
+  feeGranter?: string;
 }): Promise<SendMallcoinResult> {
   const txBytes = await buildSignedTxBytes(opts);
 
@@ -170,6 +196,8 @@ export async function sendMallcoinTransfer(opts: {
     // Stated-amount mismatch is likewise structured state for the UI —
     // keep the expected figure instead of flattening to a generic error.
     if (err instanceof ReceiveAmountMismatchError) throw err;
+    // Cooling-off hold: the server stored the signed tx off-chain (202).
+    if (err instanceof TransferHeldError) throw err;
     throw new MallcoinTxError(err instanceof Error ? err.message : 'Transaction failed during broadcast');
   }
 
@@ -197,6 +225,70 @@ export async function sendMallcoinTransfer(opts: {
     from: opts.fromAddress,
     to: opts.toAddress,
     amount: opts.amountMlcns,
+    confirmed,
+    height,
+    timestamp,
+  };
+}
+
+export interface SendMallcoinBatchResult {
+  txHash: string;
+  from: string;
+  amount: number;
+  recipients: { to: string; amount: number }[];
+  confirmed?: boolean;
+  height?: string;
+  timestamp?: string;
+}
+
+/** Signs and broadcasts one transaction containing a transfer to each recipient. */
+export async function sendMallcoinBatch(opts: {
+  mnemonic: string;
+  fromAddress: string;
+  recipients: BatchRecipientInput[];
+  memo?: string;
+  feeGranter?: string;
+}): Promise<SendMallcoinBatchResult> {
+  if (!opts.recipients.length) {
+    throw new MallcoinTxError('At least one recipient is required.');
+  }
+  const txBytes = await buildSignedTxBytes(opts);
+
+  let data;
+  try {
+    data = await broadcastWithRetry('/api/send/mallcoins', {
+      from: opts.fromAddress,
+      recipients: opts.recipients.map((r) => ({ to: r.toAddress, amount: r.amountMlcns })),
+      txBytes,
+    });
+  } catch (err) {
+    if (err instanceof RateLimitError) throw err;
+    if (err instanceof TxVerificationRequiredError) throw err;
+    if (err instanceof ReceiveAmountMismatchError) throw err;
+    if (err instanceof TransferHeldError) throw err;
+    throw new MallcoinTxError(err instanceof Error ? err.message : 'Transaction failed during broadcast');
+  }
+
+  let confirmed = true;
+  let height: string | undefined;
+  let timestamp: string | undefined;
+  try {
+    const confirmation = await waitForConfirmation(data.txHash);
+    height = confirmation.height;
+    timestamp = confirmation.timestamp;
+  } catch (err) {
+    if (err instanceof TxConfirmationError && err.kind === 'timeout') {
+      confirmed = false;
+    } else {
+      throw err;
+    }
+  }
+
+  return {
+    txHash: data.txHash,
+    from: opts.fromAddress,
+    amount: opts.recipients.reduce((sum, r) => sum + r.amountMlcns, 0),
+    recipients: opts.recipients.map((r) => ({ to: r.toAddress, amount: r.amountMlcns })),
     confirmed,
     height,
     timestamp,

@@ -61,6 +61,7 @@ function validateWalletLinkProof(body = {}) {
   }
   return { address, timestamp, pubKey, signature };
 }
+exports.validateWalletLinkProof = validateWalletLinkProof;
 
 exports.requestWalletLinkAuthorization = async (req, res) => {
   try {

@@ -326,10 +326,92 @@ async function getRecentBlocks(limit = 20) {
   return blocks;
 }
 
+/**
+ * Live IBC state from the chain's REST gateway.
+ *
+ * The client-state list endpoint is unusable on this node (the REST gateway
+ * fails to unmarshal exported.ClientState), so the page reports only what the
+ * chain can actually answer: connections and channels. Each list settles
+ * independently so a partial chain answer still renders the half it has.
+ */
+async function getIbcOverview() {
+  const [connectionsRes, channelsRes] = await Promise.allSettled([
+    axios.get(`${CHAIN_REST}/ibc/core/connection/v1/connections`, { timeout: 10000 }),
+    axios.get(`${CHAIN_REST}/ibc/core/channel/v1/channels`, { timeout: 10000 }),
+  ]);
+
+  if (connectionsRes.status === 'rejected' && channelsRes.status === 'rejected') {
+    const err = new Error('unable to query IBC state from the chain');
+    err.status = 503;
+    err.details = [connectionsRes.reason?.message, channelsRes.reason?.message].filter(Boolean);
+    throw err;
+  }
+
+  const rawConnections = connectionsRes.status === 'fulfilled'
+    ? (connectionsRes.value.data?.connections || [])
+    : [];
+  const rawChannels = channelsRes.status === 'fulfilled'
+    ? (channelsRes.value.data?.channels || [])
+    : [];
+
+  const connections = rawConnections.map((c) => ({
+    id: c.id || '',
+    clientId: c.client_id || '',
+    state: c.state || 'STATE_UNSPECIFIED',
+    versions: (c.versions || []).map((v) => v.identifier).filter(Boolean),
+    delayPeriod: c.delay_period != null ? String(c.delay_period) : '0',
+    counterparty: {
+      clientId: c.counterparty?.client_id || '',
+      connectionId: c.counterparty?.connection_id || '',
+    },
+  }));
+
+  const channels = rawChannels.map((ch) => ({
+    portId: ch.port_id || '',
+    channelId: ch.channel_id || '',
+    state: ch.state || 'STATE_UNSPECIFIED',
+    ordering: ch.ordering || 'ORDER_NONE_UNSPECIFIED',
+    version: ch.version || '',
+    connectionHops: ch.connection_hops || [],
+    counterparty: {
+      portId: ch.counterparty?.port_id || '',
+      channelId: ch.counterparty?.channel_id || '',
+    },
+  }));
+
+  const heights = [connectionsRes, channelsRes]
+    .filter((r) => r.status === 'fulfilled')
+    .map((r) => Number(r.value.data?.height?.revision_height) || 0);
+  const height = heights.length ? Math.max(...heights) : null;
+
+  return {
+    chainId: config.chain.id,
+    height,
+    fetchedAt: new Date().toISOString(),
+    connections,
+    channels,
+    counts: {
+      connections: connections.length,
+      openConnections: connections.filter((c) => c.state === 'STATE_OPEN').length,
+      channels: channels.length,
+      openChannels: channels.filter((ch) => ch.state === 'STATE_OPEN').length,
+    },
+    errors: {
+      connections: connectionsRes.status === 'rejected'
+        ? (connectionsRes.reason?.message || 'connection query failed')
+        : null,
+      channels: channelsRes.status === 'rejected'
+        ? (channelsRes.reason?.message || 'channel query failed')
+        : null,
+    },
+  };
+}
+
 module.exports = {
   getBlock,
   getTransaction,
   getLatest,
   getRecentBlocks,
+  getIbcOverview,
   formatTimes,
 };

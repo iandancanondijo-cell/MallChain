@@ -150,10 +150,11 @@ export default function WalletRequest({ navigate }: { navigate: (p: string) => v
   };
 
   const share = async () => {
-    if (!shareLinkRef.current) return;
-    const text = created
-      ? `${created.requester?.name || 'Someone'} requested ${created.amount} MALL on Mallchain${created.memo ? ` — "${created.memo}"` : ''}`
-      : 'Payment request on Mallchain';
+    if (!shareLinkRef.current || !created) return;
+    const requesterLabel = created.requester?.username
+      ? `@${created.requester.username}`
+      : (created.requester?.name || 'Someone');
+    const text = `${requesterLabel} requested ${created.amount} MALL on Mallchain${created.memo ? ` — "${created.memo}"` : ''}`;
     if (typeof navigator.share === 'function') {
       try {
         await navigator.share({ title: 'Mallchain payment request', text, url: shareLinkRef.current });
@@ -196,7 +197,7 @@ export default function WalletRequest({ navigate }: { navigate: (p: string) => v
           <div className="pr-row-sub">
             {mode === 'sent'
               ? (request.payerId ? 'Addressed to one payer' : 'Open to anyone with the link')
-              : `From ${request.requester?.name || 'a Mallchain user'}`}
+              : `From ${request.requester?.username ? `@${request.requester.username}` : (request.requester?.name || 'a Mallchain user')}`}
             {request.memo ? ` — "${request.memo}"` : ''}
           </div>
           <div className="pr-row-meta">

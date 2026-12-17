@@ -38,6 +38,13 @@ jest.mock('../models/MarketplaceListing', () => ({
   aggregate: jest.fn(),
 }));
 
+// Catalog browse reads the rating aggregate for a page of listings. Without a
+// mock the real model would try to reach a database that this suite does not
+// run, which would turn every browse test into a slow buffering timeout.
+jest.mock('../models/MarketplaceReview', () => ({
+  aggregate: jest.fn(),
+}));
+
 /**
  * The three reads the catalog joins for shop and seller identity, backed by a
  * fixture the tests fill rather than by jest.fn()s.
@@ -178,6 +185,7 @@ jest.mock('../middleware/adminAuth', () => ({
 }));
 
 const MarketplaceListing = require('../models/MarketplaceListing');
+const MarketplaceReview = require('../models/MarketplaceReview');
 const { errorHandler } = require('../utils/errorHandler');
 
 // The catalog's join is fixture-backed, so nothing may leak a shop or an
@@ -233,7 +241,7 @@ function listingWith(overrides) {
 
 // req.user as requireAuth leaves it: the hydrated user document, PII fields
 // still ciphertext (decryptUserPii above returns them as-is for the fixture).
-function buildApp({ user = { _id: 'user-1', name: 'Safari Beans Co.', walletAddress: ADDRESS, role: 'user' } } = {}) {
+function buildApp({ user = { _id: 'user-1', username: 'safaribeans', name: 'Safari Beans Co.', walletAddress: ADDRESS, role: 'user' } } = {}) {
   mockState.user = user;
   // Re-installed on every build because each describe's beforeEach calls
   // jest.resetAllMocks(), which also wipes this module-level mock's
@@ -280,13 +288,25 @@ describe('GET /api/marketplace/catalog', () => {
     expect(res.body.pagination).toMatchObject({ page: 1, limit: 24, total: 1, pages: 1 });
   });
 
-  it('never emits a rating field — no review data source exists to compute one from', async () => {
+  it('omits rating when no review data exists to compute one from', async () => {
     MarketplaceListing.find.mockReturnValue(chain([SAVED]));
     MarketplaceListing.countDocuments.mockResolvedValue(1);
+    MarketplaceReview.aggregate.mockResolvedValue([]);
 
     const res = await request(buildApp()).get('/api/marketplace/catalog');
 
     expect(res.body.listings[0]).not.toHaveProperty('rating');
+  });
+
+  it('emits the real rating aggregate when buyers have reviewed the listing', async () => {
+    MarketplaceListing.find.mockReturnValue(chain([SAVED]));
+    MarketplaceListing.countDocuments.mockResolvedValue(1);
+    MarketplaceReview.aggregate.mockResolvedValue([{ _id: SAVED._id, total: 9, count: 2 }]);
+
+    const res = await request(buildApp()).get('/api/marketplace/catalog');
+
+    expect(res.body.listings[0].rating).toBe(4.5);
+    expect(res.body.listings[0].reviewCount).toBe(2);
   });
 
   it('answers an empty catalog with an empty list, not seeded products', async () => {
@@ -484,7 +504,7 @@ describe('POST /api/marketplace/catalog', () => {
     const created = MarketplaceListing.create.mock.calls.at(-1)[0];
     expect(created.sellerAddress).toBe(ADDRESS);
     expect(created.sellerUserId).toBe('user-1');
-    expect(created.sellerName).toBe('Safari Beans Co.');
+    expect(created.sellerName).toBe('safaribeans');
   });
 
   it('rejects a body-supplied sellerAddress outright — escrow pays to whatever this says', async () => {

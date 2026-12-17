@@ -136,6 +136,7 @@ export interface AppState {
     id: string;
     authed: boolean;
     name: string;
+    username: string | null;
     email: string;
     phone: string;
     avatarInitial: string;
@@ -530,6 +531,7 @@ function emptyState(): AppState {
       id: '',
       authed: false,
       name: '',
+      username: null,
       email: '',
       phone: '',
       avatarInitial: 'C',

@@ -1,6 +1,7 @@
 package module
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -53,12 +54,29 @@ func (AppModuleBasic) RegisterInterfaces(reg codectypes.InterfaceRegistry) {
 	types.RegisterInterfaces(reg)
 }
 
-func (AppModuleBasic) DefaultGenesis(cdc codec.JSONCodec) json.RawMessage {
-	return nil
+// The wasm genesis state is a plain JSON struct rather than a generated
+// protobuf message, so it is encoded with encoding/json. The app codec's
+// jsonpb path ignores fields it has no descriptor for and marshals the whole
+// state to {}, which silently wiped code and contracts on app export.
+
+func (AppModuleBasic) DefaultGenesis(_ codec.JSONCodec) json.RawMessage {
+	bz, err := json.Marshal(types.DefaultGenesis())
+	if err != nil {
+		panic(fmt.Errorf("failed to marshal %s default genesis state: %w", types.ModuleName, err))
+	}
+	return bz
 }
 
-func (AppModuleBasic) ValidateGenesis(cdc codec.JSONCodec, _ json.RawMessage) error {
-	return nil
+func (AppModuleBasic) ValidateGenesis(_ codec.JSONCodec, bz json.RawMessage) error {
+	trimmed := bytes.TrimSpace(bz)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var genState types.GenesisState
+	if err := json.Unmarshal(trimmed, &genState); err != nil {
+		return fmt.Errorf("failed to unmarshal %s genesis state: %w", types.ModuleName, err)
+	}
+	return genState.Validate()
 }
 
 type AppModule struct {
@@ -88,24 +106,25 @@ func (m AppModule) RegisterServices(cfg module.Configurator) {
 	types.RegisterQueryServer(cfg.QueryServer(), queryServer)
 }
 
-func (m AppModule) InitGenesis(ctx sdk.Context, cdc codec.JSONCodec, bz json.RawMessage) {
+func (m AppModule) InitGenesis(ctx sdk.Context, _ codec.JSONCodec, bz json.RawMessage) {
 	var genState types.GenesisState
-	if err := m.cdc.UnmarshalJSON(bz, &genState); err != nil {
-		panic(fmt.Errorf("failed to unmarshal %s genesis state: %w", types.ModuleName, err))
+	trimmed := bytes.TrimSpace(bz)
+	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		if err := json.Unmarshal(trimmed, &genState); err != nil {
+			panic(fmt.Errorf("failed to unmarshal %s genesis state: %w", types.ModuleName, err))
+		}
 	}
 	if err := m.keeper.InitGenesis(ctx, genState); err != nil {
 		panic(fmt.Errorf("failed to initialize %s genesis state: %w", types.ModuleName, err))
 	}
 }
 
-func (m AppModule) ExportGenesis(ctx sdk.Context, cdc codec.JSONCodec) json.RawMessage {
+func (m AppModule) ExportGenesis(ctx sdk.Context, _ codec.JSONCodec) json.RawMessage {
 	genState, err := m.keeper.ExportGenesis(ctx)
 	if err != nil {
 		panic(fmt.Errorf("failed to export %s genesis state: %w", types.ModuleName, err))
 	}
-	// jsonpb requires a pointer to the proto message; marshalling the struct
-	// value made reflect.Value.Elem panic, which took down `export` entirely.
-	bz, err := m.cdc.MarshalJSON(&genState)
+	bz, err := json.Marshal(&genState)
 	if err != nil {
 		panic(fmt.Errorf("failed to marshal %s genesis state: %w", types.ModuleName, err))
 	}

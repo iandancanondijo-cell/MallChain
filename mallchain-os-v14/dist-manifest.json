@@ -1,22 +1,22 @@
 {
-  "assetBytes": 4421169,
-  "assetFiles": 156,
+  "assetBytes": 4765943,
+  "assetFiles": 196,
   "distPath": "/home/elle_bryson/Documents/MarketplaceBlockchain-Mallchain/mallchain-os-v14/dist",
   "entryAssets": {
-    "assets/index-D6jzT1vP.js": {
-      "bytes": 263123,
-      "sha256": "0f0b1e6683426fc6541bbe4260303241610e4d073da562386ad2c121c572ec28"
+    "assets/index--7CIcNdt.js": {
+      "bytes": 263689,
+      "sha256": "4c1f88f1466733a89f83ec457933315822ca7d1bcdb9a9e0ae5025c9b57d3b52"
     },
-    "assets/index-fi9bnJLe.css": {
-      "bytes": 110776,
-      "sha256": "9374ffe7bd3c5e79ecda047e1fc0c9d4da2f53a432fdeff81a666260b7932230"
+    "assets/index-DVPFcn7g.css": {
+      "bytes": 112216,
+      "sha256": "152d6a910fbedbeef8f7b68bc472b06dbbc6d2f68dd27a030216abd02f94dba7"
     }
   },
-  "generatedAt": "2026-12-12T15:03:27+00:00",
-  "gitDirtyPaths": 37,
-  "gitRev": "ded29bbc07a23361eb62c131d89a9e7452b6a329",
+  "generatedAt": "2026-12-15T17:20:40+00:00",
+  "gitDirtyPaths": 312,
+  "gitRev": "5ad1d70b821972cce05984cdf541911397255730",
   "indexHtml": {
     "bytes": 16254,
-    "sha256": "00f220e6b35f14b3a9b7e3d19f7f452b9f2dfb06725c4e0d28cb79d0dfa8c6cc"
+    "sha256": "c6e69b8dd8c68a17d51f0b82e215a9c2f5389b9e870e0a2e3c29dc89dd7ac5da"
   }
 }

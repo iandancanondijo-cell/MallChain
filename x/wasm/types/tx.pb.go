@@ -352,6 +352,152 @@ func (m *MsgExecuteContractResponse) GetData() string {
 	return ""
 }
 
+// MsgUpdateParams updates the wasm module's governance-controlled parameters:
+// code size ceiling, wall-clock execution timeout and gas costs.
+type MsgUpdateParams struct {
+	Authority          string `protobuf:"bytes,1,opt,name=authority,proto3" json:"authority"`
+	MaxCodeSizeBytes   uint64 `protobuf:"varint,2,opt,name=max_code_size_bytes,json=maxCodeSizeBytes,proto3" json:"max_code_size_bytes"`
+	ExecutionTimeoutMs uint64 `protobuf:"varint,3,opt,name=execution_timeout_ms,json=executionTimeoutMs,proto3" json:"execution_timeout_ms"`
+	DefaultGasLimit    uint64 `protobuf:"varint,4,opt,name=default_gas_limit,json=defaultGasLimit,proto3" json:"default_gas_limit"`
+	InstantiateCost    uint64 `protobuf:"varint,5,opt,name=instantiate_cost,json=instantiateCost,proto3" json:"instantiate_cost"`
+	ExecuteBaseCost    uint64 `protobuf:"varint,6,opt,name=execute_base_cost,json=executeBaseCost,proto3" json:"execute_base_cost"`
+	ExecuteExportCost  uint64 `protobuf:"varint,7,opt,name=execute_export_cost,json=executeExportCost,proto3" json:"execute_export_cost"`
+	QueryCost          uint64 `protobuf:"varint,8,opt,name=query_cost,json=queryCost,proto3" json:"query_cost"`
+	PerCallGasCost     uint64 `protobuf:"varint,9,opt,name=per_call_gas_cost,json=perCallGasCost,proto3" json:"per_call_gas_cost"`
+}
+
+func (m *MsgUpdateParams) Reset()         { *m = MsgUpdateParams{} }
+func (m *MsgUpdateParams) String() string { return proto.CompactTextString(m) }
+func (*MsgUpdateParams) ProtoMessage()    {}
+func (*MsgUpdateParams) Descriptor() ([]byte, []int) {
+	return fileDescriptor_cb0221c265b14f6d, []int{6}
+}
+func (m *MsgUpdateParams) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *MsgUpdateParams) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_MsgUpdateParams.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *MsgUpdateParams) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_MsgUpdateParams.Merge(m, src)
+}
+func (m *MsgUpdateParams) XXX_Size() int {
+	return m.Size()
+}
+func (m *MsgUpdateParams) XXX_DiscardUnknown() {
+	xxx_messageInfo_MsgUpdateParams.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_MsgUpdateParams proto.InternalMessageInfo
+
+func (m *MsgUpdateParams) GetAuthority() string {
+	if m != nil {
+		return m.Authority
+	}
+	return ""
+}
+
+func (m *MsgUpdateParams) GetMaxCodeSizeBytes() uint64 {
+	if m != nil {
+		return m.MaxCodeSizeBytes
+	}
+	return 0
+}
+
+func (m *MsgUpdateParams) GetExecutionTimeoutMs() uint64 {
+	if m != nil {
+		return m.ExecutionTimeoutMs
+	}
+	return 0
+}
+
+func (m *MsgUpdateParams) GetDefaultGasLimit() uint64 {
+	if m != nil {
+		return m.DefaultGasLimit
+	}
+	return 0
+}
+
+func (m *MsgUpdateParams) GetInstantiateCost() uint64 {
+	if m != nil {
+		return m.InstantiateCost
+	}
+	return 0
+}
+
+func (m *MsgUpdateParams) GetExecuteBaseCost() uint64 {
+	if m != nil {
+		return m.ExecuteBaseCost
+	}
+	return 0
+}
+
+func (m *MsgUpdateParams) GetExecuteExportCost() uint64 {
+	if m != nil {
+		return m.ExecuteExportCost
+	}
+	return 0
+}
+
+func (m *MsgUpdateParams) GetQueryCost() uint64 {
+	if m != nil {
+		return m.QueryCost
+	}
+	return 0
+}
+
+func (m *MsgUpdateParams) GetPerCallGasCost() uint64 {
+	if m != nil {
+		return m.PerCallGasCost
+	}
+	return 0
+}
+
+type MsgUpdateParamsResponse struct {
+}
+
+func (m *MsgUpdateParamsResponse) Reset()         { *m = MsgUpdateParamsResponse{} }
+func (m *MsgUpdateParamsResponse) String() string { return proto.CompactTextString(m) }
+func (*MsgUpdateParamsResponse) ProtoMessage()    {}
+func (*MsgUpdateParamsResponse) Descriptor() ([]byte, []int) {
+	return fileDescriptor_cb0221c265b14f6d, []int{7}
+}
+func (m *MsgUpdateParamsResponse) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *MsgUpdateParamsResponse) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_MsgUpdateParamsResponse.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *MsgUpdateParamsResponse) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_MsgUpdateParamsResponse.Merge(m, src)
+}
+func (m *MsgUpdateParamsResponse) XXX_Size() int {
+	return m.Size()
+}
+func (m *MsgUpdateParamsResponse) XXX_DiscardUnknown() {
+	xxx_messageInfo_MsgUpdateParamsResponse.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_MsgUpdateParamsResponse proto.InternalMessageInfo
+
 func init() {
 	proto.RegisterType((*MsgStoreCode)(nil), "marketplace.wasm.types.v1.MsgStoreCode")
 	proto.RegisterType((*MsgStoreCodeResponse)(nil), "marketplace.wasm.types.v1.MsgStoreCodeResponse")
@@ -359,6 +505,8 @@ func init() {
 	proto.RegisterType((*MsgInstantiateContractResponse)(nil), "marketplace.wasm.types.v1.MsgInstantiateContractResponse")
 	proto.RegisterType((*MsgExecuteContract)(nil), "marketplace.wasm.types.v1.MsgExecuteContract")
 	proto.RegisterType((*MsgExecuteContractResponse)(nil), "marketplace.wasm.types.v1.MsgExecuteContractResponse")
+	proto.RegisterType((*MsgUpdateParams)(nil), "marketplace.wasm.types.v1.MsgUpdateParams")
+	proto.RegisterType((*MsgUpdateParamsResponse)(nil), "marketplace.wasm.types.v1.MsgUpdateParamsResponse")
 }
 
 func init() {
@@ -366,42 +514,59 @@ func init() {
 }
 
 var fileDescriptor_cb0221c265b14f6d = []byte{
-	// 545 bytes of a gzipped FileDescriptorProto
-	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x94, 0x54, 0xcd, 0x6a, 0xdb, 0x40,
-	0x10, 0xce, 0xda, 0x8e, 0x7f, 0x36, 0x2e, 0x29, 0xaa, 0x69, 0x1d, 0x51, 0xa4, 0x20, 0x0a, 0x09,
-	0x86, 0x4a, 0x38, 0xa5, 0x87, 0x86, 0x42, 0xa9, 0x43, 0x0f, 0x81, 0xfa, 0xa2, 0xde, 0x7a, 0x31,
-	0x1b, 0x69, 0x59, 0x44, 0x2c, 0xad, 0xd1, 0x6c, 0x13, 0xf7, 0x56, 0xda, 0x17, 0xe8, 0xa3, 0xe4,
-	0xda, 0x37, 0xe8, 0xa5, 0x90, 0x63, 0x4f, 0xa2, 0xd8, 0x87, 0x80, 0x8e, 0x7d, 0x82, 0xb2, 0x2b,
-	0x59, 0x51, 0x12, 0x3b, 0xd4, 0x17, 0xed, 0xec, 0xb7, 0xdf, 0xce, 0x37, 0xf3, 0x79, 0xbc, 0xd8,
-	0x0a, 0x49, 0x7c, 0x4a, 0xc5, 0x64, 0x4c, 0x3c, 0xea, 0x9c, 0x13, 0x08, 0x1d, 0xf1, 0x79, 0x42,
-	0xc1, 0x39, 0xeb, 0x3b, 0x62, 0x6a, 0x4f, 0x62, 0x2e, 0xb8, 0xb6, 0x53, 0xe2, 0xd8, 0x92, 0x63,
-	0x2b, 0x8e, 0x7d, 0xd6, 0xd7, 0x3b, 0x8c, 0x33, 0xae, 0x58, 0x8e, 0x8c, 0xb2, 0x0b, 0xfa, 0x13,
-	0x8f, 0x43, 0xc8, 0xc1, 0x09, 0x81, 0xc9, 0x44, 0x21, 0xb0, 0xec, 0xc0, 0x3a, 0xc5, 0xed, 0x21,
-	0xb0, 0x0f, 0x82, 0xc7, 0xf4, 0x88, 0xfb, 0x54, 0xeb, 0xe1, 0x96, 0xcc, 0x37, 0xf2, 0xb8, 0x4f,
-	0xbb, 0x68, 0x17, 0xed, 0xb7, 0x07, 0x0f, 0xd2, 0xc4, 0xbc, 0x06, 0xdd, 0xa6, 0x0c, 0x15, 0xd7,
-	0xc2, 0x75, 0xa0, 0x91, 0x4f, 0xe3, 0x6e, 0x65, 0x17, 0xed, 0xb7, 0x06, 0x38, 0x4d, 0xcc, 0x1c,
-	0x71, 0xf3, 0xf5, 0x70, 0xeb, 0xeb, 0xd5, 0x45, 0x2f, 0xdf, 0x58, 0xaf, 0x71, 0xa7, 0x2c, 0xe6,
-	0x52, 0x98, 0xf0, 0x08, 0xa8, 0xf6, 0x0c, 0x37, 0x64, 0xea, 0x51, 0xe0, 0x2b, 0xc9, 0xda, 0x60,
-	0x2b, 0x4d, 0xcc, 0x05, 0xe4, 0xd6, 0x65, 0x70, 0xec, 0x5b, 0x3f, 0x10, 0x7e, 0x3c, 0x04, 0x76,
-	0x1c, 0x81, 0x20, 0x91, 0x08, 0x88, 0xa0, 0x47, 0x3c, 0x12, 0x31, 0xf1, 0x44, 0xa9, 0x12, 0xb4,
-	0xaa, 0x92, 0xb2, 0x48, 0x65, 0xa5, 0x88, 0x66, 0xe2, 0xcd, 0x31, 0x39, 0xa1, 0xe3, 0x6e, 0x55,
-	0x25, 0x6a, 0xa5, 0x89, 0x99, 0x01, 0x6e, 0xb6, 0x68, 0x7b, 0xb8, 0x19, 0x44, 0x81, 0x18, 0x85,
-	0xc0, 0xba, 0x35, 0xe5, 0x4f, 0x3b, 0x4d, 0xcc, 0x02, 0x73, 0x1b, 0x32, 0x1a, 0x02, 0xbb, 0xd9,
-	0x39, 0xc1, 0xc6, 0xf2, 0xd2, 0x0b, 0x0f, 0xde, 0xe0, 0x87, 0x5e, 0x8e, 0x8d, 0x88, 0xef, 0xc7,
-	0x14, 0x20, 0x6f, 0xa6, 0x93, 0x26, 0xe6, 0x9d, 0x33, 0x77, 0x7b, 0x81, 0xbc, 0xcd, 0x00, 0xeb,
-	0x17, 0xc2, 0xda, 0x10, 0xd8, 0xbb, 0x29, 0xf5, 0x3e, 0xad, 0x69, 0xcd, 0x32, 0xed, 0xca, 0x1a,
-	0xda, 0xda, 0x0e, 0xae, 0x4a, 0x3f, 0xaa, 0xca, 0x8f, 0x46, 0x9a, 0x98, 0x72, 0xeb, 0xca, 0x8f,
-	0x1c, 0x28, 0x46, 0x60, 0x34, 0x0e, 0xc2, 0x40, 0x28, 0xc3, 0x6a, 0xd9, 0x40, 0x15, 0xa0, 0xdb,
-	0x64, 0x04, 0xde, 0xcb, 0xe8, 0xa6, 0x65, 0x87, 0x58, 0xbf, 0xdb, 0x4e, 0x61, 0xd7, 0x53, 0x5c,
-	0xf3, 0x89, 0x20, 0x79, 0x53, 0xcd, 0x34, 0x31, 0xd5, 0xde, 0x55, 0xdf, 0x83, 0xbf, 0x15, 0x5c,
-	0x1d, 0x02, 0xd3, 0x28, 0x6e, 0x5d, 0x8f, 0xf6, 0x9e, 0xbd, 0xf2, 0x5f, 0x63, 0x97, 0xc7, 0x52,
-	0x77, 0xfe, 0x93, 0x58, 0x14, 0xf3, 0x0d, 0xe1, 0x47, 0xcb, 0xc6, 0xb2, 0x7f, 0x7f, 0xa2, 0x25,
-	0x57, 0xf4, 0x57, 0x6b, 0x5f, 0x29, 0xaa, 0x38, 0xc7, 0xdb, 0xb7, 0x7f, 0xfc, 0xe7, 0xf7, 0x67,
-	0xbb, 0x45, 0xd7, 0x5f, 0xae, 0x45, 0x5f, 0x08, 0xeb, 0x9b, 0x5f, 0xae, 0x2e, 0x7a, 0x68, 0x70,
-	0xf0, 0x73, 0x66, 0xa0, 0xcb, 0x99, 0x81, 0xfe, 0xcc, 0x0c, 0xf4, 0x7d, 0x6e, 0x6c, 0x5c, 0xce,
-	0x8d, 0x8d, 0xdf, 0x73, 0x63, 0xe3, 0x63, 0xb7, 0xfc, 0xa4, 0x4d, 0x4b, 0x8f, 0xda, 0x49, 0x5d,
-	0xbd, 0x42, 0x2f, 0xfe, 0x05, 0x00, 0x00, 0xff, 0xff, 0x08, 0x8e, 0x52, 0x73, 0xf5, 0x04, 0x00,
-	0x00,
+	// 820 bytes of a gzipped FileDescriptorProto
+	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x94, 0x55, 0xcd, 0x4e, 0xc3, 0x46,
+	0x10, 0xc6, 0x24, 0xe4, 0x67, 0x49, 0x09, 0x98, 0xb4, 0x04, 0xab, 0x8a, 0x91, 0x55, 0x09, 0x94,
+	0x8a, 0x44, 0x50, 0xf5, 0x50, 0x54, 0xa9, 0x25, 0x88, 0x22, 0xaa, 0x46, 0xaa, 0x96, 0xf6, 0xd2,
+	0x8b, 0xb5, 0xb1, 0xb7, 0xae, 0x85, 0xed, 0x75, 0xbd, 0x1b, 0x48, 0x38, 0x55, 0xed, 0x0b, 0xf4,
+	0x51, 0xb8, 0xf6, 0x0d, 0x7a, 0xa9, 0xc4, 0xb1, 0x27, 0xab, 0x4a, 0x0e, 0x48, 0x7e, 0x8a, 0x6a,
+	0xd7, 0x8e, 0x6d, 0x92, 0x80, 0xc8, 0xc5, 0x9e, 0xfd, 0x66, 0xe6, 0x9b, 0xd9, 0xcf, 0xe3, 0x5d,
+	0xa0, 0xb9, 0x28, 0xb8, 0xc5, 0xcc, 0x77, 0x90, 0x81, 0xbb, 0xf7, 0x88, 0xba, 0x5d, 0x36, 0xf6,
+	0x31, 0xed, 0xde, 0x9d, 0x74, 0xd9, 0xa8, 0xe3, 0x07, 0x84, 0x11, 0x79, 0x3f, 0x17, 0xd3, 0xe1,
+	0x31, 0x1d, 0x11, 0xd3, 0xb9, 0x3b, 0x51, 0x1a, 0x16, 0xb1, 0x88, 0x88, 0xea, 0x72, 0x2b, 0x4e,
+	0x50, 0xf6, 0x0c, 0x42, 0x5d, 0x42, 0xbb, 0x2e, 0xb5, 0x38, 0x91, 0x4b, 0xad, 0xd8, 0xa1, 0xdd,
+	0x82, 0x5a, 0x9f, 0x5a, 0x37, 0x8c, 0x04, 0xf8, 0x82, 0x98, 0x58, 0x6e, 0x83, 0x2a, 0xe7, 0xd3,
+	0x0d, 0x62, 0xe2, 0xa6, 0x74, 0x20, 0x1d, 0xd5, 0x7a, 0x1f, 0x44, 0xa1, 0x9a, 0x81, 0xb0, 0xc2,
+	0x4d, 0x11, 0xab, 0x81, 0x12, 0xc5, 0x9e, 0x89, 0x83, 0xe6, 0xfa, 0x81, 0x74, 0x54, 0xed, 0x81,
+	0x28, 0x54, 0x13, 0x04, 0x26, 0xef, 0xb3, 0xcd, 0xdf, 0x9f, 0x1f, 0xdb, 0xc9, 0x42, 0xfb, 0x12,
+	0x34, 0xf2, 0xc5, 0x20, 0xa6, 0x3e, 0xf1, 0x28, 0x96, 0x3f, 0x01, 0x65, 0x4e, 0xad, 0xdb, 0xa6,
+	0x28, 0x59, 0xec, 0x6d, 0x46, 0xa1, 0x3a, 0x83, 0x60, 0x89, 0x1b, 0xd7, 0xa6, 0xf6, 0x97, 0x04,
+	0x3e, 0xea, 0x53, 0xeb, 0xda, 0xa3, 0x0c, 0x79, 0xcc, 0x46, 0x0c, 0x5f, 0x10, 0x8f, 0x05, 0xc8,
+	0x60, 0xb9, 0x4e, 0xa4, 0xd7, 0x3a, 0xc9, 0x17, 0x59, 0x7f, 0xb5, 0x88, 0xac, 0x82, 0x0d, 0x07,
+	0x0d, 0xb0, 0xd3, 0x2c, 0x08, 0xa2, 0x6a, 0x14, 0xaa, 0x31, 0x00, 0xe3, 0x97, 0x7c, 0x08, 0x2a,
+	0xb6, 0x67, 0x33, 0xdd, 0xa5, 0x56, 0xb3, 0x28, 0xf4, 0xa9, 0x45, 0xa1, 0x9a, 0x62, 0xb0, 0xcc,
+	0xad, 0x3e, 0xb5, 0x5e, 0xee, 0x1c, 0x81, 0xd6, 0xf2, 0xd6, 0x53, 0x0d, 0xbe, 0x02, 0xdb, 0x46,
+	0x82, 0xe9, 0xc8, 0x34, 0x03, 0x4c, 0x69, 0xb2, 0x99, 0x46, 0x14, 0xaa, 0x0b, 0x3e, 0x58, 0x9f,
+	0x21, 0xe7, 0x31, 0xa0, 0xfd, 0x23, 0x01, 0xb9, 0x4f, 0xad, 0xcb, 0x11, 0x36, 0x86, 0x2b, 0x4a,
+	0xb3, 0xac, 0xf6, 0xfa, 0x0a, 0xb5, 0xe5, 0x7d, 0x50, 0xe0, 0x7a, 0x14, 0x84, 0x1e, 0xe5, 0x28,
+	0x54, 0xf9, 0x12, 0xf2, 0x07, 0x1f, 0x28, 0x0b, 0x51, 0xdd, 0xb1, 0x5d, 0x9b, 0x09, 0xc1, 0x8a,
+	0xf1, 0x40, 0xa5, 0x20, 0xac, 0x58, 0x88, 0x7e, 0xc7, 0xad, 0x97, 0x92, 0x9d, 0x01, 0x65, 0x71,
+	0x3b, 0xa9, 0x5c, 0x1f, 0x83, 0xa2, 0x89, 0x18, 0x4a, 0x36, 0x55, 0x89, 0x42, 0x55, 0xac, 0xa1,
+	0x78, 0x6a, 0xd3, 0x22, 0xa8, 0xf7, 0xa9, 0xf5, 0xa3, 0x6f, 0x22, 0x86, 0xbf, 0x47, 0x01, 0x72,
+	0xa9, 0xfc, 0x29, 0xa8, 0xa2, 0x21, 0xfb, 0x85, 0x04, 0x36, 0x1b, 0x27, 0x69, 0xa2, 0x91, 0x14,
+	0x84, 0x99, 0x29, 0x7f, 0x03, 0x76, 0x5d, 0x34, 0x12, 0x03, 0xaf, 0x53, 0xfb, 0x01, 0xeb, 0x83,
+	0x31, 0xc3, 0x34, 0x19, 0x9c, 0xbd, 0x28, 0x54, 0x97, 0xb9, 0xe1, 0xb6, 0x8b, 0x46, 0x7c, 0xb0,
+	0x6f, 0xec, 0x07, 0xdc, 0xe3, 0x88, 0xfc, 0x2d, 0x68, 0x60, 0xb1, 0x03, 0x9b, 0x78, 0x3a, 0xb3,
+	0x5d, 0x4c, 0x86, 0x7c, 0x4c, 0x84, 0x52, 0xc5, 0x5e, 0x33, 0x0a, 0xd5, 0xa5, 0x7e, 0x28, 0xa7,
+	0xe8, 0x0f, 0x31, 0xd8, 0xa7, 0xf2, 0x39, 0xd8, 0x31, 0xf1, 0xcf, 0x68, 0xe8, 0x30, 0x7d, 0x5e,
+	0xd1, 0x0f, 0xa3, 0x50, 0x5d, 0x74, 0xc2, 0x7a, 0x02, 0x5d, 0x25, 0x02, 0xf3, 0x0f, 0x6d, 0x67,
+	0x33, 0xa8, 0x1b, 0x84, 0xb2, 0xe6, 0x86, 0x60, 0x10, 0x1f, 0x7a, 0xde, 0x07, 0xeb, 0x76, 0x7e,
+	0x62, 0x29, 0xe3, 0x3d, 0xc4, 0x9d, 0x61, 0x7d, 0x80, 0x68, 0xc2, 0x50, 0xca, 0x7a, 0x58, 0x70,
+	0xc2, 0x7a, 0x02, 0xf5, 0x10, 0x8d, 0x29, 0xae, 0xc0, 0xee, 0x2c, 0x0a, 0x8f, 0x7c, 0x12, 0xb0,
+	0x98, 0xa4, 0x9c, 0x49, 0xbb, 0xc4, 0x0d, 0x67, 0xcc, 0x97, 0x02, 0x13, 0x44, 0xc7, 0x00, 0xfc,
+	0x3a, 0xc4, 0xc1, 0x38, 0xce, 0xaf, 0x88, 0xfc, 0xad, 0x28, 0x54, 0x73, 0x28, 0xac, 0x0a, 0x5b,
+	0x84, 0x7f, 0x0d, 0x76, 0x7c, 0x1c, 0xe8, 0x06, 0x72, 0x1c, 0x21, 0x91, 0xc8, 0xaa, 0x66, 0xad,
+	0x2f, 0x38, 0xe1, 0x96, 0x8f, 0x83, 0x0b, 0xe4, 0x38, 0x57, 0x88, 0x72, 0x86, 0xb3, 0x2d, 0x3e,
+	0x9e, 0xd9, 0x90, 0x68, 0xfb, 0x60, 0x6f, 0x6e, 0xc8, 0x66, 0xe3, 0x79, 0x3a, 0x29, 0x80, 0x42,
+	0x9f, 0x5a, 0x32, 0x06, 0xd5, 0xec, 0x6c, 0x3d, 0xec, 0xbc, 0x7a, 0x6c, 0x77, 0xf2, 0xe7, 0xa2,
+	0xd2, 0x7d, 0x67, 0x60, 0xfa, 0x37, 0xfc, 0x21, 0x81, 0xdd, 0x65, 0xe7, 0xe2, 0xc9, 0xdb, 0x44,
+	0x4b, 0x52, 0x94, 0x2f, 0x56, 0x4e, 0x49, 0xbb, 0xb8, 0x07, 0xf5, 0xf9, 0xd3, 0xe7, 0xf8, 0x6d,
+	0xb6, 0xb9, 0x70, 0xe5, 0xf3, 0x95, 0xc2, 0xd3, 0xc2, 0x1e, 0xa8, 0xbd, 0xf8, 0xd5, 0xdb, 0x6f,
+	0xd3, 0xe4, 0x63, 0x95, 0xd3, 0xf7, 0xc7, 0xce, 0xea, 0x29, 0x1b, 0xbf, 0x3d, 0x3f, 0xb6, 0xa5,
+	0xde, 0xe9, 0xdf, 0x93, 0x96, 0xf4, 0x34, 0x69, 0x49, 0xff, 0x4d, 0x5a, 0xd2, 0x9f, 0xd3, 0xd6,
+	0xda, 0xd3, 0xb4, 0xb5, 0xf6, 0xef, 0xb4, 0xb5, 0xf6, 0x53, 0x33, 0x7f, 0x87, 0x8f, 0x72, 0xb7,
+	0xf8, 0xa0, 0x24, 0xae, 0xdd, 0xcf, 0xfe, 0x0f, 0x00, 0x00, 0xff, 0xff, 0x9a, 0x19, 0xf2, 0x36,
+	0xe6, 0x07, 0x00, 0x00,
 }
 
 // Reference imports to suppress errors if they are not otherwise used.
@@ -422,6 +587,10 @@ type MsgClient interface {
 	InstantiateContract(ctx context.Context, in *MsgInstantiateContract, opts ...grpc.CallOption) (*MsgInstantiateContractResponse, error)
 	// ExecuteContract invokes a contract instance.
 	ExecuteContract(ctx context.Context, in *MsgExecuteContract, opts ...grpc.CallOption) (*MsgExecuteContractResponse, error)
+	// UpdateParams updates the wasm module's limits and gas parameters. Only
+	// executable by a passed governance proposal: authority must be the
+	// governance module account.
+	UpdateParams(ctx context.Context, in *MsgUpdateParams, opts ...grpc.CallOption) (*MsgUpdateParamsResponse, error)
 }
 
 type msgClient struct {
@@ -459,6 +628,15 @@ func (c *msgClient) ExecuteContract(ctx context.Context, in *MsgExecuteContract,
 	return out, nil
 }
 
+func (c *msgClient) UpdateParams(ctx context.Context, in *MsgUpdateParams, opts ...grpc.CallOption) (*MsgUpdateParamsResponse, error) {
+	out := new(MsgUpdateParamsResponse)
+	err := c.cc.Invoke(ctx, "/marketplace.wasm.types.v1.Msg/UpdateParams", in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // MsgServer is the server API for Msg service.
 type MsgServer interface {
 	// StoreCode stores wasm contract bytecode and returns its code id.
@@ -467,6 +645,10 @@ type MsgServer interface {
 	InstantiateContract(context.Context, *MsgInstantiateContract) (*MsgInstantiateContractResponse, error)
 	// ExecuteContract invokes a contract instance.
 	ExecuteContract(context.Context, *MsgExecuteContract) (*MsgExecuteContractResponse, error)
+	// UpdateParams updates the wasm module's limits and gas parameters. Only
+	// executable by a passed governance proposal: authority must be the
+	// governance module account.
+	UpdateParams(context.Context, *MsgUpdateParams) (*MsgUpdateParamsResponse, error)
 }
 
 // UnimplementedMsgServer can be embedded to have forward compatible implementations.
@@ -481,6 +663,9 @@ func (*UnimplementedMsgServer) InstantiateContract(ctx context.Context, req *Msg
 }
 func (*UnimplementedMsgServer) ExecuteContract(ctx context.Context, req *MsgExecuteContract) (*MsgExecuteContractResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ExecuteContract not implemented")
+}
+func (*UnimplementedMsgServer) UpdateParams(ctx context.Context, req *MsgUpdateParams) (*MsgUpdateParamsResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method UpdateParams not implemented")
 }
 
 func RegisterMsgServer(s grpc1.Server, srv MsgServer) {
@@ -541,6 +726,24 @@ func _Msg_ExecuteContract_Handler(srv interface{}, ctx context.Context, dec func
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Msg_UpdateParams_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(MsgUpdateParams)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MsgServer).UpdateParams(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/marketplace.wasm.types.v1.Msg/UpdateParams",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MsgServer).UpdateParams(ctx, req.(*MsgUpdateParams))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 var Msg_serviceDesc = _Msg_serviceDesc
 var _Msg_serviceDesc = grpc.ServiceDesc{
 	ServiceName: "marketplace.wasm.types.v1.Msg",
@@ -557,6 +760,10 @@ var _Msg_serviceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ExecuteContract",
 			Handler:    _Msg_ExecuteContract_Handler,
+		},
+		{
+			MethodName: "UpdateParams",
+			Handler:    _Msg_UpdateParams_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
@@ -786,6 +993,99 @@ func (m *MsgExecuteContractResponse) MarshalToSizedBuffer(dAtA []byte) (int, err
 	return len(dAtA) - i, nil
 }
 
+func (m *MsgUpdateParams) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *MsgUpdateParams) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *MsgUpdateParams) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.PerCallGasCost != 0 {
+		i = encodeVarintTx(dAtA, i, uint64(m.PerCallGasCost))
+		i--
+		dAtA[i] = 0x48
+	}
+	if m.QueryCost != 0 {
+		i = encodeVarintTx(dAtA, i, uint64(m.QueryCost))
+		i--
+		dAtA[i] = 0x40
+	}
+	if m.ExecuteExportCost != 0 {
+		i = encodeVarintTx(dAtA, i, uint64(m.ExecuteExportCost))
+		i--
+		dAtA[i] = 0x38
+	}
+	if m.ExecuteBaseCost != 0 {
+		i = encodeVarintTx(dAtA, i, uint64(m.ExecuteBaseCost))
+		i--
+		dAtA[i] = 0x30
+	}
+	if m.InstantiateCost != 0 {
+		i = encodeVarintTx(dAtA, i, uint64(m.InstantiateCost))
+		i--
+		dAtA[i] = 0x28
+	}
+	if m.DefaultGasLimit != 0 {
+		i = encodeVarintTx(dAtA, i, uint64(m.DefaultGasLimit))
+		i--
+		dAtA[i] = 0x20
+	}
+	if m.ExecutionTimeoutMs != 0 {
+		i = encodeVarintTx(dAtA, i, uint64(m.ExecutionTimeoutMs))
+		i--
+		dAtA[i] = 0x18
+	}
+	if m.MaxCodeSizeBytes != 0 {
+		i = encodeVarintTx(dAtA, i, uint64(m.MaxCodeSizeBytes))
+		i--
+		dAtA[i] = 0x10
+	}
+	if len(m.Authority) > 0 {
+		i -= len(m.Authority)
+		copy(dAtA[i:], m.Authority)
+		i = encodeVarintTx(dAtA, i, uint64(len(m.Authority)))
+		i--
+		dAtA[i] = 0xa
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *MsgUpdateParamsResponse) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *MsgUpdateParamsResponse) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *MsgUpdateParamsResponse) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	return len(dAtA) - i, nil
+}
+
 func encodeVarintTx(dAtA []byte, offset int, v uint64) int {
 	offset -= sovTx(v)
 	base := offset
@@ -897,6 +1197,52 @@ func (m *MsgExecuteContractResponse) Size() (n int) {
 	if l > 0 {
 		n += 1 + l + sovTx(uint64(l))
 	}
+	return n
+}
+
+func (m *MsgUpdateParams) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	l = len(m.Authority)
+	if l > 0 {
+		n += 1 + l + sovTx(uint64(l))
+	}
+	if m.MaxCodeSizeBytes != 0 {
+		n += 1 + sovTx(uint64(m.MaxCodeSizeBytes))
+	}
+	if m.ExecutionTimeoutMs != 0 {
+		n += 1 + sovTx(uint64(m.ExecutionTimeoutMs))
+	}
+	if m.DefaultGasLimit != 0 {
+		n += 1 + sovTx(uint64(m.DefaultGasLimit))
+	}
+	if m.InstantiateCost != 0 {
+		n += 1 + sovTx(uint64(m.InstantiateCost))
+	}
+	if m.ExecuteBaseCost != 0 {
+		n += 1 + sovTx(uint64(m.ExecuteBaseCost))
+	}
+	if m.ExecuteExportCost != 0 {
+		n += 1 + sovTx(uint64(m.ExecuteExportCost))
+	}
+	if m.QueryCost != 0 {
+		n += 1 + sovTx(uint64(m.QueryCost))
+	}
+	if m.PerCallGasCost != 0 {
+		n += 1 + sovTx(uint64(m.PerCallGasCost))
+	}
+	return n
+}
+
+func (m *MsgUpdateParamsResponse) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
 	return n
 }
 
@@ -1568,6 +1914,290 @@ func (m *MsgExecuteContractResponse) Unmarshal(dAtA []byte) error {
 			}
 			m.Data = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
+		default:
+			iNdEx = preIndex
+			skippy, err := skipTx(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthTx
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *MsgUpdateParams) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowTx
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: MsgUpdateParams: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: MsgUpdateParams: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Authority", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTx
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthTx
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthTx
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Authority = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 2:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field MaxCodeSizeBytes", wireType)
+			}
+			m.MaxCodeSizeBytes = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTx
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.MaxCodeSizeBytes |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 3:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ExecutionTimeoutMs", wireType)
+			}
+			m.ExecutionTimeoutMs = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTx
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.ExecutionTimeoutMs |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 4:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field DefaultGasLimit", wireType)
+			}
+			m.DefaultGasLimit = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTx
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.DefaultGasLimit |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 5:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field InstantiateCost", wireType)
+			}
+			m.InstantiateCost = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTx
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.InstantiateCost |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 6:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ExecuteBaseCost", wireType)
+			}
+			m.ExecuteBaseCost = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTx
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.ExecuteBaseCost |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 7:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ExecuteExportCost", wireType)
+			}
+			m.ExecuteExportCost = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTx
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.ExecuteExportCost |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 8:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field QueryCost", wireType)
+			}
+			m.QueryCost = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTx
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.QueryCost |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 9:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field PerCallGasCost", wireType)
+			}
+			m.PerCallGasCost = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTx
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.PerCallGasCost |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		default:
+			iNdEx = preIndex
+			skippy, err := skipTx(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthTx
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *MsgUpdateParamsResponse) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowTx
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: MsgUpdateParamsResponse: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: MsgUpdateParamsResponse: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
 		default:
 			iNdEx = preIndex
 			skippy, err := skipTx(dAtA[iNdEx:])

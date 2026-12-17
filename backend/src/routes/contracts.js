@@ -213,13 +213,130 @@ function eventAttr(events, eventType, attrKey) {
   return null;
 }
 
+const MSG_STORE_CODE_RESPONSE_TYPE_URL = '/marketplace.wasm.types.v1.MsgStoreCodeResponse';
+
+function readVarint(bytes, start) {
+  let value = 0n;
+  let shift = 0n;
+  for (let i = start; i < bytes.length; i += 1) {
+    const byte = bytes[i];
+    value |= BigInt(byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) return { value, next: i + 1 };
+    shift += 7n;
+    if (shift > 63n) return null;
+  }
+  return null;
+}
+
+function readDelimited(bytes, start) {
+  const len = readVarint(bytes, start);
+  if (!len || len.value > BigInt(bytes.length - len.next)) return null;
+  const end = len.next + Number(len.value);
+  return { payload: bytes.slice(len.next, end), next: end };
+}
+
+function skipField(bytes, start, wire) {
+  if (wire === 0) {
+    const value = readVarint(bytes, start);
+    return value ? value.next : null;
+  }
+  if (wire === 1) return start + 8 <= bytes.length ? start + 8 : null;
+  if (wire === 2) {
+    const delimited = readDelimited(bytes, start);
+    return delimited ? delimited.next : null;
+  }
+  if (wire === 5) return start + 4 <= bytes.length ? start + 4 : null;
+  return null;
+}
+
+/** MsgStoreCodeResponse { uint64 code_id = 1; } — field 1 varint on the wire. */
+function decodeStoreCodeResponse(bytes) {
+  let codeId = null;
+  let i = 0;
+  while (i < bytes.length) {
+    const tag = readVarint(bytes, i);
+    if (!tag) return null;
+    const field = Number(tag.value >> 3n);
+    const wire = Number(tag.value & 7n);
+    i = tag.next;
+    if (field === 1 && wire === 0) {
+      const value = readVarint(bytes, i);
+      if (!value || value.value <= 0n) return null;
+      codeId = value.value.toString();
+      i = value.next;
+      continue;
+    }
+    const next = skipField(bytes, i, wire);
+    if (next === null) return null;
+    i = next;
+  }
+  return codeId;
+}
+
+/** google.protobuf.Any matched on type_url === MsgStoreCodeResponse. */
+function decodeAnyStoreCodeResponse(bytes) {
+  let typeUrl = '';
+  let value = null;
+  let i = 0;
+  while (i < bytes.length) {
+    const tag = readVarint(bytes, i);
+    if (!tag) return null;
+    const field = Number(tag.value >> 3n);
+    const wire = Number(tag.value & 7n);
+    i = tag.next;
+    if (field === 1 && wire === 2) {
+      const delimited = readDelimited(bytes, i);
+      if (!delimited) return null;
+      typeUrl = Buffer.from(delimited.payload).toString('utf8');
+      i = delimited.next;
+    } else if (field === 2 && wire === 2) {
+      const delimited = readDelimited(bytes, i);
+      if (!delimited) return null;
+      value = delimited.payload;
+      i = delimited.next;
+    } else {
+      const next = skipField(bytes, i, wire);
+      if (next === null) return null;
+      i = next;
+    }
+  }
+  if (typeUrl !== MSG_STORE_CODE_RESPONSE_TYPE_URL || !value) return null;
+  return decodeStoreCodeResponse(value);
+}
+
+/** TxMsgData { repeated google.protobuf.Any msg_responses = 2; } */
+function decodeTxMsgData(bytes) {
+  let codeId = null;
+  let i = 0;
+  while (i < bytes.length) {
+    const tag = readVarint(bytes, i);
+    if (!tag) return null;
+    const field = Number(tag.value >> 3n);
+    const wire = Number(tag.value & 7n);
+    i = tag.next;
+    if (field === 2 && wire === 2) {
+      const delimited = readDelimited(bytes, i);
+      if (!delimited) return null;
+      const decoded = decodeAnyStoreCodeResponse(delimited.payload);
+      if (decoded !== null) codeId = decoded;
+      i = delimited.next;
+      continue;
+    }
+    const next = skipField(bytes, i, wire);
+    if (next === null) return null;
+    i = next;
+  }
+  return codeId;
+}
+
 /**
  * The code id a MsgStoreCode produced.
  *
  * x/wasm emits no event for a store (keeper.go StoreCode returns the id and the
  * msg server puts it in MsgStoreCodeResponse), so the id travels only in the
- * transaction's ABCI `data`: the concatenated proto-marshalled responses, here
- * just `08 <varint>` for field 1. Anything shaped differently is reported as
+ * transaction's ABCI `data`. cosmos-sdk v0.53 wraps the response in
+ * TxMsgData.msg_responses (a protobuf Any); a bare `08 <varint>` response is
+ * also accepted for older or direct encodings. Anything else is reported as
  * unknown rather than guessed.
  */
 function codeIdFromTxData(dataBase64) {
@@ -230,16 +347,8 @@ function codeIdFromTxData(dataBase64) {
   } catch {
     return null;
   }
-  if (bytes.length < 2 || bytes[0] !== 0x08) return null;
-  let value = 0n;
-  let shift = 0n;
-  for (let i = 1; i < bytes.length; i += 1) {
-    const byte = bytes[i];
-    value |= BigInt(byte & 0x7f) << shift;
-    if ((byte & 0x80) === 0) return value > 0n ? value.toString() : null;
-    shift += 7n;
-  }
-  return null;
+  const codeId = decodeStoreCodeResponse(bytes) ?? decodeTxMsgData(bytes);
+  return codeId && codeId !== '0' ? codeId : null;
 }
 
 /**

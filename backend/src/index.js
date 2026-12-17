@@ -69,6 +69,7 @@ const contractsRoutes = require('./routes/contracts');
 const careersRoutes = require('./routes/careers');
 const devhubRoutes = require('./routes/devhub');
 const settingsRoutes = require('./routes/settings');
+const walletGuardrailsRoutes = require('./routes/walletGuardrails');
 const contactsRoutes = require('./routes/contacts');
 const rewardsRoutes = require('./routes/rewards');
 const addressMapRoutes = require('./routes/addressMap');
@@ -605,6 +606,8 @@ app.use('/api/wallets', walletsRoutes);
 app.use('/api/kyc', kycRoutes);
 const walletPinRoutes = require('./routes/walletPin');
 app.use('/api/wallet/pin', walletPinRoutes);
+const linkedWalletRoutes = require('./routes/linkedWallets');
+app.use('/api/wallet/linked-wallets', linkedWalletRoutes);
 app.use('/api/walletConnection', walletConnectionRoutes);
 app.use('/api/wallet', walletCreationRoutes);
 app.use('/api/governance', governanceRoutes);
@@ -626,6 +629,10 @@ const communityRoutes = require('./routes/community');
 app.use('/api/community', communityRoutes);
 const paymentRequestRoutes = require('./routes/paymentRequests');
 app.use('/api/payment-requests', maintenanceGuard('payment'), paymentRequestRoutes);
+const chamaRoutes = require('./routes/chamas');
+app.use('/api/chamas', maintenanceGuard('payment'), chamaRoutes);
+const trustPassportRoutes = require('./routes/trustPassport');
+app.use('/api/trust-passport', trustPassportRoutes);
 app.use('/api/payment', maintenanceGuard('payment'), paymentRoutes);
 app.use('/api/buy', maintenanceGuard('buy'), buyRoutes);
 const badgeRoutes = require('./routes/badge');
@@ -725,6 +732,7 @@ if (EXPLORER_ENABLED && EXPLORER_BACKEND_URL) {
 // the two dynamic ones.
 function isExplorerLocalPath(subPath) {
   if (subPath === '/latest') return true
+  if (subPath === '/ibc') return true
   if (/^\/block\/[^/]+$/.test(subPath)) return true
   if (/^\/tx\/[^/]+$/.test(subPath)) return true
   return false
@@ -858,6 +866,7 @@ app.use('/api/contracts', contractsRoutes);
 app.use('/api/careers', careersRoutes);
 app.use('/api/devhub', devhubRoutes);
 app.use('/api/settings', settingsRoutes);
+app.use('/api/wallet-guardrails', walletGuardrailsRoutes);
 app.use('/api/contacts', contactsRoutes);
 const whatsappWebhookRoutes = require('./routes/whatsappWebhook');
 app.use('/api/whatsapp', whatsappWebhookRoutes);
@@ -1583,6 +1592,17 @@ io.on('connection', socket => {
     // then emails the treasury admins the refunds it could not sign. Gated on
     // WITHDRAWAL_AUTO_REFUND_ENABLED and skipped when DISABLE_CRON=1.
     startJob('withdrawalRefundSweeper');
+
+    // Every five minutes (see jobs/buyCreditSweeper.js): credits purchases an
+    // M-Pesa callback marked 'confirmed' when the browser never called
+    // /api/buy/credit (closed tab, or a failed attempt when Vault/chain was
+    // unavailable). Uses the same atomic claim as the HTTP route.
+    startJob('buyCreditSweeper');
+
+    // Every minute (see jobs/heldTransferReleaseJob.js): broadcasts signed
+    // transactions that spent their 24-hour guardrails cooling-off hold, and
+    // marks a release failed (never debits again) when the chain rejects it.
+    startJob('heldTransferReleaseJob');
 
     // Hourly reviewer rotation (see jobs/reviewerTerm.js): a Proof Reviewer seat
     // is held for 19 days, then this gives it up, returns the holder's FULL stake

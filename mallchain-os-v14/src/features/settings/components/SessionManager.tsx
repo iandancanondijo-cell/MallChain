@@ -38,6 +38,9 @@ export function SessionManager() {
   // Ticks so "ends in 23 min" and "active 2m ago" stay honest without a
   // refetch every half-minute.
   const [now, setNow] = useState(() => Date.now());
+  // A shared account can accumulate hundreds of device rows; keep the panel
+  // scannable and let long lists expand on demand.
+  const [showAllOthers, setShowAllOthers] = useState(false);
 
   const loadSessions = useCallback(async () => {
     setLoading(true);
@@ -126,7 +129,12 @@ export function SessionManager() {
   };
 
   const current = devices?.find((d) => d.isCurrent) || null;
-  const others = (devices || []).filter((d) => !d.isCurrent);
+  const others = (devices || [])
+    .filter((d) => !d.isCurrent)
+    .sort((a, b) => (b.lastActivityAt || '').localeCompare(a.lastActivityAt || ''));
+  const OTHER_PREVIEW = 5;
+  const visibleOthers = showAllOthers ? others : others.slice(0, OTHER_PREVIEW);
+  const hiddenOthers = others.length - visibleOthers.length;
   const deviceCount = devices?.length ?? 0;
 
   if (loading && devices === null) {
@@ -250,7 +258,7 @@ export function SessionManager() {
             Other devices ({others.length})
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
-            {others.map((device) => (
+            {visibleOthers.map((device) => (
               <div
                 key={device.groupKey}
                 style={{
@@ -302,6 +310,18 @@ export function SessionManager() {
               </div>
             ))}
           </div>
+
+          {(hiddenOthers > 0 || (showAllOthers && others.length > OTHER_PREVIEW)) && (
+            <button
+              className="btn btn-ghost btn-block"
+              style={{ marginBottom: 10 }}
+              onClick={() => setShowAllOthers((v) => !v)}
+            >
+              {showAllOthers
+                ? 'Show fewer devices'
+                : `Show all ${others.length} other device${others.length === 1 ? '' : 's'}`}
+            </button>
+          )}
 
           <button
             className="btn btn-ghost btn-block"

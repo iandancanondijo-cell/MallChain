@@ -1,7 +1,7 @@
 {
   "name": "mallchain-os-v14",
   "private": true,
-  "version": "14.0.1",
+  "version": "14.0.2",
   "type": "module",
   "description": "Mallchain Network Web3 OS — production-grade frontend (v14)",
   "scripts": {

@@ -116,7 +116,7 @@ export default function CommunityNotifications({ navigate }: { navigate: (p: str
                 <Avatar name={event.actor.name} avatarUrl={event.actor.avatarUrl} id={event.actor.id} size={32} />
                 <p>
                   <strong>{event.actor.name}</strong>
-                  {event.actor.username && <span> @{event.actor.username}</span>}
+                  {event.actor.username && event.actor.username !== event.actor.name && <span> @{event.actor.username}</span>}
                   {' '}{EVENT_COPY[event.type]}
                 </p>
                 <time dateTime={event.ts}>{timeAgo(event.ts)}</time>

@@ -43,13 +43,25 @@ const paymentIdSchema = Joi.string()
   });
 
 // Request validation schemas
-const transferSchema = Joi.object({
-  from: addressSchema,
+// Batch multi-send: one signed tx carrying many MsgTransferMallcoin messages.
+// The single-recipient {to, amount} shape stays valid; when `recipients` is
+// present, `to`/`amount` must be absent (xor) so the ledger/notification rows
+// can never be computed from two conflicting recipient sets.
+const batchRecipientSchema = Joi.object({
   to: addressSchema,
   amount: amountSchema,
+});
+
+const transferSchema = Joi.object({
+  from: addressSchema,
+  to: addressSchema.optional(),
+  amount: amountSchema.optional(),
+  recipients: Joi.array().items(batchRecipientSchema).min(1).max(50).optional(),
   memo: Joi.string().max(256).optional(),
   txBytes: Joi.string().optional(),
-});
+})
+  .xor('to', 'recipients')
+  .and('to', 'amount');
 
 const paymentSchema = Joi.object({
   amount: amountSchema,
@@ -90,6 +102,10 @@ const mlcnsTransferSchema = Joi.object({
 
 const faucetRequestSchema = Joi.object({
   walletAddress: addressSchema,
+});
+
+const gasSponsorSchema = Joi.object({
+  address: addressSchema,
 });
 
 // buy.js's /reserve, /mpesa, and /credit routes were all validated against
@@ -259,6 +275,7 @@ module.exports = {
     badgeStatusParam: badgeStatusParamSchema,
     sell: sellSchema,
     faucetRequest: faucetRequestSchema,
+    gasSponsor: gasSponsorSchema,
     address: addressSchema,
     amount: amountSchema,
     paymentId: paymentIdSchema,

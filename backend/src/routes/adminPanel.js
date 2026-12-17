@@ -530,7 +530,7 @@ router.get('/validators/panel', requireCategory('validator'), async (req, res) =
   }
 });
 
-router.get('/validators/applications', requireCategory('validator'), async (req, res) => {
+router.get(['/validators/applications', '/reviewers/proposals'], requireCategory('validator'), async (req, res) => {
   try {
     const { status, page = 0, limit = 50 } = req.query;
     const query = {};
@@ -582,6 +582,89 @@ router.post('/validators/applications/:id/review', requireCategory('validator'),
     return res.status(500).json({ ok: false, error: 'internal error' });
   }
 });
+
+// Accept a pending reviewer proposal (a ValidatorApplication) so the applicant
+// holds the approval half of the review-eligibility rule — they can then stake
+// MLPTS on /api/task-assignment/reviewer/stake to complete the other half.
+// Kept alongside the generic review route rather than replacing it: this is the
+// one-way "accept to become a reviewer" action the admin UI and API consumers
+// asked for, while /review still handles both decisions.
+router.post(
+  ['/reviewers/proposals/:id/accept', '/validators/applications/:id/accept'],
+  requireCategory('validator'),
+  limiters.strict,
+  async (req, res) => {
+    try {
+      if (!mongoose.isValidObjectId(req.params.id)) {
+        return res.status(400).json({ ok: false, error: 'invalid proposal id' });
+      }
+
+      const application = await ValidatorApplication.findById(req.params.id);
+      if (!application) return res.status(404).json({ ok: false, error: 'reviewer proposal not found' });
+
+      if (application.status === 'rejected') {
+        return res.status(409).json({
+          ok: false,
+          code: 'proposal_rejected',
+          error: 'This reviewer proposal was already rejected; ask the applicant to submit a new application.',
+        });
+      }
+
+      if (application.status === 'approved' && application.isActiveValidator) {
+        return res.json({
+          ok: true,
+          accepted: true,
+          alreadyAccepted: true,
+          application,
+          next_step: 'The applicant is approved for a reviewer seat and can now stake MLPTS to activate review duties.',
+        });
+      }
+
+      application.status = 'approved';
+      application.isActiveValidator = true;
+      application.reviewedAt = new Date();
+      application.reviewer = User.decryptUserPii(req.user).email;
+      application.reviewNotes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : '';
+
+      await application.save();
+
+      await auditLog('reviewer_proposal_accept', req.user, {
+        applicationId: req.params.id,
+        applicantAddress: application.applicantAddress,
+      });
+      chainAudit(req, 'admin_reviewer_proposal_accept', `validatorApplication:${req.params.id}`, {
+        applicantAddress: application.applicantAddress,
+      });
+
+      if (application.userId) {
+        try {
+          const applicant = await User.findById(application.userId).lean();
+          if (applicant) {
+            await notifyUser(applicant, {
+              kind: 'system',
+              title: 'Reviewer proposal accepted',
+              body: 'Your reviewer proposal was accepted. Stake MLPTS on the Proof Reviewer page to activate your seat.',
+            });
+          }
+        } catch (notifyErr) {
+          logger.warn('adminPanel', 'reviewer proposal notification failed', notifyErr);
+        }
+      }
+
+      return res.json({
+        ok: true,
+        accepted: true,
+        alreadyAccepted: false,
+        application,
+        next_step: 'The applicant is approved for a reviewer seat and can now stake MLPTS to activate review duties.',
+      });
+    } catch (err) {
+      if (respondDriverError(res, err)) return;
+      logger.error('adminPanel', { route: req.originalUrl, error: err.message || String(err) });
+      return res.status(500).json({ ok: false, error: 'internal error' });
+    }
+  }
+);
 
 // ============ KYC REVIEW ============
 router.get('/kyc/pending', requireCategory('kyc'), async (req, res) => {
@@ -1369,6 +1452,14 @@ router.post('/mining/submissions/:id/approve', requireCategory('mining'), limite
     const session = await mongoose.startSession();
     let updated;
     let exhaustedCampaign = null;
+    const appealOverturned = sub.appeal && sub.appeal.status === 'open'
+      ? {
+          'appeal.status': 'overturned',
+          'appeal.reviewedAt': new Date(),
+          'appeal.reviewedBy': adminId,
+          'appeal.decisionNote': 'Submission approved on appeal',
+        }
+      : {};
     try {
       await session.withTransaction(async () => {
         // Atomic claim: the status filter is part of the update itself, so two
@@ -1387,6 +1478,7 @@ router.post('/mining/submissions/:id/approve', requireCategory('mining'), limite
             completed_at: new Date().toISOString(),
             reward_amount: finalReward,
             reviewedBy: adminId,
+            ...appealOverturned,
           } },
           { new: true, session }
         ).lean();
@@ -1471,7 +1563,7 @@ router.post('/mining/submissions/:id/reject', requireCategory('mining'), limiter
     const { note } = req.body || {};
     const adminId = req.user?._id || req.user?.id;
 
-    const existing = await TaskSubmission.findById(req.params.id).select('status').lean();
+    const existing = await TaskSubmission.findById(req.params.id).select('status appeal').lean();
     if (!existing) return res.status(404).json({ ok: false, error: 'submission not found' });
 
     // Rejection has to close the voting state too. While assignment_status
@@ -1481,6 +1573,14 @@ router.post('/mining/submissions/:id/reject', requireCategory('mining'), limiter
     // just refused. The status filter makes the claim atomic so a
     // already-paid submission can't be silently re-labelled 'rejected'
     // either.
+    const appealUpheld = existing.appeal && existing.appeal.status === 'open'
+      ? {
+          'appeal.status': 'upheld',
+          'appeal.reviewedAt': new Date(),
+          'appeal.reviewedBy': adminId,
+          'appeal.decisionNote': note || 'Rejection upheld after appeal',
+        }
+      : {};
     const row = await TaskSubmission.findOneAndUpdate(
       { _id: req.params.id, status: { $nin: MINING_TERMINAL_STATUSES } },
       { $set: {
@@ -1488,6 +1588,7 @@ router.post('/mining/submissions/:id/reject', requireCategory('mining'), limiter
         assignment_status: 'rejected',
         rejection_note: note || null,
         reviewedBy: adminId,
+        ...appealUpheld,
       } },
       { new: true }
     ).lean();
@@ -2410,48 +2511,279 @@ router.get('/badges/design/image', requireCategory('mining'), async (_req, res) 
 });
 
 // ============ CHAIN MONITORING ============
+// One live chain snapshot for both /chain/status and /chain/flow. REST (:1317)
+// answers identity + latest block; CometBFT RPC (:26657) answers mempool depth
+// and consensus/validator metadata. The two surfaces fail independently —
+// a dead RPC leaves the REST half intact rather than blanking the whole card.
+async function readChainSnapshot() {
+  const axios = require('axios');
+  const chainRest = (process.env.CHAIN_REST || 'http://localhost:1317').replace(/\/$/, '');
+  const chainRpc = (process.env.CHAIN_RPC || 'http://127.0.0.1:26657').replace(/\/$/, '');
+  const timeout = 5000;
+
+  const [nodeInfo, block, netInfo, rpcStatus, mempool] = await Promise.all([
+    axios.get(`${chainRest}/cosmos/base/tendermint/v1beta1/node_info`, { timeout }).catch(() => null),
+    axios.get(`${chainRest}/cosmos/base/tendermint/v1beta1/blocks/latest`, { timeout }).catch(() => null),
+    axios.get(`${chainRest}/cosmos/base/tendermint/v1beta1/net_info`, { timeout }).catch(() => null),
+    axios.get(`${chainRpc}/status`, { timeout: 4000 }).then((r) => r.data?.result || null).catch(() => null),
+    axios.get(`${chainRpc}/num_unconfirmed_txs`, { timeout: 4000 }).then((r) => r.data?.result || null).catch(() => null),
+  ]);
+
+  const header = block?.data?.block?.header;
+  const height = header ? parseInt(header.height, 10) : 0;
+
+  let txCount = 0;
+  if (height > 0) {
+    try {
+      const txRes = await axios.get(`${chainRest}/cosmos/tx/v1beta1/txs?events=tx.height=${height}&pagination.limit=100`, { timeout });
+      txCount = txRes?.data?.tx_responses?.length || 0;
+    } catch { /* ignore */ }
+  }
+
+  const toInt = (v) => (v == null || Number.isNaN(Number(v)) ? null : Number(v));
+
+  return {
+    blockHeight: height,
+    blockTime: header?.time || null,
+    chainId: nodeInfo?.data?.default_node_info?.network || rpcStatus?.node_info?.network || 'unknown',
+    nodeVersion: nodeInfo?.data?.default_node_info?.version || rpcStatus?.node_info?.version || 'unknown',
+    moniker: nodeInfo?.data?.default_node_info?.moniker || rpcStatus?.node_info?.moniker || 'unknown',
+    syncing: nodeInfo?.data?.sync_info?.catching_up ?? rpcStatus?.sync_info?.catching_up ?? false,
+    latestBlockHash: block?.data?.block_id?.hash || rpcStatus?.sync_info?.latest_block_hash || null,
+    peerCount: Number(netInfo?.data?.n_peers) || 0,
+    txCountInBlock: txCount,
+    nodeId: rpcStatus?.node_info?.id || null,
+    listenAddr: rpcStatus?.node_info?.listen_addr || null,
+    rpcAddress: rpcStatus?.node_info?.other?.rpc_address || null,
+    txIndex: rpcStatus?.node_info?.other?.tx_index || null,
+    latestAppHash: rpcStatus?.sync_info?.latest_app_hash || null,
+    validatorAddress: rpcStatus?.validator_info?.address || null,
+    votingPower: toInt(rpcStatus?.validator_info?.voting_power),
+    mempoolTxCount: toInt(mempool?.n_txs),
+    mempoolBytes: toInt(mempool?.total_bytes),
+    rpcReachable: Boolean(rpcStatus),
+    restReachable: Boolean(block),
+  };
+}
+
+// IBC surface for the flow map: connections and channels from the same REST
+// gateway as the chain snapshot. The node exposes no client-list REST route,
+// so clients appear only as connection.clientId; a localhost client is the
+// node's own loopback, not a remote counterparty.
+async function readIbcSnapshot(chainRest) {
+  const axios = require('axios');
+  const timeout = 5000;
+  const [connectionsRes, channelsRes] = await Promise.allSettled([
+    axios.get(`${chainRest}/ibc/core/connection/v1/connections`, { timeout }),
+    axios.get(`${chainRest}/ibc/core/channel/v1/channels`, { timeout }),
+  ]);
+
+  const reachable = connectionsRes.status === 'fulfilled' || channelsRes.status === 'fulfilled';
+  const rawConnections = connectionsRes.status === 'fulfilled'
+    ? (connectionsRes.value.data?.connections || [])
+    : [];
+  const rawChannels = channelsRes.status === 'fulfilled'
+    ? (channelsRes.value.data?.channels || [])
+    : [];
+
+  const connections = rawConnections.map((c) => ({
+    id: c.id || '',
+    clientId: c.client_id || '',
+    state: c.state || 'STATE_UNSPECIFIED',
+    counterpartyClientId: c.counterparty?.client_id || '',
+    counterpartyConnectionId: c.counterparty?.connection_id || '',
+  }));
+  const channels = rawChannels.map((ch) => ({
+    portId: ch.port_id || '',
+    channelId: ch.channel_id || '',
+    state: ch.state || 'STATE_UNSPECIFIED',
+    version: ch.version || '',
+    connectionHops: ch.connection_hops || [],
+    counterpartyPortId: ch.counterparty?.port_id || '',
+    counterpartyChannelId: ch.counterparty?.channel_id || '',
+  }));
+
+  const heights = [connectionsRes, channelsRes]
+    .filter((r) => r.status === 'fulfilled')
+    .map((r) => Number(r.value.data?.height?.revision_height) || 0);
+  const height = heights.length ? Math.max(...heights) : null;
+  const failures = [connectionsRes, channelsRes]
+    .filter((r) => r.status === 'rejected')
+    .map((r) => r.reason?.message || 'query failed');
+
+  return {
+    reachable,
+    height,
+    connections,
+    channels,
+    counts: {
+      connections: connections.length,
+      openConnections: connections.filter((c) => c.state === 'STATE_OPEN').length,
+      channels: channels.length,
+      openChannels: channels.filter((ch) => ch.state === 'STATE_OPEN').length,
+    },
+    error: failures.length ? failures.join('; ') : null,
+  };
+}
+
 router.get('/chain/status', requireCategory('blockchain'), async (_req, res) => {
   try {
-    const axios = require('axios');
-    const chainRest = process.env.CHAIN_REST || 'http://localhost:1317';
-    const timeout = 5000;
-
-    const [nodeInfo, block, netInfo] = await Promise.all([
-      axios.get(`${chainRest}/cosmos/base/tendermint/v1beta1/node_info`, { timeout }).catch(() => null),
-      axios.get(`${chainRest}/cosmos/base/tendermint/v1beta1/blocks/latest`, { timeout }).catch(() => null),
-      axios.get(`${chainRest}/cosmos/base/tendermint/v1beta1/net_info`, { timeout }).catch(() => null),
-    ]);
-
-    const header = block?.data?.block?.header;
-    const blockTime = header?.time;
-    const height = header ? parseInt(header.height, 10) : 0;
-
-    let txCount = 0;
-    if (height > 0) {
-      try {
-        const txRes = await axios.get(`${chainRest}/cosmos/tx/v1beta1/txs?events=tx.height=${height}&pagination.limit=100`, { timeout });
-        txCount = txRes?.data?.tx_responses?.length || 0;
-      } catch { /* ignore */ }
-    }
-
-    const peerCount = netInfo?.data?.n_peers || 0;
-
-    const status = {
-      blockHeight: height,
-      blockTime: blockTime || null,
-      chainId: nodeInfo?.data?.default_node_info?.network || 'unknown',
-      nodeVersion: nodeInfo?.data?.default_node_info?.version || 'unknown',
-      moniker: nodeInfo?.data?.default_node_info?.moniker || 'unknown',
-      syncing: nodeInfo?.data?.sync_info?.catching_up || false,
-      latestBlockHash: block?.data?.block_id?.hash || null,
-      peerCount,
-      txCountInBlock: txCount,
-    };
-
+    const status = await readChainSnapshot();
     return res.json({ ok: true, status });
   } catch (err) {
     logger.error('adminPanel', { route: '/chain/status', error: err.message || String(err) });
-    return res.json({ ok: true, status: { blockHeight: 0, chainId: 'unavailable', nodeVersion: 'unknown', moniker: 'unknown', syncing: false, peerCount: 0, txCountInBlock: 0, blockTime: null, latestBlockHash: null } });
+    return res.json({
+      ok: true,
+      status: {
+        blockHeight: 0, chainId: 'unavailable', nodeVersion: 'unknown', moniker: 'unknown',
+        syncing: false, peerCount: 0, txCountInBlock: 0, blockTime: null, latestBlockHash: null,
+        nodeId: null, listenAddr: null, rpcAddress: null, txIndex: null, latestAppHash: null,
+        validatorAddress: null, votingPower: null, mempoolTxCount: null, mempoolBytes: null,
+        rpcReachable: false, restReachable: false,
+      },
+    });
+  }
+});
+
+// Everything the Blockchain flow map needs in one admin-scoped read: chain
+// snapshot (REST + RPC), backend dependency states, and user traffic from the
+// in-process SSE/WebSocket counters and 30-minute SLO window. Guarded by
+// requireCategory('blockchain'), so it exposes the same ops detail as
+// /api/health/deep without requiring a superadmin.
+router.get('/chain/flow', requireCategory('blockchain'), async (_req, res) => {
+  try {
+    const axios = require('axios');
+    const chainRest = (process.env.CHAIN_REST || 'http://localhost:1317').replace(/\/$/, '');
+    const [chain, ibc] = await Promise.all([
+      readChainSnapshot().catch(() => null),
+      readIbcSnapshot(chainRest).catch(() => ({
+        reachable: false,
+        height: null,
+        connections: [],
+        channels: [],
+        counts: { connections: 0, openConnections: 0, channels: 0, openChannels: 0 },
+        error: 'ibc read failed',
+      })),
+    ]);
+
+    const vault = await (async () => {
+      const addr = process.env.VAULT_ADDR;
+      if (!addr) return { status: 'unconfigured' };
+      try {
+        const { data, status } = await axios.get(`${addr.replace(/\/$/, '')}/v1/sys/health`, {
+          timeout: 2000,
+          validateStatus: () => true,
+        });
+        if (status === 200) return { status: 'unsealed', version: data?.version || null };
+        if (status === 429) return { status: 'sealed' };
+        if (status === 501) return { status: 'not_initialized' };
+        if (status === 503) return { status: 'standby' };
+        return { status: 'unknown' };
+      } catch {
+        return { status: 'down' };
+      }
+    })();
+
+    let database = 'ok';
+    try {
+      database = mongoose.connection.readyState === 1 ? 'ok' : 'disconnected';
+    } catch {
+      database = 'error';
+    }
+
+    let redis = 'ok';
+    try {
+      if (global.redisClient) {
+        await global.redisClient.ping();
+        redis = 'ok';
+      } else {
+        redis = 'not_configured';
+      }
+    } catch {
+      redis = 'error';
+    }
+
+    let aml;
+    try {
+      const { describeAmlProvider } = require('../services/amlProvider');
+      const { mode, screening } = describeAmlProvider();
+      aml = { status: screening === 'live' ? 'live' : 'not-screening', mode };
+    } catch (err) {
+      aml = { status: 'error', mode: null };
+    }
+
+    let traffic = null;
+    try {
+      const { getSseStats } = require('./sse');
+      const { computeSloStatus } = require('../middleware/sloTracker');
+      const { getSlowQueryStats, SLOW_QUERY_THRESHOLD_MS } = require('../middleware/mongoProfiler');
+      const sse = getSseStats();
+      const slo = computeSloStatus();
+      const slow = getSlowQueryStats();
+      const ioConnections = global.io ? global.io.engine.clientsCount : 0;
+      const sloStatus =
+        slo.availability.status === 'critical' || slo.errorRate.status === 'critical' || slo.latency.status === 'critical'
+          ? 'critical'
+          : slo.availability.status === 'warning' || slo.errorRate.status === 'warning' || slo.latency.status === 'warning'
+            ? 'warning'
+            : 'healthy';
+      traffic = {
+        sse,
+        websocket: {
+          activeConnections: ioConnections,
+          maxConnections: Number(process.env.MAX_IO_CONNECTIONS || 5000),
+        },
+        slo: {
+          status: sloStatus,
+          availability: slo.availability,
+          errorRate: slo.errorRate,
+          latency: slo.latency,
+          errorBudget: slo.errorBudget || null,
+          window: { requests: slo.windowRequests, durationMs: slo.windowMs },
+        },
+        database: {
+          slowQueryThresholdMs: SLOW_QUERY_THRESHOLD_MS,
+          slowQueries: slow.slow,
+          totalQueries: slow.total,
+        },
+      };
+    } catch {
+      traffic = null;
+    }
+
+    const degradations = [];
+    if (!chain || !chain.restReachable) degradations.push('chain:down');
+    else if (chain.syncing) degradations.push('chain:syncing');
+    if (database !== 'ok') degradations.push(`database:${database}`);
+    if (redis !== 'ok') degradations.push(`redis:${redis}`);
+    if (['sealed', 'down', 'unconfigured'].includes(vault.status)) degradations.push(`vault:${vault.status}`);
+    if (aml.status === 'not-screening') degradations.push(`aml:${aml.mode}`);
+    if (aml.status === 'error') degradations.push('aml:error');
+
+    const chainOk = Boolean(chain && chain.restReachable);
+    const overall = degradations.length === 0 ? 'ok' : chainOk ? 'degraded' : 'down';
+
+    return res.json({
+      ok: true,
+      flow: {
+        timestamp: new Date().toISOString(),
+        overall,
+        chain,
+        ibc,
+        backend: {
+          status: overall,
+          database: { status: database },
+          redis: { status: redis },
+          vault,
+          aml,
+          degradations,
+        },
+        traffic,
+      },
+    });
+  } catch (err) {
+    logger.error('adminPanel', { route: '/chain/flow', error: err.message || String(err) });
+    return res.status(500).json({ ok: false, error: 'internal error' });
   }
 });
 
@@ -2496,27 +2828,99 @@ router.get('/chain/blocks', requireCategory('blockchain'), async (req, res) => {
 router.get('/chain/validators', requireCategory('blockchain'), async (_req, res) => {
   try {
     const axios = require('axios');
-    const chainRest = process.env.CHAIN_REST || 'http://localhost:1317';
+    const { consensusAddressFromPubkey } = require('../services/validatorCenterService');
+    const chainRest = (process.env.CHAIN_REST || 'http://localhost:1317').replace(/\/$/, '');
 
-    const [valsRes, poolRes] = await Promise.all([
+    // signing_infos is keyed by consensus address (mallvalcons1…), which is
+    // derived from the validator's ed25519 consensus_pubkey — not the
+    // operator address and not the raw base64 key. Follow pagination so a
+    // chain with more than one page of historical validators still resolves
+    // the bonded set, and report whether the signing half was readable so a
+    // failed slashing read shows as unknown uptime rather than 100%.
+    const fetchSigningInfos = async () => {
+      const infos = [];
+      let continueKey = null;
+      for (let page = 0; page < 10; page += 1) {
+        const qs = new URLSearchParams({ 'pagination.limit': '100' });
+        if (continueKey) qs.set('pagination.continue', continueKey);
+        let response;
+        try {
+          response = await axios.get(`${chainRest}/cosmos/slashing/v1beta1/signing_infos?${qs.toString()}`, { timeout: 5000 });
+        } catch {
+          return { infos, reachable: page > 0, reason: 'signing_infos query failed' };
+        }
+        infos.push(...(response.data?.info || response.data?.signing_infos || []));
+        continueKey = response.data?.pagination?.next_key || null;
+        if (!continueKey) return { infos, reachable: true, reason: null };
+      }
+      return { infos, reachable: true, reason: 'signing_infos read hit the page cap' };
+    };
+
+    const [valsRes, poolRes, signing, slashingParamsRes] = await Promise.all([
       axios.get(`${chainRest}/cosmos/staking/v1beta1/validators?pagination.limit=100`, { timeout: 5000 }).catch(() => null),
       axios.get(`${chainRest}/cosmos/staking/v1beta1/pool`, { timeout: 5000 }).catch(() => null),
+      fetchSigningInfos(),
+      axios.get(`${chainRest}/cosmos/slashing/v1beta1/params`, { timeout: 5000 }).catch(() => null),
     ]);
 
-    const validators = (valsRes?.data?.validators || []).map((v) => ({
-      moniker: v.description?.moniker || 'Unknown',
-      operatorAddress: v.operator_address,
-      consensusAddress: v.consensus_pubkey?.key || '',
-      status: v.status,
-      tokens: v.tokens,
-      commission: v.commission?.commission_rates?.rate || '0',
-      jailed: v.jailed,
-    }));
+    const signingByAddress = {};
+    for (const info of signing.infos) {
+      const address = info.address || info.validator_address;
+      if (address) signingByAddress[address] = info;
+    }
+
+    const slashingParams = slashingParamsRes?.data?.params || null;
+    const rawWindow = slashingParams ? Number(slashingParams.signed_blocks_window) : NaN;
+    const signedBlocksWindow = Number.isFinite(rawWindow) && rawWindow > 0 ? rawWindow : null;
+    const rawMinSigned = slashingParams ? Number(slashingParams.min_signed_per_window) : NaN;
+    const minSignedPerWindow = Number.isFinite(rawMinSigned)
+      ? Math.round(rawMinSigned * 1000) / 10
+      : null;
+
+    const validators = (valsRes?.data?.validators || []).map((v) => {
+      const pubkey = v.consensus_pubkey?.key || '';
+      const consensusAddress = consensusAddressFromPubkey(pubkey) || pubkey;
+      const signingInfo = signingByAddress[consensusAddress] || null;
+      const rawMissed = signingInfo ? Number(signingInfo.missed_blocks_counter) : NaN;
+      const missedBlocks = Number.isFinite(rawMissed) ? rawMissed : null;
+      const uptimePercent = missedBlocks != null && signedBlocksWindow != null
+        ? Math.round(Math.max(0, Math.min(100, 100 - (missedBlocks / signedBlocksWindow) * 100)) * 100) / 100
+        : null;
+      const rates = v.commission?.commission_rates || {};
+
+      return {
+        moniker: v.description?.moniker || 'Unknown',
+        operatorAddress: v.operator_address,
+        consensusAddress,
+        status: v.status,
+        tokens: v.tokens,
+        commission: rates.rate || '0',
+        jailed: v.jailed,
+        missedBlocks,
+        uptimePercent,
+        signedBlocksWindow,
+        tombstoned: signingInfo ? Boolean(signingInfo.tombstoned) : null,
+        jailedUntil: signingInfo?.jailed_until || null,
+        minSelfDelegation: v.min_self_delegation || null,
+        delegatorShares: v.delegator_shares || null,
+        unbondingTime: v.unbonding_time || null,
+        commissionMaxRate: rates.max_rate || null,
+        commissionMaxChangeRate: rates.max_change_rate || null,
+        commissionUpdateTime: v.commission?.update_time || null,
+      };
+    });
 
     return res.json({
       ok: true,
       validators,
       bondedTokens: poolRes?.data?.pool?.bonded_tokens || '0',
+      slashing: {
+        reachable: signing.reachable && Boolean(slashingParams),
+        signedBlocksWindow,
+        minSignedPerWindow,
+        downtimeJailDuration: slashingParams?.downtime_jail_duration || null,
+        error: signing.reason || (slashingParams ? null : 'slashing params query failed'),
+      },
     });
   } catch (err) {
     if (respondDriverError(res, err)) return;

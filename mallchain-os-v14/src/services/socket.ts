@@ -427,7 +427,7 @@ class SocketManager {
     this.socket.on('community:reward', (payload: { id: string; rewardPoints: number }) => {
       this.emit('community:reward', payload);
     });
-    this.socket.on('community:tip', (payload: { id: string; tips: { total: number } }) => {
+    this.socket.on('community:tip', (payload: { id: string; tips: { total?: number; onchainTotal?: number } }) => {
       this.emit('community:tip', payload);
     });
 

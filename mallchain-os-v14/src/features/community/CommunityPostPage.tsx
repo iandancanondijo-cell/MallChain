@@ -77,11 +77,17 @@ export default function CommunityPostPage({ navigate, id }: { navigate: (p: stri
       setPost((current) => (current?.id === changed ? { ...current, poll } : current));
       setReplies((current) => current.map((row) => (row.id === changed ? { ...row, poll } : row)));
     });
-    const offTip = socketManager.on<{ id: string; tips: { total: number } }>('community:tip', ({ id: changed, tips }) => {
-      const total = Number(tips?.total) || 0;
-      const withTips = (row: CommunityPost): CommunityPost => (
-        row.id === changed ? { ...row, tips: { total, myTotal: row.tips?.myTotal ?? 0 } } : row
-      );
+    const offTip = socketManager.on<{ id: string; tips: { total?: number; onchainTotal?: number } }>('community:tip', ({ id: changed, tips }) => {
+      const withTips = (row: CommunityPost): CommunityPost => (row.id === changed
+        ? {
+          ...row,
+          tips: {
+            ...row.tips,
+            ...(typeof tips?.total === 'number' ? { total: tips.total } : {}),
+            ...(typeof tips?.onchainTotal === 'number' ? { onchainTotal: tips.onchainTotal } : {}),
+          },
+        }
+        : row);
       setPost((current) => (current ? withTips(current) : current));
       setReplies((current) => current.map(withTips));
     });

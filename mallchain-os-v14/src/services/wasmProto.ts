@@ -172,13 +172,138 @@ export function createWasmRegistry(): Registry {
   ]);
 }
 
+const MSG_STORE_CODE_RESPONSE = '/marketplace.wasm.types.v1.MsgStoreCodeResponse';
+
+function readVarint(bytes: Uint8Array, start: number): { value: bigint; next: number } | null {
+  let value = 0n;
+  let shift = 0n;
+  for (let i = start; i < bytes.length; i += 1) {
+    const byte = bytes[i];
+    value |= BigInt(byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) return { value, next: i + 1 };
+    shift += 7n;
+    if (shift > 63n) return null;
+  }
+  return null;
+}
+
+function readDelimited(bytes: Uint8Array, start: number): { payload: Uint8Array; next: number } | null {
+  const len = readVarint(bytes, start);
+  if (!len || len.value > BigInt(bytes.length - len.next)) return null;
+  const end = len.next + Number(len.value);
+  return { payload: bytes.slice(len.next, end), next: end };
+}
+
+function skipField(bytes: Uint8Array, start: number, wire: number): number | null {
+  if (wire === 0) {
+    const value = readVarint(bytes, start);
+    return value ? value.next : null;
+  }
+  if (wire === 1) return start + 8 <= bytes.length ? start + 8 : null;
+  if (wire === 2) {
+    const delimited = readDelimited(bytes, start);
+    return delimited ? delimited.next : null;
+  }
+  if (wire === 5) return start + 4 <= bytes.length ? start + 4 : null;
+  return null;
+}
+
+/**
+ * MsgStoreCodeResponse { uint64 code_id = 1; } — field 1 varint on the wire.
+ */
+function decodeStoreCodeResponse(bytes: Uint8Array): string | null {
+  let codeId: string | null = null;
+  let i = 0;
+  while (i < bytes.length) {
+    const tag = readVarint(bytes, i);
+    if (!tag) return null;
+    const field = Number(tag.value >> 3n);
+    const wire = Number(tag.value & 7n);
+    i = tag.next;
+    if (field === 1 && wire === 0) {
+      const value = readVarint(bytes, i);
+      if (!value || value.value <= 0n) return null;
+      codeId = value.value.toString();
+      i = value.next;
+      continue;
+    }
+    const next = skipField(bytes, i, wire);
+    if (next === null) return null;
+    i = next;
+  }
+  return codeId;
+}
+
+/**
+ * google.protobuf.Any { string type_url = 1; bytes value = 2; }, matched only
+ * when its type_url is the store-code response.
+ */
+function decodeAnyStoreCodeResponse(bytes: Uint8Array): string | null {
+  let typeUrl = '';
+  let value: Uint8Array | null = null;
+  let i = 0;
+  while (i < bytes.length) {
+    const tag = readVarint(bytes, i);
+    if (!tag) return null;
+    const field = Number(tag.value >> 3n);
+    const wire = Number(tag.value & 7n);
+    i = tag.next;
+    if (field === 1 && wire === 2) {
+      const delimited = readDelimited(bytes, i);
+      if (!delimited) return null;
+      typeUrl = new TextDecoder().decode(delimited.payload);
+      i = delimited.next;
+    } else if (field === 2 && wire === 2) {
+      const delimited = readDelimited(bytes, i);
+      if (!delimited) return null;
+      value = delimited.payload;
+      i = delimited.next;
+    } else {
+      const next = skipField(bytes, i, wire);
+      if (next === null) return null;
+      i = next;
+    }
+  }
+  if (typeUrl !== MSG_STORE_CODE_RESPONSE || !value) return null;
+  return decodeStoreCodeResponse(value);
+}
+
+/**
+ * TxMsgData { repeated google.protobuf.Any msg_responses = 2; } — the form
+ * cosmos-sdk v0.53 puts in a transaction's ABCI data field.
+ */
+function decodeTxMsgData(bytes: Uint8Array): string | null {
+  let codeId: string | null = null;
+  let i = 0;
+  while (i < bytes.length) {
+    const tag = readVarint(bytes, i);
+    if (!tag) return null;
+    const field = Number(tag.value >> 3n);
+    const wire = Number(tag.value & 7n);
+    i = tag.next;
+    if (field === 2 && wire === 2) {
+      const delimited = readDelimited(bytes, i);
+      if (!delimited) return null;
+      const decoded = decodeAnyStoreCodeResponse(delimited.payload);
+      if (decoded !== null) codeId = decoded;
+      i = delimited.next;
+      continue;
+    }
+    const next = skipField(bytes, i, wire);
+    if (next === null) return null;
+    i = next;
+  }
+  return codeId;
+}
+
 /**
  * MsgStoreCodeResponse { uint64 code_id = 1; } as it arrives in the
  * transaction's ABCI `data` field (base64). The module emits no event for a
  * store, so this is the only channel the code id travels on for a first deploy.
  *
- * A protobuf message here is exactly `08 <varint>` — field 1, wire type 0 — so
- * anything else is not a code-id response and returns null rather than a guess.
+ * v0.53 wraps the response in TxMsgData.msg_responses (a protobuf Any); an
+ * earlier reader accepted only the bare `08 <varint>` and failed on every real
+ * store. Both forms are decoded; anything else returns null rather than a guess.
  */
 export function decodeCodeIdFromDataBase64(dataBase64?: string | null): string | null {
   if (!dataBase64) return null;
@@ -188,16 +313,7 @@ export function decodeCodeIdFromDataBase64(dataBase64?: string | null): string |
   } catch {
     return null;
   }
-  if (bytes.length < 2 || bytes[0] !== 0x08) return null;
-  let value = 0n;
-  let shift = 0n;
-  for (let i = 1; i < bytes.length; i += 1) {
-    const byte = bytes[i];
-    value |= BigInt(byte & 0x7f) << shift;
-    if ((byte & 0x80) === 0) return value > 0n ? value.toString() : null;
-    shift += 7n;
-  }
-  return null;
+  return decodeStoreCodeResponse(bytes) ?? decodeTxMsgData(bytes);
 }
 
 /**

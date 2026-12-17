@@ -18,6 +18,11 @@ service Query {
   rpc AllContracts(QueryAllContractsRequest) returns (QueryAllContractsResponse) {
     option (google.api.http).get = "/marketplace/wasm/v1/contracts";
   }
+
+  // Params returns the wasm module's governance-controlled limits and gas costs.
+  rpc Params(QueryParamsRequest) returns (QueryParamsResponse) {
+    option (google.api.http).get = "/marketplace/wasm/v1/params";
+  }
 }
 
 message QueryContractRequest {
@@ -36,4 +41,17 @@ message QueryAllContractsRequest {
 message QueryAllContractsResponse {
   repeated string contracts = 1 [(gogoproto.jsontag) = "contracts"];
   bytes pagination_key = 2 [(gogoproto.jsontag) = "pagination_key"];
+}
+
+message QueryParamsRequest {}
+
+message QueryParamsResponse {
+  uint64 max_code_size_bytes = 1 [(gogoproto.jsontag) = "max_code_size_bytes"];
+  uint64 execution_timeout_ms = 2 [(gogoproto.jsontag) = "execution_timeout_ms"];
+  uint64 default_gas_limit = 3 [(gogoproto.jsontag) = "default_gas_limit"];
+  uint64 instantiate_cost = 4 [(gogoproto.jsontag) = "instantiate_cost"];
+  uint64 execute_base_cost = 5 [(gogoproto.jsontag) = "execute_base_cost"];
+  uint64 execute_export_cost = 6 [(gogoproto.jsontag) = "execute_export_cost"];
+  uint64 query_cost = 7 [(gogoproto.jsontag) = "query_cost"];
+  uint64 per_call_gas_cost = 8 [(gogoproto.jsontag) = "per_call_gas_cost"];
 }

@@ -142,15 +142,22 @@ export default function CommunityHome({ navigate }: { navigate: (p: string) => v
     const offReward = socketManager.on<{ id: string; rewardPoints: number }>('community:reward', ({ id, rewardPoints }) => {
       setPosts((current) => patchRow(current, id, { rewardPoints }));
     });
-    // A broadcast tip carries the new total only — the viewer's own share is
-    // their business, so it is carried over rather than zeroed.
-    const offTip = socketManager.on<{ id: string; tips: { total: number } }>('community:tip', ({ id, tips }) => {
-      const total = Number(tips?.total) || 0;
+    // A broadcast tip carries only the rail total that changed — the viewer's
+    // own share is their business, so it is carried over rather than zeroed.
+    const offTip = socketManager.on<{ id: string; tips: { total?: number; onchainTotal?: number } }>('community:tip', ({ id, tips }) => {
+      const withTip = (post: CommunityPost): CommunityPost => (post.id !== id
+        ? post
+        : {
+          ...post,
+          tips: {
+            ...post.tips,
+            ...(typeof tips?.total === 'number' ? { total: tips.total } : {}),
+            ...(typeof tips?.onchainTotal === 'number' ? { onchainTotal: tips.onchainTotal } : {}),
+          },
+        });
       setPosts((current) => current.map((row) => {
-        if (row.id === id) return { ...row, tips: { total, myTotal: row.tips?.myTotal ?? 0 } };
-        if (row.repostOf?.id === id) {
-          return { ...row, repostOf: { ...row.repostOf, tips: { total, myTotal: row.repostOf.tips?.myTotal ?? 0 } } };
-        }
+        if (row.id === id) return withTip(row);
+        if (row.repostOf?.id === id) return { ...row, repostOf: withTip(row.repostOf) };
         return row;
       }));
     });

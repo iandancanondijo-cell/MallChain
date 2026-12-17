@@ -1,0 +1,84 @@
+.tp-grid {
+  display: grid;
+  grid-template-columns: minmax(280px, 1.2fr) minmax(260px, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.tp-panel { padding: 18px; }
+.tp-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 28px 16px;
+  color: var(--txt-3);
+  font-size: 13px;
+  text-align: center;
+}
+
+.tp-score-wrap {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 16px;
+}
+.tp-score {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 14px 18px;
+  border-radius: 14px;
+  border: 1px solid var(--gold, #ffc83d);
+  background: rgba(255, 200, 61, 0.08);
+}
+.tp-score-num { font-size: 34px; font-weight: 800; line-height: 1; color: var(--gold, #ffc83d); }
+.tp-score-den { font-size: 12px; color: var(--txt-3); }
+.tp-basis { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--txt-3); }
+.tp-basis b { font-size: 13px; color: inherit; }
+
+.tp-claims {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+}
+.tp-claim {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border, rgba(255,255,255,0.1));
+}
+.tp-claim-label { font-size: 11px; color: var(--txt-3); text-transform: uppercase; letter-spacing: 0.05em; }
+.tp-claim-value { font-size: 13px; font-weight: 600; }
+
+.tp-title { display: flex; align-items: center; gap: 7px; margin: 0 0 8px; font-size: 15px; }
+.tp-copy { margin: 0 0 12px; font-size: 12px; color: var(--txt-3); line-height: 1.55; }
+.tp-link-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 11px;
+  border: 1px dashed var(--border, rgba(255,255,255,0.18));
+  border-radius: 10px;
+  margin-bottom: 10px;
+}
+.tp-link {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  word-break: break-all;
+}
+.tp-meta { display: flex; gap: 12px; font-size: 11px; color: var(--txt-3); margin-bottom: 12px; }
+.tp-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.tp-scope { margin: 14px 0 10px; font-size: 12px; color: var(--txt-3); line-height: 1.55; }
+
+.tp-spin { animation: tp-spin 1s linear infinite; }
+@keyframes tp-spin { to { transform: rotate(360deg); } }
+
+@media (max-width: 860px) {
+  .tp-grid { grid-template-columns: 1fr; }
+  .tp-score-wrap { flex-direction: column; align-items: flex-start; }
+}

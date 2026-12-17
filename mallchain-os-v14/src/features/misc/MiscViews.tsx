@@ -1,6 +1,7 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { store } from '../../store/store';
 import { useStoreVersion, toast } from '../../components/ui';
+import { settingsApi } from '../../services/settingsApi';
 import { useContentProtection } from '../../hooks/useContentProtection';
 import {
   NOTIF_KINDS,
@@ -66,8 +67,48 @@ const LESSONS = [
 export const Learning = () => {
   useStoreVersion();
   const st = store.state;
-  const toggle = (i: number) => { st.learning[i] = !st.learning[i]; store.commit(); };
+  const authed = Boolean(st.user.authed && st.user.id);
+  const accountId = st.user.id;
+  const [syncing, setSyncing] = useState(false);
   const [expanded, setExpanded] = useState<number | null>(null);
+
+  // Pull saved lesson progress from the account document once per account so
+  // progress follows the user across devices. Local store stays the instant
+  // paint; the server answer fills in what this browser has not seen.
+  useEffect(() => {
+    if (!authed) return;
+    let cancelled = false;
+    settingsApi.get().then((res) => {
+      if (cancelled || !res.ok || !res.data) return;
+      const completed = res.data.learning?.completed ?? [];
+      let changed = false;
+      for (const i of completed) {
+        if (Number.isInteger(i) && i >= 0 && i < LESSONS.length && !st.learning[i]) {
+          st.learning[i] = true;
+          changed = true;
+        }
+      }
+      if (changed) store.commit();
+    }).catch(() => { /* offline: local progress still renders */ });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authed, accountId]);
+
+  const toggle = (i: number) => {
+    const next = !st.learning[i];
+    st.learning[i] = next;
+    store.commit();
+    if (!authed) return;
+    const completed = LESSONS.map((_, idx) => idx).filter((idx) => st.learning[idx]);
+    setSyncing(true);
+    settingsApi.update({ learning: { completed } }).then((res) => {
+      setSyncing(false);
+      if (!res.ok) toast(res.error || 'Progress saved on this device, but could not sync to your account', false);
+    }).catch(() => {
+      setSyncing(false);
+      toast('Progress saved on this device, but could not sync to your account', false);
+    });
+  };
   const lessons = LESSONS.map((l, i) => ({ ...l, done: st.learning[i] }));
   return (
     <div>
@@ -96,7 +137,10 @@ export const Learning = () => {
       ))}
       </div>
       <div className="tiny">
-        Progress {lessons.filter((l) => l.done).length}/{lessons.length} lessons — marked on this device, not synced to your account.
+        Progress {lessons.filter((l) => l.done).length}/{lessons.length} lessons —{' '}
+        {authed
+          ? (syncing ? 'saving to your account…' : 'synced to your account.')
+          : 'marked on this device. Sign in to sync progress to your account.'}
       </div>
     </div>
   );

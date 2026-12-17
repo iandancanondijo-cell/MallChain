@@ -4,6 +4,7 @@ const express = require('express');
 jest.mock('../models/user', () => ({
   findById: jest.fn(),
   findByIdAndUpdate: jest.fn(),
+  find: jest.fn(),
   decryptUserPii: jest.fn((u) => u),
 }));
 jest.mock('../models/WalletTransaction', () => ({
@@ -137,5 +138,60 @@ describe('referrals routes', () => {
 
     expect(res.status).toBe(403);
     expect(User.findByIdAndUpdate).not.toHaveBeenCalled();
+  });
+
+  function mockReferredHistory(rows) {
+    const lean = jest.fn().mockResolvedValue(rows);
+    const limit = jest.fn().mockReturnValue({ lean });
+    const sort = jest.fn().mockReturnValue({ limit });
+    const find = jest.fn().mockReturnValue({ sort });
+    User.find.mockImplementation(find);
+    return { find, sort, limit, lean };
+  }
+
+  test('GET /history lists accounts referred by the caller with reward status', async () => {
+    const { find, sort, limit } = mockReferredHistory([
+      { _id: 'ref2', username: 'alice', createdAt: '2026-12-10T00:00:00.000Z', kycLevel: 2, referralRewarded: true },
+      { _id: 'ref1', username: null, createdAt: '2026-12-08T00:00:00.000Z', kycLevel: 1, referralRewarded: false },
+    ]);
+
+    const res = await request(app).get('/api/referrals/history');
+
+    expect(res.status).toBe(200);
+    expect(find).toHaveBeenCalledWith(
+      { referredBy: 'user1' },
+      { username: 1, createdAt: 1, kycLevel: 1, referralRewarded: 1 }
+    );
+    expect(sort).toHaveBeenCalledWith({ createdAt: -1 });
+    expect(limit).toHaveBeenCalledWith(100);
+    expect(res.body).toEqual([
+      {
+        id: 'ref2',
+        username: 'alice',
+        joinedAt: '2026-12-10T00:00:00.000Z',
+        kycVerified: true,
+        status: 'rewarded',
+        reward: 10,
+        currency: 'MLPTS',
+      },
+      {
+        id: 'ref1',
+        username: null,
+        joinedAt: '2026-12-08T00:00:00.000Z',
+        kycVerified: false,
+        status: 'pending_kyc',
+        reward: 0,
+        currency: 'MLPTS',
+      },
+    ]);
+  });
+
+  test('GET /history returns an empty list when nobody was referred', async () => {
+    mockReferredHistory([]);
+
+    const res = await request(app).get('/api/referrals/history');
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([]);
   });
 });

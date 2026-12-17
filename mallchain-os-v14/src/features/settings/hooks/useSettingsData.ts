@@ -53,6 +53,7 @@ function mergeSections(current: UserSettingsData, patch: SettingsPatch): UserSet
     ...(patch.display ? { display: { ...current.display, ...patch.display } } : {}),
     ...(patch.privacy ? { privacy: { ...current.privacy, ...patch.privacy } } : {}),
     ...(patch.security ? { security: { ...current.security, ...patch.security } } : {}),
+    ...(patch.learning ? { learning: { completed: patch.learning.completed ?? current.learning?.completed ?? [] } } : {}),
     ...(patch.notifications
       ? {
         notifications: {

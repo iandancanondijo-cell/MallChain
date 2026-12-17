@@ -22,7 +22,7 @@ import { config } from './config';
  */
 
 /** Kinds backend/src/routes/upload.js writes. Anything else is not a path we serve. */
-const ASSET_KINDS = ['avatars', 'products', 'store', 'courses', 'badges', 'documents'];
+const ASSET_KINDS = ['avatars', 'products', 'store', 'courses', 'badges', 'documents', 'community', 'messages'];
 
 export interface ResolvedAsset {
   /** Usable directly as an <img src>. */

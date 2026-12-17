@@ -1,6 +1,18 @@
 const router = require('express').Router();
 const explorer = require('../services/explorerService');
 
+router.get('/ibc', async (_req, res) => {
+  try {
+    res.json(await explorer.getIbcOverview());
+  } catch (error) {
+    res.status(error.status || 503).json({
+      success: false,
+      error: error.message,
+      details: error.details,
+    });
+  }
+});
+
 router.get('/blocks', async (req, res) => {
   try {
     const limit = parseInt(req.query.limit) || 20;

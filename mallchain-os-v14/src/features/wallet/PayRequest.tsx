@@ -137,8 +137,12 @@ export default function PayRequest({ navigate, token }: { navigate: (p: string) 
       </div>
     );
   } else if (request) {
-    const requesterName = request.requester?.name || 'A Mallchain user';
-    const requesterHandle = request.requester?.username ? `@${request.requester.username}` : null;
+    const requesterName = request.requester?.username
+      ? `@${request.requester.username}`
+      : (request.requester?.name || 'A Mallchain user');
+    const requesterHandle = request.requester?.username && request.requester.username !== request.requester.name
+      ? `@${request.requester.username}`
+      : null;
 
     if (request.status === 'paid') {
       body = (

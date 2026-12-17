@@ -11,7 +11,7 @@ import type { ParsedCommand } from './commandParser';
 import { walletApi } from './walletApi';
 import { sendMallcoinTransfer } from './mallcoinTx';
 import { stakeMlcns, unstake } from './stakingTx';
-import { delegate, undelegate } from './stakingDelegateTx';
+import { delegate, undelegate, redelegate } from './stakingDelegateTx';
 import { castVote, submitProposal } from './governanceTx';
 import { swap } from './dexTx';
 import { createEscrow, releaseFunds, openDispute } from './marketplaceTx';
@@ -105,6 +105,11 @@ export async function runCommand(command: ParsedCommand, ctx: RunContext): Promi
       case 'undelegate': {
         const r = await undelegate({ mnemonic, fromAddress: from, validatorAddress: intent.validatorAddress, amount: intent.amount, denom: intent.denom });
         log('ok', `Unbonding started · tx ${r.txHash}`);
+        return { ok: true, data: rows(r) };
+      }
+      case 'redelegate': {
+        const r = await redelegate({ mnemonic, fromAddress: from, validatorSrcAddress: intent.validatorSrcAddress, validatorDstAddress: intent.validatorDstAddress, amount: intent.amount, denom: intent.denom });
+        log('ok', `Redelegated ${intent.amount} ${intent.denom} · tx ${r.txHash}`);
         return { ok: true, data: rows(r) };
       }
       case 'vote': {

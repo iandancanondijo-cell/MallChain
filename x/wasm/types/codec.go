@@ -12,6 +12,7 @@ func RegisterCodec(cdc *codec.LegacyAmino) {
 	cdc.RegisterConcrete(&MsgStoreCode{}, "wasm/StoreCode", nil)
 	cdc.RegisterConcrete(&MsgInstantiateContract{}, "wasm/InstantiateContract", nil)
 	cdc.RegisterConcrete(&MsgExecuteContract{}, "wasm/ExecuteContract", nil)
+	cdc.RegisterConcrete(&MsgUpdateParams{}, "wasm/UpdateParams", nil)
 }
 
 // RegisterInterfaces registers interfaces and implementations of the wasm module.
@@ -20,6 +21,7 @@ func RegisterInterfaces(registry codectypes.InterfaceRegistry) {
 		&MsgStoreCode{},
 		&MsgInstantiateContract{},
 		&MsgExecuteContract{},
+		&MsgUpdateParams{},
 	)
 	// Without this the REST gateway's AnyResolver (server/api/server.go wires
 	// the interface registry into its JSONPb) cannot marshal the module's own

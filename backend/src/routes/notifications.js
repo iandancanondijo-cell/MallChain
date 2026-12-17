@@ -91,11 +91,17 @@ router.get('/unread-count', async (req, res) => {
  * the admin Platform window.
  */
 router.get('/providers', (_req, res) => {
-  const emailConfigured = !!process.env.BREVO_API_KEY;
+  // The dispatcher's outbound path is brevoService for all three channels.
+  // Each one is only usable when both the API key AND its sender identity are
+  // configured (Brevo rejects a send without a registered sender), so report
+  // that instead of hardcoding sms/whatsapp as unconfigured. Native push has
+  // no provider on the server yet — browser in-app delivery is the `inApp`
+  // channel, not push.
+  const apiKey = Boolean(process.env.BREVO_API_KEY);
   res.json({
-    email: { provider: 'brevo', configured: emailConfigured },
-    sms: { provider: 'brevo', configured: false },
-    whatsapp: { provider: 'not_configured', configured: false },
+    email: { provider: 'brevo', configured: apiKey && Boolean(process.env.BREVO_FROM_EMAIL) },
+    sms: { provider: 'brevo', configured: apiKey && Boolean(process.env.BREVO_SMS_SENDER) },
+    whatsapp: { provider: 'brevo', configured: apiKey && Boolean(process.env.BREVO_WHATSAPP_SENDER) },
     push: { provider: 'not_configured', configured: false },
   });
 });
@@ -233,7 +239,18 @@ router.post('/test', async (req, res) => {
       },
     });
 
-    res.json(result);
+    // notificationsApi.sendTestNotification() reads `{ ok, results }` per
+    // channel; the dispatcher answers `{ success, channels, deliveryStatus }`.
+    // Surface both so the typed client contract and raw callers agree.
+    const channels = result.channels || {};
+    const status = result.deliveryStatus || {};
+    const results = {
+      email: { success: status.email === 'sent' },
+      sms: { success: status.sms === 'sent' },
+      whatsapp: { success: status.whatsapp === 'sent' },
+      inApp: { success: Boolean(channels.inApp) },
+    };
+    res.json({ ...result, ok: Boolean(result.success), results });
   } catch (error) {
     logger.error('notifications', 'Failed to send test notification', error);
     res.status(500).json({ error: 'Failed to send test notification' });

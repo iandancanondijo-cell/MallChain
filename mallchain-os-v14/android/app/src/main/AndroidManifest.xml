@@ -40,11 +40,19 @@
             android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths" />
         </provider>
+
+        <!-- Result of the in-app update session; explicit PendingIntent only. -->
+        <receiver
+            android:name=".UpdateInstallReceiver"
+            android:exported="false" />
     </application>
 
     <!-- Permissions -->
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- In-place self-update: the app downloads the published APK and hands it to
+         Android's package installer (the user grants "install unknown apps" once). -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- KYC camera capture (getUserMedia inside the WebView). Declared as an
          optional feature so the app still installs on devices without a
          camera; the capture screen reports that instead of failing silently. -->

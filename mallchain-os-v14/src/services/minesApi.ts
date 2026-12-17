@@ -299,6 +299,16 @@ export interface MinesSubmission {
   created_at: string;
   completed_at?: string;
   rejection_note?: string;
+  /** Set once the miner appeals a rejection; one appeal per rejection. */
+  appeal?: {
+    status: 'open' | 'overturned' | 'upheld';
+    reason: string;
+    requestedAt: string;
+    reviewedAt?: string | null;
+    decisionNote?: string | null;
+  } | null;
+  can_appeal?: boolean;
+  appeal_deadline?: string | null;
   /**
    * Added by GET /submissions/me (hydrateParticipation). Optional because the
    * submission shape is also returned by routes that do not hydrate it.
@@ -334,6 +344,8 @@ export interface MinesProfile {
   phone: string | null;
   name: string | null;
   mlpts_balance: number;
+  /** Portion of mlpts_balance bought with money — fundable, not convertible. */
+  mlpts_purchased_balance?: number;
   mallcoin_balance: number;
   streak_count: number;
   tasks_completed: number;
@@ -837,6 +849,11 @@ class MinesApi {
 
   async mySubmissions(limit = 50): Promise<ApiResult<MinesSubmission[]>> {
     return unwrap(api.get('/api/mines/submissions/me', { limit }));
+  }
+
+  /** Appeal a rejected submission; reopen it to the admin queue for a second decision. */
+  async appealSubmission(id: string, reason: string): Promise<ApiResult<MinesSubmission>> {
+    return unwrap(api.post(`/api/mines/submissions/${encodeURIComponent(id)}/appeal`, { reason }));
   }
 
   async submitTask(payload: { campaign_id: string; title?: string; task_type?: string; description?: string; proof_url?: string }): Promise<ApiResult<MinesSubmission>> {

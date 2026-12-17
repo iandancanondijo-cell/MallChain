@@ -51,25 +51,33 @@ router.post('/campaigns/create', creatorAuth, requireVerifiedTx, async (req, res
       return res.status(404).json({ error: 'user not found' })
     }
 
-    if (user.mlpts_balance < budget) {
+    // Campaigns spend purchased Mallpoints only; earned points are converted to
+    // Mallcoin and cannot fund creation.
+    const purchased = Math.min(
+      Number(user.mlpts_balance) || 0,
+      Number(user.mlpts_purchased_balance) || 0,
+    )
+
+    if (purchased < budget) {
       return res.status(400).json({
-        error: 'insufficient Mallpoints balance',
+        error: 'insufficient purchased Mallpoints — campaigns can be funded only with purchased Mallpoints (earned Mallpoints convert to Mallcoin instead)',
         required: budget,
-        available: user.mlpts_balance,
+        available: purchased,
+        earned: Math.max(0, (Number(user.mlpts_balance) || 0) - purchased),
       })
     }
 
     // Deduct Mallpoints and create campaign atomically
     await session.withTransaction(async () => {
-      // Deduct Mallpoints
+      // Deduct Mallpoints — purchased bucket only.
       const updatedUser = await User.findOneAndUpdate(
-        { _id: req.userId, mlpts_balance: { $gte: budget } },
-        { $inc: { mlpts_balance: -budget } },
+        { _id: req.userId, mlpts_purchased_balance: { $gte: budget } },
+        { $inc: { mlpts_balance: -budget, mlpts_purchased_balance: -budget } },
         { session, new: true }
       )
 
       if (!updatedUser) {
-        throw new Error('insufficient Mallpoints balance')
+        throw new Error('insufficient purchased Mallpoints')
       }
 
       // Create campaign
@@ -103,6 +111,7 @@ router.post('/campaigns/create', creatorAuth, requireVerifiedTx, async (req, res
       await syncMallPointAccount(User.decryptUserPii(updatedUser).walletAddress, -budget, session, {
         userId: req.userId,
         flow: 'creator_space_campaign_create',
+        bucket: 'purchased',
       })
 
       return res.json({
@@ -113,8 +122,8 @@ router.post('/campaigns/create', creatorAuth, requireVerifiedTx, async (req, res
     })
   } catch (e) {
     logger.error('creatorSpace', { route: req.originalUrl, error: e.message || String(e) });
-    if (e.message === 'insufficient Mallpoints balance') {
-      return res.status(400).json({ error: 'invalid request' })
+    if (e.message === 'insufficient purchased Mallpoints') {
+      return res.status(400).json({ error: 'insufficient purchased Mallpoints' })
     }
     res.status(500).json({ error: 'internal error' })
   } finally {
@@ -139,7 +148,7 @@ router.get('/campaigns', creatorAuth, async (req, res) => {
 // GET /api/creator-space/balance - get user's Mallpoints balance
 router.get('/balance', creatorAuth, async (req, res) => {
   try {
-    const user = await User.findById(req.userId).select('mlpts_balance walletAddress')
+    const user = await User.findById(req.userId).select('mlpts_balance mlpts_purchased_balance walletAddress')
     if (!user) {
       return res.status(404).json({ error: 'user not found' })
     }
@@ -156,6 +165,7 @@ router.get('/balance', creatorAuth, async (req, res) => {
     return res.json({
       ok: true,
       mlpts_balance: plain.mlpts_balance || 0,
+      mlpts_purchased_balance: plain.mlpts_purchased_balance || 0,
       walletAddress: plain.walletAddress || null,
     })
   } catch (e) {

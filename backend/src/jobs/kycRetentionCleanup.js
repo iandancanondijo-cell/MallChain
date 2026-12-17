@@ -24,7 +24,7 @@ const SCHEDULE = process.env.KYC_RETENTION_CRON || '30 2 * * *';
 
 async function runRetentionSweep(now = new Date()) {
   const KYC = mongoose.model('KYC');
-  const query = { retentionExpiresAt: { $lt: now }, erasedAt: { $exists: true } };
+  const query = { retentionExpiresAt: { $lt: now }, erasedAt: { $exists: true, $ne: null } };
   const matched = await KYC.countDocuments(query);
   if (DRY_RUN) {
     logger.info('kyc-retention', `DRY RUN: ${matched} expired+erased KYC record(s) would be deleted`, { matched, dryRun: true });

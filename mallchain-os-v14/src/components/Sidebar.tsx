@@ -22,7 +22,7 @@ import {
   CheckCircle, DollarSign, Trophy, BarChart3, ShieldCheck, Lock, Shield,
   ClipboardEdit, User, Search, Link as LinkIcon, FileCode,
   Code, Briefcase, Settings as SettingsIcon, PieChart, GraduationCap, Sparkles, Server, X,
-  ChevronDown, MessageCircle, Mail, Bookmark,
+  ChevronDown, MessageCircle, Mail, Bookmark, Globe, PiggyBank,
 } from 'lucide-react';
 import { store, type AppState } from '../store/store';
 import { useStoreVersion } from './ui';
@@ -136,6 +136,7 @@ const GROUPS: NavGroup[] = [
     tone: 'explorer',
     items: [
       { label: 'Blocks & Txs', path: '/explorer', icon: Search },
+      { label: 'Interchain (IBC)', path: '/explorer/ibc', icon: Globe },
       { label: 'Economy', path: '/economy', icon: PieChart },
     ],
   },
@@ -145,6 +146,8 @@ const GROUPS: NavGroup[] = [
     items: [
       { label: 'EDU', path: '/edu', icon: GraduationCap },
       { label: 'Referrals', path: '/referrals', icon: LinkIcon },
+      { label: 'Chamas', path: '/chamas', icon: PiggyBank },
+      { label: 'Trust Passport', path: '/trust', icon: ShieldCheck },
       { label: 'Smart Contracts', path: '/contracts', icon: FileCode },
       { label: 'Developer Hub', path: '/devhub', icon: Code },
       { label: 'Careers', path: '/careers', icon: Briefcase },

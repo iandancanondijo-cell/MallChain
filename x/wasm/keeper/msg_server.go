@@ -54,6 +54,34 @@ func (m MsgServer) ExecuteContract(ctx context.Context, msg *types.MsgExecuteCon
 	return &types.MsgExecuteContractResponse{Data: result}, nil
 }
 
+// UpdateParams is the governance-only path for tuning the wasm limits that used
+// to be compile-time constants: code size ceiling, execution timeout and gas
+// costs. Only the governance module account (the keeper's authority) may call.
+func (m MsgServer) UpdateParams(ctx context.Context, msg *types.MsgUpdateParams) (*types.MsgUpdateParamsResponse, error) {
+	if msg.Authority == "" || msg.Authority != m.Keeper.GetAuthority() {
+		return nil, types.ErrUnauthorized.Wrap("only governance may update wasm params")
+	}
+	params := types.Params{
+		MaxCodeSizeBytes:   msg.MaxCodeSizeBytes,
+		ExecutionTimeoutMs: msg.ExecutionTimeoutMs,
+		GasConfig: types.GasConfig{
+			DefaultGasLimit:   msg.DefaultGasLimit,
+			InstantiateCost:   msg.InstantiateCost,
+			ExecuteBaseCost:   msg.ExecuteBaseCost,
+			ExecuteExportCost: msg.ExecuteExportCost,
+			QueryCost:         msg.QueryCost,
+			PerCallGasCost:    msg.PerCallGasCost,
+		},
+	}
+	if err := params.Validate(); err != nil {
+		return nil, types.ErrInvalidRequest.Wrap(err.Error())
+	}
+	if err := m.Keeper.SetParams(ctx, params); err != nil {
+		return nil, types.ErrInvalidRequest.Wrap(err.Error())
+	}
+	return &types.MsgUpdateParamsResponse{}, nil
+}
+
 func (q QueryServer) Contract(ctx context.Context, req *types.QueryContractRequest) (*types.QueryContractResponse, error) {
 	sdkCtx := sdk.UnwrapSDKContext(ctx)
 	_ = sdkCtx
@@ -71,4 +99,21 @@ func (q QueryServer) AllContracts(ctx context.Context, req *types.QueryAllContra
 		return nil, err
 	}
 	return &types.QueryAllContractsResponse{Contracts: contracts}, nil
+}
+
+func (q QueryServer) Params(ctx context.Context, _ *types.QueryParamsRequest) (*types.QueryParamsResponse, error) {
+	params, err := q.Keeper.GetParams(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &types.QueryParamsResponse{
+		MaxCodeSizeBytes:   params.MaxCodeSizeBytes,
+		ExecutionTimeoutMs: params.ExecutionTimeoutMs,
+		DefaultGasLimit:    params.GasConfig.DefaultGasLimit,
+		InstantiateCost:    params.GasConfig.InstantiateCost,
+		ExecuteBaseCost:    params.GasConfig.ExecuteBaseCost,
+		ExecuteExportCost:  params.GasConfig.ExecuteExportCost,
+		QueryCost:          params.GasConfig.QueryCost,
+		PerCallGasCost:     params.GasConfig.PerCallGasCost,
+	}, nil
 }

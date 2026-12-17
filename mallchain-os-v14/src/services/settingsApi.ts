@@ -31,6 +31,7 @@ export interface UserSettingsData {
   };
   privacy: { profileVisibility: string; showActivity: boolean; showBalance: boolean; allowMessages: boolean; dataSharing: boolean };
   display: { compactMode: boolean; showBalances: boolean; defaultView: string; itemsPerPage: number };
+  learning?: { completed: number[] };
 }
 
 export interface ContactInfo {
@@ -39,6 +40,7 @@ export interface ContactInfo {
   phoneVerifiedAt: string | null;
   whatsappOptIn: boolean;
   whatsappOptInAt: string | null;
+  phonePaymentsEnabled?: boolean;
   emailVerified: boolean;
   emailVerifiedAt: string | null;
 }
@@ -69,6 +71,7 @@ class SettingsApi {
     security?: Partial<UserSettingsData['security']>;
     privacy?: Partial<UserSettingsData['privacy']>;
     display?: Partial<UserSettingsData['display']>;
+    learning?: Partial<NonNullable<UserSettingsData['learning']>>;
   }): Promise<ApiResult<UserSettingsData>> {
     return unwrap(api.put('/api/settings', patch));
   }
@@ -101,7 +104,7 @@ class SettingsApi {
     return unwrap(api.get('/api/settings/contact'));
   }
 
-  async updateContact(patch: { phoneNumber?: string | null; whatsappOptIn?: boolean }): Promise<ApiResult<ContactInfo>> {
+  async updateContact(patch: { phoneNumber?: string | null; whatsappOptIn?: boolean; phonePaymentsEnabled?: boolean }): Promise<ApiResult<ContactInfo>> {
     return unwrap(api.put('/api/settings/contact', patch));
   }
 

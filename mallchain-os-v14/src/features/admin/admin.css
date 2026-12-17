@@ -1219,3 +1219,264 @@
     scroll-behavior: auto !important;
   }
 }
+
+/* ── Blockchain flow map ─────────────────────────────────────────────
+   Live SVG schematic in the Blockchain window. The SVG keeps its own
+   dark palette (the admin bench stays dark even under a light OS
+   theme) and scrolls horizontally below the legibility floor rather
+   than shrinking labels into unreadable dust. */
+.chain-flow {
+  --cf-plane: #0a0f18;
+  --cf-panel: #111827;
+  --cf-border: #233047;
+  --cf-border-strong: #3a4d6d;
+  --cf-text: #ecebe6;
+  --cf-text-2: #a4aab8;
+  --cf-text-3: #6d7484;
+  --cf-gold: #ffc83d;
+  --cf-green: #34d399;
+  --cf-amber: #fbbf24;
+  --cf-red: #f87171;
+  margin: 0;
+}
+
+.chain-flow__canvas {
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--admin-line-soft);
+  background:
+    linear-gradient(180deg, rgba(17, 24, 39, 0.55), rgba(10, 15, 24, 0.9)),
+    var(--cf-plane);
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-2) transparent;
+}
+
+.chain-flow__canvas:focus-visible {
+  outline: 2px solid var(--gold);
+  outline-offset: 2px;
+}
+
+.chain-flow__canvas svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-width: 980px;
+  font-family: var(--font-ui);
+}
+
+.chain-flow__zone {
+  fill: var(--cf-text-3);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.chain-flow__box {
+  fill: var(--cf-panel);
+  stroke: var(--cf-border);
+  stroke-width: 1;
+}
+
+.chain-flow__title {
+  fill: var(--cf-text);
+  font-size: 13.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.chain-flow__sub {
+  fill: var(--cf-text-3);
+  font-size: 9.5px;
+}
+
+.chain-flow__rule {
+  stroke: var(--cf-border);
+  stroke-width: 1;
+}
+
+.chain-flow__rule.is-vertical {
+  stroke: var(--admin-line-soft);
+}
+
+.chain-flow__row-label {
+  fill: var(--cf-text-3);
+  font-size: 9.5px;
+}
+
+.chain-flow__row-value {
+  fill: var(--cf-text-2);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.chain-flow__row-value.is-mono {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+}
+
+.chain-flow__row-value.is-ok { fill: var(--cf-green); }
+.chain-flow__row-value.is-warn { fill: var(--cf-amber); }
+.chain-flow__row-value.is-bad { fill: var(--cf-red); }
+.chain-flow__row-value.is-muted { fill: var(--cf-text-3); }
+
+.chain-flow__hero {
+  fill: var(--cf-text);
+  font-family: var(--font-mono);
+  font-size: 30px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+
+.chain-flow__hero-label {
+  fill: var(--cf-text-3);
+  font-size: 9.5px;
+}
+
+.chain-flow__note {
+  fill: var(--cf-text-3);
+  font-size: 8.5px;
+  letter-spacing: 0.03em;
+}
+
+.chain-flow__pill {
+  fill: var(--cf-plane);
+  stroke: var(--cf-border);
+  stroke-width: 1;
+}
+
+.chain-flow__pill.is-ok { stroke: rgba(52, 211, 153, 0.35); }
+.chain-flow__pill.is-warn { stroke: rgba(251, 191, 36, 0.35); }
+.chain-flow__pill.is-bad { stroke: rgba(248, 113, 113, 0.4); }
+
+.chain-flow__pill-text {
+  fill: var(--cf-text-2);
+  font-family: var(--font-mono);
+  font-size: 9px;
+}
+
+.chain-flow__dot { fill: var(--cf-text-3); }
+.chain-flow__dot.is-ok { fill: var(--cf-green); }
+.chain-flow__dot.is-warn { fill: var(--cf-amber); }
+.chain-flow__dot.is-bad { fill: var(--cf-red); }
+
+.chain-flow__chip {
+  fill: var(--cf-plane);
+  stroke: var(--cf-border);
+  stroke-width: 1;
+}
+
+.chain-flow__chip-text {
+  fill: var(--cf-text-2);
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+}
+
+.chain-flow__edge {
+  fill: none;
+  stroke: var(--cf-border-strong);
+  stroke-width: 1.2;
+  stroke-dasharray: 5 5;
+  animation: chain-flow-dash 1.8s linear infinite;
+}
+
+.chain-flow__arrowhead {
+  fill: var(--cf-border-strong);
+}
+
+.chain-flow__edge-label {
+  fill: var(--cf-text-3);
+  font-size: 8.5px;
+  letter-spacing: 0.02em;
+  paint-order: stroke;
+  stroke: var(--cf-plane);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+}
+
+@keyframes chain-flow-dash {
+  to { stroke-dashoffset: -20; }
+}
+
+.chain-flow__caption {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px 16px;
+  margin-top: 9px;
+  color: var(--txt-3);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.chain-flow__notice {
+  color: var(--cf-amber);
+}
+
+.block-cadence {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.block-cadence__summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.block-cadence__metric {
+  padding: 9px 10px;
+  border: 1px solid var(--admin-line-soft);
+  background: transparent;
+}
+
+.block-cadence__value {
+  margin-top: 2px;
+  color: var(--txt-1);
+  font-size: 16px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.block-cadence__chart {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  height: 96px;
+  padding: 8px 8px 0;
+  border: 1px solid var(--admin-line-soft);
+  background: #0a0f19;
+}
+
+.block-cadence__col {
+  display: flex;
+  align-items: flex-end;
+  flex: 1;
+  height: 100%;
+  min-width: 3px;
+}
+
+.block-cadence__bar {
+  width: 100%;
+  min-height: 3px;
+  border-radius: 1px 1px 0 0;
+  background: var(--gold);
+  opacity: 0.55;
+}
+
+.block-cadence__bar.is-latest {
+  opacity: 1;
+}
+
+.block-cadence__status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+@media (max-width: 640px) {
+  .block-cadence__summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

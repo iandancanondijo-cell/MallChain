@@ -162,6 +162,11 @@ export interface AdminSubmission {
   status: string;
   reward_amount?: number;
   created_at: string;
+  appeal?: {
+    status: 'open' | 'overturned' | 'upheld';
+    reason: string;
+    requestedAt?: string;
+  } | null;
 }
 
 export interface AdminBadgePurchase {
@@ -865,6 +870,100 @@ export interface ChainStatus {
   latestBlockHash: string | null;
   peerCount: number;
   txCountInBlock: number;
+  // Added with /api/admin/chain/flow; optional so older backends still typecheck
+  // and the diagram can fall back to the fields above.
+  nodeId?: string | null;
+  listenAddr?: string | null;
+  rpcAddress?: string | null;
+  txIndex?: string | null;
+  latestAppHash?: string | null;
+  validatorAddress?: string | null;
+  votingPower?: number | null;
+  mempoolTxCount?: number | null;
+  mempoolBytes?: number | null;
+  rpcReachable?: boolean;
+  restReachable?: boolean;
+}
+
+export interface ObservabilityRealtime {
+  sse: { activeClients: number; maxClients: number };
+  websocket: { activeConnections: number; maxConnections: number };
+}
+
+export interface ObservabilitySlo {
+  status: string;
+  timestamp?: string;
+  slos: {
+    availability: { current: number; target: number; status: string; description?: string };
+    errorRate: { current: number; target: number; status: string; description?: string };
+    latency: { p99Ms: number; target: number; status: string; description?: string };
+  };
+  errorBudget?: { consumed: number; remaining: number } | null;
+  window: { requests: number; durationMs: number };
+  database?: { slowQueryThresholdMs: number; slowQueries: number; totalQueries: number };
+  targets?: Record<string, number>;
+}
+
+export interface ChainFlowTraffic {
+  sse: { activeClients: number; maxClients: number };
+  websocket: { activeConnections: number; maxConnections: number };
+  slo: {
+    status: string;
+    availability: { current: number; target: number; status: string };
+    errorRate: { current: number; target: number; status: string };
+    latency: { p99Ms: number; target: number; status: string };
+    errorBudget: { consumed: number; remaining: number } | null;
+    window: { requests: number; durationMs: number };
+  } | null;
+  database: { slowQueryThresholdMs: number; slowQueries: number; totalQueries: number } | null;
+}
+
+export interface ChainFlowIbcConnection {
+  id: string;
+  clientId: string;
+  state: string;
+  counterpartyClientId: string;
+  counterpartyConnectionId: string;
+}
+
+export interface ChainFlowIbcChannel {
+  portId: string;
+  channelId: string;
+  state: string;
+  version: string;
+  connectionHops: string[];
+  counterpartyPortId: string;
+  counterpartyChannelId: string;
+}
+
+export interface ChainFlowIbc {
+  reachable: boolean;
+  height: number | null;
+  connections: ChainFlowIbcConnection[];
+  channels: ChainFlowIbcChannel[];
+  counts: {
+    connections: number;
+    openConnections: number;
+    channels: number;
+    openChannels: number;
+  };
+  error: string | null;
+}
+
+export interface ChainFlow {
+  timestamp: string;
+  overall: string;
+  chain: ChainStatus | null;
+  ibc: ChainFlowIbc | null;
+  backend: {
+    status: string;
+    database: { status: string };
+    redis: { status: string };
+    vault: { status: string; version?: string | null };
+    aml: { status: string; mode: string | null };
+    degradations: string[];
+  };
+  traffic: ChainFlowTraffic | null;
 }
 
 export interface ChainBlock {
@@ -883,6 +982,27 @@ export interface ChainValidator {
   tokens: string;
   commission: string;
   jailed: boolean;
+  // Enriched from /cosmos/slashing signing_infos + staking validator detail;
+  // optional so older backend builds still typecheck and the UI shows '—'.
+  missedBlocks?: number | null;
+  uptimePercent?: number | null;
+  signedBlocksWindow?: number | null;
+  tombstoned?: boolean | null;
+  jailedUntil?: string | null;
+  minSelfDelegation?: string | null;
+  delegatorShares?: string | null;
+  unbondingTime?: string | null;
+  commissionMaxRate?: string | null;
+  commissionMaxChangeRate?: string | null;
+  commissionUpdateTime?: string | null;
+}
+
+export interface ChainValidatorSlashing {
+  reachable: boolean;
+  signedBlocksWindow: number | null;
+  minSignedPerWindow: number | null;
+  downtimeJailDuration: string | null;
+  error?: string | null;
 }
 
 export interface ChainOverviewNode {
@@ -1027,12 +1147,20 @@ class AdminApi {
     return api.get('/api/admin/validators/applications', status ? { status } : undefined);
   }
 
+  async listReviewerProposals(status?: string): Promise<ApiResult<{ applications: AdminValidatorApplication[]; total: number }>> {
+    return api.get('/api/admin/reviewers/proposals', status ? { status } : undefined);
+  }
+
   async getValidatorPanel(): Promise<ApiResult<ValidatorPanel>> {
     return api.get('/api/admin/validators/panel');
   }
 
   async reviewValidatorApplication(id: string, action: 'approved' | 'rejected', notes?: string): Promise<ApiResult<{ application: AdminValidatorApplication }>> {
     return api.post(`/api/admin/validators/applications/${encodeURIComponent(id)}/review`, { action, notes });
+  }
+
+  async acceptReviewerProposal(id: string, notes?: string): Promise<ApiResult<{ accepted: boolean; alreadyAccepted: boolean; application: AdminValidatorApplication; next_step?: string }>> {
+    return api.post(`/api/admin/reviewers/proposals/${encodeURIComponent(id)}/accept`, { notes });
   }
 
   async listPendingKyc(): Promise<ApiResult<{ submissions: AdminKycSubmission[]; total: number }>> {
@@ -1383,12 +1511,26 @@ class AdminApi {
     return api.get('/api/admin/chain/blocks', { limit });
   }
 
-  async getChainValidators(): Promise<ApiResult<{ validators: ChainValidator[]; bondedTokens: string }>> {
+  async getChainValidators(): Promise<ApiResult<{ validators: ChainValidator[]; bondedTokens: string; slashing?: ChainValidatorSlashing | null }>> {
     return api.get('/api/admin/chain/validators');
   }
 
   async getChainOverview(): Promise<ApiResult<{ overview: ChainOverview; failed: string[] }>> {
     return api.get('/api/admin/chain/overview');
+  }
+
+  async getChainFlow(): Promise<ApiResult<{ flow: ChainFlow }>> {
+    return api.get('/api/admin/chain/flow');
+  }
+
+  /** Public observability endpoints — used as the traffic source when the
+   *  aggregate /chain/flow endpoint is not present on the running backend. */
+  async getObservabilityRealtime(): Promise<ApiResult<ObservabilityRealtime>> {
+    return api.get('/api/observability/realtime');
+  }
+
+  async getObservabilitySlo(): Promise<ApiResult<ObservabilitySlo>> {
+    return api.get('/api/observability/slo');
   }
 
   async broadcastNotification(payload: { title: string; message: string; type?: string; channels?: { email?: boolean; sms?: boolean; whatsapp?: boolean; inApp?: boolean } }): Promise<ApiResult<{ recipientCount: number }>> {

@@ -5,10 +5,11 @@
  * Features:
  * - Enroll, add, or rotate a PIN and/or Cipher Wall credential
  * - Biometric settings enable/disable
- * - Two-factor authentication placeholder
+ * - Two-factor authentication enrollment, backup codes and disable
  * - Session timeout configuration
  * - Recent activity log
  * - Sign out everywhere button
+ * - Self-service data export and account erasure
  */
 
 import React, { useState, useRef } from 'react';
@@ -19,6 +20,7 @@ import { verifyPin, decryptMnemonic, validatePinFormat } from '../services/secur
 import { saveWalletCredential, type WalletCredentialSaveOptions } from '../features/wallet/credentialSave';
 import { authService } from '../services/auth';
 import { settingsApi, type UserSettingsData } from '../services/settingsApi';
+import { gdprApi } from '../services/gdprApi';
 import { requestMnemonic } from '../services/mnemonicAccess';
 import { getStatus, setupKeyRecovery, confirmKeyRecovery, testRecovery, disableKeyRecovery } from '../services/vaultRecovery';
 import { webauthnApi, passkeysSupported, type PasskeySummary } from '../services/webauthnApi';
@@ -60,6 +62,31 @@ type ActivateWalletProtection = (
   proof: WalletProtectionProof | null,
   idempotencyKey?: string,
 ) => ReturnType<typeof saveWalletCredential>;
+
+/** Writes the one-time 2FA backup codes to a text download. */
+function downloadBackupCodes(codes: string[]) {
+  const now = new Date();
+  const stamp = now.toISOString().replace('T', ' ').slice(0, 19);
+  const lines = [
+    'Mallchain account — two-factor backup codes',
+    `Generated: ${stamp} UTC`,
+    '',
+    `This document contains ${codes.length} single-use backup codes.`,
+    'Each code works exactly once. Store this file somewhere safe and offline.',
+    '',
+    ...codes.map((code, index) => `${String(index + 1).padStart(2, ' ')}. ${code}`),
+    '',
+  ];
+  const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `mallchain-backup-codes-${now.toISOString().slice(0, 10)}.txt`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
 
 export function SecuritySettings() {
   useStoreVersion();
@@ -341,6 +368,142 @@ export function SecuritySettings() {
     toast(ok ? 'Signed out from all devices' : 'Signed out here, but revoking other devices failed — try again if you suspect unauthorized access', ok);
   };
 
+  // ── Two-factor authentication (TOTP) ──
+  const [twoFaSetup, setTwoFaSetup] = useState<{ secret: string; otpauthUrl: string } | null>(null);
+  const [twoFaView, setTwoFaView] = useState<'qr' | 'manual'>('qr');
+  const [twoFaQr, setTwoFaQr] = useState<string | null>(null);
+  const [twoFaQrError, setTwoFaQrError] = useState(false);
+  const [twoFaCode, setTwoFaCode] = useState('');
+  const [twoFaBusy, setTwoFaBusy] = useState(false);
+  const [backupCodes, setBackupCodes] = useState<string[] | null>(null);
+  const [twoFaDisableOpen, setTwoFaDisableOpen] = useState(false);
+  const [twoFaDisableCode, setTwoFaDisableCode] = useState('');
+
+  React.useEffect(() => {
+    if (!twoFaSetup) {
+      setTwoFaQr(null);
+      setTwoFaQrError(false);
+      return;
+    }
+    let cancelled = false;
+    setTwoFaQr(null);
+    setTwoFaQrError(false);
+    QRCode.toDataURL(twoFaSetup.otpauthUrl, { width: 220, margin: 1 })
+      .then((url) => { if (!cancelled) setTwoFaQr(url); })
+      .catch(() => {
+        if (cancelled) return;
+        setTwoFaQrError(true);
+        setTwoFaView('manual');
+      });
+    return () => { cancelled = true; };
+  }, [twoFaSetup]);
+
+  const reloadSettings = async () => {
+    const res = await settingsApi.get();
+    if (res.ok && res.data) setSettings(res.data);
+  };
+
+  const startTwoFa = async () => {
+    setTwoFaBusy(true);
+    const res = await settingsApi.setup2fa();
+    setTwoFaBusy(false);
+    if (res.ok && res.data) {
+      setTwoFaSetup(res.data);
+      setTwoFaView('qr');
+      setTwoFaCode('');
+      return;
+    }
+    toast(res.error || 'Could not start 2FA setup', false);
+  };
+
+  const confirmEnableTwoFa = async () => {
+    if (!twoFaCode) return;
+    setTwoFaBusy(true);
+    const res = await settingsApi.enable2fa(twoFaCode);
+    setTwoFaBusy(false);
+    if (!res.ok || !res.data) {
+      toast(res.error || 'Invalid code', false);
+      return;
+    }
+    setTwoFaSetup(null);
+    setBackupCodes(res.data.backupCodes);
+    setSettings(prev => prev
+      ? { ...prev, security: { ...prev.security, twoFactorEnabled: true } }
+      : prev);
+    await reloadSettings();
+    toast('2FA enabled');
+  };
+
+  const confirmDisableTwoFa = async () => {
+    if (!twoFaDisableCode) return;
+    setTwoFaBusy(true);
+    const res = await settingsApi.disable2fa(twoFaDisableCode);
+    setTwoFaBusy(false);
+    if (!res.ok) {
+      toast(res.error || 'Failed to disable 2FA', false);
+      return;
+    }
+    setTwoFaDisableOpen(false);
+    setTwoFaDisableCode('');
+    setSettings(prev => prev
+      ? { ...prev, security: { ...prev.security, twoFactorEnabled: false } }
+      : prev);
+    await reloadSettings();
+    toast('2FA disabled');
+  };
+
+  // ── Data rights (GDPR export & erasure) ──
+  const [dataExportBusy, setDataExportBusy] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleteConfirm, setDeleteConfirm] = useState('');
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const downloadData = async () => {
+    setDataExportBusy(true);
+    const res = await gdprApi.exportData();
+    setDataExportBusy(false);
+    if (!res.ok || !res.data) {
+      toast(res.error || 'Could not export your data', false);
+      return;
+    }
+    try {
+      const blob = new Blob([JSON.stringify(res.data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `mallchain-data-export-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      toast('Your data export has been downloaded');
+    } catch {
+      toast('Could not save the export file in this browser', false);
+    }
+  };
+
+  const confirmDeleteAccount = async () => {
+    if (deleteConfirm.trim() !== 'DELETE') {
+      setDeleteError('Type DELETE to confirm.');
+      return;
+    }
+    setDeleteBusy(true);
+    setDeleteError(null);
+    const res = await gdprApi.deleteAccount(deletePassword || undefined);
+    setDeleteBusy(false);
+    if (!res.ok) {
+      setDeleteError(res.error || 'Could not delete your account');
+      return;
+    }
+    setDeleteOpen(false);
+    toast('Your account and personal data have been erased');
+    authService.clearSession();
+    store.resetSession();
+    window.location.hash = '#/landing';
+  };
+
   return (
     <div className="security-settings">
       <div className="page-header">
@@ -490,7 +653,7 @@ export function SecuritySettings() {
         </div>
       </section>
 
-      {/* Section 3: Two-Factor Authentication (Placeholder) */}
+      {/* Section 3: Two-Factor Authentication */}
       <section className="settings-section">
         <div className="section-header">
           <h2>Two-Factor Authentication</h2>
@@ -502,12 +665,24 @@ export function SecuritySettings() {
         <div className="settings-card card-glow bg-gradient-card">
           <div className="setting-item">
             <div className="setting-info">
-              <h3>Manage 2FA</h3>
-              <p>Two-factor authentication is managed from your Profile &amp; Settings page.</p>
+              <h3>Authenticator app</h3>
+              <p>
+                Require a 6-digit code from an authenticator app in addition to your password
+                when signing in. Backup codes let you get in if you lose the app.
+              </p>
             </div>
-            <button className="btn btn-secondary btn-sm" onClick={() => { window.location.hash = '#/settings'; }}>
-              Go to Profile & Settings
-            </button>
+            {settings?.security.twoFactorEnabled ? (
+              <button
+                className="btn btn-danger btn-sm"
+                onClick={() => { setTwoFaDisableOpen(true); setTwoFaDisableCode(''); }}
+              >
+                Turn off 2FA
+              </button>
+            ) : (
+              <button className="btn btn-primary btn-sm" onClick={startTwoFa} disabled={twoFaBusy || !settings}>
+                {twoFaBusy && <span className="spin" />} Set up 2FA
+              </button>
+            )}
           </div>
         </div>
       </section>
@@ -629,6 +804,51 @@ export function SecuritySettings() {
         </div>
       </section>
 
+      {/* Section 6: Your Data (GDPR export & erasure) */}
+      <section className="settings-section">
+        <div className="section-header">
+          <h2>Your Data</h2>
+        </div>
+
+        <div className="settings-card card-glow bg-gradient-card">
+          <div className="setting-item">
+            <div className="setting-info">
+              <h3>Export my data</h3>
+              <p>
+                Download a machine-readable JSON copy of everything linked to your account:
+                profile, settings, transaction references and task history.
+              </p>
+            </div>
+            <button className="btn btn-secondary btn-sm" onClick={downloadData} disabled={dataExportBusy}>
+              {dataExportBusy && <span className="spin" />} Download export
+            </button>
+          </div>
+
+          <div className="setting-divider" />
+
+          <div className="setting-item">
+            <div className="setting-info">
+              <h3>Delete my account</h3>
+              <p>
+                Permanently anonymizes your account and personal details. Financial records are
+                retained only in redacted form for compliance. This cannot be undone.
+              </p>
+            </div>
+            <button
+              className="btn btn-danger btn-sm"
+              onClick={() => {
+                setDeleteOpen(true);
+                setDeleteConfirm('');
+                setDeletePassword('');
+                setDeleteError(null);
+              }}
+            >
+              Delete account
+            </button>
+          </div>
+        </div>
+      </section>
+
       {/* Wallet protection enrollment/rotation modal (state flag keeps its historical name) */}
       {state.showChangePinModal && (
         <ChangeCipherModal
@@ -685,6 +905,177 @@ export function SecuritySettings() {
           onProceedToConfirm={() => openVaultModal('confirm')}
           onClose={() => setVaultModal(null)}
         />
+      )}
+
+      {/* Two-factor setup modal */}
+      {twoFaSetup && (
+        <div className="modal-overlay">
+          <div className="modal modal-md">
+            <h3>Enable two-factor authentication</h3>
+            <p className="tiny mb">
+              {twoFaView === 'qr' && !twoFaQrError
+                ? 'Scan this code with your authenticator app, then enter the 6-digit code it shows. Until you enter a code, 2FA is not on.'
+                : 'Add this key to your authenticator app, then enter the 6-digit code it shows. Until you do, 2FA is not on.'}
+            </p>
+
+            {!twoFaQrError && (
+              <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+                <button
+                  type="button"
+                  className={`btn btn-sm${twoFaView === 'qr' ? ' btn-primary' : ' btn-secondary'}`}
+                  aria-pressed={twoFaView === 'qr'}
+                  onClick={() => setTwoFaView('qr')}
+                >
+                  Scan QR code
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-sm${twoFaView === 'manual' ? ' btn-primary' : ' btn-secondary'}`}
+                  aria-pressed={twoFaView === 'manual'}
+                  onClick={() => setTwoFaView('manual')}
+                >
+                  Enter key manually
+                </button>
+              </div>
+            )}
+
+            {twoFaView === 'qr' && !twoFaQrError ? (
+              <div style={{ textAlign: 'center', marginBottom: 12 }}>
+                {twoFaQr ? (
+                  <img
+                    src={twoFaQr}
+                    alt="Authenticator setup QR code — scan with your phone"
+                    width={220}
+                    height={220}
+                    style={{ background: '#fff', padding: 8, borderRadius: 8 }}
+                  />
+                ) : (
+                  <div className="tiny" role="status">Generating QR code…</div>
+                )}
+              </div>
+            ) : (
+              <div className="card" style={{ padding: 12, marginBottom: 12, fontFamily: 'monospace', fontSize: 13, wordBreak: 'break-all' }}>
+                {twoFaSetup.secret}
+              </div>
+            )}
+
+            {twoFaQrError && (
+              <p className="tiny mb">A QR code could not be generated on this device. Enter the key above instead.</p>
+            )}
+
+            <div className="form-group">
+              <label htmlFor="security-2fa-code">6-digit code</label>
+              <input
+                id="security-2fa-code"
+                inputMode="numeric"
+                placeholder="123456"
+                value={twoFaCode}
+                onChange={(e) => setTwoFaCode(e.target.value)}
+                autoFocus
+              />
+            </div>
+            <div className="modal-buttons">
+              <button className="btn btn-secondary" onClick={() => setTwoFaSetup(null)} disabled={twoFaBusy}>Cancel</button>
+              <button className="btn btn-primary" onClick={confirmEnableTwoFa} disabled={twoFaBusy || !twoFaCode}>
+                {twoFaBusy ? 'Verifying…' : 'Verify and enable'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Backup codes modal — shown exactly once after enabling */}
+      {backupCodes && (
+        <div className="modal-overlay">
+          <div className="modal modal-md">
+            <h3>Save your backup codes</h3>
+            <p className="error-message">
+              These are shown once. You get {backupCodes.length} single-use codes. Any one can
+              replace a code from your authenticator app, and each stops working the moment it is
+              used. Download the document now; it will not be shown again.
+            </p>
+            <div className="card" style={{ padding: 12, marginBottom: 12, fontFamily: 'monospace', fontSize: 13, display: 'grid', gap: 4 }}>
+              {backupCodes.map((c) => <div key={c}>{c}</div>)}
+            </div>
+            <div className="modal-buttons">
+              <button className="btn btn-secondary" onClick={() => setBackupCodes(null)}>Done</button>
+              <button className="btn btn-primary" onClick={() => downloadBackupCodes(backupCodes)}>Download backup codes (.txt)</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Disable 2FA modal */}
+      {twoFaDisableOpen && (
+        <div className="modal-overlay">
+          <div className="modal modal-md">
+            <h3>Turn off two-factor authentication</h3>
+            <p className="tiny mb">
+              Enter a current code from your authenticator app, or one of your backup codes, to
+              prove this is you.
+            </p>
+            <div className="form-group">
+              <label htmlFor="security-2fa-off-code">Code</label>
+              <input
+                id="security-2fa-off-code"
+                placeholder="123456 or backup code"
+                value={twoFaDisableCode}
+                onChange={(e) => setTwoFaDisableCode(e.target.value)}
+                autoFocus
+              />
+            </div>
+            <div className="modal-buttons">
+              <button className="btn btn-secondary" onClick={() => setTwoFaDisableOpen(false)} disabled={twoFaBusy}>Cancel</button>
+              <button className="btn btn-danger" onClick={confirmDisableTwoFa} disabled={twoFaBusy || !twoFaDisableCode}>
+                {twoFaBusy ? 'Disabling…' : 'Disable 2FA'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete account modal */}
+      {deleteOpen && (
+        <div className="modal-overlay">
+          <div className="modal modal-md">
+            <h3>Delete your account</h3>
+            <p className="tiny mb">
+              This permanently anonymizes your profile and personal details and cannot be undone.
+              Export your data first if you want a copy. If your account uses a password, enter it
+              to confirm; Google-only accounts can leave it blank. Type DELETE below to confirm.
+            </p>
+            {deleteError && <div className="error-message" role="alert">{deleteError}</div>}
+            <div className="form-group">
+              <label htmlFor="delete-account-password">Current password (if you have one)</label>
+              <input
+                id="delete-account-password"
+                type="password"
+                value={deletePassword}
+                onChange={(e) => setDeletePassword(e.target.value)}
+                autoComplete="current-password"
+              />
+            </div>
+            <div className="form-group">
+              <label htmlFor="delete-account-confirm">Type DELETE to confirm</label>
+              <input
+                id="delete-account-confirm"
+                value={deleteConfirm}
+                onChange={(e) => setDeleteConfirm(e.target.value)}
+                autoFocus
+              />
+            </div>
+            <div className="modal-buttons">
+              <button className="btn btn-secondary" onClick={() => setDeleteOpen(false)} disabled={deleteBusy}>Cancel</button>
+              <button
+                className="btn btn-danger"
+                onClick={confirmDeleteAccount}
+                disabled={deleteBusy || deleteConfirm.trim() !== 'DELETE'}
+              >
+                {deleteBusy ? 'Deleting…' : 'Delete account permanently'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

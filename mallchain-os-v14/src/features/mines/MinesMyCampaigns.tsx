@@ -65,7 +65,12 @@ export default function MinesMyCampaigns() {
       )}
 
       {rates && profile && (
-        <CreateCampaignWizard rates={rates} balance={profile.mlpts_balance} onCreated={load} />
+        <CreateCampaignWizard
+          rates={rates}
+          balance={profile.mlpts_balance}
+          purchasedBalance={profile.mlpts_purchased_balance ?? 0}
+          onCreated={load}
+        />
       )}
 
       {!loading && campaigns?.length === 0 && (
@@ -126,10 +131,12 @@ export default function MinesMyCampaigns() {
 function CreateCampaignWizard({
   rates,
   balance,
+  purchasedBalance,
   onCreated,
 }: {
   rates: RewardRatesTable;
   balance: number;
+  purchasedBalance: number;
   onCreated: () => void;
 }) {
   const platformKeys = PLATFORM_ORDER.filter((k: string) => rates.platforms[k] && PLATFORM_BRAND[k]);
@@ -181,6 +188,7 @@ function CreateCampaignWizard({
       platform={platform}
       rates={rates}
       balance={balance}
+      purchasedBalance={purchasedBalance}
       onBack={() => setPlatform(null)}
       onCreated={() => {
         setPlatform(null);
@@ -194,12 +202,14 @@ function CampaignDetailsStep({
   platform,
   rates,
   balance,
+  purchasedBalance,
   onBack,
   onCreated,
 }: {
   platform: string;
   rates: RewardRatesTable;
   balance: number;
+  purchasedBalance: number;
   onBack: () => void;
   onCreated: () => void;
 }) {
@@ -269,8 +279,14 @@ function CampaignDetailsStep({
       toast('Enter a Mallpoints budget', false);
       return;
     }
-    if (budgetNum > balance) {
-      toast(`Budget exceeds your Mallpoints balance (${fmtNum(balance)})`, false);
+    if (budgetNum > purchasedBalance) {
+      const earned = Math.max(0, balance - purchasedBalance);
+      toast(
+        earned > 0
+          ? `Campaigns can only be funded with purchased Mallpoints (${fmtNum(purchasedBalance)} available). Your ${fmtNum(earned)} earned Mallpoints convert to Mallcoin instead.`
+          : `Budget exceeds your purchased Mallpoints (${fmtNum(purchasedBalance)}). Earned Mallpoints cannot fund campaigns.`,
+        false,
+      );
       return;
     }
 
@@ -362,10 +378,18 @@ function CampaignDetailsStep({
         <div className="field">
           <label>Mallpoints you'd like to spend</label>
           <input className="input" type="number" min="0" value={budget} onChange={(e) => setBudget(e.target.value)} disabled={busy} />
-          <div className="hint">Your balance: {fmtNum(balance)} MLPTS</div>
+          <div className="hint">
+            Purchased balance: <b>{fmtNum(purchasedBalance)} MLPTS</b> · earned {fmtNum(Math.max(0, balance - purchasedBalance))} MLPTS
+            (converts to Mallcoin, cannot fund campaigns)
+          </div>
+          {purchasedBalance <= 0 && (
+            <div className="hint" style={{ color: 'var(--amber)' }}>
+              You have no purchased Mallpoints yet. Buy Mallpoints to fund a campaign — earned points only convert to Mallcoin.
+            </div>
+          )}
         </div>
 
-        <button className="btn btn-primary btn-block" onClick={submit} disabled={busy} style={{ marginTop: 8 }}>
+        <button className="btn btn-primary btn-block" onClick={submit} disabled={busy || purchasedBalance <= 0} style={{ marginTop: 8 }}>
           {busy && <span className="spin" />} Launch campaign
         </button>
       </div>

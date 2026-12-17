@@ -3,6 +3,8 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { SecuritySettings } from './SecuritySettings';
 import { toastBus } from '../components/ui';
 import { settingsApi, type UserSettingsData } from '../services/settingsApi';
+import { gdprApi } from '../services/gdprApi';
+import { authService } from '../services/auth';
 import { store, type WalletProtectionMethod } from '../store/store';
 import { saveWalletCredential } from '../features/wallet/credentialSave';
 import { decryptMnemonic, validatePinFormat, verifyPin } from '../services/security';
@@ -27,8 +29,11 @@ vi.mock('../services/security', () => ({
 vi.mock('../features/wallet/credentialSave', () => ({ saveWalletCredential: vi.fn(async () => ({ ok: true })) }));
 vi.mock('../services/auth', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../services/auth')>();
-  return { ...actual, authService: { signOutEverywhere: vi.fn(), getMe: vi.fn() } };
+  return { ...actual, authService: { signOutEverywhere: vi.fn(), getMe: vi.fn(), clearSession: vi.fn() } };
 });
+vi.mock('../services/gdprApi', () => ({
+  gdprApi: { exportData: vi.fn(), deleteAccount: vi.fn() },
+}));
 vi.mock('../services/mnemonicAccess', () => ({ requestMnemonic: vi.fn(async () => null) }));
 // The page lists passkeys on mount (added with passkey sign-in). Left unmocked,
 // that GET /api/webauthn/credentials runs against happy-dom's fetch, fails, and
@@ -52,11 +57,22 @@ vi.mock('../services/vaultRecovery', () => ({
 }));
 vi.mock('../services/settingsApi', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../services/settingsApi')>();
-  return { ...actual, settingsApi: { get: vi.fn(), update: vi.fn(), reset: vi.fn() } };
+  return {
+    ...actual,
+    settingsApi: {
+      get: vi.fn(), update: vi.fn(), reset: vi.fn(),
+      setup2fa: vi.fn(), enable2fa: vi.fn(), disable2fa: vi.fn(),
+    },
+  };
 });
 
 const readSettings = vi.mocked(settingsApi.get);
 const update = vi.mocked(settingsApi.update);
+const setup2fa = vi.mocked(settingsApi.setup2fa);
+const enable2fa = vi.mocked(settingsApi.enable2fa);
+const disable2fa = vi.mocked(settingsApi.disable2fa);
+const exportData = vi.mocked(gdprApi.exportData);
+const deleteAccount = vi.mocked(gdprApi.deleteAccount);
 const saveCredential = vi.mocked(saveWalletCredential);
 const verify = vi.mocked(verifyPin);
 const decrypt = vi.mocked(decryptMnemonic);
@@ -113,6 +129,12 @@ beforeEach(() => {
   toastBus.listeners.add(hearToast);
   readSettings.mockReset();
   update.mockReset();
+  setup2fa.mockReset();
+  enable2fa.mockReset();
+  disable2fa.mockReset();
+  exportData.mockReset();
+  deleteAccount.mockReset();
+  vi.mocked(authService.clearSession).mockClear();
   saveCredential.mockReset();
   verify.mockReset();
   decrypt.mockReset();
@@ -121,11 +143,23 @@ beforeEach(() => {
   validPin.mockReturnValue(true);
   readSettings.mockResolvedValue({ ok: true, data: settingsDoc() } as never);
   update.mockImplementation(async () => ({ ok: true, data: settingsDoc() }) as never);
+  setup2fa.mockResolvedValue({
+    ok: true,
+    data: { secret: 'JBSWY3DPEHPK3PXP', otpauthUrl: 'otpauth://totp/Mallchain:test?secret=JBSWY3DPEHPK3PXP&issuer=Mallchain' },
+  } as never);
+  enable2fa.mockResolvedValue({
+    ok: true,
+    data: { enabled: true, backupCodes: ['abc1234567', 'def1234567'] },
+  } as never);
+  disable2fa.mockResolvedValue({ ok: true, data: { enabled: false } } as never);
+  exportData.mockResolvedValue({ ok: true, data: { account: { email: 'test@example.com' } } } as never);
+  deleteAccount.mockResolvedValue({ ok: true, data: { ok: true, erasedAt: '2026-12-15T00:00:00.000Z' } } as never);
 });
 
 afterEach(() => {
   toastBus.listeners.delete(hearToast);
   cleanup();
+  window.location.hash = '';
 });
 
 describe('Security Settings — wallet protection', () => {
@@ -298,5 +332,99 @@ describe('Security Settings — session timeout', () => {
     expect(update).not.toHaveBeenCalled();
     release?.({ ok: true, data: settingsDoc() });
     await waitFor(() => expect(timeoutButtons()).toContain('15m:on'));
+  });
+});
+
+describe('Security Settings — two-factor authentication', () => {
+  test('enrolls an authenticator app and shows backup codes once', async () => {
+    render(<SecuritySettings />);
+    const start = await screen.findByRole('button', { name: 'Set up 2FA' });
+    await waitFor(() => expect((start as HTMLButtonElement).disabled).toBe(false));
+
+    fireEvent.click(start);
+    expect(await screen.findByText('Enable two-factor authentication')).toBeTruthy();
+    expect(setup2fa).toHaveBeenCalledTimes(1);
+    expect(await screen.findByAltText(/Authenticator setup QR code/)).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText('6-digit code'), { target: { value: '123456' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Verify and enable' }));
+
+    expect(await screen.findByText('Save your backup codes')).toBeTruthy();
+    expect(enable2fa).toHaveBeenCalledWith('123456');
+    expect(screen.getByText('abc1234567')).toBeTruthy();
+    expect(screen.getByText('def1234567')).toBeTruthy();
+    expect(toasts).toContain('2FA enabled');
+  });
+
+  test('disables 2FA with a current code', async () => {
+    readSettings
+      .mockResolvedValueOnce({ ok: true, data: settingsDoc({ twoFactorEnabled: true }) } as never)
+      .mockResolvedValueOnce({ ok: true, data: settingsDoc({ twoFactorEnabled: false }) } as never);
+
+    render(<SecuritySettings />);
+    const off = await screen.findByRole('button', { name: 'Turn off 2FA' });
+    fireEvent.click(off);
+
+    fireEvent.change(screen.getByLabelText('Code'), { target: { value: '654321' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Disable 2FA' }));
+
+    await waitFor(() => expect(disable2fa).toHaveBeenCalledWith('654321'));
+    await waitFor(() => expect(screen.queryByText('Turn off two-factor authentication')).toBeNull());
+    expect(toasts).toContain('2FA disabled');
+  });
+});
+
+describe('Security Settings — your data', () => {
+  test('downloads the account export as a JSON file', async () => {
+    const createURL = vi.fn(() => 'blob:export');
+    const revokeURL = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { value: createURL, configurable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeURL, configurable: true });
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    render(<SecuritySettings />);
+    await screen.findByText('Your Data');
+    fireEvent.click(screen.getByRole('button', { name: 'Download export' }));
+
+    await waitFor(() => expect(exportData).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(createURL).toHaveBeenCalledTimes(1));
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+    expect(revokeURL).toHaveBeenCalledWith('blob:export');
+    expect(toasts).toContain('Your data export has been downloaded');
+    clickSpy.mockRestore();
+  });
+
+  test('deletes the account only after typed confirmation and clears the local session', async () => {
+    render(<SecuritySettings />);
+    await screen.findByText('Your Data');
+    fireEvent.click(screen.getByRole('button', { name: 'Delete account' }));
+
+    const submit = screen.getByRole('button', { name: 'Delete account permanently' }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+
+    fireEvent.change(screen.getByLabelText('Current password (if you have one)'), { target: { value: 'secretpass' } });
+    fireEvent.change(screen.getByLabelText('Type DELETE to confirm'), { target: { value: 'DELETE' } });
+    expect(submit.disabled).toBe(false);
+
+    fireEvent.click(submit);
+
+    await waitFor(() => expect(deleteAccount).toHaveBeenCalledWith('secretpass'));
+    await waitFor(() => expect(authService.clearSession).toHaveBeenCalled());
+    expect(window.location.hash).toBe('#/landing');
+    expect(toasts).toContain('Your account and personal data have been erased');
+  });
+
+  test('shows the server refusal and keeps the account intact on a wrong password', async () => {
+    deleteAccount.mockResolvedValueOnce({ ok: false, error: 'incorrect password' } as never);
+    render(<SecuritySettings />);
+    await screen.findByText('Your Data');
+    fireEvent.click(screen.getByRole('button', { name: 'Delete account' }));
+
+    fireEvent.change(screen.getByLabelText('Current password (if you have one)'), { target: { value: 'wrong' } });
+    fireEvent.change(screen.getByLabelText('Type DELETE to confirm'), { target: { value: 'DELETE' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Delete account permanently' }));
+
+    expect(await screen.findByText('incorrect password')).toBeTruthy();
+    expect(authService.clearSession).not.toHaveBeenCalled();
   });
 });

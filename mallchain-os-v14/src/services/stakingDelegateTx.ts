@@ -9,7 +9,7 @@ import { calculateFee, GasPrice, defaultRegistryTypes } from '@cosmjs/stargate';
 import { toBase64, fromBase64 } from '@cosmjs/encoding';
 import { TxRaw } from 'cosmjs-types/cosmos/tx/v1beta1/tx';
 import { SignMode } from 'cosmjs-types/cosmos/tx/signing/v1beta1/signing';
-import { MsgDelegate, MsgUndelegate } from 'cosmjs-types/cosmos/staking/v1beta1/tx';
+import { MsgBeginRedelegate, MsgDelegate, MsgUndelegate } from 'cosmjs-types/cosmos/staking/v1beta1/tx';
 import { api } from './api';
 import { chain } from './config';
 import { estimateGas } from './gasEstimation';
@@ -138,6 +138,31 @@ export async function undelegate(opts: {
     value: MsgUndelegate.fromPartial({
       delegatorAddress: opts.fromAddress,
       validatorAddress: opts.validatorAddress,
+      amount: { denom: opts.denom, amount: opts.amount },
+    }),
+  });
+}
+
+/** Signs and broadcasts a real MsgBeginRedelegate — moves `amount` from one validator to another. */
+export async function redelegate(opts: {
+  mnemonic: string;
+  fromAddress: string;
+  validatorSrcAddress: string;
+  validatorDstAddress: string;
+  amount: string;
+  denom: string;
+}): Promise<{ txHash: string }> {
+  if (opts.validatorSrcAddress === opts.validatorDstAddress) {
+    throw new DelegateTxError('The source and destination validators are the same.');
+  }
+  return signAndBroadcast({
+    mnemonic: opts.mnemonic,
+    fromAddress: opts.fromAddress,
+    typeUrl: '/cosmos.staking.v1beta1.MsgBeginRedelegate',
+    value: MsgBeginRedelegate.fromPartial({
+      delegatorAddress: opts.fromAddress,
+      validatorSrcAddress: opts.validatorSrcAddress,
+      validatorDstAddress: opts.validatorDstAddress,
       amount: { denom: opts.denom, amount: opts.amount },
     }),
   });

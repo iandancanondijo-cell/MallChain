@@ -38,6 +38,20 @@ describe('native shells', () => {
     expect(manifest).toMatch(/android:required="false"/);
   });
 
+  it('declares the in-place Android updater and registers its receiver and plugin', () => {
+    const manifest = read('android/app/src/main/AndroidManifest.xml');
+    expect(manifest).toContain('android.permission.REQUEST_INSTALL_PACKAGES');
+    expect(manifest).toContain('.UpdateInstallReceiver');
+    expect(read('android/app/src/main/java/network/mallchain/app/MainActivity.java'))
+      .toContain('registerPlugin(AppUpdaterPlugin.class)');
+    // The plugin must use the installer session API rather than handing out a file URI.
+    const plugin = read('android/app/src/main/java/network/mallchain/app/AppUpdaterPlugin.java');
+    expect(plugin).toContain('@CapacitorPlugin(name = "AppUpdater")');
+    expect(plugin).toContain('PackageInstallerHelper.installUpdate');
+    expect(read('android/app/src/main/java/network/mallchain/app/PackageInstallerHelper.java'))
+      .toContain('PackageInstaller.SessionParams');
+  });
+
   it('declares the iOS usage strings WebKit needs to allow capture', () => {
     const plist = read('ios/App/App/Info.plist');
     for (const key of [

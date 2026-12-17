@@ -6,9 +6,12 @@ const Joi = require('joi');
 const router = express.Router();
 
 const auth = require('../middleware/auth');
+const optionalAuth = require('../middleware/optionalAuth');
 const { uploadEduResource, EDU_UPLOAD_DIR } = require('../middleware/upload');
 const { limiters } = require('../middleware/rateLimiter');
 const EduResource = require('../models/EduResource');
+const EduCourse = require('../models/EduCourse');
+const EduEnrollment = require('../models/EduEnrollment');
 const User = require('../models/user');
 const { AppError, ErrorCodes, asyncHandler } = require('../utils/errorHandler');
 const logger = require('../utils/logger');
@@ -16,6 +19,7 @@ const { registerDocumentFromMnemonic, getVersionHistory } = require('../services
 const { rewardForInteraction, getRewardRates } = require('../services/eduRewardService');
 
 const CATEGORIES = ['blockchain-basics', 'tokenomics', 'security', 'governance', 'validators', 'general'];
+const OBJECT_ID_RE = /^[0-9a-fA-F]{24}$/;
 
 const postResourceSchema = Joi.object({
   title: Joi.string().trim().min(3).max(200).required(),
@@ -25,6 +29,30 @@ const postResourceSchema = Joi.object({
   // (see the version-chain comment on the POST route below).
   previousResourceId: Joi.string().trim().allow('').default(''),
 });
+
+const createCourseSchema = Joi.object({
+  title: Joi.string().trim().min(3).max(200).required(),
+  description: Joi.string().trim().allow('').max(2000).default(''),
+  category: Joi.string().valid(...CATEGORIES).default('general'),
+  resourceIds: Joi.array()
+    .items(Joi.string().pattern(OBJECT_ID_RE))
+    .min(1)
+    .max(50)
+    .unique()
+    .required(),
+});
+
+const progressSchema = Joi.object({
+  resourceId: Joi.string().pattern(OBJECT_ID_RE).required(),
+});
+
+function currentUserId(req) {
+  return req.user?.id || req.user?._id;
+}
+
+function displayName(user) {
+  return String(user?.username || '').trim() || 'Anonymous';
+}
 
 function hashFile(filePath) {
   return new Promise((resolve, reject) => {
@@ -109,6 +137,107 @@ function toPublicResource(doc) {
   };
 }
 
+function toPublicCourse(doc, counts = {}) {
+  return {
+    id: String(doc._id),
+    authorId: doc.authorId,
+    authorName: doc.authorName,
+    title: doc.title,
+    description: doc.description,
+    category: doc.category,
+    resourceCount: counts.resourceCount ?? (doc.resourceIds || []).length,
+    enrollmentCount: counts.enrollmentCount ?? 0,
+    createdAt: doc.createdAt,
+    updatedAt: doc.updatedAt,
+  };
+}
+
+function toPublicEnrollment(doc) {
+  const cert = doc.status === 'completed' && doc.certificateCode
+    ? {
+        code: doc.certificateCode,
+        hash: doc.certificateHash,
+        issuedAt: doc.certificateIssuedAt,
+        chain: {
+          status: doc.certificateChainStatus,
+          recordId: doc.certificateChainRecordId || undefined,
+          error: doc.certificateChainStatus === 'failed' ? doc.certificateChainError : undefined,
+        },
+      }
+    : null;
+  return {
+    id: String(doc._id),
+    courseId: String(doc.courseId),
+    status: doc.status,
+    completedResourceIds: (doc.completedResourceIds || []).map(String),
+    enrolledAt: doc.enrolledAt,
+    completedAt: doc.completedAt || null,
+    certificate: cert,
+  };
+}
+
+function certificateHashFor({ code, courseId, recipientId, recipientName, courseTitle, issuedAt }) {
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify({
+      v: 1,
+      code,
+      courseId: String(courseId),
+      recipientId: String(recipientId),
+      recipientName,
+      courseTitle,
+      issuedAt: new Date(issuedAt).toISOString(),
+    }))
+    .digest('hex');
+}
+
+// Anchors the certificate's hash on-chain as a document under the dedicated
+// `cert-<code>` docId. Best-effort, mirroring anchorOnChain: the certificate
+// exists and is verifiable off-chain even if the chain write fails.
+async function anchorCertificate(enrollment) {
+  const operatorMnemonic = process.env.OPERATOR_MNEMONIC;
+  if (!operatorMnemonic) {
+    enrollment.certificateChainStatus = 'failed';
+    enrollment.certificateChainError = 'Chain anchoring is not configured (OPERATOR_MNEMONIC unset)';
+    await enrollment.save();
+    return;
+  }
+
+  const docId = `cert-${enrollment.certificateCode}`;
+  try {
+    await registerDocumentFromMnemonic({
+      mnemonic: operatorMnemonic,
+      uploader: enrollment.userId,
+      docId,
+      sha256Hash: enrollment.certificateHash,
+      parentRecordId: '',
+    });
+    const history = await getVersionHistory(docId);
+    const mine = history.find((r) => r.sha256_hash === enrollment.certificateHash) || history[history.length - 1];
+    enrollment.certificateChainStatus = 'registered';
+    enrollment.certificateChainRecordId = mine?.record_id || '';
+    enrollment.certificateChainError = '';
+    await enrollment.save();
+  } catch (err) {
+    enrollment.certificateChainStatus = 'failed';
+    enrollment.certificateChainError = err.message || 'Unknown chain error';
+    await enrollment.save();
+    logger.warn('edu', 'certificate chain anchoring failed', {
+      enrollmentId: String(enrollment._id),
+      code: enrollment.certificateCode,
+      error: err.message,
+    });
+  }
+}
+
+async function loadPublishedResourcesInOrder(course) {
+  const ids = (course.resourceIds || []).map(String);
+  if (ids.length === 0) return [];
+  const docs = await EduResource.find({ _id: { $in: ids }, status: 'published' }).lean();
+  const byId = new Map(docs.map((d) => [String(d._id), d]));
+  return ids.map((id) => byId.get(id)).filter(Boolean).map(toPublicResource);
+}
+
 // POST /api/edu — post a new educational resource. Auth required so every
 // post has a real, accountable author; browsing/downloading below stay
 // public, matching how the rest of this app's educational content
@@ -140,7 +269,7 @@ router.post('/', auth, limiters.standard, uploadEduResource.single('file'), asyn
     throw new AppError(ErrorCodes.INVALID_REQUEST_FORMAT, error.details[0].message, 400);
   }
 
-  const authorName = req.user?.name || req.user?.email?.split('@')[0] || req.user?.username || 'Anonymous';
+  const authorName = displayName(req.user);
 
   let previousResource = null;
   if (value.previousResourceId) {
@@ -216,6 +345,299 @@ router.get('/', limiters.lenient, asyncHandler(async (req, res) => {
 // the frontend can display "earn 3.5 MLPTS per view" etc. without hardcoding.
 router.get('/rewards/rates', limiters.lenient, asyncHandler(async (_req, res) => {
   res.json({ ok: true, rates: getRewardRates() });
+}));
+
+// ── Courses ──────────────────────────────────────────────────────────────
+// A course is an ordered sequence of published resources. Enrollment tracks
+// which resources a learner has completed; finishing every resource issues a
+// certificate whose hash is anchored on-chain under `cert-<code>`.
+// These routes must stay above GET /:id so "courses" is not parsed as a
+// resource id.
+
+// POST /api/edu/courses — create a course from existing published resources.
+router.post('/courses', auth, limiters.standard, asyncHandler(async (req, res) => {
+  const { error, value } = createCourseSchema.validate(req.body || {});
+  if (error) {
+    throw new AppError(ErrorCodes.INVALID_REQUEST_FORMAT, error.details[0].message, 400);
+  }
+
+  const found = await EduResource.find({
+    _id: { $in: value.resourceIds },
+    status: 'published',
+  }).select('_id').lean();
+  const foundIds = new Set((found || []).map((r) => String(r._id)));
+  const missing = value.resourceIds.filter((id) => !foundIds.has(String(id)));
+  if (missing.length > 0) {
+    throw new AppError(ErrorCodes.INVALID_REQUEST_FORMAT, 'One or more resources are not available', 400);
+  }
+
+  const userId = currentUserId(req);
+  const course = await EduCourse.create({
+    authorId: String(userId),
+    authorName: displayName(req.user),
+    title: value.title,
+    description: value.description,
+    category: value.category,
+    resourceIds: value.resourceIds,
+  });
+
+  res.status(201).json({
+    ok: true,
+    course: toPublicCourse(course, { resourceCount: value.resourceIds.length, enrollmentCount: 0 }),
+  });
+}));
+
+// GET /api/edu/courses — browse published courses. Public.
+router.get('/courses', limiters.lenient, asyncHandler(async (req, res) => {
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 20));
+  const filter = { status: 'published' };
+  if (req.query.category && CATEGORIES.includes(req.query.category)) {
+    filter.category = req.query.category;
+  }
+
+  const [courses, total] = await Promise.all([
+    EduCourse.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+    EduCourse.countDocuments(filter),
+  ]);
+
+  const publicCourses = await Promise.all(
+    (courses || []).map(async (c) => toPublicCourse(c, {
+      resourceCount: (c.resourceIds || []).length,
+      enrollmentCount: await EduEnrollment.countDocuments({ courseId: c._id }),
+    }))
+  );
+
+  res.json({
+    ok: true,
+    courses: publicCourses,
+    pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+    categories: CATEGORIES,
+  });
+}));
+
+// GET /api/edu/enrollments/mine — the caller's enrollments with course summaries.
+router.get('/enrollments/mine', auth, limiters.lenient, asyncHandler(async (req, res) => {
+  const userId = String(currentUserId(req));
+  const enrollments = await EduEnrollment.find({ userId }).sort({ createdAt: -1 }).lean();
+  const courseIds = enrollments.map((e) => e.courseId);
+  const courses = courseIds.length > 0 ? await EduCourse.find({ _id: { $in: courseIds } }).lean() : [];
+  const byId = new Map((courses || []).map((c) => [String(c._id), c]));
+
+  res.json({
+    ok: true,
+    enrollments: enrollments.map((e) => ({
+      enrollment: toPublicEnrollment(e),
+      course: byId.has(String(e.courseId)) ? toPublicCourse(byId.get(String(e.courseId))) : null,
+    })),
+  });
+}));
+
+// GET /api/edu/certificates/:code — public certificate record plus an
+// independent check against the on-chain anchor when one exists.
+router.get('/certificates/:code', limiters.lenient, asyncHandler(async (req, res) => {
+  const code = String(req.params.code || '').trim();
+  const enrollment = await EduEnrollment.findOne({ certificateCode: code }).lean();
+  if (!enrollment) {
+    throw new AppError(ErrorCodes.NOT_FOUND, 'Certificate not found', 404);
+  }
+  const course = await EduCourse.findById(enrollment.courseId).lean();
+
+  const recomputedHash = certificateHashFor({
+    code: enrollment.certificateCode,
+    courseId: enrollment.courseId,
+    recipientId: enrollment.userId,
+    recipientName: enrollment.recipientName,
+    courseTitle: course?.title || '',
+    issuedAt: enrollment.certificateIssuedAt,
+  });
+  const digestMatches = recomputedHash === enrollment.certificateHash;
+
+  let onChainVerified = false;
+  let reason;
+  if (enrollment.certificateChainStatus === 'registered' && enrollment.certificateChainRecordId) {
+    try {
+      const history = await getVersionHistory(`cert-${enrollment.certificateCode}`);
+      const record = history.find((r) => r.record_id === enrollment.certificateChainRecordId) || null;
+      onChainVerified = Boolean(record && record.sha256_hash === enrollment.certificateHash);
+      if (!onChainVerified) reason = record ? 'chain-hash-mismatch' : 'chain-record-missing';
+    } catch (err) {
+      reason = 'chain-unreachable';
+      logger.warn('edu', 'chain query failed during certificate verify', {
+        code: enrollment.certificateCode,
+        error: err.message,
+      });
+    }
+  } else {
+    reason = enrollment.certificateChainStatus === 'failed' ? 'anchoring-failed' : 'not-anchored';
+  }
+
+  res.json({
+    ok: true,
+    certificate: {
+      code: enrollment.certificateCode,
+      hash: enrollment.certificateHash,
+      recipientName: enrollment.recipientName,
+      courseId: String(enrollment.courseId),
+      courseTitle: course?.title || '',
+      issuedAt: enrollment.certificateIssuedAt,
+      completedAt: enrollment.completedAt,
+      valid: digestMatches,
+      onChainVerified,
+      reason: digestMatches ? reason : 'digest-mismatch',
+      chain: {
+        status: enrollment.certificateChainStatus,
+        recordId: enrollment.certificateChainRecordId || undefined,
+        error: enrollment.certificateChainStatus === 'failed' ? enrollment.certificateChainError : undefined,
+      },
+    },
+  });
+}));
+
+// GET /api/edu/courses/:id — course detail with ordered resources and, when
+// authenticated, the caller's own enrollment/progress.
+router.get('/courses/:id', optionalAuth, limiters.lenient, asyncHandler(async (req, res) => {
+  if (!OBJECT_ID_RE.test(req.params.id)) {
+    throw new AppError(ErrorCodes.NOT_FOUND, 'Course not found', 404);
+  }
+  const course = await EduCourse.findOne({ _id: req.params.id, status: 'published' });
+  if (!course) throw new AppError(ErrorCodes.NOT_FOUND, 'Course not found', 404);
+
+  const [resources, enrollmentCount] = await Promise.all([
+    loadPublishedResourcesInOrder(course),
+    EduEnrollment.countDocuments({ courseId: course._id }),
+  ]);
+
+  let enrollment = null;
+  const userId = req.user ? currentUserId(req) : null;
+  if (userId) {
+    const doc = await EduEnrollment.findOne({ courseId: course._id, userId: String(userId) });
+    if (doc) enrollment = toPublicEnrollment(doc);
+  }
+
+  res.json({
+    ok: true,
+    course: {
+      ...toPublicCourse(course, { resourceCount: resources.length, enrollmentCount }),
+      resources,
+      enrollment,
+    },
+  });
+}));
+
+// POST /api/edu/courses/:id/enroll — idempotent enrollment.
+router.post('/courses/:id/enroll', auth, limiters.standard, asyncHandler(async (req, res) => {
+  if (!OBJECT_ID_RE.test(req.params.id)) {
+    throw new AppError(ErrorCodes.NOT_FOUND, 'Course not found', 404);
+  }
+  const course = await EduCourse.findOne({ _id: req.params.id, status: 'published' });
+  if (!course) throw new AppError(ErrorCodes.NOT_FOUND, 'Course not found', 404);
+
+  const userId = String(currentUserId(req));
+  let enrollment = await EduEnrollment.findOne({ courseId: course._id, userId });
+  if (enrollment) {
+    return res.json({ ok: true, enrollment: toPublicEnrollment(enrollment) });
+  }
+
+  enrollment = await EduEnrollment.create({
+    courseId: course._id,
+    userId,
+    recipientName: displayName(req.user),
+  });
+  res.status(201).json({ ok: true, enrollment: toPublicEnrollment(enrollment) });
+}));
+
+// POST /api/edu/courses/:id/progress — mark one resource complete. Completing
+// the final published resource completes the course and issues the
+// certificate (anchored on-chain best-effort).
+router.post('/courses/:id/progress', auth, limiters.standard, asyncHandler(async (req, res) => {
+  if (!OBJECT_ID_RE.test(req.params.id)) {
+    throw new AppError(ErrorCodes.NOT_FOUND, 'Course not found', 404);
+  }
+  const { error, value } = progressSchema.validate(req.body || {});
+  if (error) {
+    throw new AppError(ErrorCodes.INVALID_REQUEST_FORMAT, error.details[0].message, 400);
+  }
+
+  const course = await EduCourse.findOne({ _id: req.params.id, status: 'published' });
+  if (!course) throw new AppError(ErrorCodes.NOT_FOUND, 'Course not found', 404);
+
+  const userId = String(currentUserId(req));
+  const enrollment = await EduEnrollment.findOne({ courseId: course._id, userId });
+  if (!enrollment) {
+    throw new AppError(ErrorCodes.INSUFFICIENT_PERMISSIONS, 'Enroll in the course first', 403);
+  }
+
+  const published = await EduResource.find({
+    _id: { $in: course.resourceIds },
+    status: 'published',
+  }).select('_id').lean();
+  const effectiveIds = (course.resourceIds || []).map(String).filter((id) => (published || []).some((p) => String(p._id) === id));
+
+  if (!effectiveIds.includes(String(value.resourceId))) {
+    throw new AppError(ErrorCodes.INVALID_REQUEST_FORMAT, 'That resource is not part of this course', 400);
+  }
+
+  const completed = (enrollment.completedResourceIds || []).map(String);
+  if (!completed.includes(String(value.resourceId))) {
+    enrollment.completedResourceIds.push(value.resourceId);
+    completed.push(String(value.resourceId));
+  }
+
+  const allComplete = effectiveIds.length > 0 && effectiveIds.every((id) => completed.includes(id));
+  let certificateJustIssued = false;
+
+  if (allComplete && enrollment.status !== 'completed') {
+    const issuedAt = new Date();
+    const code = `MLC-EDU-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+    const recipientName = displayName(req.user);
+    enrollment.status = 'completed';
+    enrollment.completedAt = issuedAt;
+    enrollment.recipientName = recipientName;
+    enrollment.certificateCode = code;
+    enrollment.certificateIssuedAt = issuedAt;
+    enrollment.certificateChainStatus = 'pending';
+    enrollment.certificateChainError = '';
+    enrollment.certificateHash = certificateHashFor({
+      code,
+      courseId: course._id,
+      recipientId: userId,
+      recipientName,
+      courseTitle: course.title,
+      issuedAt,
+    });
+    await enrollment.save();
+    await anchorCertificate(enrollment);
+    certificateJustIssued = true;
+  } else {
+    await enrollment.save();
+  }
+
+  res.json({
+    ok: true,
+    enrollment: toPublicEnrollment(enrollment),
+    certificateIssued: certificateJustIssued,
+  });
+}));
+
+// DELETE /api/edu/courses/:id — author or admin soft-removes a course.
+router.delete('/courses/:id', auth, asyncHandler(async (req, res) => {
+  if (!OBJECT_ID_RE.test(req.params.id)) {
+    throw new AppError(ErrorCodes.NOT_FOUND, 'Course not found', 404);
+  }
+  const course = await EduCourse.findById(req.params.id);
+  if (!course || course.status === 'removed') {
+    throw new AppError(ErrorCodes.NOT_FOUND, 'Course not found', 404);
+  }
+  const userId = String(currentUserId(req));
+  const isAuthor = String(course.authorId) === userId;
+  const isAdmin = req.user?.role === 'admin' || req.user?.role === 'superadmin';
+  if (!isAuthor && !isAdmin) {
+    throw new AppError(ErrorCodes.INSUFFICIENT_PERMISSIONS, 'Only the author or an admin can remove this course', 403);
+  }
+  course.status = 'removed';
+  await course.save();
+  res.json({ ok: true });
 }));
 
 // GET /api/edu/:id — one resource's metadata.

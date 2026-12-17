@@ -33,9 +33,11 @@
  *     reading their product page either.
  *
  * Nothing here is invented for display purposes. No seeded listings, no
- * placeholder sellers, no synthetic ratings — and an optional field the seller
- * left blank stays blank in the response (empty string, empty array, or null)
- * instead of being filled with a plausible default. The detail view promises
+ * placeholder sellers — a rating comes only from the reviews collection
+ * (services/marketplaceRatings.js) and is omitted when nothing has been
+ * reviewed — and an optional field the seller left blank stays blank in the
+ * response (empty string, empty array, or null) instead of being filled with a
+ * plausible default. The detail view promises
  * the product as the seller stored it, and a made-up "New" condition or a
  * borrowed shop name would break that promise silently.
  */
@@ -54,6 +56,7 @@ const UserSettings = require('../models/UserSettings');
 const logger = require('../utils/logger');
 const { AppError, ErrorCodes, asyncHandler } = require('../utils/errorHandler');
 const { publishMarketEvent, toListingEvent } = require('../services/marketActivityFeed');
+const { ratingsForListings } = require('../services/marketplaceRatings');
 const { ACCOUNT_ADDRESS, ASSET_KINDS, isOwnedAsset, primaryMedia } = require('../utils/assetPaths');
 const {
   SERVICE_UNITS, SERVICE_SCHEDULING, SERVICE_LOCATIONS, SERVICE_RECURRENCE,
@@ -358,11 +361,12 @@ function assertOwned(owner, kind, paths, field) {
  * that has no shop data (a single fresh `create`, a unit test) still produce a
  * valid row.
  */
-function toPublicListing(doc, joined) {
+function toPublicListing(doc, joined, rating) {
   const shop = joined?.shop || null;
   const sellerProfile = joined?.seller || null;
   const listingKind = doc.kind === 'service' ? 'service' : 'product';
   const currentHash = listingContentHash(doc);
+  const reviewSummary = rating && rating.reviewCount > 0 ? rating : null;
   return {
     id: String(doc._id ?? doc.id),
     name: doc.title,
@@ -450,9 +454,10 @@ function toPublicListing(doc, joined) {
     // picture only: never email, phone, KYC state or balance.
     sellerProfile,
 
-    // No `rating`: there is no review model, route or on-chain record anywhere
-    // in the platform that would produce one, so any number here would be
-    // fabricated. The card omits the rating line when it is absent.
+    // Rating aggregate from MarketplaceReview, attached only when at least one
+    // review exists: with no reviews the fields are omitted entirely so the
+    // card never renders an invented star line.
+    ...(reviewSummary ? { rating: reviewSummary.rating, reviewCount: reviewSummary.reviewCount } : {}),
   };
 }
 
@@ -509,7 +514,7 @@ async function shopsAndSellers(docs) {
     const choice = visibility.get(String(account._id));
     if (choice !== undefined && choice !== 'public') continue;
     entry.seller = {
-      displayName: (account.username || account.name || '').trim() || null,
+      displayName: (account.username || '').trim() || null,
       avatarUrl: account.avatarUrl || null,
     };
   }
@@ -665,11 +670,16 @@ router.get('/', limiters.lenient, asyncHandler(async (req, res) => {
     MarketplaceListing.countDocuments({ ...kindBase, kind: kindClause('service') }),
   ]);
   const joined = await shopsAndSellers(listings);
+  const ratings = await ratingsForListings(listings.map((doc) => String(doc._id)));
   const kindCounts = { product: products, service: services };
 
   res.json({
     ok: true,
-    listings: listings.map((doc) => toPublicListing(doc, joined.get(String(doc.sellerUserId)))),
+    listings: listings.map((doc) => toPublicListing(
+      doc,
+      joined.get(String(doc.sellerUserId)),
+      ratings.get(String(doc._id))
+    )),
     pagination: { page, limit, total, pages: Math.ceil(total / limit) },
     categories: CATEGORIES,
     // So the sell form's dropdown is this response and not a client-side list.
@@ -693,9 +703,14 @@ router.get('/mine', auth, limiters.standard, asyncHandler(async (req, res) => {
     MarketplaceStore.findOne({ sellerUserId: userId }).lean().catch(() => null),
   ]);
   const joined = await shopsAndSellers(listings);
+  const ratings = await ratingsForListings(listings.map((doc) => String(doc._id)));
   res.json({
     ok: true,
-    listings: listings.map((doc) => toPublicListing(doc, joined.get(String(doc.sellerUserId)))),
+    listings: listings.map((doc) => toPublicListing(
+      doc,
+      joined.get(String(doc.sellerUserId)),
+      ratings.get(String(doc._id))
+    )),
     // So the seller's own page can show what buyers see, and tell "no shop
     // yet" apart from "shop saved".
     shop: shop ? toPublicShop(shop) : null,
@@ -741,6 +756,7 @@ router.get('/manage', auth, requireAdmin, requireCategory('marketplace'), limite
       MarketplaceListing.countDocuments(filter),
     ]);
     const joined = await shopsAndSellers(listings);
+    const ratings = await ratingsForListings(listings.map((doc) => String(doc._id)));
 
     // A per-status census of the whole catalog, not of this page. The window's
     // stat cards would otherwise report "3 paused" while showing a 50-row page
@@ -756,7 +772,11 @@ router.get('/manage', auth, requireAdmin, requireCategory('marketplace'), limite
     ]);
 
     const rows = listings.map((doc) => ({
-      ...toPublicListing(doc, joined.get(String(doc.sellerUserId))),
+      ...toPublicListing(
+        doc,
+        joined.get(String(doc.sellerUserId)),
+        ratings.get(String(doc._id))
+      ),
       // The storefront's buyers never see this; a moderator needs it to
       // look up the account behind a listing.
       sellerUserId: String(doc.sellerUserId ?? ''),
@@ -852,6 +872,7 @@ router.get('/store/:address', limiters.lenient, asyncHandler(async (req, res) =>
   // seller who paused everything still has a shop page, and it should still
   // say who runs it.
   const joined = await shopsAndSellers(shop ? [...docs, { sellerUserId: shop.sellerUserId }] : docs);
+  const ratings = await ratingsForListings(docs.map((doc) => String(doc._id)));
 
   res.json({
     ok: true,
@@ -861,7 +882,11 @@ router.get('/store/:address', limiters.lenient, asyncHandler(async (req, res) =>
     shop: shop ? toPublicShop(shop) : null,
     sellerAddress: address,
     seller: joined.get(String(shop?.sellerUserId ?? docs[0]?.sellerUserId ?? ''))?.seller ?? null,
-    listings: docs.map((doc) => toPublicListing(doc, joined.get(String(doc.sellerUserId)))),
+    listings: docs.map((doc) => toPublicListing(
+      doc,
+      joined.get(String(doc.sellerUserId)),
+      ratings.get(String(doc._id))
+    )),
     pagination: { page, limit, total, pages: Math.ceil(total / limit) },
     currency: { denom: 'stake', display: 'MALL', decimals: 6 },
   });
@@ -976,12 +1001,17 @@ router.get('/code/:code', limiters.lenient, asyncHandler(async (req, res) => {
       { 'chain.listingId': found.listing.sku }, { 'chain.sku': found.listing.sku }],
   }).lean();
   const joined = doc ? await shopsAndSellers([doc]) : null;
+  const ratings = doc ? await ratingsForListings([String(doc._id)]) : new Map();
 
   res.json({
     ok: true,
     code,
     chain: found.listing,
-    listing: doc ? toPublicListing(doc, joined.get(String(doc.sellerUserId))) : null,
+    listing: doc ? toPublicListing(
+      doc,
+      joined.get(String(doc.sellerUserId)),
+      ratings.get(String(doc._id))
+    ) : null,
   });
 }));
 
@@ -1073,9 +1103,14 @@ router.post('/:id/chain-code', auth, limiters.standard, asyncHandler(async (req,
   await listing.save();
 
   const shop = await MarketplaceStore.findOne({ sellerUserId: String(listing.sellerUserId) }).lean().catch(() => null);
+  const ratings = await ratingsForListings([String(listing._id)]);
   res.json({
     ok: true,
-    listing: toPublicListing(listing.toObject(), { shop }),
+    listing: toPublicListing(
+      listing.toObject(),
+      { shop },
+      ratings.get(String(listing._id))
+    ),
     verified: {
       on: 'node',
       state: record.state,
@@ -1093,7 +1128,15 @@ router.get('/:id', limiters.lenient, asyncHandler(async (req, res) => {
   const listing = await MarketplaceListing.findOne({ _id: req.params.id, status: 'active' }).lean();
   if (!listing) throw new AppError(ErrorCodes.NOT_FOUND, 'Listing not found', 404);
   const joined = await shopsAndSellers([listing]);
-  res.json({ ok: true, listing: toPublicListing(listing, joined.get(String(listing.sellerUserId))) });
+  const ratings = await ratingsForListings([String(listing._id)]);
+  res.json({
+    ok: true,
+    listing: toPublicListing(
+      listing,
+      joined.get(String(listing.sellerUserId)),
+      ratings.get(String(listing._id))
+    ),
+  });
 }));
 
 // POST /api/marketplace/catalog — list a product or offer a service.
@@ -1127,7 +1170,7 @@ router.post('/', auth, limiters.standard, asyncHandler(async (req, res) => {
   const isService = value.kind === 'service';
   const listing = await MarketplaceListing.create({
     sellerUserId: userId,
-    sellerName: req.user?.name || req.user?.username || '',
+    sellerName: String(req.user?.username || '').trim(),
     sellerAddress,
     kind: value.kind,
     title: value.title,
@@ -1249,7 +1292,15 @@ router.patch('/:id', auth, limiters.standard, asyncHandler(async (req, res) => {
   await listing.save();
 
   const shop = await MarketplaceStore.findOne({ sellerUserId: owner }).lean().catch(() => null);
-  res.json({ ok: true, listing: toPublicListing(listing.toObject(), { shop }) });
+  const ratings = await ratingsForListings([String(listing._id)]);
+  res.json({
+    ok: true,
+    listing: toPublicListing(
+      listing.toObject(),
+      { shop },
+      ratings.get(String(listing._id))
+    ),
+  });
 }));
 
 // DELETE /api/marketplace/catalog/:id — soft removal (status 'removed').

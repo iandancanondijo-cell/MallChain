@@ -45,6 +45,7 @@ const { appendAuditEvent } = require('../services/auditChainService');
 const logger = require('../utils/logger');
 const { respondDriverError } = require('../utils/respondFailure');
 const { privacyByAccount, isDiscoverable } = require('../utils/profileVisibility');
+const { usernameOf, usernameLabel } = require('../utils/publicIdentity');
 
 const ID_RE = /^[0-9a-fA-F]{24}$/;
 
@@ -509,6 +510,87 @@ router.post('/posts/:id/tip', auth, tipLimiter, async (req, res) => {
 });
 
 /**
+ * GET /api/community/posts/:id/tip-target — where to send an on-chain MLCNS
+ * tip for this post, and the memo that binds the transfer to it.
+ */
+router.get('/posts/:id/tip-target', auth, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!ID_RE.test(id)) return res.status(400).json({ error: 'Invalid post id' });
+
+    const post = await CommunityPost.findById(id).select('authorId removed status').lean();
+    if (!post || post.removed || (post.status || 'published') !== 'published') {
+      return res.status(404).json({ error: 'Post not found' });
+    }
+    if (await isBlockedPair(req.user._id, post.authorId)) {
+      return res.status(404).json({ error: 'Post not found' });
+    }
+
+    const target = await tips.tipTarget({
+      postId: id,
+      authorId: post.authorId,
+      tipperId: req.user._id,
+    });
+    res.json({ success: true, target });
+  } catch (error) {
+    if (respondDriverError(res, error)) return;
+    if (Number.isInteger(error?.status)) {
+      return res.status(error.status).json({ error: error.code || 'tip_failed', message: error.message });
+    }
+    logger.error('community', 'failed to resolve a tip target', error);
+    res.status(500).json({ error: 'Failed to prepare the tip' });
+  }
+});
+
+/**
+ * POST /api/community/posts/:id/tip-onchain — record a client-signed MLCNS
+ * transfer as a tip. Body: { txHash, amount, memo?, key? }.
+ *
+ * The money already moved on chain; the service proves that against the chain
+ * and writes the ledger row and the post's mirrored total.
+ */
+router.post('/posts/:id/tip-onchain', auth, tipLimiter, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!ID_RE.test(id)) return res.status(400).json({ error: 'Invalid post id' });
+
+    const post = await CommunityPost.findById(id).select('authorId removed status').lean();
+    if (!post || post.removed || (post.status || 'published') !== 'published') {
+      return res.status(404).json({ error: 'Post not found' });
+    }
+    if (await isBlockedPair(req.user._id, post.authorId)) {
+      return res.status(404).json({ error: 'Post not found' });
+    }
+
+    const result = await tips.tipOnchain({
+      postId: id,
+      authorId: post.authorId,
+      tipperId: req.user._id,
+      amount: req.body?.amount,
+      memo: req.body?.memo,
+      key: req.body?.key ?? req.body?.clientKey,
+      txHash: req.body?.txHash,
+    });
+    res.status(result.duplicate ? 200 : 201).json({
+      success: true,
+      id: String(id),
+      duplicate: result.duplicate,
+      amount: result.amount,
+      tipId: result.tipId,
+      txHash: result.txHash,
+      tips: result.tips,
+    });
+  } catch (error) {
+    if (respondDriverError(res, error)) return;
+    if (Number.isInteger(error?.status)) {
+      return res.status(error.status).json({ error: error.code || 'tip_failed', message: error.message });
+    }
+    logger.error('community', 'failed to record an on-chain tip', error);
+    res.status(500).json({ error: 'Failed to record the on-chain tip' });
+  }
+});
+
+/**
  * POST /api/community/posts/:id/repost — toggle a plain repost.
  *
  * The pointer row is what a follower sees in time order; the original's
@@ -746,8 +828,8 @@ router.get('/users/:id', auth, async (req, res) => {
     res.json({
       user: {
         id: String(user._id),
-        name: erased ? 'Deleted account' : (named && (user.username || user.name)) || 'Member',
-        username: erased || !named ? null : (user.username || null),
+        name: erased ? 'Deleted account' : named ? usernameLabel(user, 'Member') : 'Member',
+        username: erased || !named ? null : usernameOf(user),
         avatarUrl: erased || !named ? null : (user.avatarUrl || null),
         bio: erased || !named ? null : (user.bio || null),
         deleted: erased,
@@ -835,16 +917,16 @@ router.post('/users/:id/follow', auth, actionLimiter, async (req, res) => {
   }
 });
 
-/** A row with no name and no username is a wallet shell, not a person to show. */
+/** A row with no username is a wallet shell, not a person to show. */
 function hasIdentity(user) {
-  return Boolean(String(user.username || '').trim() || String(user.name || '').trim());
+  return Boolean(String(user.username || '').trim());
 }
 
 /**
  * GET /api/community/suggested — people to connect with.
  *
  * Ordered by follower count, which is the only signal this platform has that
- * is not an ad. Only accounts that chose a username or display name are
+ * is not an ad. Only accounts that chose a username are
  * suggested: an identity-less row would render as "Member", which reads as a
  * fabricated person. When the follow graph is empty (or only contains such
  * rows) it falls back to the most recent named accounts; if the viewer has
@@ -875,10 +957,7 @@ router.get('/suggested', auth, async (req, res) => {
       users = await User.find({
         _id: { $nin: exclude },
         erasedAt: null,
-        $or: [
-          { username: { $type: 'string', $ne: '' } },
-          { name: { $type: 'string', $ne: '' } },
-        ],
+        username: { $type: 'string', $nin: ['', null] },
       })
         .sort({ createdAt: -1 })
         .limit(12)
@@ -895,8 +974,8 @@ router.get('/suggested', auth, async (req, res) => {
         .slice(0, 12)
         .map((user) => ({
           id: String(user._id),
-          name: user.username || String(user.name).trim(),
-          username: user.username || null,
+          name: usernameLabel(user, 'Member'),
+          username: usernameOf(user),
           avatarUrl: user.avatarUrl || null,
           bio: user.bio || null,
           followers: counts.get(String(user._id)) || 0,
@@ -936,7 +1015,7 @@ router.get('/search', auth, async (req, res) => {
 
     const pattern = new RegExp(escapeRegex(raw), 'i');
     const blocked = await blockedIdsFor(req.user._id);
-    const userFilter = { erasedAt: null, $or: [{ username: pattern }, { name: pattern }] };
+    const userFilter = { erasedAt: null, username: pattern };
     if (blocked.length) userFilter._id = { $nin: blocked };
     const [posts, matches] = await Promise.all([
       feed.listPosts({ q: raw, viewerId: req.user._id, limit: 25 }),
@@ -954,8 +1033,8 @@ router.get('/search', auth, async (req, res) => {
         .filter((user) => isDiscoverable(privacy, user._id))
         .map((user) => ({
           id: String(user._id),
-          name: (user.username || user.name) || 'Member',
-          username: user.username || null,
+          name: usernameLabel(user, 'Member'),
+          username: usernameOf(user),
           avatarUrl: user.avatarUrl || null,
           bio: user.bio || null,
         })),
@@ -1000,8 +1079,8 @@ router.get('/notifications', auth, async (req, res) => {
           read: Boolean(event.readAt),
           actor: {
             id: actorId,
-            name: erased ? 'Deleted account' : (named && (actor.username || actor.name)) || 'Member',
-            username: erased || !named ? null : (actor.username || null),
+            name: erased ? 'Deleted account' : named ? usernameLabel(actor, 'Member') : 'Member',
+            username: erased || !named ? null : usernameOf(actor),
             avatarUrl: erased || !named ? null : (actor.avatarUrl || null),
           },
           postId: event.postId ? String(event.postId) : null,
@@ -1138,8 +1217,8 @@ router.get('/me/balance-sharing', auth, async (req, res) => {
       enabled: Boolean(settings?.privacy?.showBalance),
       connections: users.map((user) => ({
         id: String(user._id),
-        name: user.username || user.name || 'Member',
-        username: user.username || null,
+        name: usernameLabel(user, 'Member'),
+        username: usernameOf(user),
         avatarUrl: user.avatarUrl || null,
         hidden: hidden.has(String(user._id)),
       })),
@@ -1236,8 +1315,8 @@ router.get('/blocks', auth, async (req, res) => {
           if (!user) return null;
           return {
             id: String(row.blockedId),
-            name: user.erasedAt ? 'Deleted account' : (user.username || user.name || 'Member'),
-            username: user.erasedAt ? null : (user.username || null),
+            name: user.erasedAt ? 'Deleted account' : usernameLabel(user, 'Member'),
+            username: user.erasedAt ? null : usernameOf(user),
             avatarUrl: user.erasedAt ? null : (user.avatarUrl || null),
             blockedAt: row.createdAt,
           };

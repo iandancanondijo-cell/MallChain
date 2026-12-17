@@ -2,6 +2,7 @@ import { useEffect, useState, useRef } from 'react';
 import { store } from '../../store/store';
 import { useStoreVersion, toast } from '../../components/ui';
 import { eduApi, type EduResource, type EduCategory, type EduVerifyResponse, type RewardRates } from '../../services/eduApi';
+import EduCourses from './EduCourses';
 
 const CHAIN_LABEL: Record<EduResource['chain']['status'], string> = {
   registered: '⛓ Anchored on-chain',
@@ -36,6 +37,7 @@ export default function Edu() {
   const st = store.state;
 
   const [resources, setResources] = useState<EduResource[]>([]);
+  const [tab, setTab] = useState<'resources' | 'courses'>('resources');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<EduCategory | ''>('');
@@ -161,6 +163,26 @@ export default function Edu() {
         <h1 className="text-gradient">EDU</h1>
         <span className="sub">Educational resources posted by the community — guides, decks, and short explainers anyone can download</span>
       </div>
+
+      <div className="row" style={{ gap: 8, marginBottom: 16 }}>
+        <button
+          className={tab === 'resources' ? 'btn btn-primary btn-sm' : 'btn btn-ghost btn-sm'}
+          onClick={() => setTab('resources')}
+        >
+          Resources
+        </button>
+        <button
+          className={tab === 'courses' ? 'btn btn-primary btn-sm' : 'btn btn-ghost btn-sm'}
+          onClick={() => setTab('courses')}
+        >
+          Courses
+        </button>
+      </div>
+
+      {tab === 'courses' ? (
+        <EduCourses />
+      ) : (
+        <>
 
       <div className="row" style={{ gap: 12, marginBottom: 16, flexWrap: 'wrap' }}>
         <select
@@ -361,6 +383,8 @@ export default function Edu() {
             );
           })}
         </div>
+      )}
+        </>
       )}
     </div>
   );

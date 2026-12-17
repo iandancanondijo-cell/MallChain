@@ -102,6 +102,22 @@ export function ContactCard({ data }: { data: SettingsData }) {
       : `WhatsApp is ${stored ? 'on' : 'off'} on your account.`);
   };
 
+  const setPayByPhone = async (on: boolean) => {
+    setBusy(true);
+    const res = await settingsApi.updateContact({ phonePaymentsEnabled: on });
+    if (!res.ok) {
+      setBusy(false);
+      toast(res.error || 'Failed to update pay-by-phone setting', false);
+      return;
+    }
+    const fresh = await refresh();
+    setBusy(false);
+    const stored = fresh.ok ? Boolean(fresh.data?.phonePaymentsEnabled) : on;
+    toast(stored === on
+      ? (on ? 'Pay-by-phone enabled' : 'Pay-by-phone turned off')
+      : `Pay-by-phone is ${stored ? 'on' : 'off'} on your account.`);
+  };
+
   return (
     <Card
       title="Contact number"
@@ -190,6 +206,29 @@ export function ContactCard({ data }: { data: SettingsData }) {
         </div>
       ) : (
         <p className="ps-note" style={{ marginTop: 0 }}>Verify the number above first — WhatsApp is delivered to the verified number only.</p>
+      )}
+
+      <div className="ps-sub">Pay by phone number</div>
+      {verified ? (
+        <div className="row" style={{ gap: 10, alignItems: 'center' }}>
+          <label className="switch">
+            <input
+              type="checkbox"
+              aria-label="Allow payments by phone number"
+              checked={Boolean(contact?.phonePaymentsEnabled)}
+              disabled={busy}
+              onChange={(e) => void setPayByPhone(e.target.checked)}
+            />
+            <span className="track" /><span className="knob" />
+          </label>
+          <span className="ps-note" style={{ marginTop: 0 }}>
+            {contact?.phonePaymentsEnabled
+              ? 'On — other Mallchain users can look up this number to send you funds.'
+              : 'Off — your number is not discoverable for payments.'}
+          </span>
+        </div>
+      ) : (
+        <p className="ps-note" style={{ marginTop: 0 }}>Verify the number above first — only verified numbers can accept pay-by-phone lookups.</p>
       )}
     </Card>
   );

@@ -110,7 +110,7 @@ export function AddressIdentity({ address, label, size = 20, showAddress = true 
   // Own address: the account's picture is already mirrored in the store from
   // /api/auth/me, so this row is right on first paint instead of a frame later.
   const displayName = isOwn
-    ? (store.state.user.name || store.state.user.email || null)
+    ? (store.state.user.username || null)
     : (identity?.displayName ?? null);
   const avatarUrl = isOwn ? store.state.user.avatarUrl : (identity?.avatarUrl ?? null);
 

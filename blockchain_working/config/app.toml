@@ -157,10 +157,11 @@ enabled-unsafe-cors = false
 [grpc]
 
 # Enable defines if the gRPC server should be enabled.
-enable = false
+enable = true
 
 # Address defines the gRPC server address to bind to.
-address = "localhost:9090"
+# 9099, not 9090: 9090 is occupied and enabling gRPC there kills REST on :1317.
+address = "localhost:9099"
 
 # MaxRecvMsgSize defines the max message size in bytes the server can receive.
 # The default value is 10MB.

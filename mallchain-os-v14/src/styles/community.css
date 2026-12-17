@@ -431,6 +431,24 @@ button.cm-poll-option:hover { border-color: var(--section-accent); background: v
 }
 .cm-tip-head strong { color: var(--txt-1); font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cm-tip-balance { margin-left: auto; color: var(--txt-3); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cm-tip-rails { display: inline-flex; gap: 4px; padding: 3px; border: 1px solid var(--border); border-radius: var(--radius-full); background: var(--surface-0); align-self: flex-start; }
+.cm-tip-rail {
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--txt-3);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background var(--duration-fast) var(--ease), color var(--duration-fast) var(--ease);
+}
+.cm-tip-rail:hover { color: var(--gold); }
+.cm-tip-rail.active { background: rgba(178, 106, 5, 0.14); color: var(--gold); }
+.cm-tip-rail:focus-visible { outline: 2px solid var(--gold); outline-offset: 1px; }
+.cm-tip-hint { margin: 0; color: var(--txt-3); font-size: 12px; line-height: 1.45; }
 .cm-tip-amounts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .cm-tip-preset {
   min-width: 44px;

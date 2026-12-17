@@ -156,4 +156,51 @@ describe('notifications routes', () => {
     await request(app).post('/api/notifications/send').send({ title: 'T', message: 'B' });
     expect(dispatchNotification).toHaveBeenLastCalledWith('user1', 'system', expect.anything());
   });
+
+  test('GET /providers reports each channel from its real Brevo configuration', async () => {
+    const saved = {
+      key: process.env.BREVO_API_KEY,
+      from: process.env.BREVO_FROM_EMAIL,
+      sms: process.env.BREVO_SMS_SENDER,
+      wa: process.env.BREVO_WHATSAPP_SENDER,
+    };
+    process.env.BREVO_API_KEY = 'k';
+    process.env.BREVO_FROM_EMAIL = 'noreply@example.test';
+    process.env.BREVO_SMS_SENDER = 'Mallchain';
+    delete process.env.BREVO_WHATSAPP_SENDER;
+    try {
+      const res = await request(app).get('/api/notifications/providers');
+      expect(res.status).toBe(200);
+      expect(res.body.email).toEqual({ provider: 'brevo', configured: true });
+      expect(res.body.sms).toEqual({ provider: 'brevo', configured: true });
+      expect(res.body.whatsapp).toEqual({ provider: 'brevo', configured: false });
+      expect(res.body.push).toEqual({ provider: 'not_configured', configured: false });
+    } finally {
+      if (saved.key === undefined) delete process.env.BREVO_API_KEY; else process.env.BREVO_API_KEY = saved.key;
+      if (saved.from === undefined) delete process.env.BREVO_FROM_EMAIL; else process.env.BREVO_FROM_EMAIL = saved.from;
+      if (saved.sms === undefined) delete process.env.BREVO_SMS_SENDER; else process.env.BREVO_SMS_SENDER = saved.sms;
+      if (saved.wa === undefined) delete process.env.BREVO_WHATSAPP_SENDER; else process.env.BREVO_WHATSAPP_SENDER = saved.wa;
+    }
+  });
+
+  test('POST /test returns the per-channel results shape the client expects', async () => {
+    dispatchNotification.mockResolvedValue({
+      success: true,
+      notificationId: 'n10',
+      channels: { email: true, sms: false, whatsapp: false, inApp: true },
+      deliveryStatus: { email: 'sent', sms: 'skipped', whatsapp: 'skipped' },
+    });
+
+    const res = await request(app).post('/api/notifications/test').send({});
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.results).toEqual({
+      email: { success: true },
+      sms: { success: false },
+      whatsapp: { success: false },
+      inApp: { success: true },
+    });
+    expect(res.body.notificationId).toBe('n10');
+  });
 });

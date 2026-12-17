@@ -297,7 +297,13 @@ export default function Contracts() {
       setCallError(null);
       setCallResult(null);
       try {
-        const res = await queryContract(active.address, { [action]: args.value });
+        const readArgs = args.value as Record<string, unknown>;
+        // `balance` and `owner` are answered by the x/wasm module itself; the
+        // backend defaults any other body to the wasm_query entry point.
+        const query = action === 'balance' || action === 'owner'
+          ? { ...readArgs, query: action }
+          : { [action]: args.value };
+        const res = await queryContract(active.address, query);
         setCallResult(JSON.stringify(res.data ?? res.raw, null, 2));
       } catch (e) {
         setCallError(e instanceof Error ? e.message : String(e));

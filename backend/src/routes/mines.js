@@ -30,6 +30,7 @@ const { privacyByAccount, isDiscoverable, isActivityShown } = require('../utils/
 const fs = require('fs');
 const path = require('path');
 const { respondFailure } = require('../utils/respondFailure');
+const { notify } = require('../services/notify');
 
 const SUBMISSION_CREATE_FIELDS = ['campaign_id', 'title', 'task_type', 'description', 'proof_url'];
 const SUBMISSION_UPDATE_FIELDS = ['title', 'task_type', 'description', 'proof_url'];
@@ -40,6 +41,14 @@ const SUBMISSION_UPDATE_FIELDS = ['title', 'task_type', 'description', 'proof_ur
 // submission already in the set — otherwise a second approval (or a late
 // reviewer vote landing after an admin approval) pays the same task twice.
 const TERMINAL_STATUSES = ['auto_approved', 'approved', 'rejected'];
+
+// One appeal per rejection, filed by the miner inside this window. Filing
+// reopens the row to the admin queue (assignment_status 'admin_review' so the
+// reviewer sweep leaves it alone); the next admin decision resolves it.
+const APPEAL_WINDOW_DAYS = Number(process.env.MINES_APPEAL_WINDOW_DAYS || 7);
+const APPEAL_WINDOW_MS = APPEAL_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+const APPEAL_REASON_MIN = 10;
+const APPEAL_REASON_MAX = 500;
 
 /**
  * Validates and normalizes an incoming `proof_url` for storage. Same rules on
@@ -386,9 +395,9 @@ router.get('/campaigns/:id/task', minesAuth, async (req, res) => {
         updated_at: campaign.updated_at || null,
       },
       owner: {
-        // Username or profile name only — an email local-part on a
-        // participant-facing endpoint is a PII leak, see /leaderboard above.
-        display_name: creator?.username || creator?.name || null,
+        // Username only — the legal name and email are never published on a
+        // participant-facing endpoint.
+        display_name: String(creator?.username || '').trim() || null,
         banned: creator?.banned === true,
       },
       reward: {
@@ -828,14 +837,16 @@ router.post('/campaigns/create', minesAuth, requireVerifiedTx, async (req, res) 
     let campaign;
     try {
       await session.withTransaction(async () => {
-        // Atomic balance check + deduct — same pattern as /balance/deduct below.
+        // Campaigns spend purchased Mallpoints only — points earned from tasks
+        // are reserved for conversion to Mallcoin. The atomic guard on
+        // mlpts_purchased_balance enforces that without a read-then-write race.
         const user = await User.findOneAndUpdate(
-          { _id: req.userId, mlpts_balance: { $gte: budget } },
-          { $inc: { mlpts_balance: -budget } },
+          { _id: req.userId, mlpts_purchased_balance: { $gte: budget } },
+          { $inc: { mlpts_balance: -budget, mlpts_purchased_balance: -budget } },
           { session, new: true }
         );
         if (!user) {
-          throw new Error('insufficient Mallpoints balance to fund this campaign');
+          throw new Error('insufficient purchased Mallpoints — campaigns can be funded only with purchased Mallpoints (earned Mallpoints convert to Mallcoin instead)');
         }
 
         const created = await Campaign.create([{
@@ -867,6 +878,7 @@ router.post('/campaigns/create', minesAuth, requireVerifiedTx, async (req, res) 
         await syncMallPointAccount(User.decryptUserPii(user).walletAddress, -budget, session, {
           userId: req.userId,
           flow: 'mines_campaign_create',
+          bucket: 'purchased',
         });
       });
     } finally {
@@ -875,7 +887,7 @@ router.post('/campaigns/create', minesAuth, requireVerifiedTx, async (req, res) 
 
     res.json(ok(campaign));
   } catch (e) {
-    if (e.message === 'insufficient Mallpoints balance to fund this campaign') {
+    if (e.message === 'insufficient purchased Mallpoints — campaigns can be funded only with purchased Mallpoints (earned Mallpoints convert to Mallcoin instead)') {
       return badRequest(res, e.message);
     }
     respondFailure(res, e, fail, { operation: 'campaign_create', userId: req.userId });
@@ -912,6 +924,7 @@ router.get('/profile/me', minesAuth, async (req, res) => {
        role: u.role,
        creator_level: u.creator_level,
        mlpts_balance: u.mlpts_balance || 0,
+       mlpts_purchased_balance: Math.min(u.mlpts_balance || 0, u.mlpts_purchased_balance || 0),
        mallcoin_balance: u.mallcoin_balance || 0,
        streak_count: u.streak_count || 0,
        tasks_completed: u.tasks_completed || 0,
@@ -1031,14 +1044,26 @@ async function hydrateParticipation(submissions) {
       no_weight: Number(s.votes_no_weight) || 0,
     };
     const deadline = s.voting_deadline ? new Date(s.voting_deadline) : null;
+    const rejectedAt = s.completed_at || s.updated_at || s.created_at;
+    const appealDeadline = s.status === 'rejected' && rejectedAt
+      ? new Date(new Date(rejectedAt).getTime() + APPEAL_WINDOW_MS)
+      : null;
+    const appealable = Boolean(
+      appealDeadline
+      && !Number.isNaN(appealDeadline.getTime())
+      && !s.appeal
+      && appealDeadline > new Date()
+    );
     const hydrated = {
       ...s,
       campaign_title: c?.title || s.title || null,
-      publisher: creator?.username || creator?.name || null,
+      publisher: String(creator?.username || '').trim() || null,
       campaign_status: c?.status || null,
       rate_per_task: c?.rate_per_task ?? s.reward_amount ?? null,
       votes,
       voting_deadline: deadline && Number.isFinite(deadline.getTime()) ? deadline.toISOString() : null,
+      can_appeal: appealable,
+      appeal_deadline: appealDeadline && Number.isFinite(appealDeadline.getTime()) ? appealDeadline.toISOString() : null,
     };
     return { ...hydrated, phase: participationPhase(hydrated) };
   });
@@ -2160,6 +2185,65 @@ router.put('/submissions/:id', minesAuth, async (req, res) => {
   } catch (e) { res.status(400).json(fail(e)); }
 });
 
+router.post('/submissions/:id/appeal', minesAuth, async (req, res) => {
+  try {
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+    if (reason.length < APPEAL_REASON_MIN) {
+      return badRequest(res, `Explain why the rejection should be reconsidered (at least ${APPEAL_REASON_MIN} characters)`);
+    }
+    if (reason.length > APPEAL_REASON_MAX) {
+      return badRequest(res, `Appeal reason must be under ${APPEAL_REASON_MAX} characters`);
+    }
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return badRequest(res, 'submission not found', 404);
+    }
+
+    const sub = await TaskSubmission.findOne({ _id: req.params.id, miner_id: req.userId }).lean();
+    if (!sub) return res.status(404).json(fail('submission not found'));
+    if (sub.status !== 'rejected') {
+      return badRequest(res, `only rejected submissions can be appealed — this one is ${sub.status}`, 409);
+    }
+    if (sub.appeal) {
+      return badRequest(res, 'this submission has already been appealed — one appeal is allowed per rejection', 409);
+    }
+    const rejectedAt = new Date(sub.completed_at || sub.updated_at || sub.created_at || Date.now());
+    if (Number.isNaN(rejectedAt.getTime()) || rejectedAt.getTime() + APPEAL_WINDOW_MS < Date.now()) {
+      return badRequest(res, `the ${APPEAL_WINDOW_DAYS}-day appeal window for this rejection has closed`, 409);
+    }
+
+    // Reopen to the admin queue, not the reviewer pool: assignment_status
+    // 'admin_review' is skipped by assignPendingTasks() and by checkAndResolve(),
+    // so this second look is handled by an admin through the existing
+    // approve/reject routes (which resolve the appeal field on decision).
+    const updated = await TaskSubmission.findOneAndUpdate(
+      { _id: req.params.id, miner_id: req.userId, status: 'rejected', appeal: null },
+      { $set: {
+        status: 'manual_review',
+        assignment_status: 'admin_review',
+        appeal: {
+          status: 'open',
+          reason,
+          requestedAt: new Date(),
+          reviewedAt: null,
+          reviewedBy: null,
+          decisionNote: null,
+        },
+      } },
+      { new: true }
+    ).lean();
+    if (!updated) {
+      return badRequest(res, 'this submission is no longer eligible for an appeal', 409);
+    }
+
+    notify(req.userId, {
+      kind: 'mines',
+      title: 'Appeal submitted',
+      body: `Your appeal is in the admin review queue. Decision: ${sub.rejection_note || 'rejected submission'}`,
+    });
+    res.json(ok(updated));
+  } catch (e) { respondFailure(res, e, fail); }
+});
+
 router.get('/submissions/pending', requireAdmin, async (_req, res) => {
   try {
     const rows = await TaskSubmission.find({ status: 'manual_review' }).sort({ created_at: -1 }).limit(50).lean();
@@ -2206,6 +2290,14 @@ router.post('/submissions/:id/approve', requireAdmin, idempotency({ required: tr
     const session = await mongoose.startSession();
     let updated;
     let exhaustedCampaign = null;
+    const appealOverturned = sub.appeal && sub.appeal.status === 'open'
+      ? {
+          'appeal.status': 'overturned',
+          'appeal.reviewedAt': new Date(),
+          'appeal.reviewedBy': req.user?._id || req.user?.id || null,
+          'appeal.decisionNote': 'Submission approved on appeal',
+        }
+      : {};
     try {
       await session.withTransaction(async () => {
         // Atomic claim: the status filter is part of the update itself, so two
@@ -2220,6 +2312,7 @@ router.post('/submissions/:id/approve', requireAdmin, idempotency({ required: tr
             assignment_status: 'approved',
             completed_at: new Date().toISOString(),
             reward_amount: finalReward,
+            ...appealOverturned,
           } },
           { new: true, session }
         ).lean();
@@ -2313,7 +2406,7 @@ router.post('/submissions/:id/approve', requireAdmin, idempotency({ required: tr
 router.post('/submissions/:id/reject', requireAdmin, async (req, res) => {
   try {
     const { note } = req.body || {};
-    const existing = await TaskSubmission.findById(req.params.id).select('status').lean();
+    const existing = await TaskSubmission.findById(req.params.id).select('status appeal').lean();
     if (!existing) return res.status(404).json(fail('submission not found'));
     if (TERMINAL_STATUSES.includes(existing.status)) {
       return badRequest(res, `submission is already ${existing.status} — nothing to reject`, 409);
@@ -2328,9 +2421,17 @@ router.post('/submissions/:id/reject', requireAdmin, async (req, res) => {
     //    'assigned'/'voting', the next reviewer vote reached
     //    minesReviewService.checkAndResolve() -> settle(), which flipped the
     //    rejected row to 'auto_approved' and paid a task an admin had refused.
+    const appealUpheld = existing.appeal && existing.appeal.status === 'open'
+      ? {
+          'appeal.status': 'upheld',
+          'appeal.reviewedAt': new Date(),
+          'appeal.reviewedBy': req.user?._id || req.user?.id || null,
+          'appeal.decisionNote': note || 'Rejection upheld after appeal',
+        }
+      : {};
     const row = await TaskSubmission.findOneAndUpdate(
       { _id: req.params.id, status: { $nin: TERMINAL_STATUSES } },
-      { $set: { status: 'rejected', assignment_status: 'rejected', rejection_note: note || null } },
+      { $set: { status: 'rejected', assignment_status: 'rejected', rejection_note: note || null, ...appealUpheld } },
       { new: true }
     ).lean();
     if (!row) return badRequest(res, 'submission is already settled — nothing to reject', 409);
@@ -2401,9 +2502,18 @@ router.post('/balance/deduct', idempotency({ required: true }), requireAdmin, as
       if (!userId) throw new Error('userId required');
       if (!mongoose.Types.ObjectId.isValid(userId)) throw new Error('invalid userId format');
       
-      // C5: Atomic balance check and deduct
+      // C5: Atomic earned-balance check and deduct — purchased points are for
+      // campaign funding and are never admin-deducted as if they were earned.
       const result = await User.findOneAndUpdate(
-        { _id: userId, mlpts_balance: { $gte: amount } },
+        {
+          _id: userId,
+          $expr: {
+            $gte: [
+              { $subtract: [{ $ifNull: ['$mlpts_balance', 0] }, { $ifNull: ['$mlpts_purchased_balance', 0] }] },
+              amount,
+            ],
+          },
+        },
         { $inc: { mlpts_balance: -amount } },
         { session, new: true }
       );

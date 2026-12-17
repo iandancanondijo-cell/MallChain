@@ -293,6 +293,9 @@ jest.mock('../models/user', () => {
       const field = Object.keys(cond)[0];
       return cond[field] instanceof RegExp ? cond[field].test(user[field] || '') : false;
     })) return false;
+    for (const [key, value] of Object.entries(filter)) {
+      if (value instanceof RegExp && !value.test(user[key] || '')) return false;
+    }
     return true;
   }
   return {

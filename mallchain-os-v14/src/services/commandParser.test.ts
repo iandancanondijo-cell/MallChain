@@ -5,6 +5,7 @@ import { WASM_TX_UNAVAILABLE_REASON } from './wasmTx';
 const ADDR = 'mall1qv9pzxqlyckngw6zf9g9whn9d3eh4qvg6yv336';
 const OTHER = 'mall1qvdrzjzlw6x6fw7jayqpwtj9t3ec4gdchnnmtc';
 const VAL = 'mallvaloper1qvdrzjzlw6x6fw7jayqpwtj9t3ec4gdchnnmtc';
+const VAL2 = 'mallvaloper1qy2secondvalidatoraddressxxxxxxxx';
 const FROM = 'mall1senderaddressxxxxxxxxxxxxxxxxxxxxxx';
 
 function ok(input: string, from = ''): ParsedCommand {
@@ -105,6 +106,21 @@ describe('staking and delegation', () => {
   test('undelegate and unbond both map to undelegate', () => {
     expect(ok(`undelegate 50 stake from ${VAL}`).intent.kind).toBe('undelegate');
     expect(ok(`unbond 50 stake from ${VAL}`).intent.kind).toBe('undelegate');
+  });
+
+  test('redelegate moves stake between two different validators', () => {
+    const c = ok(`redelegate 50 stake from ${VAL} to ${VAL2}`);
+    expect(c.intent).toEqual({
+      kind: 'redelegate',
+      validatorSrcAddress: VAL,
+      validatorDstAddress: VAL2,
+      amount: '50',
+      denom: 'stake',
+    });
+    expect(c.risk).toBe('funds');
+    expect(c.builder).toBe('stakingDelegateTx.redelegate');
+    expect(bad(`redelegate 50 stake from ${VAL} to ${VAL}`).error).toContain('different');
+    expect(bad('redelegate 50 stake').hint).toContain('redelegate 50 stake from');
   });
 
   test('a validator address must be mallvaloper1, not mall1', () => {
@@ -253,6 +269,7 @@ describe('refusal is the default', () => {
   test('only a balance read runs without the recovery phrase', () => {
     const signing = [
       `send 1 MALL to ${ADDR}`, 'stake 1 MALL', 'unstake s1', `delegate 1 stake to ${VAL}`,
+      `redelegate 1 stake from ${VAL} to ${VAL2}`,
       'vote yes on proposal 1', 'propose "A title" : A long enough summary deposit 1 stake',
       'swap 1 stake for umall in pool 1 min 1 umall', `escrow 1 stake with ${ADDR} for "work"`,
       'release e1', 'dispute e1',

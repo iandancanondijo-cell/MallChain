@@ -147,14 +147,14 @@ describe('Task Assignment Routes', () => {
   });
 
   describe('POST /tasks/:id/assign', () => {
-    test('requires exactly 6 validators', async () => {
+    test('requires between 1 and the ceiling of validators', async () => {
       const res = await request(app)
         .post('/api/task-assignment/tasks/task-1/assign')
         .set(authHeader())
-        .send({ validator_ids: ['v1', 'v2'] });
+        .send({ validator_ids: [] });
 
       expect(res.status).toBe(400);
-      expect(res.body.error).toMatch(/6 validators/);
+      expect(res.body.error).toMatch(/between 1 and/);
     });
 
     test('assigns validators successfully', async () => {

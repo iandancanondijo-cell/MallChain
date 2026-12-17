@@ -73,7 +73,7 @@ export default function Performance() {
             {series.length === 0 ? (
               <div className="tiny" style={{ padding: 16 }}>{loading ? 'Loading…' : 'No transactions in this period yet'}</div>
             ) : (
-              <LineChart data={series.map((p) => p.cumulativeNet)} height={180} />
+              <LineChart data={series.map((p) => toCoins(p.cumulativeNet))} height={180} formatValue={fmtNum} />
             )}
           </div>
 

@@ -69,6 +69,7 @@ function applyAuthUser(u?: AuthUser | null) {
   store.state.user.id = u.id || '';
   store.state.user.email = u.email || '';
   store.state.user.name = name;
+  store.state.user.username = u.username || null;
   store.state.user.avatarInitial = name[0]?.toUpperCase() || 'C';
   store.state.user.avatarUrl = u.avatarUrl || null;
   store.state.user.role = u.role || 'user';

@@ -156,8 +156,8 @@ function readSpec(body, { partial = false } = {}) {
 async function namesFor(ids) {
   const unique = [...new Set(ids.map(String))];
   if (!unique.length) return new Map();
-  const users = await User.find({ _id: { $in: unique } }).select('_id username name').lean();
-  return new Map(users.map((u) => [String(u._id), u.username || u.name || 'A Mallchain member']));
+  const users = await User.find({ _id: { $in: unique } }).select('_id username').lean();
+  return new Map(users.map((u) => [String(u._id), String(u.username || '').trim() || 'A Mallchain member']));
 }
 
 function openingView(doc, name, extra = {}) {

@@ -37,6 +37,16 @@ var spinWasm []byte
 //go:embed testdata/noalloc.wasm
 var noAllocateWasm []byte
 
+// hogWasm calls memory.grow for 256 MiB and then writes past the end of the
+// memory it is left with. greedyWasm asks for more than the cap in its memory
+// declaration instead. See testdata/hog.wat and testdata/greedy.wat.
+//
+//go:embed testdata/hog.wasm
+var hogWasm []byte
+
+//go:embed testdata/greedy.wasm
+var greedyWasm []byte
+
 func TestWasmVMHostStorageRoundTrip(t *testing.T) {
 	k, ctx := newWasmTestKeeper(t)
 	sender := "cosmos1wdjkuer9wf0kzerywfjhxu6lta047h6lta047h6ltukxm685"
@@ -97,6 +107,35 @@ func TestWasmVMRejectsMissingAllocate(t *testing.T) {
 	require.Contains(t, err.Error(), "allocate")
 }
 
+// TestWasmVMLimitsContractMemory is the reason MaxWasmMemoryPages is passed to
+// wazero instead of only documented: memory.grow is an instruction, not a
+// function call, so the per-call gas meter cannot see it, and a contract that
+// grows without bound costs nothing extra to write. The cap has to hold in both
+// directions — at deployment, and against growth during a call.
+func TestWasmVMLimitsContractMemory(t *testing.T) {
+	k, ctx := newWasmTestKeeper(t)
+	sender := "cosmos1wdjkuer9wf0kzerywfjhxu6lta047h6lta047h6ltukxm685"
+
+	// Declaring a minimum above the ceiling stops the contract from ever coming
+	// into existence.
+	codeID, err := k.StoreCode(ctx, greedyWasm)
+	require.NoError(t, err)
+	_, err = k.InstantiateContract(ctx, sender, codeID, "greedy", []byte("{}"))
+	require.Error(t, err, "a module over MaxWasmMemoryPages must not instantiate")
+
+	// Growing into it at run time is refused the same way, and the refusal is
+	// observable rather than silent: memory.grow returns -1, the module stays on
+	// the page it started with, and the write that would have needed 38 MiB traps.
+	// If the growth had been allowed, the same call would succeed.
+	codeID, err = k.StoreCode(ctx, hogWasm)
+	require.NoError(t, err)
+	addr, err := k.InstantiateContract(ctx, sender, codeID, "hog", []byte("{}"))
+	require.NoError(t, err)
+
+	_, err = k.ExecuteContract(ctx, sender, addr, []byte(`{"action":"wasm_execute"}`))
+	require.Error(t, err, "the out-of-bounds store is what proves the growth was refused")
+}
+
 // memoryModule encodes `(module (memory <pages>))` by hand: magic + version,
 // then the memory section (id 5) with one entry, limit flags 0 (no maximum)
 // and the page count as uleb128. The precompiled testdata fixtures all declare
@@ -115,14 +154,14 @@ func memoryModule(pages uint32) []byte {
 	return append([]byte{0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00}, section...)
 }
 
-// TestWasmVMMemoryCapIsEnforced guards the runtime's linear-memory ceiling.
-// wazero's own default is 4GB per instance and `memory.grow` is not a function
-// call, so neither the per-call gas meter nor the timeout reliably stops a
-// contract from allocating it — the cap has to be set on the runtime config.
+// TestWasmVMMemoryCapIsEnforced pins the decode-time failure message for an
+// oversized memory declaration: wazero's own default is 4 GiB per instance and
+// memory.grow is not a function call, so the cap has to be set on the runtime
+// config and must reject a module before any entry point runs.
 func TestWasmVMMemoryCapIsEnforced(t *testing.T) {
 	sender := "cosmos1wdjkuer9wf0kzerywfjhxu6lta047h6lta047h6ltukxm685"
 
-	// 2000 pages = 128MB, above MaxWasmMemoryPages (64MB).
+	// 2000 pages = 128 MiB, above MaxWasmMemoryPages (32 MiB / 512 pages).
 	k, ctx := newWasmTestKeeper(t)
 	codeID, err := k.StoreCode(ctx, memoryModule(2000))
 	require.NoError(t, err)

@@ -45,8 +45,11 @@ func (m *MsgSubmitProposal) ValidateBasic() error {
 	if m.Summary == "" {
 		return errorsmod.Wrap(ErrInvalidProposal, "summary is required")
 	}
-	if len(m.Messages) == 0 {
-		return errorsmod.Wrap(ErrInvalidProposal, "messages cannot be empty")
+	// Signal/text proposals carry no executable messages; require metadata to
+	// mark them as deliberate (same rule as the client's signal-proposal
+	// convention) instead of rejecting every message-less proposal outright.
+	if len(m.Messages) == 0 && m.Metadata == "" {
+		return errorsmod.Wrap(ErrInvalidProposal, "messages cannot be empty unless metadata is set")
 	}
 	if !m.InitialDeposit.IsValid() {
 		return errorsmod.Wrap(ErrInvalidProposal, "initial deposit is invalid")

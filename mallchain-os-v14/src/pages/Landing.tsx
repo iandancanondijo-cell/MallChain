@@ -139,7 +139,7 @@ const OPPORTUNITIES = [
   { title: 'Digital Wallets', body: 'Manage supported digital assets and blockchain transactions.', color: '#7d95ff' },
   { title: 'Digital Commerce', body: 'Browse the public catalog and use account-gated order and seller tools.', color: '#5CF2C0' },
   { title: 'Creator Economy', body: 'Connect creators, campaigns and eligible participation activities.', color: '#FF4A3D' },
-  { title: 'Smart Contracts', body: 'Inspect custom-ABI WASM modules locally; browser deployment and execution are unavailable.', color: '#3D63FF' },
+  { title: 'Smart Contracts', body: 'Deploy, execute and query in-house WASM modules from the browser with signed on-chain transactions.', color: '#3D63FF' },
   { title: 'Digital Payments', body: 'Use supported wallet transfers; fiat routes depend on provider and production configuration.', color: '#FFC83D' },
 ];
 
@@ -150,7 +150,7 @@ const INFRA = [
   { title: 'On-chain transactions', state: 'live', body: 'Signed wallet transfers and marketplace escrow actions are submitted to the chain. Check each transaction result and resulting state rather than treating a hash as success.' },
   { title: 'Digital wallet & payments', state: 'live', body: 'Create, import, send, receive and swap supported assets from the in-app wallet; node and provider availability still apply.' },
   { title: 'Connected marketplace', state: 'live', body: 'Browse the public catalog, then use an account for checkout, orders, listings and shop management. Checkout escrow uses MALL, not MLCNS or MLPTS.' },
-  { title: 'Smart contract infrastructure', state: 'dev', body: 'The WASM lab inspects custom-ABI modules locally. Browser deployment and execution are unavailable, and no public SDK package is advertised.' },
+  { title: 'Smart contract infrastructure', state: 'live', body: 'The Smart Contracts page stores, instantiates, executes and queries modules on Mallchain\'s in-house WASM runtime. No public SDK package or CosmWasm compatibility is advertised.' },
   { title: 'Open node distribution', state: 'live', body: 'Bundle download routes and setup documentation are available; the download index reports which artifacts are present. Peer onboarding is operator-assisted until a stable public peer exists.' },
 ];
 
@@ -985,9 +985,9 @@ export default function Landing({ navigate }: LandingProps) {
               <p className="eyebrow">For developers &amp; builders</p>
               <h2>Your ideas. Your applications. <em>Your network.</em></h2>
               <p className="fin-lead">
-                Run the node software, inspect custom-ABI WASM modules locally and read the chain-query
-                documentation. Browser contract deployment and execution are unavailable, and no public SDK
-                package or canonical source repository is currently advertised.
+                Run the node software, deploy and execute contract modules from the browser, and read the
+                chain-query documentation. No public SDK package or canonical source repository is currently
+                advertised.
               </p>
               <div className="cta">
                 <button className="bt" onClick={() => goTo('/devhub')}>
@@ -1172,8 +1172,8 @@ export default function Landing({ navigate }: LandingProps) {
                     <StatusRow label="Mallcoin (MLCNS) price" line={priceLine(status)} />
                     <tr>
                       <td className="svc">Smart contracts / SDKs</td>
-                      <td><Pill tone="dev">In development</Pill></td>
-                      <td className="det">Local WASM inspection only; browser deployment and execution unavailable; no public SDK advertised</td>
+                      <td><Pill tone="live">Live</Pill></td>
+                      <td className="det">Browser-side WASM deployment, execution and queries with signed transactions; no public SDK advertised</td>
                     </tr>
                   </tbody>
                 </table>

@@ -54,6 +54,16 @@ export async function deleteAddressBookEntry(id: string): Promise<void> {
   window.dispatchEvent(new Event(CONTACTS_CHANGED));
 }
 
+/** Resolve a verified, opt-in phone number to a wallet address for sending. */
+export async function resolvePhoneAddress(phone: string): Promise<string> {
+  const result = await api.get<Envelope<{ address: string }>>('/api/contacts/resolve', { phone });
+  if (!result.ok || !result.data?.ok || !result.data.data?.address) {
+    const body = result.data as (Envelope<{ address: string }> & { error?: string }) | undefined;
+    throw new Error(body?.error || result.error || 'No account accepts payments at this phone number');
+  }
+  return result.data.data.address;
+}
+
 /** Fetch server contacts and migrate the former localStorage book once. */
 export async function loadAddressBook(): Promise<AddressEntry[]> {
   const legacy = readLegacyAddressBook();

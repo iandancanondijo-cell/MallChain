@@ -6,6 +6,7 @@ export interface ProposalTally {
   yes: string;
   no: string;
   abstain: string;
+  veto?: string;
   total: string;
   yesPct: number;
   noPct: number;
@@ -24,8 +25,18 @@ export interface Proposal {
   votingEndTime?: string;
   depositEndTime?: string;
   totalDeposit: Array<{ denom: string; amount: string }>;
+  /** Which on-chain governance module the proposal lives in. */
+  module?: 'custom' | 'cosmos';
+  /** Executable message type URLs attached to the proposal. */
+  messages?: string[];
+  proposer?: string | null;
+  metadata?: string;
   tally: ProposalTally;
-  userVote?: { voted: boolean; option?: string };
+  userVote?: {
+    voted: boolean;
+    option?: string;
+    weightedOptions?: Array<{ option: string; weight: string }>;
+  };
 }
 
 export interface DepositParams {
@@ -47,6 +58,8 @@ export interface VotingPower {
 /** The chain's own governance rules, read live rather than assumed. */
 export interface GovRules {
   available: boolean;
+  /** Module the live params were read from; null when neither answered. */
+  module?: 'custom' | 'cosmos' | null;
   denom: string;
   minDeposit: string | null;
   maxDepositPeriod: string | null;
@@ -217,7 +230,7 @@ async function unwrap<T>(promise: Promise<ApiResult<Envelope<T>>>): Promise<ApiR
 }
 
 class GovernanceApi {
-  async listProposals(status?: string): Promise<ApiResult<{ proposals: Proposal[]; stats: { total: number; active: number }; source?: 'v1' | 'v1beta1' | 'unavailable' }>> {
+  async listProposals(status?: string): Promise<ApiResult<{ proposals: Proposal[]; stats: { total: number; active: number }; source?: 'v1' | 'v1beta1' | 'custom' | 'unavailable' }>> {
     return api.get('/api/governance/proposals', status ? { status } : undefined);
   }
 
@@ -225,7 +238,7 @@ class GovernanceApi {
     return api.get(`/api/governance/proposal/${id}`, voter ? { voter } : undefined);
   }
 
-  async getUserVote(id: string, voter: string): Promise<ApiResult<{ userVote: { voted: boolean; option?: string } }>> {
+  async getUserVote(id: string, voter: string): Promise<ApiResult<{ userVote: Proposal['userVote'] }>> {
     return api.get(`/api/governance/proposal/${id}/vote/${voter}`);
   }
 

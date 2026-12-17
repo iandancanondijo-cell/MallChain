@@ -169,6 +169,9 @@ export default function App() {
               store.state.user.name = realName;
               store.state.user.avatarInitial = realName[0]?.toUpperCase() || store.state.user.avatarInitial;
             }
+            if (typeof u.username === 'string' || u.username === null) {
+              store.state.user.username = u.username || null;
+            }
             // The picture belongs to the account, not to this browser: mirror
             // whatever the record holds, including the absence of one, so a
             // path left in local storage cannot outlive the file it names.

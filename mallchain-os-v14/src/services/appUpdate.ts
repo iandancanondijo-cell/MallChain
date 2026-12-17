@@ -3,19 +3,24 @@
  *
  * The web bundle updates itself: the service worker refetches index.html from the
  * network, so a reload always lands on the current build (see services/pwa.ts).
- * An installed Android package cannot do that — the APK is a file on the phone,
- * and nothing but a person choosing to download a new one replaces it. So this
- * module only reads the published release (`/downloads/app/latest.json`, written
- * by scripts/stage-app-downloads.mjs) and says plainly whether the running shell
- * is behind it.
+ * An installed Android package cannot do that by reloading its WebView — the APK
+ * is a file on the phone. A shell that registers the native AppUpdater plugin
+ * downloads the published package inside the app and hands it to Android's
+ * package installer as an update of the installed package, which keeps the
+ * app's data and sign-in. A shell too old to have the plugin falls back to an
+ * ordinary download link.
  *
- * It never installs, and never claims an install happened. On Android the
- * download leaves the app through a `_blank` link, which is how a WebView hands
- * off to a browser; the system then asks to allow installs from this source.
+ * This module reads the published release (`/downloads/app/latest.json`, written
+ * by scripts/stage-app-downloads.mjs) and compares it with the running package.
  */
 
 import { platform } from './platform';
 import { APP_VERSION } from './appVersion';
+import {
+  AppUpdater,
+  type AppDownloadProgress,
+  type AppUpdaterStatus,
+} from './nativeAppUpdater';
 
 export interface AndroidRelease {
   versionName: string;
@@ -231,4 +236,98 @@ export function formatPackageSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '—';
   const mb = bytes / (1024 * 1024);
   return `${mb >= 10 ? Math.round(mb) : mb.toFixed(1)} MB`;
+}
+
+export interface InPlaceUpdateProgress {
+  percent: number;
+  received: number;
+  total: number;
+}
+
+export type InPlaceUpdateOutcome =
+  /** The downloaded package is verified and Android's installer prompt is opening. */
+  | { status: 'installing'; versionName: string }
+  /** Android has not been allowed to install updates from Mallchain yet. */
+  | { status: 'permission_required' }
+  | { status: 'busy' }
+  /** The running package is already the published one. */
+  | { status: 'up_to_date' }
+  /** This shell has no native updater (an older installed build, or the web). */
+  | { status: 'unavailable' }
+  | { status: 'error'; message: string };
+
+/** Native updater status, or null outside an installed Android shell with the plugin. */
+export async function getAppUpdaterStatus(): Promise<AppUpdaterStatus | null> {
+  if (platform.kind !== 'capacitor-android') return null;
+  try {
+    return await AppUpdater.getStatus();
+  } catch {
+    return null;
+  }
+}
+
+/** Open Android's "install unknown apps" screen for Mallchain. */
+export async function openInstallPermission(): Promise<boolean> {
+  if (platform.kind !== 'capacitor-android') return false;
+  try {
+    await AppUpdater.openInstallSettings();
+    return true;
+  } catch (error) {
+    console.warn('[appUpdate] Install-permission screen was unavailable:', error);
+    return false;
+  }
+}
+
+/**
+ * Download the published package inside the app and ask Android to install it
+ * over the running package. Resolves only once the native side has committed
+ * the install session (or explained why it could not); it never claims the
+ * update finished, because Android shows its own confirmation and restarts the
+ * app after installing.
+ */
+export async function updateInstalledApp(
+  release: AndroidRelease,
+  onProgress?: (progress: InPlaceUpdateProgress) => void,
+): Promise<InPlaceUpdateOutcome> {
+  if (platform.kind !== 'capacitor-android') return { status: 'unavailable' };
+  let listener: { remove: () => Promise<void> } | null = null;
+  try {
+    const url = new URL(release.url, document.baseURI).href;
+    if (onProgress) {
+      listener = await AppUpdater.addListener('downloadProgress', (event: AppDownloadProgress) => {
+        onProgress({ percent: event.percent, received: event.received, total: event.total });
+      });
+    }
+    const result = await AppUpdater.downloadAndInstall({
+      url,
+      sha256: release.sha256,
+      versionCode: release.versionCode,
+      versionName: release.versionName,
+    });
+    switch (result.status) {
+      case 'installing':
+        return { status: 'installing', versionName: result.versionName ?? release.versionName };
+      case 'permission_required':
+        return { status: 'permission_required' };
+      case 'busy':
+        return { status: 'busy' };
+      case 'up_to_date':
+        return { status: 'up_to_date' };
+      case 'error':
+        return { status: 'error', message: result.message ?? 'The update could not be applied' };
+      default:
+        return { status: 'error', message: 'The updater returned an unexpected answer' };
+    }
+  } catch (error) {
+    console.warn('[appUpdate] This installed build cannot apply updates in place:', error);
+    return { status: 'unavailable' };
+  } finally {
+    if (listener) {
+      try {
+        await listener.remove();
+      } catch {
+        // The listener belongs to the page lifetime; failing to remove it is harmless.
+      }
+    }
+  }
 }

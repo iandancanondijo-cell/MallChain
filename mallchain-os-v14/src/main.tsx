@@ -50,6 +50,10 @@ async function boot(): Promise<void> {
   // the file is gated on html[data-theme='light'], so in dark mode this import
   // only costs the stylesheet, not the repaint.
   await import('./styles/theme-light.css');
+  // Shared modern polish layer sits above both palettes and feature sheets.
+  await import('./styles/theme-modern.css');
+  // Cohesive layer: one accent and one surface treatment across every view.
+  await import('./styles/theme-cohesive.css');
   root.render(
     <StrictMode>
       <ErrorBoundary>

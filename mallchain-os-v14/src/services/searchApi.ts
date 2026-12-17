@@ -21,6 +21,33 @@ export interface SearchCampaign {
   budget_remaining: number;
 }
 
+export interface SearchListing {
+  id: string;
+  title: string;
+  description?: string;
+  category?: string;
+  kind?: string;
+  price?: number | null;
+  sellerName?: string;
+  createdAt?: string;
+}
+
+export interface SearchPost {
+  id: string;
+  text: string;
+  authorId?: string;
+  createdAt?: string;
+}
+
+export interface SearchEduResource {
+  id: string;
+  title: string;
+  description?: string;
+  category?: string;
+  authorName?: string;
+  createdAt?: string;
+}
+
 interface RawBlockEnvelope {
   block: {
     height: number;
@@ -46,6 +73,9 @@ export interface SearchResults {
   txs: RawTxEnvelope[];
   validators: SearchValidator[];
   campaigns: SearchCampaign[];
+  listings: SearchListing[];
+  posts: SearchPost[];
+  eduResources: SearchEduResource[];
 }
 
 export async function search(q: string): Promise<{ ok: boolean; data?: SearchResults; error?: string }> {

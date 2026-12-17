@@ -11,6 +11,7 @@ const User = require('../models/user');
 const WalletTransaction = require('../models/WalletTransaction');
 const { syncMallPointAccount, requireWalletAddress } = require('../services/mallpointsService');
 const { emitReferralClaimed } = require('../services/activityEvents');
+const { REFERRAL_SIGNUP_BONUS } = require('../services/referralRewards');
 
 /**
  * GET /api/referrals - Get user's referral stats
@@ -146,8 +147,30 @@ router.post('/claim', auth, async (req, res) => {
  */
 router.get('/history', auth, async (req, res) => {
   try {
-    // Return empty history for now - will be populated when referral tracking is implemented
-    const history = [];
+    // Accounts that named this user as their referrer. The reward is only
+    // credited once the referred account passes KYC (referralRewards.js), so
+    // the status distinguishes "signed up, still unverified" from "paid".
+    const referred = await User.find(
+      { referredBy: req.user._id },
+      { username: 1, createdAt: 1, kycLevel: 1, referralRewarded: 1 }
+    )
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .lean();
+
+    const history = referred.map((entry) => {
+      const rewarded = !!entry.referralRewarded;
+      return {
+        id: String(entry._id),
+        username: entry.username || null,
+        joinedAt: entry.createdAt || null,
+        kycVerified: (entry.kycLevel || 0) >= 2,
+        status: rewarded ? 'rewarded' : 'pending_kyc',
+        reward: rewarded ? REFERRAL_SIGNUP_BONUS : 0,
+        currency: 'MLPTS',
+      };
+    });
+
     res.json(history);
   } catch (error) {
     logger.error('referrals', 'error fetching referral history', error);

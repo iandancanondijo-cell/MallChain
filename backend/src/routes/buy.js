@@ -1166,3 +1166,5 @@ router.get('/sell/status/:saleId', optionalAuth, async (req, res) => {
 });
 
 module.exports = router;
+// jobs/buyCreditSweeper.js reuses this exact claim/credit/rollback path.
+module.exports.handleReservedCredit = handleReservedCredit;

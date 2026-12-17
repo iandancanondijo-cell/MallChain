@@ -450,6 +450,9 @@ export default function WalletSwap({ navigate }: { navigate: (p: string) => void
                   ≈ {fmtNum(estimatedPoints)} Mallpoints at the current rate, plus a {fmtMlcns(feeBase / MICRO)} MALL transfer fee.
                 </div>
               )}
+              <div className="tiny muted" style={{ marginTop: 4 }}>
+                Swapped Mallpoints count as purchased — spend them to fund campaigns on Mines or Creator Space; they cannot be converted back to Mallcoin.
+              </div>
             </div>
 
             {/* ── step 2: the quote, once taken ── */}

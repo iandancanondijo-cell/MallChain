@@ -16,6 +16,9 @@ import {
   communityApi, type CommunityPoll, type CommunityPost, type CommunityReviewVote,
 } from '../../services/communityApi';
 import { store } from '../../store/store';
+import { requestMnemonic } from '../../services/mnemonicAccess';
+import { sendMallcoinTransfer } from '../../services/mallcoinTx';
+import { resolveAssetUrl } from '../../services/assets';
 import Composer from './Composer';
 import { Avatar, RichText, fullDate, timeAgo } from './CommunityCommon';
 
@@ -46,9 +49,14 @@ function newTipKey(): string {
   return `tip-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function formatMlcns(n: number): string {
+  return n.toFixed(6).replace(/\.?0+$/, '') || '0';
+}
+
 const TIP_MIN = 0.01;
 const TIP_MAX = 100;
 const TIP_PRESETS = [1, 5, 10];
+const TIP_MLCNS_DECIMALS = 6;
 
 export default function PostCard({
   post, navigate, onChange, onRemoved, onBlocked, detail, reviewNeeded,
@@ -82,10 +90,14 @@ export default function PostCard({
   const [repostMenu, setRepostMenu] = useState(false);
   const [quoteOpen, setQuoteOpen] = useState(false);
   const [tipOpen, setTipOpen] = useState(false);
+  const [tipRail, setTipRail] = useState<'mlpts' | 'mcns'>('mlpts');
   const [tipAmount, setTipAmount] = useState('');
   const [tipMemo, setTipMemo] = useState('');
   const [tipError, setTipError] = useState('');
   const tipKeyRef = useRef('');
+  // Set after an on-chain broadcast so a confirm retry reuses the same hash
+  // instead of signing and sending a second transfer.
+  const tipMlcnsPendingRef = useRef<{ postId: string; key: string; txHash: string; amount: number } | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
   const canModerate = me.role === 'admin' || me.role === 'superadmin';
@@ -96,7 +108,11 @@ export default function PostCard({
   // Tipping yourself is the server's 400; the deleted-account author has no
   // wallet to receive points, so neither account is offered the button.
   const canTip = target.authorId !== me.id && !target.deleted;
-  const tips = target.tips || { total: 0, myTotal: 0 };
+  const tips = {
+    total: target.tips?.total ?? 0,
+    myTotal: target.tips?.myTotal ?? 0,
+    onchainTotal: target.tips?.onchainTotal ?? 0,
+  };
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -213,17 +229,15 @@ export default function PostCard({
     setTipOpen((open) => !open);
   };
 
-  const sendTip = async () => {
-    if (busy) return;
-    const value = Number(tipAmount);
-    if (!Number.isFinite(value) || value < TIP_MIN || value > TIP_MAX) {
-      setTipError(`Enter an amount between ${TIP_MIN} and ${TIP_MAX} MLPTS.`);
-      return;
-    }
-    if (Math.abs(Math.round(value * 100) - value * 100) > 1e-9) {
-      setTipError('MLPTS tips support at most 2 decimal places.');
-      return;
-    }
+  const finishTip = () => {
+    setTipOpen(false);
+    setTipAmount('');
+    setTipMemo('');
+    tipKeyRef.current = '';
+    tipMlcnsPendingRef.current = null;
+  };
+
+  const sendMlptsTip = async (value: number) => {
     setBusy('tip');
     setTipError('');
     const result = await communityApi.tip(target.id, {
@@ -239,12 +253,92 @@ export default function PostCard({
       return;
     }
     if (result.data?.tips) patchTarget({ tips: result.data.tips });
-    setTipOpen(false);
-    setTipAmount('');
-    setTipMemo('');
-    tipKeyRef.current = '';
+    finishTip();
     const who = target.username ? `@${target.username}` : target.author;
     toast(`Tipped ${value.toFixed(2)} MLPTS to ${who}`);
+  };
+
+  const sendOnchainTip = async (value: number) => {
+    const key = tipKeyRef.current || newTipKey();
+    tipKeyRef.current = key;
+    setBusy('tip');
+    setTipError('');
+    try {
+      const pending = tipMlcnsPendingRef.current;
+      const reuse = pending && pending.postId === target.id && pending.key === key && pending.amount === value;
+      let txHash: string;
+      if (reuse) {
+        txHash = pending.txHash;
+      } else {
+        const targetRes = await communityApi.tipTarget(target.id);
+        if (!targetRes.ok || !targetRes.data?.target?.address) {
+          setTipError(targetRes.serverMessage || targetRes.error || 'Could not prepare the on-chain tip.');
+          return;
+        }
+        const fromAddress = store.state.wallet.address;
+        if (!fromAddress) {
+          setTipError('Connect a wallet on this device before tipping on-chain.');
+          return;
+        }
+        const mnemonic = await requestMnemonic();
+        if (!mnemonic) return;
+        const note = tipMemo.trim();
+        const prefix = targetRes.data.target.memoPrefix || `tip-post:${target.id}`;
+        const memo = `${prefix}${note ? `: ${note}` : ''}`.slice(0, 140);
+        const transfer = await sendMallcoinTransfer({
+          mnemonic,
+          fromAddress,
+          toAddress: targetRes.data.target.address,
+          amountMlcns: value,
+          memo,
+        });
+        txHash = transfer.txHash;
+        tipMlcnsPendingRef.current = { postId: target.id, key, txHash, amount: value };
+      }
+      const result = await communityApi.tipOnchain(target.id, {
+        txHash,
+        amount: value,
+        memo: tipMemo.trim() || undefined,
+        key,
+      });
+      if (!result.ok) {
+        const notIndexed = result.error === 'tx_not_found';
+        setTipError(notIndexed
+          ? 'Your transfer is on chain; the node has not indexed it yet. Send tip again in a few seconds to confirm it without paying twice.'
+          : (result.serverMessage || result.error || 'Could not record the on-chain tip.'));
+        return;
+      }
+      if (result.data?.tips) patchTarget({ tips: result.data.tips });
+      finishTip();
+      const who = target.username ? `@${target.username}` : target.author;
+      toast(`Tipped ${formatMlcns(value)} MLCNS on-chain to ${who}`);
+    } catch (error) {
+      setTipError(error instanceof Error ? error.message : 'Could not send the tip on-chain.');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const sendTip = async () => {
+    if (busy) return;
+    const value = Number(tipAmount);
+    if (!Number.isFinite(value) || value < TIP_MIN || value > TIP_MAX) {
+      setTipError(`Enter an amount between ${TIP_MIN} and ${TIP_MAX} ${tipRail === 'mcns' ? 'MLCNS' : 'MLPTS'}.`);
+      return;
+    }
+    if (tipRail === 'mcns') {
+      if (Math.abs(Math.round(value * 10 ** TIP_MLCNS_DECIMALS) - value * 10 ** TIP_MLCNS_DECIMALS) > 1e-9) {
+        setTipError('MLCNS tips support at most 6 decimal places.');
+        return;
+      }
+      await sendOnchainTip(value);
+      return;
+    }
+    if (Math.abs(Math.round(value * 100) - value * 100) > 1e-9) {
+      setTipError('MLPTS tips support at most 2 decimal places.');
+      return;
+    }
+    await sendMlptsTip(value);
   };
 
   const openThread = () => navigate(`/community/post/${target.id}`);
@@ -334,7 +428,7 @@ export default function PostCard({
             >
               {target.author}
             </a>
-            {target.username && <span className="cm-post-handle">@{target.username}</span>}
+            {target.username && target.username !== target.author && <span className="cm-post-handle">@{target.username}</span>}
             <span className="cm-dot" aria-hidden="true">·</span>
             {pending ? (
               <span className="cm-post-time" title={fullDate(target.ts)}>{timeAgo(target.ts)}</span>
@@ -388,11 +482,14 @@ export default function PostCard({
 
           {row.media.length > 0 && (
             <div className={`cm-media cm-media--n${row.media.length}`}>
-              {row.media.map((url) => (
-                <figure key={url} className="cm-media-item">
-                  <img src={url} alt="" loading="lazy" />
-                </figure>
-              ))}
+              {row.media.map((url) => {
+                const asset = resolveAssetUrl(url);
+                return asset ? (
+                  <figure key={url} className="cm-media-item">
+                    <img src={asset.url} alt="" loading="lazy" />
+                  </figure>
+                ) : null;
+              })}
             </div>
           )}
 
@@ -470,12 +567,14 @@ export default function PostCard({
               <div className="cm-quoted-head">
                 <Avatar name={quoted.author} avatarUrl={quoted.avatarUrl} id={quoted.authorId} size={20} />
                 <strong>{quoted.author}</strong>
-                {quoted.username && <span>@{quoted.username}</span>}
+                {quoted.username && quoted.username !== quoted.author && <span>@{quoted.username}</span>}
                 <span className="cm-dot" aria-hidden="true">·</span>
                 <span>{timeAgo(quoted.ts)}</span>
               </div>
               <p><RichText text={quoted.text} /></p>
-              {quoted.media[0] && <img src={quoted.media[0]} alt="" loading="lazy" />}
+              {quoted.media[0] && resolveAssetUrl(quoted.media[0]) && (
+                <img src={resolveAssetUrl(quoted.media[0])!.url} alt="" loading="lazy" />
+              )}
             </a>
           )}
 
@@ -543,10 +642,12 @@ export default function PostCard({
             {canTip && (
               <button
                 type="button"
-                className={'cm-action cm-action--tip' + (tips.total > 0 ? ' active' : '')}
+                className={'cm-action cm-action--tip' + (tips.total > 0 || tips.onchainTotal > 0 ? ' active' : '')}
                 onClick={toggleTip}
                 aria-expanded={tipOpen}
-                aria-label={tips.total > 0 ? `${tips.total} MLPTS tipped` : 'Tip the author'}
+                aria-label={tips.total > 0 || tips.onchainTotal > 0
+                  ? `${tips.total} MLPTS${tips.onchainTotal > 0 ? ` and ${formatMlcns(tips.onchainTotal)} MLCNS` : ''} tipped`
+                  : 'Tip the author'}
                 title="Tip the author"
                 disabled={busy === 'tip'}
               >
@@ -585,9 +686,34 @@ export default function PostCard({
                 <HandCoins size={16} aria-hidden="true" />
                 <strong>Tip {target.username ? `@${target.username}` : target.author}</strong>
                 <span className="cm-tip-balance">
-                  You have {store.state.balances.MLPTS.toFixed(2)} MLPTS
+                  {tipRail === 'mcns'
+                    ? `On-chain ${Number(store.state.balances.MALL || 0).toFixed(2)} MLCNS`
+                    : `You have ${store.state.balances.MLPTS.toFixed(2)} MLPTS`}
                 </span>
               </div>
+              <div className="cm-tip-rails" role="group" aria-label="Tip currency">
+                <button
+                  type="button"
+                  className={'cm-tip-rail' + (tipRail === 'mlpts' ? ' active' : '')}
+                  aria-pressed={tipRail === 'mlpts'}
+                  onClick={() => { setTipRail('mlpts'); setTipError(''); }}
+                >
+                  MLPTS
+                </button>
+                <button
+                  type="button"
+                  className={'cm-tip-rail' + (tipRail === 'mcns' ? ' active' : '')}
+                  aria-pressed={tipRail === 'mcns'}
+                  onClick={() => { setTipRail('mcns'); setTipError(''); }}
+                >
+                  MLCNS on-chain
+                </button>
+              </div>
+              {tipRail === 'mcns' && (
+                <p className="cm-tip-hint">
+                  Signed in your wallet and sent straight to the author&apos;s address; recorded on this post once the node confirms it.
+                </p>
+              )}
               <div className="cm-tip-amounts">
                 {TIP_PRESETS.map((preset) => (
                   <button
@@ -603,14 +729,14 @@ export default function PostCard({
                   className="cm-tip-input"
                   inputMode="decimal"
                   placeholder="Custom"
-                  aria-label="Tip amount in MLPTS"
+                  aria-label={`Tip amount in ${tipRail === 'mcns' ? 'MLCNS' : 'MLPTS'}`}
                   value={tipAmount}
                   onChange={(event) => {
                     setTipAmount(event.target.value.replace(/[^0-9.]/g, ''));
                     setTipError('');
                   }}
                 />
-                <span className="cm-tip-unit">MLPTS</span>
+                <span className="cm-tip-unit">{tipRail === 'mcns' ? 'MLCNS' : 'MLPTS'}</span>
               </div>
               <input
                 className="cm-tip-memo"
@@ -644,7 +770,7 @@ export default function PostCard({
             </div>
           )}
 
-          {!pending && (target.rewardPoints > 0 || tips.total > 0) && (
+          {!pending && (target.rewardPoints > 0 || tips.total > 0 || tips.onchainTotal > 0) && (
             <div className="cm-earned">
               {target.rewardPoints > 0 && (
                 <div className="cm-reward" title="Mallpoints this post has earned from engagements">
@@ -662,6 +788,13 @@ export default function PostCard({
                   <strong>{tips.total.toFixed(2)}</strong>
                   <span>MLPTS tipped</span>
                   {tips.myTotal > 0 && <em className="cm-tips-mine">you sent {tips.myTotal.toFixed(2)}</em>}
+                </div>
+              )}
+              {tips.onchainTotal > 0 && (
+                <div className="cm-reward cm-reward--tips" title="MLCNS tipped on-chain">
+                  <HandCoins size={14} aria-hidden="true" />
+                  <strong>{formatMlcns(tips.onchainTotal)}</strong>
+                  <span>MLCNS tipped on-chain</span>
                 </div>
               )}
             </div>

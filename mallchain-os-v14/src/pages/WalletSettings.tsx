@@ -3,13 +3,14 @@
  * Phase 2 Section 7: Wallet Settings Page - Tasks 7.1-7.10
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useCallback } from 'react';
 import QRCode from 'qrcode';
 import { store } from '../store/store';
-import { useStoreVersion, toast } from '../components/ui';
-import { formatAddressForDisplay } from '../services/wallet';
+import { Modal, useStoreVersion, toast } from '../components/ui';
+import { formatAddressForDisplay, deriveAddressFromMnemonic, validateMnemonicPhrase } from '../services/wallet';
 import { appLink } from '../services/appLinks';
 import { requestMnemonic } from '../services/mnemonicAccess';
+import { linkedWalletsApi, type LinkedWalletInfo } from '../services/linkedWalletsApi';
 import { DisconnectWalletButton } from '../features/wallet/DisconnectWalletButton';
 import { ColdWalletPanel } from '../features/wallet/ColdWalletPanel';
 import '../styles/wallet-settings.css';
@@ -17,9 +18,73 @@ import '../styles/wallet-settings.css';
 export function WalletSettings() {
   useStoreVersion(); // Re-render on store changes
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
+  const [linkedWallets, setLinkedWallets] = useState<LinkedWalletInfo[]>([]);
+  const [walletLimit, setWalletLimit] = useState(5);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importPhrase, setImportPhrase] = useState('');
+  const [importLabel, setImportLabel] = useState('');
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState('');
+  const [removingAddress, setRemovingAddress] = useState('');
 
   const walletAddress = store.state.wallet?.address || '';
   const requests = store.state.wallet?.requests || [];
+
+  const loadLinkedWallets = useCallback(async () => {
+    const res = await linkedWalletsApi.list();
+    if (res.ok && res.data) {
+      setLinkedWallets(res.data.wallets || []);
+      if (typeof res.data.limit === 'number') setWalletLimit(res.data.limit);
+    }
+  }, []);
+
+  useEffect(() => { void loadLinkedWallets(); }, [loadLinkedWallets]);
+
+  const closeImport = () => {
+    if (importing) return;
+    setImportOpen(false);
+    setImportPhrase('');
+    setImportLabel('');
+    setImportError('');
+  };
+
+  const handleImport = async () => {
+    setImportError('');
+    const phrase = importPhrase.trim().replace(/\s+/g, ' ');
+    const validation = validateMnemonicPhrase(phrase);
+    if (!validation.valid) {
+      setImportError(validation.message || 'Enter a valid 24-word recovery phrase.');
+      return;
+    }
+    setImporting(true);
+    try {
+      const info = await deriveAddressFromMnemonic(phrase);
+      const res = await linkedWalletsApi.add({ address: info.address, mnemonic: phrase, label: importLabel.trim() });
+      setImporting(false);
+      if (!res.ok || !res.data) {
+        setImportError(res.error || 'Could not link that wallet.');
+        return;
+      }
+      toast(res.data.alreadyLinked ? 'Wallet was already linked' : 'Wallet linked to your account');
+      closeImport();
+      await loadLinkedWallets();
+    } catch (err) {
+      setImporting(false);
+      setImportError(err instanceof Error ? err.message : 'Could not link that wallet.');
+    }
+  };
+
+  const handleRemove = async (address: string) => {
+    setRemovingAddress(address);
+    const res = await linkedWalletsApi.remove(address);
+    setRemovingAddress('');
+    if (!res.ok) {
+      toast(res.error || 'Could not remove that wallet', false);
+      return;
+    }
+    toast('Wallet removed from your account');
+    await loadLinkedWallets();
+  };
 
   // A bare `mall1…` string scans into a phone that has no idea what to do with
   // it, so this code carries the app's own send link instead: any camera opens
@@ -171,17 +236,57 @@ export function WalletSettings() {
         </div>
       )}
 
-      {/* Task 7.7-7.9: Additional Wallets & Import */}
+      {/* Task 7.7-7.9: Linked wallets & import */}
       <div className="additional-wallets-section">
         <div className="section-header">
           <h2>Wallet Management</h2>
-          <button className="btn btn-primary btn-sm" disabled title="This account supports one wallet at a time">
+          <button
+            className="btn btn-primary btn-sm"
+            onClick={() => setImportOpen(true)}
+            disabled={linkedWallets.length >= walletLimit}
+            title={linkedWallets.length >= walletLimit ? `Up to ${walletLimit} additional wallets` : 'Link another wallet you control'}
+          >
             + Import Wallet
           </button>
         </div>
 
-        {requests.length > 0 ? (
+        {linkedWallets.length > 0 ? (
           <table className="requests-table">
+            <thead>
+              <tr>
+                <th>Label</th>
+                <th>Address</th>
+                <th>Linked</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {linkedWallets.map((wallet) => (
+                <tr key={wallet.address}>
+                  <td>{wallet.label || 'Linked wallet'}</td>
+                  <td className="mono">{formatAddressForDisplay(wallet.address)}</td>
+                  <td>{wallet.linkedAt ? new Date(wallet.linkedAt).toLocaleDateString() : '—'}</td>
+                  <td>
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => handleRemove(wallet.address)}
+                      disabled={removingAddress === wallet.address}
+                    >
+                      {removingAddress === wallet.address ? 'Removing…' : 'Remove'}
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <div className="empty-state">
+            <p>No additional wallets linked yet. Importing a wallet proves control with a signature — the recovery phrase is used only in this browser to sign and is never sent or stored.</p>
+          </div>
+        )}
+
+        {requests.length > 0 && (
+          <table className="requests-table" style={{ marginTop: 16 }}>
             <thead>
               <tr>
                 <th>Type</th>
@@ -205,12 +310,49 @@ export function WalletSettings() {
               ))}
             </tbody>
           </table>
-        ) : (
-          <div className="empty-state">
-            <p>No additional wallets. Importing a second wallet isn't supported yet — this account manages one wallet at a time.</p>
-          </div>
         )}
       </div>
+
+      {importOpen && (
+        <Modal title="Import wallet" onClose={closeImport}>
+          <p style={{ color: 'var(--txt-2)', lineHeight: 1.6 }}>
+            Link an additional wallet to this account. The recovery phrase signs a proof of ownership locally in this
+            browser and is never sent to the server or saved.
+          </p>
+          <label style={{ display: 'block', marginTop: 12, fontSize: 12, color: 'var(--txt-3)' }}>
+            Recovery phrase
+            <textarea
+              value={importPhrase}
+              onChange={(e) => setImportPhrase(e.target.value)}
+              placeholder="Enter your 24-word recovery phrase"
+              rows={3}
+              autoComplete="off"
+              spellCheck={false}
+              style={{ width: '100%', marginTop: 6 }}
+            />
+          </label>
+          <label style={{ display: 'block', marginTop: 12, fontSize: 12, color: 'var(--txt-3)' }}>
+            Label (optional)
+            <input
+              type="text"
+              value={importLabel}
+              onChange={(e) => setImportLabel(e.target.value)}
+              placeholder="e.g. Savings wallet"
+              maxLength={40}
+              style={{ width: '100%', marginTop: 6 }}
+            />
+          </label>
+          {importError && (
+            <div role="alert" style={{ marginTop: 12, color: 'var(--red)', fontSize: 13 }}>{importError}</div>
+          )}
+          <div className="modal-actions">
+            <button type="button" className="btn btn-ghost" onClick={closeImport} disabled={importing}>Cancel</button>
+            <button type="button" className="btn btn-primary" onClick={() => void handleImport()} disabled={importing || !importPhrase.trim()}>
+              {importing ? 'Linking…' : 'Link wallet'}
+            </button>
+          </div>
+        </Modal>
+      )}
 
       {/* Task 7.9: Advanced Options — all three are real, PIN-protected flows in Security Settings */}
       <div className="advanced-options-section">

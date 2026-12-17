@@ -105,6 +105,7 @@ func (app *App) registerCustomModules() error {
 		runtime.NewKVStoreService(marketplaceKey),
 		app.appCodec,
 		app.BankKeeper,
+		govAuthority.Bytes(),
 	)
 	app.MarketplaceKeeper = marketplaceKeeper
 
@@ -125,6 +126,7 @@ func (app *App) registerCustomModules() error {
 		runtime.NewKVStoreService(wasmKey),
 		app.appCodec,
 		app.WasmbridgeKeeper,
+		govAuthority.String(),
 	)
 	if err != nil {
 		return fmt.Errorf("constructing wasm keeper: %w", err)

@@ -37,11 +37,16 @@ import type {
   AdminPoolSnapshot,
   BurnPolicyEntry,
   ChainBlock,
+  ChainFlow,
+  ChainFlowIbc,
   ChainOverview,
   ChainStatus,
   ChainValidator,
+  ChainValidatorSlashing,
   DynamicBurnThresholdEntry,
   GovernanceStats,
+  ObservabilityRealtime,
+  ObservabilitySlo,
   LiquidityActivityItem,
   TreasuryLedgerEntry,
   TreasuryMetrics,
@@ -52,6 +57,7 @@ import type {
 } from '../../../services/adminApi';
 import { fmtNum, Modal, toast } from '../../../components/ui';
 import { resolveContentLink, resolveProofLink } from '../../../services/proofLink';
+import { getIbcOverview } from '../../../services/explorerApi';
 import { marketplaceCatalog, type ListingKind, type ListingStatus, type ManagedListing, type ManageListResponse } from '../../../services/marketplaceCatalog';
 // The same image component the storefront card uses, so moderator and buyer
 // see the identical thing: the seller's photograph if there is one, the glyph
@@ -61,6 +67,8 @@ import { store } from '../../../store/store';
 import { config } from '../../../services/config';
 import { AdminErrorBanner, AdminDataState, AdminTableFrame, collectErrors, amlAmountLabel, amlProvenance, displayPii, campaignBudgetLabel, campaignRateIsSet, campaignRateLabel, useAdminPoller } from '../adminShared';
 import ReportsAdmin from './ReportsAdmin';
+import ChainFlowMap from './ChainFlowMap';
+import { formatInterval, summarizeBlockCadence } from './blockCadence';
 
 export type Category =
   | 'users'
@@ -549,12 +557,18 @@ function BlockchainAdmin() {
   const [blocks, setBlocks] = useState<ChainBlock[]>([]);
   const [validators, setValidators] = useState<ChainValidator[]>([]);
   const [bonded, setBonded] = useState('');
+  const [validatorSlashing, setValidatorSlashing] = useState<ChainValidatorSlashing | null>(null);
   // /api/admin/governance/stats is requireCategory('blockchain') — works for
   // the blockchain category admin. /api/admin/dashboard was superadmin-only,
   // so category admins saw '—' here permanently.
   const [governance, setGovernance] = useState<GovernanceStats | null>(null);
   const [overview, setOverview] = useState<ChainOverview | null>(null);
   const [overviewFailed, setOverviewFailed] = useState<string[]>([]);
+  const [flow, setFlow] = useState<ChainFlow | null>(null);
+  const [flowError, setFlowError] = useState<string | null>(null);
+  const [ibcFallback, setIbcFallback] = useState<ChainFlowIbc | null>(null);
+  const [realtime, setRealtime] = useState<ObservabilityRealtime | null>(null);
+  const [slo, setSlo] = useState<ObservabilitySlo | null>(null);
   const [errors, setErrors] = useState<ReturnType<typeof collectErrors>>([]);
   const [loading, setLoading] = useState(true);
 
@@ -564,23 +578,73 @@ function BlockchainAdmin() {
     // when a poll fails, so a one-off unreachable node shows stale-but-labelled
     // data instead of an empty "no blocks" panel.
     if (!refresh) setLoading(true);
-    const [s, b, v, g, o] = await Promise.all([
+    const [s, b, v, g, o, f] = await Promise.all([
       adminApi.getChainStatus(),
-      adminApi.getChainBlocks(8),
+      adminApi.getChainBlocks(12),
       adminApi.getChainValidators(),
       adminApi.getGovernanceStats(),
       adminApi.getChainOverview(),
+      adminApi.getChainFlow(),
     ]);
     if (s.ok && s.data) setStatus(s.data.status);
     if (b.ok && b.data) setBlocks(b.data.blocks);
     if (v.ok && v.data) {
       setValidators(v.data.validators);
       setBonded(v.data.bondedTokens);
+      setValidatorSlashing(v.data.slashing ?? null);
     }
     if (g.ok && g.data) setGovernance(g.data.stats);
     if (o.ok && o.data) {
       setOverview(o.data.overview);
       setOverviewFailed(o.data.failed || []);
+    }
+    if (f.ok && f.data) {
+      setFlow(f.data.flow);
+      setFlowError(null);
+    } else {
+      setFlowError(f.error || 'no response');
+    }
+    // /chain/flow carries its own copy of the traffic counters. When a backend
+    // build predates it, fall back to the public observability routes so the
+    // user-ping half of the diagram still reads live.
+    if (!(f.ok && f.data?.flow?.traffic)) {
+      const [rt, sl] = await Promise.all([
+        adminApi.getObservabilityRealtime(),
+        adminApi.getObservabilitySlo(),
+      ]);
+      if (rt.ok && rt.data) setRealtime(rt.data);
+      if (sl.ok && sl.data) setSlo(sl.data);
+    }
+    // Same story for IBC: backends that predate /chain/flow still expose the
+    // public explorer read, so the interchain zone keeps live values.
+    if (!(f.ok && f.data?.flow?.ibc)) {
+      try {
+        const overviewIbc = await getIbcOverview();
+        setIbcFallback({
+          reachable: true,
+          height: overviewIbc.height,
+          connections: overviewIbc.connections.map((c) => ({
+            id: c.id,
+            clientId: c.clientId,
+            state: c.state,
+            counterpartyClientId: c.counterparty.clientId,
+            counterpartyConnectionId: c.counterparty.connectionId,
+          })),
+          channels: overviewIbc.channels.map((ch) => ({
+            portId: ch.portId,
+            channelId: ch.channelId,
+            state: ch.state,
+            version: ch.version,
+            connectionHops: ch.connectionHops,
+            counterpartyPortId: ch.counterparty.portId,
+            counterpartyChannelId: ch.counterparty.channelId,
+          })),
+          counts: overviewIbc.counts,
+          error: overviewIbc.errors.connections || overviewIbc.errors.channels || null,
+        });
+      } catch {
+        // Keep the previous fallback; the diagram shows '—' on first failure.
+      }
     }
     setErrors(collectErrors([
       ['chain status', s],
@@ -594,9 +658,31 @@ function BlockchainAdmin() {
 
   useAdminPoller((refresh) => void load(refresh), 15000);
 
+  const cadence = useMemo(() => summarizeBlockCadence(blocks), [blocks]);
+
   return (
     <>
       <AdminErrorBanner errors={errors} />
+
+      <div className="card" style={{ marginBottom: 16 }}>
+        <div className="sec-title">
+          <h2>Blockchain flow map</h2>
+          <span className="sub">live topology — users &amp; pings, backend, memory, consensus, state and peers</span>
+        </div>
+        <ChainFlowMap
+          status={status}
+          blocks={blocks}
+          overview={overview}
+          validators={validators}
+          governance={governance}
+          flow={flow}
+          ibcFallback={ibcFallback}
+          realtime={realtime}
+          slo={slo}
+          loading={loading}
+          flowError={flowError}
+        />
+      </div>
 
       <div className="stat-grid">
         <div className="card">
@@ -675,6 +761,63 @@ function BlockchainAdmin() {
 
       <div className="card mt">
         <div className="sec-title">
+          <h2>Block production</h2>
+          <span className="sub">
+            {cadence.bars.length > 0
+              ? `${cadence.bars.length} intervals across ${blocks.length} recent blocks`
+              : 'interval cadence and stall check from recent blocks'}
+          </span>
+        </div>
+        <div className="block-cadence">
+          <div className="block-cadence__summary">
+            <div className="block-cadence__metric">
+              <div className="card-label">Latest interval</div>
+              <div className="block-cadence__value mono">{formatInterval(cadence.latest)}</div>
+            </div>
+            <div className="block-cadence__metric">
+              <div className="card-label">Average interval</div>
+              <div className="block-cadence__value mono">{formatInterval(cadence.average)}</div>
+            </div>
+            <div className="block-cadence__metric">
+              <div className="card-label">Median interval</div>
+              <div className="block-cadence__value mono">{formatInterval(cadence.median)}</div>
+            </div>
+            <div className="block-cadence__metric">
+              <div className="card-label">Slowest interval</div>
+              <div className="block-cadence__value mono">{formatInterval(cadence.max)}</div>
+            </div>
+          </div>
+          <div className="block-cadence__chart" aria-hidden="true">
+            {cadence.bars.length > 0 ? cadence.bars.map((bar) => (
+              <div key={bar.height} className="block-cadence__col" title={`#${bar.height.toLocaleString()} · ${formatInterval(bar.seconds)}`}>
+                <div
+                  className={`block-cadence__bar${bar.latest ? ' is-latest' : ''}`}
+                  style={{ height: `${bar.pct}%` }}
+                />
+              </div>
+            )) : (
+              <span className="tiny" style={{ color: 'var(--txt-3)', padding: 8 }}>
+                Waiting for two timestamped blocks…
+              </span>
+            )}
+          </div>
+          <div className="block-cadence__status">
+            <span className={`chip${cadence.status === 'producing' ? ' green' : cadence.status === 'stalled' ? ' red' : ''}`}>
+              {cadence.status === 'producing' ? 'producing' : cadence.status === 'stalled' ? 'stalled' : 'awaiting data'}
+            </span>
+            <span className="tiny" style={{ color: 'var(--txt-3)' }}>
+              {cadence.status === 'stalled'
+                ? `No new block for ${formatInterval(cadence.latestAge)} — above the ${formatInterval(cadence.threshold)} stall threshold (3× median).`
+                : cadence.status === 'producing' && cadence.latestTime
+                  ? `Latest block #${cadence.latestHeight?.toLocaleString()} ${timeAgo(cadence.latestTime)} · median ${formatInterval(cadence.median)}.`
+                  : 'Need at least two timestamped blocks to measure cadence.'}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div className="card mt">
+        <div className="sec-title">
           <h2>Recent blocks</h2>
           <span className="sub">Refreshed every 15s</span>
           <button
@@ -706,6 +849,7 @@ function BlockchainAdmin() {
               </div>
               <span className="chip green">finalized</span>
               <span className="tiny" style={{ color: 'var(--txt-3)', marginLeft: 8 }}>
+                {cadence.intervalByHeight[b.height] != null ? `${formatInterval(cadence.intervalByHeight[b.height])} · ` : ''}
                 {timeAgo(b.time)}
               </span>
             </div>
@@ -718,6 +862,9 @@ function BlockchainAdmin() {
           <h2>Validators</h2>
           <span className="sub">
             {validators.length} active · {bonded ? `${formatTokens(bonded)} stake` : '0'} bonded
+            {validatorSlashing?.signedBlocksWindow
+              ? ` · signing window ${validatorSlashing.signedBlocksWindow}`
+              : ''}
           </span>
         </div>
         <AdminDataState
@@ -735,8 +882,10 @@ function BlockchainAdmin() {
                 <tr>
                   <th scope="col">Moniker</th>
                   <th scope="col">Status</th>
+                  <th scope="col">Uptime</th>
                   <th scope="col">Tokens</th>
                   <th scope="col">Commission</th>
+                  <th scope="col">Min self-delegation</th>
                 </tr>
               </thead>
               <tbody>
@@ -747,19 +896,49 @@ function BlockchainAdmin() {
                       <div className="tiny mono">{v.consensusAddress}</div>
                     </td>
                     <td>
-                      {v.jailed ? (
+                      {v.tombstoned ? (
+                        <span className="chip red">tombstoned</span>
+                      ) : v.jailed ? (
                         <span className="chip red">jailed</span>
                       ) : (
                         <span className="chip green">{statusLabel(v.status)}</span>
                       )}
                     </td>
+                    <td className="num">
+                      {v.uptimePercent != null ? (
+                        <>
+                          <span>{v.uptimePercent.toFixed(1)}%</span>
+                          <div className="tiny" style={{ color: 'var(--txt-3)' }}>
+                            {v.missedBlocks != null ? `${v.missedBlocks} missed` : 'missed —'}
+                            {v.signedBlocksWindow ? ` / ${v.signedBlocksWindow}` : ''}
+                          </div>
+                        </>
+                      ) : (
+                        <span style={{ color: 'var(--txt-3)' }}>—</span>
+                      )}
+                    </td>
                     <td className="num">{formatTokens(v.tokens)}</td>
-                    <td className="num">{formatCommission(v.commission)}</td>
+                    <td className="num">
+                      {formatCommission(v.commission)}
+                      {v.commissionMaxRate && (
+                        <div className="tiny" style={{ color: 'var(--txt-3)' }}>
+                          max {formatCommission(v.commissionMaxRate)}
+                        </div>
+                      )}
+                    </td>
+                    <td className="num">
+                      {v.minSelfDelegation != null ? formatTokens(v.minSelfDelegation) : '—'}
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </AdminTableFrame>
+          {validatorSlashing && !validatorSlashing.reachable && (
+            <p className="tiny" style={{ color: 'var(--txt-3)', marginTop: 8 }}>
+              Signing records unavailable on this node — uptime is shown as — rather than assumed.
+            </p>
+          )}
         </AdminDataState>
       </div>
 
@@ -967,6 +1146,24 @@ function ValidatorAdmin() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [statusFilter]);
 
+  const accept = async (id: string) => {
+    setReviewing(id);
+    const r = await adminApi.acceptReviewerProposal(id, reviewNotes[id]?.trim() || undefined);
+    setReviewing(null);
+    if (r.ok) {
+      toast(r.data?.alreadyAccepted
+        ? 'Reviewer proposal was already accepted'
+        : 'Reviewer proposal accepted — applicant can now stake MLPTS to activate the seat');
+      setReviewNotes((m) => {
+        const { [id]: _, ...rest } = m;
+        return rest;
+      });
+      void load(statusFilter);
+    } else {
+      toast(r.error || 'Failed to accept reviewer proposal', false);
+    }
+  };
+
   const review = async (id: string, action: 'approved' | 'rejected') => {
     setReviewing(id);
     const r = await adminApi.reviewValidatorApplication(id, action, reviewNotes[id]?.trim() || undefined);
@@ -1004,9 +1201,9 @@ function ValidatorAdmin() {
           </div>
         </div>
         <div className="card">
-          <div className="card-label">Pending applications</div>
+          <div className="card-label">Pending reviewer proposals</div>
           <div className="card-value">{pendingApps ?? '—'}</div>
-          <div className="card-sub">x/staking sign-up queue</div>
+          <div className="card-sub">ValidatorApplication review queue</div>
         </div>
         <div className="card">
           <div className="card-label">Active reviewers</div>
@@ -1122,8 +1319,8 @@ function ValidatorAdmin() {
 
       <div className="card mt">
         <div className="sec-title">
-          <h2>{statusFilter === 'pending' ? 'Pending validator applications' : `${statusFilter} validator applications`}</h2>
-          <span className="sub">{apps.length} shown · x/staking sign-up queue</span>
+          <h2>{statusFilter === 'pending' ? 'Pending reviewer proposals' : `${statusFilter} reviewer proposals`}</h2>
+          <span className="sub">{apps.length} shown · accept grants the approval half; the applicant must then stake MLPTS to activate review duties · POST /api/admin/reviewers/proposals/:id/accept</span>
           <span className="admin-inline-actions" style={{ marginLeft: 'auto' }}>
             {(['pending', 'approved', 'rejected'] as const).map((s) => (
               <button
@@ -1145,9 +1342,9 @@ function ValidatorAdmin() {
           loading={loading && apps.length === 0}
           error={apps.length === 0 ? errorFor(errors, `validator applications (${statusFilter})`) : null}
           empty={!loading && apps.length === 0}
-          loadingLabel="Loading validator applications…"
-          emptyTitle={`No ${statusFilter} applications`}
-          emptyMessage="The application queue returned no records for this status."
+          loadingLabel="Loading reviewer proposals…"
+          emptyTitle={`No ${statusFilter} reviewer proposals`}
+          emptyMessage="The reviewer proposal queue returned no records for this status."
           onRetry={() => void load(statusFilter)}
         >
           {apps.map((a) => {
@@ -1186,20 +1383,30 @@ function ValidatorAdmin() {
                   />
                 </label>
                 <div className="admin-inline-actions mt">
-                  <button
-                    className="btn btn-primary btn-sm"
-                    onClick={() => void review(a._id, 'approved')}
-                    disabled={reviewing === a._id}
-                  >
-                    Approve
-                  </button>
-                  <button
-                    className="btn btn-danger btn-sm"
-                    onClick={() => void review(a._id, 'rejected')}
-                    disabled={reviewing === a._id}
-                  >
-                    Reject
-                  </button>
+                  {a.status === 'pending' ? (
+                    <>
+                      <button
+                        className="btn btn-primary btn-sm"
+                        onClick={() => void accept(a._id)}
+                        disabled={reviewing === a._id}
+                      >
+                        Accept reviewer proposal
+                      </button>
+                      <button
+                        className="btn btn-danger btn-sm"
+                        onClick={() => void review(a._id, 'rejected')}
+                        disabled={reviewing === a._id}
+                      >
+                        Reject
+                      </button>
+                    </>
+                  ) : (
+                    <span className="tiny" style={{ color: 'var(--txt-2)' }}>
+                      {a.status === 'approved'
+                        ? `accepted${a.reviewer ? ` by ${a.reviewer}` : ''}${a.reviewedAt ? ` · ${timeAgo(a.reviewedAt)}` : ''}`
+                        : `rejected${a.reviewer ? ` by ${a.reviewer}` : ''}${a.reviewedAt ? ` · ${timeAgo(a.reviewedAt)}` : ''}`}
+                    </span>
+                  )}
                   <span className="tiny" style={{ color: 'var(--txt-3)' }}>
                     submitted {timeAgo(a.submittedAt)}
                   </span>
@@ -1952,8 +2159,15 @@ function MiningAdmin() {
                 ) : (
                   <div className="tiny" style={{ marginTop: 4, color: 'var(--txt-3)' }}>No proof attached.</div>
                 )}
+                {s.appeal?.status === 'open' && (
+                  <div className="tiny" style={{ marginTop: 6, color: 'var(--gold)' }}>
+                    Appeal from miner: {s.appeal.reason}
+                  </div>
+                )}
               </div>
-              <span className="chip gold">pending</span>
+              <span className={'chip ' + (s.appeal?.status === 'open' ? 'red' : 'gold')}>
+                {s.appeal?.status === 'open' ? 'appeal' : 'pending'}
+              </span>
             </div>
             <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
               <button className="btn btn-primary btn-sm" onClick={() => void approveSub(s._id)} disabled={busySub === s._id}>

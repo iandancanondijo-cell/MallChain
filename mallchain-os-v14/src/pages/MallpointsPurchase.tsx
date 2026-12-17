@@ -396,6 +396,8 @@ export default function MallpointsPurchase({ navigate }: { navigate: (p: string)
                 {rateKes && minMlpts
                   ? `minimum ${minMlpts} MLPTS (KSH ${MIN_KES})`
                   : 'minimum KSH 10'}
+                <br />
+                Purchased MLPTS fund campaigns on Mines and Creator Space only — they cannot be converted to Mallcoin.
               </div>
             </div>
 

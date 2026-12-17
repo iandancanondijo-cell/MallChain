@@ -106,7 +106,7 @@ function linkWalletMessage(address: string, timestamp: string): string {
   return `Link wallet ${address} to my Mallchain account at ${timestamp}`;
 }
 
-async function signWalletLinkProof(address: string, mnemonic: string) {
+export async function signWalletLinkProof(address: string, mnemonic: string) {
   const [{ Secp256k1HdWallet, makeSignDoc }, { toBase64, toUtf8 }] = await Promise.all([
     import('@cosmjs/amino'),
     import('@cosmjs/encoding'),

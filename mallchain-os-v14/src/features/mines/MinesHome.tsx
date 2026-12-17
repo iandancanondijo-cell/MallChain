@@ -172,14 +172,14 @@ export default function MinesHome({ navigate }: { navigate: (p: string) => void 
             <div style={{
               width: 40, height: 40, borderRadius: 12,
               display: 'flex', alignItems: 'center', justifyContent: 'center',
-              background: c.color,
-              color: c.degraded ? 'var(--txt-3)' : 'rgb(var(--section-accent-rgb))',
+              background: 'rgba(var(--accent-rgb), 0.10)',
+              color: c.degraded ? 'var(--txt-3)' : 'var(--accent)',
               flexShrink: 0,
             }}>
               {c.degraded ? <AlertTriangle size={20} /> : c.icon}
             </div>
             <div style={{ flex: 1, minWidth: 0 }}>
-              <div className="lbl" style={{ color: c.degraded ? 'var(--txt-3)' : undefined, fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.5px', fontWeight: 600 }}>
+              <div className="lbl" style={{ color: c.degraded ? 'var(--txt-3)' : undefined }}>
                 {c.label}
               </div>
               <div className="num" style={{ color: c.degraded ? 'var(--txt-3)' : undefined, fontSize: 20, fontWeight: 800, marginTop: 3 }}>

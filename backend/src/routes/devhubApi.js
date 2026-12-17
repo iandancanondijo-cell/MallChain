@@ -49,7 +49,7 @@ router.use(guard);
 router.get('/whoami', async (req, res) => {
   try {
     const key = req.devhubKey;
-    const owner = await User.findById(key.userId).select('name username').lean();
+    const owner = await User.findById(key.userId).select('username').lean();
     res.json(ok({
       keyId: String(key._id),
       keyName: key.name,
@@ -57,7 +57,7 @@ router.get('/whoami', async (req, res) => {
       used: key.used || 0,
       lastUsed: key.lastUsed,
       created: key.created,
-      owner: owner ? (owner.username || owner.name || 'A Mallchain member') : null,
+      owner: owner ? (String(owner.username || '').trim() || 'A Mallchain member') : null,
       rateLimitPerMinute: Number(res.getHeader('X-RateLimit-Limit')) || 120,
     }));
   } catch (e) {

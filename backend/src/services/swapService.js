@@ -500,7 +500,7 @@ async function creditPoints({ address, points }) {
     await session.withTransaction(async () => {
       account = await MallPointAccount.findOneAndUpdate(
         { address },
-        { $inc: { balance: points }, $set: { lastSwapInAt: new Date() } },
+        { $inc: { balance: points, purchasedBalance: points }, $set: { lastSwapInAt: new Date() } },
         { new: true, upsert: true, setDefaultsOnInsert: true, session }
       );
       const user = await User.findOne({ walletAddress_blind: blindIndex(address) }).session(session);
@@ -508,7 +508,7 @@ async function creditPoints({ address, points }) {
         creditedUserId = user._id.toString();
         await User.updateOne(
           { _id: user._id },
-          { $inc: { mlpts_balance: points } },
+          { $inc: { mlpts_balance: points, mlpts_purchased_balance: points } },
           { session }
         );
       }

@@ -64,10 +64,11 @@ export interface CommunityPost {
   /** MLPTS the author has earned from engagements on this post. */
   rewardPoints: number;
   /**
-   * Reader tips: the post's running total, and how much this viewer has sent
-   * it (`myTotal` is 0 on broadcast rows, which cannot know who is reading).
+   * Reader tips: the post's running MLPTS total, how much this viewer has sent
+   * it (`myTotal` is 0 on broadcast rows, which cannot know who is reading),
+   * and the MLCNS total sent on chain.
    */
-  tips: { total: number; myTotal: number };
+  tips: { total: number; myTotal: number; onchainTotal: number };
   /** Only a `pending` row carries the tally — published rows send null. */
   review: CommunityReviewState | null;
   /** Present on quotes and plain reposts — the row being referenced. */
@@ -293,9 +294,36 @@ export const communityApi = {
     duplicate: boolean;
     amount: number;
     tipId: string;
-    tips: { total: number; myTotal: number };
+    tips: { total: number; myTotal: number; onchainTotal: number };
   }>> {
     return api.post(`/api/community/posts/${encodeURIComponent(id)}/tip`, input);
+  },
+
+  /** Where to send an on-chain MLCNS tip for this post. */
+  tipTarget(id: string): Promise<ApiResult<{
+    success: boolean;
+    target: {
+      address: string;
+      memoPrefix: string;
+      decimals: number;
+      min: number;
+      max: number;
+    };
+  }>> {
+    return api.get(`/api/community/posts/${encodeURIComponent(id)}/tip-target`);
+  },
+
+  /** Record an already-broadcast MLCNS transfer as a tip on this post. */
+  tipOnchain(id: string, input: { amount: number; txHash: string; memo?: string; key: string }): Promise<ApiResult<{
+    success: boolean;
+    id: string;
+    duplicate: boolean;
+    amount: number;
+    tipId: string;
+    txHash: string;
+    tips: { total: number; myTotal: number; onchainTotal: number };
+  }>> {
+    return api.post(`/api/community/posts/${encodeURIComponent(id)}/tip-onchain`, input);
   },
 
   bookmarks(): Promise<ApiResult<{ posts: CommunityPost[] }>> {

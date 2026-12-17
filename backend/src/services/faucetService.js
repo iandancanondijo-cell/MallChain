@@ -129,9 +129,15 @@ async function getFaucetMnemonic() {
     const { getFaucetMnemonic: km } = require('../utils/keyManager');
     const fromKm = await km();
     if (fromKm) return fromKm;
-  } catch (_) {
-    /* Vault unreachable or unconfigured — fall through to legacy env selection. */
+  } catch (e) {
+    logger.warn('faucet', 'Vault-backed faucet key unavailable', { error: e && e.message ? e.message : String(e) });
   }
+
+  // A deployment configured for Vault custody must never silently sign with a
+  // different plaintext env mnemonic: when Vault was down at boot, this env
+  // key was an old unfunded wallet, so a paid buy failed on-chain
+  // ("insufficient balance") instead of reporting that Vault is sealed.
+  if (process.env.VAULT_ADDR) return null;
 
   // Reaching this line in production means Vault did not answer, and everything
   // below is a plaintext key. Returning it would make isFaucetEnabled()'s
@@ -214,12 +220,35 @@ function faucetUnfundedError(fundingAccount, underlyingMessage) {
 // wallet balance record shows `exists: false`, the not-ready error is
 // raised before we ever call into the Cosmos RPC (avoiding the ambiguous
 // "account not found" text altogether).
-async function guardFaucetFundedOrThrow(fundingAccount) {
+async function guardFaucetFundedOrThrow(fundingAccount, amountMlcns = null) {
   if (!fundingAccount) return;
   try {
     const balance = await getWalletBalance(fundingAccount.address);
     if (balance && balance.exists === false) {
       throw faucetUnfundedError(fundingAccount, 'wallet_balance REST returned exists:false');
+    }
+    // Existence alone is not enough: MsgTransferMallcoin deducts amount + fee
+    // (97/10,000,000, min 1 base unit) from the sender. A funded-once-but-nearly
+    // -empty wallet would pass the old check and then fail the broadcast.
+    if (amountMlcns !== null && amountMlcns !== undefined && Number.isFinite(Number(amountMlcns))) {
+      const amountBase = BigInt(Math.round(Number(amountMlcns) * 1e6));
+      if (amountBase > 0n) {
+        let feeBase = (amountBase * 97n) / 10_000_000n;
+        if (feeBase === 0n) feeBase = 1n;
+        const needed = amountBase + feeBase;
+        const available = BigInt(String(balance.available ?? balance.balance ?? '0'));
+        if (available < needed) {
+          const err = new Error(
+            `Faucet wallet ${fundingAccount.address} holds ${Number(available) / 1e6} MLCNS, less than the ${Number(needed) / 1e6} MLCNS (amount + fee) this payout needs. Refill the payout float.`
+          );
+          err.status = 503;
+          err.code = 'faucet_unfunded';
+          err.faucetAddress = fundingAccount.address;
+          err.availableBase = available.toString();
+          err.requiredBase = needed.toString();
+          throw err;
+        }
+      }
     }
   } catch (e) {
     // If getWalletBalance already threw our structured error, re-raise it
@@ -400,10 +429,10 @@ async function preflightMlcnsPayout(address, amountMlcns) {
   }
 
   try {
-    await guardFaucetFundedOrThrow(fundingAccount);
+    await guardFaucetFundedOrThrow(fundingAccount, amount);
   } catch (e) {
     if (e && e.code === 'faucet_unfunded') {
-      return { status: 503, code: 'payout_unfunded', error: 'The payout wallet has no on-chain account yet — try again shortly.' };
+      return { status: 503, code: 'payout_unfunded', error: 'The payout wallet cannot cover this payout right now — try again shortly.' };
     }
     // Same reasoning: a chain read that failed for network reasons must not be
     // reported to the user as "you cannot convert".
@@ -452,7 +481,7 @@ async function creditMlcns(address, amountMlcns = DEFAULT_MLCNS) {
   // If the faucet mnemonic doesn't resolve to an account that exists on
   // chain, raise the explicit 503 `faucet_unfunded` error instead of
   // bubbling a generic Cosmos SDK "account does not exist on chain" 500.
-  await guardFaucetFundedOrThrow(fundingAccount);
+  await guardFaucetFundedOrThrow(fundingAccount, amount);
 
   // transferAndFundGas signs both the MLCNS transfer and the stake-gas top-up
   // against one locally-tracked sequence number (see its doc comment) so the

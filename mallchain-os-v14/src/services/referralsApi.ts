@@ -24,9 +24,23 @@ export interface ClaimResult {
   message: string;
 }
 
+export interface ReferralHistoryItem {
+  id: string;
+  username: string | null;
+  joinedAt: string | null;
+  kycVerified: boolean;
+  status: 'rewarded' | 'pending_kyc';
+  reward: number;
+  currency: string;
+}
+
 class ReferralsApi {
   async get(): Promise<ApiResult<ReferralStats>> {
     return api.get('/api/referrals');
+  }
+
+  async getHistory(): Promise<ApiResult<ReferralHistoryItem[]>> {
+    return api.get('/api/referrals/history');
   }
 
   async claim(): Promise<ApiResult<ClaimResult>> {

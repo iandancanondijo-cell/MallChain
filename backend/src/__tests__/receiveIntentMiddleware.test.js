@@ -29,6 +29,7 @@ const { enforceReceiveIntent, settleReceiveIntent } = require('../middleware/rec
 // "nothing to judge" branch instead of the one under test. These are the live
 // FOUNDER and TEAM wallets from routes/economy.js; nothing is sent anywhere.
 const TO = 'mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg';
+const TO2 = 'mall1gmts5lttc7573sd0s3jzkgvrsyvqllrjd36h8n';
 const FROM = 'mall1fgfc4hdtsdy59jqgswu3d4jpvnx6cn8zxewqa5';
 
 function reqFor(body) {
@@ -158,6 +159,45 @@ describe('enforceReceiveIntent', () => {
     expect(update.$push.attempts).toMatchObject({
       from: FROM, amountMlcns: 99, microAmount: 99_000_000, expectedMicro: 100_000_000, reason: 'amount_mismatch',
     });
+  });
+
+  test('enforces stated amounts on every recipient in a batch transfer', async () => {
+    const intent = { _id: 'batch-1', amountMlcns: 25, microAmount: 25_000_000 };
+    const otherIntent = { _id: 'batch-2', amountMlcns: 50, microAmount: 50_000_000 };
+    ReceiveIntent.findActive.mockImplementation((address) => Promise.resolve(
+      address === TO ? intent : address === TO2 ? otherIntent : null
+    ));
+
+    const mismatch = await enforce(reqFor({
+      from: FROM,
+      recipients: [{ to: TO, amount: 25 }, { to: TO2, amount: 49 }],
+    }));
+    expect(mismatch.next).not.toHaveBeenCalled();
+    expect(mismatch.res.status).toHaveBeenCalledWith(409);
+    expect(mismatch.res.jsonBody.intentId).toBe('batch-2');
+
+    // A matching batch attaches every matched intent so the settle hook can
+    // satisfy them all once the relay succeeds.
+    const matched = await enforce(reqFor({
+      from: FROM,
+      recipients: [{ to: TO, amount: 25 }, { to: TO2, amount: 50 }],
+    }));
+    expect(matched.next).toHaveBeenCalledTimes(1);
+    expect(matched.req.receiveIntents).toEqual([intent, otherIntent]);
+
+    const res = resSpy();
+    settleReceiveIntent(matched.req, res, jest.fn());
+    res.statusCode = 200;
+    res.emit('finish');
+    await new Promise((drain) => setImmediate(drain));
+    expect(ReceiveIntent.updateOne).toHaveBeenCalledWith(
+      { _id: 'batch-1', status: 'active' },
+      expect.objectContaining({ $set: expect.objectContaining({ status: 'satisfied' }) })
+    );
+    expect(ReceiveIntent.updateOne).toHaveBeenCalledWith(
+      { _id: 'batch-2', status: 'active' },
+      expect.objectContaining({ $set: expect.objectContaining({ status: 'satisfied' }) })
+    );
   });
 
   test('still refuses with 409 when writing the failed state fails', async () => {

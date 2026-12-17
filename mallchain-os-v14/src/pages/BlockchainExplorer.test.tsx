@@ -16,6 +16,7 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, act } from '@testing-library/react';
 import BlockchainExplorer from './BlockchainExplorer';
+import { getBlock } from '../services/explorerApi';
 import type { BlockData as SocketBlockData } from '../services/socket';
 
 type RestBlock = {
@@ -433,5 +434,17 @@ describe('BlockchainExplorer live blocks', () => {
 
     // "Live" no longer depends on the poll being enabled.
     expect(infoRow('Block Height:')).toBe('Block Height:329300');
+  });
+});
+
+describe('BlockchainExplorer deep links', () => {
+  test('opens the block named in the hash query', async () => {
+    window.location.hash = '#/explorer?height=329241';
+    vi.mocked(getBlock).mockClear();
+    render(<BlockchainExplorer />);
+    await settle();
+    expect(getBlock).toHaveBeenCalledWith(329241);
+    expect(document.body.textContent).toContain('Block #1');
+    window.location.hash = '';
   });
 });

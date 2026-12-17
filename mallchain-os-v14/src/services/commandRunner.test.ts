@@ -4,7 +4,7 @@ import { parseCommand, type CommandIntent, type ParsedCommand } from './commandP
 import { walletApi } from './walletApi';
 import { sendMallcoinTransfer } from './mallcoinTx';
 import { stakeMlcns, unstake } from './stakingTx';
-import { delegate, undelegate } from './stakingDelegateTx';
+import { delegate, undelegate, redelegate } from './stakingDelegateTx';
 import { castVote, submitProposal } from './governanceTx';
 import { swap } from './dexTx';
 import { createEscrow, releaseFunds, openDispute } from './marketplaceTx';
@@ -13,20 +13,21 @@ import { WASM_TX_UNAVAILABLE_REASON } from './wasmTx';
 vi.mock('./walletApi', () => ({ walletApi: { getBalance: vi.fn() } }));
 vi.mock('./mallcoinTx', () => ({ sendMallcoinTransfer: vi.fn() }));
 vi.mock('./stakingTx', () => ({ stakeMlcns: vi.fn(), unstake: vi.fn() }));
-vi.mock('./stakingDelegateTx', () => ({ delegate: vi.fn(), undelegate: vi.fn() }));
+vi.mock('./stakingDelegateTx', () => ({ delegate: vi.fn(), undelegate: vi.fn(), redelegate: vi.fn() }));
 vi.mock('./governanceTx', () => ({ castVote: vi.fn(), submitProposal: vi.fn() }));
 vi.mock('./dexTx', () => ({ swap: vi.fn() }));
 vi.mock('./marketplaceTx', () => ({ createEscrow: vi.fn(), releaseFunds: vi.fn(), openDispute: vi.fn() }));
 
 const ADDR = 'mall1qv9pzxqlyckngw6zf9g9whn9d3eh4qvg6yv336';
 const VAL = 'mallvaloper1qvdrzjzlw6x6fw7jayqpwtj9t3ec4gdchnnmtc';
+const VAL2 = 'mallvaloper1qy2secondvalidatoraddressxxxxxxxx';
 const FROM = 'mall1qvdrzjzlw6x6fw7jayqpwtj9t3ec4gdchnnmtc';
 const PHRASE = 'twelve word recovery phrase that must never reach the log';
 
 const builders = {
   sendMallcoinTransfer: vi.mocked(sendMallcoinTransfer),
   stakeMlcns: vi.mocked(stakeMlcns), unstake: vi.mocked(unstake),
-  delegate: vi.mocked(delegate), undelegate: vi.mocked(undelegate),
+  delegate: vi.mocked(delegate), undelegate: vi.mocked(undelegate), redelegate: vi.mocked(redelegate),
   castVote: vi.mocked(castVote), submitProposal: vi.mocked(submitProposal),
   swap: vi.mocked(swap),
   createEscrow: vi.mocked(createEscrow), releaseFunds: vi.mocked(releaseFunds), openDispute: vi.mocked(openDispute),
@@ -126,6 +127,7 @@ describe('each command reaches its real builder with exactly the parsed paramete
     ['unstake stake-17', 'unstake', { mnemonic: PHRASE, fromAddress: FROM, stakeId: 'stake-17' }],
     [`delegate 50 stake to ${VAL}`, 'delegate', { mnemonic: PHRASE, fromAddress: FROM, validatorAddress: VAL, amount: '50', denom: 'stake' }],
     [`undelegate 50 stake from ${VAL}`, 'undelegate', { mnemonic: PHRASE, fromAddress: FROM, validatorAddress: VAL, amount: '50', denom: 'stake' }],
+    [`redelegate 50 stake from ${VAL} to ${VAL2}`, 'redelegate', { mnemonic: PHRASE, fromAddress: FROM, validatorSrcAddress: VAL, validatorDstAddress: VAL2, amount: '50', denom: 'stake' }],
     ['vote yes on proposal 12', 'castVote', { mnemonic: PHRASE, fromAddress: FROM, proposalId: '12', option: 'VOTE_OPTION_YES' }],
     ['propose "Fund the explorer" : Add a public indexer deposit 1000 stake', 'submitProposal', { mnemonic: PHRASE, fromAddress: FROM, title: 'Fund the explorer', summary: 'Add a public indexer', initialDepositAmount: '1000', denom: 'stake' }],
     ['swap 100 stake for umall in pool 1 min 90 umall', 'swap', { mnemonic: PHRASE, fromAddress: FROM, poolId: 1, tokenIn: { denom: 'stake', amount: '100' }, tokenOutDenom: 'umall', minTokenOut: { denom: 'umall', amount: '90' } }],

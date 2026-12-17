@@ -7,6 +7,7 @@ import {
   ImagePlus, BarChart2, Smile, X, Loader2, Send,
 } from 'lucide-react';
 import { toast } from '../../components/ui';
+import { resolveAssetUrl } from '../../services/assets';
 import {
   communityApi, COMMUNITY_MAX_TEXT, COMMUNITY_MAX_MEDIA,
   COMMUNITY_MAX_POLL_OPTIONS, COMMUNITY_POLL_OPTION_CHARS,
@@ -137,10 +138,12 @@ export default function Composer({
             <div className="cm-quoted-head">
               <Avatar name={quoteOf.author} avatarUrl={quoteOf.avatarUrl} id={quoteOf.authorId} size={20} />
               <strong>{quoteOf.author}</strong>
-              {quoteOf.username && <span>@{quoteOf.username}</span>}
+              {quoteOf.username && quoteOf.username !== quoteOf.author && <span>@{quoteOf.username}</span>}
             </div>
             <p><RichText text={quoteOf.text} /></p>
-            {quoteOf.media[0] && <img src={quoteOf.media[0]} alt="" loading="lazy" />}
+            {quoteOf.media[0] && resolveAssetUrl(quoteOf.media[0]) && (
+              <img src={resolveAssetUrl(quoteOf.media[0])!.url} alt="" loading="lazy" />
+            )}
           </div>
         )}
 
@@ -193,19 +196,22 @@ export default function Composer({
 
         {media.length > 0 && (
           <div className={`cm-media cm-media--n${media.length}`}>
-            {media.map((url) => (
-              <figure key={url} className="cm-media-item">
-                <img src={url} alt="" loading="lazy" />
-                <button
-                  type="button"
-                  className="cm-media-remove"
-                  aria-label="Remove image"
-                  onClick={() => setMedia((rows) => rows.filter((row) => row !== url))}
-                >
-                  <X size={14} aria-hidden="true" />
-                </button>
-              </figure>
-            ))}
+            {media.map((url) => {
+              const asset = resolveAssetUrl(url);
+              return asset ? (
+                <figure key={url} className="cm-media-item">
+                  <img src={asset.url} alt="" loading="lazy" />
+                  <button
+                    type="button"
+                    className="cm-media-remove"
+                    aria-label="Remove image"
+                    onClick={() => setMedia((rows) => rows.filter((row) => row !== url))}
+                  >
+                    <X size={14} aria-hidden="true" />
+                  </button>
+                </figure>
+              ) : null;
+            })}
           </div>
         )}
 

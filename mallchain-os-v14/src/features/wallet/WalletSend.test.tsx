@@ -16,10 +16,12 @@ import { describe, test, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import WalletSend from './WalletSend';
 import { store } from '../../store/store';
-import { sendMallcoinTransfer, MallcoinTxError } from '../../services/mallcoinTx';
+import { sendMallcoinTransfer, sendMallcoinBatch, MallcoinTxError, TransferHeldError } from '../../services/mallcoinTx';
 import { requestMnemonic } from '../../services/mnemonicAccess';
 import { receiveApi } from '../../services/receiveApi';
 import { authService } from '../../services/auth';
+import { gasSponsorApi } from '../../services/gasSponsorApi';
+import { walletGuardrailsApi } from '../../services/walletGuardrailsApi';
 import { RateLimitError } from '../../services/api';
 
 /**
@@ -44,6 +46,7 @@ vi.mock('../../services/currency', () => ({
 
 vi.mock('../../services/mallcoinTx', () => ({
   sendMallcoinTransfer: vi.fn(),
+  sendMallcoinBatch: vi.fn(),
   MallcoinTxError: class MallcoinTxError extends Error {
     code?: string;
     constructor(message: string, code?: string) {
@@ -51,10 +54,57 @@ vi.mock('../../services/mallcoinTx', () => ({
       this.code = code;
     }
   },
+  TransferHeldError: class TransferHeldError extends Error {
+    held = true as const;
+    holdId: string;
+    heldUntil: string;
+    amount: number;
+    reasons: string[];
+    coolingOffHours: number;
+    constructor(info: { holdId?: string; heldUntil?: string; amount?: number; reasons?: string[]; coolingOffHours?: number; message?: string }) {
+      super(info.message || 'held');
+      this.holdId = info.holdId || '';
+      this.heldUntil = info.heldUntil || '';
+      this.amount = info.amount || 0;
+      this.reasons = info.reasons || [];
+      this.coolingOffHours = info.coolingOffHours || 24;
+    }
+  },
 }));
+
+vi.mock('../../services/walletGuardrailsApi', () => ({
+  walletGuardrailsApi: {
+    impact: vi.fn(),
+    freeze: vi.fn(),
+    cancelHeld: vi.fn(),
+  },
+}));
+
+const ALLOWED_IMPACT = {
+  allowed: true,
+  frozen: false,
+  frozenUntil: null,
+  requiresCoolingOff: false,
+  coolingOffHours: 24,
+  amount: 10,
+  buckets: { essentials: 50, savings: 15, safeToSpend: 35 },
+  liquidBalanceMlcns: 100,
+  safeToSpendMlcns: 35,
+  percentOfSafeToSpend: 28.6,
+  percentOfBalance: 10,
+  reasons: [],
+  warnings: [],
+  insufficient: false,
+  message: 'Within your Money Guard rails.',
+  enforcement: 'app_api',
+};
 
 vi.mock('../../services/faucetApi', () => ({
   faucetApi: { fundGas: vi.fn() },
+}));
+
+vi.mock('../../services/gasSponsorApi', () => ({
+  gasSponsorApi: { status: vi.fn(), grant: vi.fn() },
 }));
 
 vi.mock('../../services/mnemonicAccess', () => ({
@@ -116,8 +166,29 @@ describe('WalletSend', () => {
       data: { success: true, replay: false, walletAddress: RECIPIENT_ADDRESS, amountMlcns: null },
     });
     vi.mocked(sendMallcoinTransfer).mockReset();
+    vi.mocked(sendMallcoinBatch).mockReset();
+    vi.mocked(gasSponsorApi.status).mockReset().mockResolvedValue({
+      ok: true,
+      data: {
+        success: true,
+        configured: false,
+        keyCustody: 'none',
+        sponsorAddress: null,
+        costMlpts: 1,
+        spendLimit: { denom: 'stake', amount: '50000' },
+        spendLimitStake: 0.05,
+        allowanceTtlSeconds: 86400,
+        gasPrice: '0.01stake',
+        reason: 'This server has no gas sponsor wallet configured.',
+        allowance: null,
+      },
+    });
+    vi.mocked(gasSponsorApi.grant).mockReset();
     vi.mocked(requestMnemonic).mockReset();
     vi.mocked(requestMnemonic).mockResolvedValue(UNIFORM_MNEMONIC);
+    vi.mocked(walletGuardrailsApi.impact).mockReset().mockResolvedValue({ ok: true, data: ALLOWED_IMPACT });
+    vi.mocked(walletGuardrailsApi.freeze).mockReset();
+    vi.mocked(walletGuardrailsApi.cancelHeld).mockReset();
 
     // WalletSend now verifies the server-side wallet link (the 403
     // wallet_not_linked gate on POST /api/send/mallcoins) before broadcasting.
@@ -171,6 +242,209 @@ describe('WalletSend', () => {
     expect(screen.getByText('Sent 10 MALL')).toBeInTheDocument();
   });
 
+  test('stable-value mode: exact KES input derives the MALL amount at the live oracle rate', async () => {
+    price = PRICE_READY;
+    vi.mocked(sendMallcoinTransfer).mockResolvedValue({
+      txHash: 'KESMODE1',
+      from: SENDER_ADDRESS,
+      to: RECIPIENT_ADDRESS,
+      amount: 50,
+    });
+
+    render(<WalletSend />);
+    fireEvent.change(screen.getByPlaceholderText(/mall1… \(bech32 address\)/i), {
+      target: { value: RECIPIENT_ADDRESS },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Send exact KES/i }));
+    fireEvent.change(screen.getByLabelText('Amount in KES'), { target: { value: '31' } });
+
+    // 31 KES / 0.62 KES per MALL = 50 MALL
+    fireEvent.click(screen.getByText(/Review transaction/i));
+    fireEvent.click(screen.getByText(/Continue to sign/i));
+    fireEvent.click(screen.getByText('Authorize & broadcast'));
+
+    await waitFor(() => expect(sendMallcoinTransfer).toHaveBeenCalledTimes(1));
+    expect(sendMallcoinTransfer).toHaveBeenCalledWith({
+      mnemonic: UNIFORM_MNEMONIC,
+      fromAddress: SENDER_ADDRESS,
+      toAddress: RECIPIENT_ADDRESS,
+      amountMlcns: 50,
+    });
+    await waitFor(() => expect(screen.getByText('KESMODE1')).toBeInTheDocument());
+  });
+
+  test('stable-value mode refuses to review when the live oracle price is unavailable', () => {
+    price = PRICE_FAILED;
+    render(<WalletSend />);
+    fireEvent.change(screen.getByPlaceholderText(/mall1… \(bech32 address\)/i), {
+      target: { value: RECIPIENT_ADDRESS },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Send exact KES/i }));
+    fireEvent.change(screen.getByLabelText('Amount in KES'), { target: { value: '100' } });
+    fireEvent.click(screen.getByText(/Review transaction/i));
+
+    expect(screen.getByText(/switch to MALL/i)).toBeInTheDocument();
+    expect(screen.queryByText('Transaction Summary')).not.toBeInTheDocument();
+  });
+
+  test('batch mode signs one transaction for multiple recipients', async () => {
+    const SECOND_ADDRESS = 'mall1jdyn489vs8mff54plehasy25vl4xxw2tkvn5ts';
+    vi.mocked(sendMallcoinBatch).mockResolvedValue({
+      txHash: 'BATCHTX123',
+      from: SENDER_ADDRESS,
+      amount: 30,
+      recipients: [
+        { to: RECIPIENT_ADDRESS, amount: 10 },
+        { to: SECOND_ADDRESS, amount: 20 },
+      ],
+    });
+
+    render(<WalletSend />);
+    fireEvent.click(screen.getByRole('button', { name: /Send to multiple recipients/i }));
+    fireEvent.change(screen.getByLabelText(/Batch recipients/i), {
+      target: { value: `${RECIPIENT_ADDRESS}, 10\n${SECOND_ADDRESS}, 20` },
+    });
+
+    fireEvent.click(screen.getByText(/Review transaction/i));
+    expect(screen.getByText(/2 addresses/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText(/Continue to sign/i));
+    fireEvent.click(screen.getByText('Authorize & broadcast'));
+
+    await waitFor(() => expect(sendMallcoinBatch).toHaveBeenCalledTimes(1));
+    expect(sendMallcoinBatch).toHaveBeenCalledWith({
+      mnemonic: UNIFORM_MNEMONIC,
+      fromAddress: SENDER_ADDRESS,
+      recipients: [
+        { toAddress: RECIPIENT_ADDRESS, amountMlcns: 10 },
+        { toAddress: SECOND_ADDRESS, amountMlcns: 20 },
+      ],
+    });
+    expect(sendMallcoinTransfer).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.getByText('BATCHTX123')).toBeInTheDocument());
+  });
+
+  test('sponsored gas: toggling pay-with-MLPTS grants an allowance and signs with feeGranter', async () => {
+    const SPONSOR = 'mall1dqd2t5avk0hfu5mmaq2dgmgydvlv8qhxffymaw';
+    vi.mocked(gasSponsorApi.status).mockResolvedValue({
+      ok: true,
+      data: {
+        success: true,
+        configured: true,
+        keyCustody: 'env',
+        sponsorAddress: SPONSOR,
+        costMlpts: 1,
+        spendLimit: { denom: 'stake', amount: '50000' },
+        spendLimitStake: 0.05,
+        allowanceTtlSeconds: 86400,
+        gasPrice: '0.01stake',
+        reason: null,
+        allowance: null,
+      },
+    });
+    vi.mocked(gasSponsorApi.grant).mockResolvedValue({
+      ok: true,
+      data: {
+        success: true,
+        sponsored: true,
+        reused: false,
+        granter: SPONSOR,
+        txHash: 'GRANTTX1',
+        costMlpts: 1,
+        spendLimit: { denom: 'stake', amount: '50000' },
+        expiration: '2030-01-01T00:00:00.000Z',
+      },
+    });
+    vi.mocked(sendMallcoinTransfer).mockResolvedValue({
+      txHash: 'SPONTX1',
+      from: SENDER_ADDRESS,
+      to: RECIPIENT_ADDRESS,
+      amount: 10,
+    });
+    store.state.user.authed = true;
+    store.state.user.id = 'test-user';
+    store.state.user.kycLevel = 2;
+
+    render(<WalletSend />);
+    fireEvent.change(screen.getByPlaceholderText(/mall1… \(bech32 address\)/i), {
+      target: { value: RECIPIENT_ADDRESS },
+    });
+    fireEvent.change(screen.getByPlaceholderText('0.00'), { target: { value: '10' } });
+    fireEvent.click(screen.getByText(/Review transaction/i));
+    fireEvent.click(screen.getByText(/Continue to sign/i));
+    fireEvent.click(await screen.findByLabelText(/Pay network fee with MLPTS/i));
+    fireEvent.click(screen.getByText('Authorize & broadcast'));
+
+    await waitFor(() => expect(sendMallcoinTransfer).toHaveBeenCalledTimes(1));
+    expect(gasSponsorApi.grant).toHaveBeenCalledWith(SENDER_ADDRESS);
+    expect(sendMallcoinTransfer).toHaveBeenCalledWith({
+      mnemonic: UNIFORM_MNEMONIC,
+      fromAddress: SENDER_ADDRESS,
+      toAddress: RECIPIENT_ADDRESS,
+      amountMlcns: 10,
+      feeGranter: SPONSOR,
+    });
+    await waitFor(() => expect(screen.getByText('SPONTX1')).toBeInTheDocument());
+  });
+
+  test('sponsored gas: a failed grant aborts the send and shows the reason', async () => {
+    vi.mocked(gasSponsorApi.status).mockResolvedValue({
+      ok: true,
+      data: {
+        success: true,
+        configured: true,
+        keyCustody: 'env',
+        sponsorAddress: 'mall1dqd2t5avk0hfu5mmaq2dgmgydvlv8qhxffymaw',
+        costMlpts: 1,
+        spendLimit: { denom: 'stake', amount: '50000' },
+        spendLimitStake: 0.05,
+        allowanceTtlSeconds: 86400,
+        gasPrice: '0.01stake',
+        reason: null,
+        allowance: null,
+      },
+    });
+    vi.mocked(gasSponsorApi.grant).mockResolvedValue({
+      ok: false,
+      error: 'insufficient_mlpts',
+      serverMessage: "You need 1 MLPTS to sponsor this send's network fee.",
+    });
+    store.state.user.authed = true;
+    store.state.user.id = 'test-user';
+    store.state.user.kycLevel = 2;
+
+    render(<WalletSend />);
+    fireEvent.change(screen.getByPlaceholderText(/mall1… \(bech32 address\)/i), {
+      target: { value: RECIPIENT_ADDRESS },
+    });
+    fireEvent.change(screen.getByPlaceholderText('0.00'), { target: { value: '10' } });
+    fireEvent.click(screen.getByText(/Review transaction/i));
+    fireEvent.click(screen.getByText(/Continue to sign/i));
+    fireEvent.click(await screen.findByLabelText(/Pay network fee with MLPTS/i));
+    fireEvent.click(screen.getByText('Authorize & broadcast'));
+
+    await waitFor(() =>
+      expect(screen.getAllByText(/You need 1 MLPTS/i).length).toBeGreaterThan(0)
+    );
+    expect(gasSponsorApi.grant).toHaveBeenCalledWith(SENDER_ADDRESS);
+    expect(sendMallcoinTransfer).not.toHaveBeenCalled();
+  });
+
+  test('sponsored gas: shows the server reason when no sponsor wallet is configured', async () => {
+    render(<WalletSend />);
+    fireEvent.change(screen.getByPlaceholderText(/mall1… \(bech32 address\)/i), {
+      target: { value: RECIPIENT_ADDRESS },
+    });
+    fireEvent.change(screen.getByPlaceholderText('0.00'), { target: { value: '10' } });
+    fireEvent.click(screen.getByText(/Review transaction/i));
+    fireEvent.click(screen.getByText(/Continue to sign/i));
+
+    expect(
+      await screen.findByText('This server has no gas sponsor wallet configured.')
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText(/Pay network fee with MLPTS/i)).not.toBeInTheDocument();
+  });
+
   test('choosing a contact fills the full recipient address', async () => {
     render(<WalletSend />);
     fireEvent.click(screen.getByRole('button', { name: 'Choose contact' }));
@@ -205,6 +479,33 @@ describe('WalletSend', () => {
 
     await waitFor(() => expect(screen.getByText(/Invalid address — expected/i)).toBeInTheDocument());
     expect(screen.queryByText('Transaction Summary')).not.toBeInTheDocument();
+  });
+
+  test('sending to the connected wallet\'s own address is rejected before review', async () => {
+    render(<WalletSend />);
+
+    fireEvent.change(screen.getByPlaceholderText(/mall1… \(bech32 address\)/i), {
+      target: { value: SENDER_ADDRESS },
+    });
+    fireEvent.change(screen.getByPlaceholderText('0.00'), { target: { value: '10' } });
+    fireEvent.click(screen.getByText(/Review transaction/i));
+
+    await waitFor(() => expect(screen.getByText(/cannot send to your own wallet address/i)).toBeInTheDocument());
+    expect(screen.queryByText('Transaction Summary')).not.toBeInTheDocument();
+    expect(sendMallcoinTransfer).not.toHaveBeenCalled();
+  });
+
+  test('batch mode rejects a recipient that is the sender\'s own address', async () => {
+    render(<WalletSend />);
+    fireEvent.click(screen.getByRole('button', { name: /Send to multiple recipients/i }));
+    fireEvent.change(screen.getByLabelText(/Batch recipients/i), {
+      target: { value: `${RECIPIENT_ADDRESS}, 10\n${SENDER_ADDRESS}, 5` },
+    });
+    fireEvent.click(screen.getByText(/Review transaction/i));
+
+    await waitFor(() => expect(screen.getByText(/cannot send to your own wallet address/i)).toBeInTheDocument());
+    expect(screen.queryByText(/2 addresses/i)).not.toBeInTheDocument();
+    expect(sendMallcoinBatch).not.toHaveBeenCalled();
   });
 
   test('surfaces the no-on-chain-history error with a way to get gas, instead of a raw error', async () => {
@@ -526,5 +827,81 @@ describe('WalletSend', () => {
     // address stays typeable, the code is not usable.
     expect(screen.getByPlaceholderText(/mall1… \(bech32 address\)/i).value).toBe('');
     expect(screen.getByPlaceholderText('0.00').value).toBe('');
+  });
+
+  test('review warns when Money Guard will hold the transfer for cooling-off', async () => {
+    vi.mocked(walletGuardrailsApi.impact).mockResolvedValue({
+      ok: true,
+      data: {
+        ...ALLOWED_IMPACT,
+        requiresCoolingOff: true,
+        reasons: ['exceeds_safe_to_spend'],
+        percentOfSafeToSpend: 28.6,
+        message: 'Cooling-off hold applied',
+      },
+    });
+    render(<WalletSend />);
+    fireEvent.change(screen.getByPlaceholderText(/mall1… \(bech32 address\)/i), {
+      target: { value: RECIPIENT_ADDRESS },
+    });
+    fireEvent.change(screen.getByPlaceholderText('0.00'), { target: { value: '10' } });
+    fireEvent.click(screen.getByText(/Review transaction/i));
+
+    expect(await screen.findByText(/held for 24h cooling-off/i)).toBeInTheDocument();
+    expect(screen.getByText(/Uses more than your Safe-to-Spend balance/i)).toBeInTheDocument();
+    // A hold is not a block — the user can still proceed to sign.
+    expect(screen.getByRole('button', { name: /Continue to sign/i })).not.toBeDisabled();
+  });
+
+  test('a held broadcast shows the cooling-off screen instead of a fake confirmation', async () => {
+    vi.mocked(walletGuardrailsApi.impact).mockResolvedValue({
+      ok: true,
+      data: { ...ALLOWED_IMPACT, requiresCoolingOff: true, reasons: ['large_share_of_balance'] },
+    });
+    vi.mocked(sendMallcoinTransfer).mockRejectedValue(
+      new TransferHeldError({
+        holdId: 'hold-1',
+        heldUntil: '2026-12-16T12:00:00.000Z',
+        amount: 10,
+        reasons: ['large_share_of_balance'],
+        coolingOffHours: 24,
+        message: 'Held for your protection.',
+      }),
+    );
+    render(<WalletSend />);
+    fireEvent.change(screen.getByPlaceholderText(/mall1… \(bech32 address\)/i), {
+      target: { value: RECIPIENT_ADDRESS },
+    });
+    fireEvent.change(screen.getByPlaceholderText('0.00'), { target: { value: '10' } });
+    fireEvent.click(screen.getByText(/Review transaction/i));
+    fireEvent.click(screen.getByText(/Continue to sign/i));
+    fireEvent.click(screen.getByText('Authorize & broadcast'));
+
+    expect(await screen.findByText(/Transfer held for cooling-off/i)).toBeInTheDocument();
+    expect(screen.getByText(/10 MALL on hold/i)).toBeInTheDocument();
+    expect(screen.getByText(/A large share of your liquid balance/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Sent 10 MALL/i)).not.toBeInTheDocument();
+  });
+
+  test('frozen wallet blocks review continuation and shows the freeze notice', async () => {
+    vi.mocked(walletGuardrailsApi.impact).mockResolvedValue({
+      ok: true,
+      data: {
+        ...ALLOWED_IMPACT,
+        allowed: false,
+        frozen: true,
+        frozenUntil: '2026-12-16T12:00:00.000Z',
+        message: 'Your wallet is frozen until the freeze expires.',
+      },
+    });
+    render(<WalletSend />);
+    fireEvent.change(screen.getByPlaceholderText(/mall1… \(bech32 address\)/i), {
+      target: { value: RECIPIENT_ADDRESS },
+    });
+    fireEvent.change(screen.getByPlaceholderText('0.00'), { target: { value: '10' } });
+    fireEvent.click(screen.getByText(/Review transaction/i));
+
+    expect(await screen.findByText(/Wallet frozen/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Continue to sign/i })).toBeDisabled();
   });
 });

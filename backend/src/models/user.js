@@ -99,6 +99,9 @@ const UserSchema = new Schema({
 
   // Balances
   mlpts_balance: { type: Number, default: 0, min: 0 },
+  // Portion of mlpts_balance that was bought (M-Pesa purchase or MLCNS swap).
+  // Purchased MLPTS can fund campaigns only; earned MLPTS convert to MLCNS.
+  mlpts_purchased_balance: { type: Number, default: 0, min: 0 },
   mallcoin_balance: { type: Number, default: 0, min: 0 },
 
   // Activity / reputation

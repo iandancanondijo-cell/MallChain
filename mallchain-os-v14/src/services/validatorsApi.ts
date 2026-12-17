@@ -43,6 +43,16 @@ export interface ValidatorLeaderboardEntry {
   reputationBasis: string;
 }
 
+/**
+ * The chain reports validators as BOND_STATUS_BONDED / BOND_STATUS_NOT_BONDED /
+ * BOND_STATUS_UNBONDED…, so a substring test on "BONDED" also matches
+ * NOT_BONDED and would send a delegation to a validator that cannot bond it.
+ */
+export function isBondedValidator(status: string): boolean {
+  const s = String(status ?? '').toUpperCase();
+  return s.includes('BONDED') && !s.includes('NOT_BONDED') && !s.includes('UNBOND');
+}
+
 export interface ValidatorApplication {
   _id: string;
   applicantAddress: string;

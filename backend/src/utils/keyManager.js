@@ -173,10 +173,21 @@ async function getFaucetMnemonic() {
   throw new Error('Faucet mnemonic not configured; in production this MUST come from Vault (VAULT_ADDR/VAULT_TOKEN or VAULT_ADDR/VAULT_ROLE_ID/VAULT_SECRET_ID) with faucet_mnemonic key')
 }
 
+async function getGasSponsorMnemonic() {
+  const fromVault = await _vaultMnemonic('gasSponsorMnemonic', 'GAS_SPONSOR_MNEMONIC', 'gas_sponsor_mnemonic')
+  if (fromVault) return fromVault
+
+  if (process.env.TEST_MODE === 'true' || process.env.NODE_ENV !== 'production') {
+    if (process.env.GAS_SPONSOR_MNEMONIC) return process.env.GAS_SPONSOR_MNEMONIC
+  }
+  return null
+}
+
 module.exports = {
   getTreasuryMnemonic,
   getOperatorMnemonic,
   getFaucetMnemonic,
+  getGasSponsorMnemonic,
   // exported for tests only — resets the AppRole token cache between cases
   _resetAppRoleTokenCache: () => { cachedAppRoleToken = null; cachedAppRoleTokenExpiresAt = 0 },
 }

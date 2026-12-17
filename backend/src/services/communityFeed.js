@@ -25,6 +25,7 @@ const CommunityTip = require('../models/CommunityTip');
 const User = require('../models/user');
 const logger = require('../utils/logger');
 const { privacyByAccount, isDiscoverable } = require('../utils/profileVisibility');
+const { usernameOf, usernameLabel } = require('../utils/publicIdentity');
 const { blockedIdsFor } = require('./communityBlocks');
 
 const ROOM = 'community:feed';
@@ -122,8 +123,8 @@ function shapeRow(p, viewerId, ctx) {
     text: p.text || '',
     ts: p.createdAt,
     authorId,
-    author: erased ? 'Deleted account' : (named && (author.username || author.name)) || 'Member',
-    username: erased || !named ? null : (author.username || null),
+    author: erased ? 'Deleted account' : named ? usernameLabel(author, 'Member') : 'Member',
+    username: erased || !named ? null : usernameOf(author),
     avatarUrl: erased ? null : (named ? author.avatarUrl || null : null),
     deleted: erased,
     likes: likes.length,
@@ -148,6 +149,7 @@ function shapeRow(p, viewerId, ctx) {
     tips: {
       total: Number(p.tipPoints || 0),
       myTotal: viewerId ? Math.round((ctx.myTips?.get(String(p._id)) || 0) * 100) / 100 : 0,
+      onchainTotal: Number(p.tipMlcns || 0),
     },
     // Only a post under review carries the tally; a published row's history is
     // not a public vote record.
@@ -194,6 +196,9 @@ async function shapePosts(posts, viewerId = null, { withOriginals = true } = {})
         $match: {
           postId: { $in: posts.map((p) => p._id) },
           tipperId: new Types.ObjectId(String(viewerId)),
+          // Only the MLPTS rail contributes to `myTotal`; a chain transfer is
+          // already recorded on-chain and is denominated differently.
+          rail: { $ne: 'mcns' },
         },
       },
       { $group: { _id: '$postId', total: { $sum: '$amount' } } },

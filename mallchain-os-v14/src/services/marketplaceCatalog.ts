@@ -156,8 +156,10 @@ export interface CatalogListing {
   status: ListingStatus;
   createdAt: string | null;
   updatedAt: string | null;
-  /** Absent unless a real review source exists; see the note in the backend's toPublicListing. */
+  /** Mean score of this listing's reviews; absent until a buyer has left one. */
   rating?: number;
+  /** How many reviews the mean is computed from; absent when there are none. */
+  reviewCount?: number;
 
   /**
    * The product record, exactly as the seller stored it: photographs first,
@@ -406,6 +408,44 @@ export interface CodeLookupResponse {
   listing: CatalogListing | null;
 }
 
+/** One buyer's review of a listing, as GET .../reviews returns it. */
+export interface ListingReview {
+  id: string;
+  listingId: string;
+  reviewerName: string;
+  rating: number;
+  comment: string;
+  /** False when the backing order was never cross-checked against escrow. */
+  verifiedPurchase: boolean;
+  createdAt: string | null;
+  updatedAt: string | null;
+  /** True for the signed-in caller's own review. */
+  mine: boolean;
+}
+
+export interface ReviewSummary {
+  average: number | null;
+  count: number;
+  /** Counts by star value, keys '1'..'5'. */
+  distribution: Record<string, number>;
+}
+
+export interface ReviewsViewer {
+  signedIn: boolean;
+  hasPurchased: boolean;
+  canReview: boolean;
+  myReview: ListingReview | null;
+}
+
+export interface ListingReviewsResponse {
+  ok: boolean;
+  listingId: string;
+  reviews: ListingReview[];
+  summary: ReviewSummary;
+  pagination: { page: number; limit: number; total: number; pages: number };
+  viewer: ReviewsViewer;
+}
+
 export const marketplaceCatalog = {
   async list(
     opts: {
@@ -553,6 +593,53 @@ export const marketplaceCatalog = {
   /** Resolve an MLCL-/MLCP-/MLCS- code against the node. */
   async resolveCode(code: string): Promise<ApiResult<CodeLookupResponse>> {
     return api.get<CodeLookupResponse>(`/api/marketplace/catalog/code/${encodeURIComponent(code)}`);
+  },
+
+  /** Public review list with the computed rating summary and caller viewer state. */
+  async listReviews(
+    listingId: string,
+    opts: { page?: number; limit?: number } = {}
+  ): Promise<ApiResult<ListingReviewsResponse>> {
+    const params = new URLSearchParams();
+    if (opts.page) params.set('page', String(opts.page));
+    if (opts.limit) params.set('limit', String(opts.limit));
+    const qs = params.toString();
+    return api.get<ListingReviewsResponse>(
+      `/api/marketplace/catalog/${encodeURIComponent(listingId)}/reviews${qs ? `?${qs}` : ''}`
+    );
+  },
+
+  /** Leave a review for a listing the signed-in account has ordered. */
+  async submitReview(
+    listingId: string,
+    input: { rating: number; comment?: string }
+  ): Promise<ApiResult<{ review: ListingReview; summary: ReviewSummary }>> {
+    return api.post<{ review: ListingReview; summary: ReviewSummary }>(
+      `/api/marketplace/catalog/${encodeURIComponent(listingId)}/reviews`,
+      input
+    );
+  },
+
+  /** Edit the caller's own review. */
+  async updateReview(
+    listingId: string,
+    reviewId: string,
+    input: { rating?: number; comment?: string }
+  ): Promise<ApiResult<{ review: ListingReview; summary: ReviewSummary }>> {
+    return api.patch<{ review: ListingReview; summary: ReviewSummary }>(
+      `/api/marketplace/catalog/${encodeURIComponent(listingId)}/reviews/${encodeURIComponent(reviewId)}`,
+      input
+    );
+  },
+
+  /** Remove a review (own review, or any review as a marketplace admin). */
+  async deleteReview(
+    listingId: string,
+    reviewId: string
+  ): Promise<ApiResult<{ deleted: boolean; summary: ReviewSummary }>> {
+    return api.del<{ deleted: boolean; summary: ReviewSummary }>(
+      `/api/marketplace/catalog/${encodeURIComponent(listingId)}/reviews/${encodeURIComponent(reviewId)}`
+    );
   },
 
   /**

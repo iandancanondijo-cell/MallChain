@@ -16,7 +16,7 @@ import { referralsApi } from '../../services/referralsApi';
 
 vi.mock('qrcode', () => ({ default: { toDataURL: vi.fn() } }));
 vi.mock('../../services/referralsApi', () => ({
-  referralsApi: { get: vi.fn(), claim: vi.fn() },
+  referralsApi: { get: vi.fn(), getHistory: vi.fn(), claim: vi.fn() },
 }));
 vi.mock('../wallet/walletGate', () => ({
   useWalletGate: () => ({ gate: { allowed: true }, refresh: vi.fn() }),
@@ -39,6 +39,8 @@ describe('Referrals invite QR', () => {
     vi.mocked(QRCode.toDataURL).mockReset();
     vi.mocked(QRCode.toDataURL).mockResolvedValue('data:image/png;base64,FAKEQR');
     vi.mocked(referralsApi.get).mockReset();
+    vi.mocked(referralsApi.getHistory).mockReset();
+    vi.mocked(referralsApi.getHistory).mockResolvedValue({ ok: true, data: [] } as never);
     stubClipboard();
   });
 
@@ -89,5 +91,22 @@ describe('Referrals invite QR', () => {
 
     await screen.findByText('Referral stats unavailable');
     expect(QRCode.toDataURL).not.toHaveBeenCalled();
+  });
+
+  test('referral history shows rewarded and pending referrals from the server', async () => {
+    vi.mocked(referralsApi.get).mockResolvedValue({ ok: true, data: STATS } as never);
+    vi.mocked(referralsApi.getHistory).mockResolvedValue({
+      ok: true,
+      data: [
+        { id: 'a', username: 'alice', joinedAt: '2026-12-10T00:00:00.000Z', kycVerified: true, status: 'rewarded', reward: 10, currency: 'MLPTS' },
+        { id: 'b', username: null, joinedAt: '2026-12-08T00:00:00.000Z', kycVerified: false, status: 'pending_kyc', reward: 0, currency: 'MLPTS' },
+      ],
+    } as never);
+    render(<Referrals />);
+
+    expect(await screen.findByText('alice')).toBeInTheDocument();
+    expect(screen.getByText('+10 MLPTS')).toBeInTheDocument();
+    expect(screen.getByText('Mallchain user')).toBeInTheDocument();
+    expect(screen.getByText('Pending KYC')).toBeInTheDocument();
   });
 });

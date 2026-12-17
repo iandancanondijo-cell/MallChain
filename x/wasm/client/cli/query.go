@@ -1,13 +1,18 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"strconv"
 
 	"github.com/spf13/cobra"
 
 	"github.com/cosmos/cosmos-sdk/client"
 	"github.com/cosmos/cosmos-sdk/client/flags"
+
+	"marketplace/x/wasm/types"
 )
 
 func GetQueryCmd() *cobra.Command {
@@ -27,18 +32,35 @@ func GetQueryCmd() *cobra.Command {
 
 func CmdQueryContract() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "contract [contract-address] [query-msg-file]",
+		Use:   "contract [contract-address] [query-msg-or-file]",
 		Short: "Query a wasm contract",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			clientCtx, err := client.GetClientTxContext(cmd)
+			clientCtx, err := client.GetClientQueryContext(cmd)
 			if err != nil {
 				return err
 			}
 
-			contractAddr := args[0]
+			query := []byte(args[1])
+			if !json.Valid(query) {
+				bz, err := os.ReadFile(args[1])
+				if err != nil {
+					return fmt.Errorf("query is neither inline JSON nor a readable file: %w", err)
+				}
+				if !json.Valid(bz) {
+					return fmt.Errorf("%s does not contain valid JSON", args[1])
+				}
+				query = bz
+			}
 
-			return clientCtx.PrintString(fmt.Sprintf(`{"contract_address":"%s","query":"%s"}`, contractAddr, args[1]))
+			res, err := types.NewQueryClient(clientCtx).Contract(context.Background(), &types.QueryContractRequest{
+				ContractAddress: args[0],
+				Query:           query,
+			})
+			if err != nil {
+				return err
+			}
+			return clientCtx.PrintProto(res)
 		},
 	}
 
@@ -53,7 +75,16 @@ func CmdListContracts() *cobra.Command {
 		Short: "List all contracts",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return nil
+			clientCtx, err := client.GetClientQueryContext(cmd)
+			if err != nil {
+				return err
+			}
+
+			res, err := types.NewQueryClient(clientCtx).AllContracts(context.Background(), &types.QueryAllContractsRequest{})
+			if err != nil {
+				return err
+			}
+			return clientCtx.PrintProto(res)
 		},
 	}
 
@@ -68,17 +99,10 @@ func CmdGetCode() *cobra.Command {
 		Short: "Get contract code by ID",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			clientCtx, err := client.GetClientTxContext(cmd)
-			if err != nil {
-				return err
+			if _, err := strconv.ParseUint(args[0], 10, 64); err != nil {
+				return fmt.Errorf("invalid code id %q: %w", args[0], err)
 			}
-
-			output, _ := json.Marshal(map[string]interface{}{
-				"code_id": args[0],
-				"note":    "Code retrieval via CLI not yet implemented",
-			})
-
-			return clientCtx.PrintString(string(output))
+			return fmt.Errorf("the x/wasm query service exposes contracts, not raw code bytes; code %s cannot be fetched over the query RPC", args[0])
 		},
 	}
 

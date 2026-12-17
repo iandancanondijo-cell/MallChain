@@ -39,6 +39,7 @@ const WalletHistory = lazy(() => import('./features/wallet/WalletHistory'));
 const WalletBuy = lazy(() => import('./features/wallet/WalletBuy'));
 const WalletWithdraw = lazy(() => import('./features/wallet/WalletWithdraw'));
 const WalletPoints = lazy(() => import('./features/wallet/WalletPoints'));
+const WalletGuard = lazy(() => import('./features/wallet/WalletGuard'));
 const Performance = lazy(() => import('./features/wallet/Performance'));
 const Marketplace = lazy(() => import('./features/marketplace/Marketplace'));
 const Staking = lazy(() => import('./features/staking/Staking'));
@@ -58,12 +59,15 @@ const ValidatorsApply = lazy(() => import('./features/validators/ValidatorsApply
 const ValidatorsLeaderboard = lazy(() => import('./features/validators/ValidatorsLeaderboard'));
 const ValidatorsProfile = lazy(() => import('./features/validators/ValidatorsProfile'));
 const Referrals = lazy(() => import('./features/referrals/Referrals'));
+const ChamaPage = lazy(() => import('./features/chama/ChamaPage'));
+const TrustPassport = lazy(() => import('./features/trust/TrustPassport'));
 const Admin = lazy(() => import('./features/admin/advanced/AdminApp'));
 const Settings = lazy(() => import('./features/settings/Settings'));
 const Contracts = lazy(() => import('./features/contracts/Contracts'));
 const DevHub = lazy(() => import('./features/devhub/DevHub'));
 const RunANode = lazy(() => import('./features/node/RunANode'));
 const Economy = lazy(() => import('./features/economy/Economy'));
+const Interchain = lazy(() => import('./features/explorer/Interchain'));
 const Edu = lazy(() => import('./features/edu/Edu'));
 const SearchResults = lazy(() => import('./features/search/SearchResults'));
 const CommunityHome = lazy(() => import('./features/community/CommunityHome'));
@@ -126,6 +130,7 @@ export const ROUTES: RouteDef[] = [
   { path: '/wallet/buy', title: 'Buy Mallcoin', render: (n) => <WalletBuy navigate={n} /> },
   { path: '/wallet/withdraw', title: 'Withdraw', render: () => <WalletWithdraw /> },
   { path: '/wallet/points', title: 'Mallpoints', render: (n) => <WalletPoints navigate={n} /> },
+  { path: '/wallet/guard', title: 'Money Guard', render: (n) => <WalletGuard navigate={n} /> },
   { path: '/wallet/performance', title: 'Performance', render: () => <Performance /> },
   { path: '/wallet/connect', title: 'Connect Wallet', render: (n) => <WalletFlow navigate={n} onBack={() => n('/wallet')} /> },
   { path: '/wallet', title: 'Wallet', render: (n) => <WalletHub navigate={n} /> },
@@ -153,6 +158,7 @@ export const ROUTES: RouteDef[] = [
   { path: '/validators/profile', title: 'Validator Profile', render: () => <ValidatorsProfile /> },
   { path: '/validators', title: 'Validators', render: (n) => <ValidatorsHome navigate={n} /> },
   /* explorer / referrals / admin / settings / profile / misc */
+  { path: '/explorer/ibc', title: 'Interchain', render: () => <Interchain /> },
   { path: '/explorer', title: 'Blockchain Explorer', render: () => <BlockchainExplorer /> },
   /* one transaction, decoded from its signed body — public because a receipt
      is proof of payment, not account data */
@@ -160,6 +166,8 @@ export const ROUTES: RouteDef[] = [
   { path: '/economy', title: 'Economy', render: () => <Economy /> },
   { path: '/edu', title: 'EDU', render: () => <Edu /> },
   { path: '/referrals', title: 'Referrals', render: () => <Referrals /> },
+  { path: '/chamas', title: 'Chamas', render: (n, p) => <ChamaPage navigate={n} initialId={p?.rest?.[0] || ''} /> },
+  { path: '/trust', title: 'Trust Passport', render: (n, p) => <TrustPassport navigate={n} token={p?.rest?.[0] || ''} /> },
   { path: '/admin', title: 'Admin', render: () => <Admin /> },
   { path: '/settings', title: 'Profile & Settings', render: () => <Settings /> },
   { path: '/contracts', title: 'Smart Contracts', render: () => <Contracts /> },
@@ -242,6 +250,7 @@ export const PUBLIC_ROUTE_PATHS = [
   // A shared transaction receipt is the same class of public chain data: a
   // payer can hand it to someone without an account as proof of settlement.
   '/receipt',
+  '/trust',
   '/marketplace',
   // Public reading routes use their own document shell and must remain
   // readable before account acceptance, KYC or geographic gates.

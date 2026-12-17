@@ -37,6 +37,15 @@ const ADR036_CONSUMED_TTL_SECONDS = 60 * 60
 
 const pointPrice = () => getMallpointPriceKes()
 
+// Bucket split: `balance` is total off-chain points and `purchasedBalance` is
+// the bought slice (M-Pesa or MLCNS swap). Earned is the remainder, and only
+// earned points can convert to Mallcoin.
+function pointBuckets(acc) {
+  const total = Math.max(0, Number(acc?.balance) || 0)
+  const purchased = Math.min(total, Math.max(0, Number(acc?.purchasedBalance) || 0))
+  return { total, purchased, earned: Math.max(0, total - purchased) }
+}
+
 // GET /api/mallpoints/price — the Mallpoints rate on its own.
 //
 // Why this exists: until now the only public way to ask "what is a Mallpoint
@@ -113,6 +122,7 @@ router.get('/:address', async (req, res) => {
   try {
     const a = req.params.address
     const acc = await MallPointAccount.findOne({ address: a })
+    const buckets = pointBuckets(acc)
     const dbBalance = acc ? acc.balance : 0
     const chain = await getChainUserPoints(a)
     const merged = mergePoints({ chain, dbBalance })
@@ -136,7 +146,9 @@ router.get('/:address', async (req, res) => {
       conversionWindow,
       badge,
       conversionStatus,
-      convertiblePoints: Math.floor(acc?.balance || 0),
+      earnedPoints: Math.floor(buckets.earned),
+      purchasedPoints: Math.floor(buckets.purchased),
+      convertiblePoints: Math.floor(buckets.earned),
     })
   } catch (e) {
     logger.error('mallpoints', { route: req.originalUrl, error: e.message || String(e) });
@@ -151,6 +163,7 @@ router.post('/sync', async (req, res) => {
     if (!address) return res.status(400).json({ error: 'missing address' })
 
     const acc = await MallPointAccount.findOne({ address })
+    const buckets = pointBuckets(acc)
     const dbBalance = acc ? acc.balance : 0
     const chain = await getChainUserPoints(address)
     const merged = mergePoints({ chain, dbBalance })
@@ -174,7 +187,9 @@ router.post('/sync', async (req, res) => {
       conversionWindow,
       badge,
       conversionStatus,
-      convertiblePoints: Math.floor(dbBalance || 0),
+      earnedPoints: Math.floor(buckets.earned),
+      purchasedPoints: Math.floor(buckets.purchased),
+      convertiblePoints: Math.floor(buckets.earned),
     })
   } catch (e) {
     logger.error('mallpoints', { route: req.originalUrl, error: e.message || String(e) });
@@ -282,8 +297,20 @@ router.post('/convert', async (req, res) => {
     const oracle = await getDynamicConversionRate()
     const ratioScale = getMlptsPerMlcnsScale()
     const mlcoinsPerPoint = oracle.proposedRate / ratioScale
-    const availablePoints = Math.floor(acc.balance)
-    if (availablePoints <= 0) return res.status(400).json({ error: 'insufficient points' })
+    const buckets = pointBuckets(acc)
+    const availablePoints = Math.floor(buckets.earned)
+    if (availablePoints <= 0) {
+      if (buckets.purchased > 0) {
+        return res.status(400).json({
+          error: 'Purchased Mallpoints cannot be converted to Mallcoin. Use them to fund campaigns on Mines or Creator Space.',
+          code: 'purchased_points_not_convertible',
+          pointsDeducted: false,
+          earnedPoints: 0,
+          purchasedPoints: Math.floor(buckets.purchased),
+        })
+      }
+      return res.status(400).json({ error: 'insufficient points' })
+    }
 
     // How many points to convert. This used to be the whole balance, always, and
     // a single payout is capped (FAUCET_MAX_MLCNS, 10,000 MLCNS at the default
@@ -307,7 +334,7 @@ router.post('/convert', async (req, res) => {
 
     if (!askedForAmount && availablePoints > maxPointsPerConversion) {
       return res.status(400).json({
-        error: `Your balance is ${availablePoints} Mallpoints, and one conversion pays out at most ${maxPointsPerConversion} of them. Choose how many to convert now — the rest can be converted in a later window.`,
+        error: `You have ${availablePoints} convertible (earned) Mallpoints, and one conversion pays out at most ${maxPointsPerConversion} of them. Choose how many to convert now — the rest can be converted in a later window.`,
         code: 'amount_required',
         pointsDeducted: false,
         balancePoints: availablePoints,
@@ -333,7 +360,7 @@ router.post('/convert', async (req, res) => {
       }
       if (wanted > availablePoints) {
         return res.status(400).json({
-          error: `You hold ${availablePoints} Mallpoints, so ${wanted} cannot be converted.`,
+          error: `You have ${availablePoints} convertible (earned) Mallpoints, so ${wanted} cannot be converted. Purchased Mallpoints can only fund campaigns.`,
           code: 'insufficient_points',
           pointsDeducted: false,
           balancePoints: availablePoints,
@@ -397,9 +424,19 @@ router.post('/convert', async (req, res) => {
     let convertedUserId = null
     try {
       await session.withTransaction(async () => {
-        // Debit MallPointAccount
+        // Debit MallPointAccount — earned bucket only. The $expr guard keeps
+        // purchased points untouchable even if a concurrent credit lands
+        // between the read above and this write.
         updated = await MallPointAccount.findOneAndUpdate(
-          { address, balance: { $gte: pointsToConvert } },
+          {
+            address,
+            $expr: {
+              $gte: [
+                { $subtract: [{ $ifNull: ['$balance', 0] }, { $ifNull: ['$purchasedBalance', 0] }] },
+                pointsToConvert,
+              ],
+            },
+          },
           { $inc: { balance: -pointsToConvert }, $set: { lastConversionAt: new Date() } },
           { new: true, session }
         )
@@ -407,12 +444,20 @@ router.post('/convert', async (req, res) => {
           throw new Error('insufficient balance (concurrent conversion?)')
         }
 
-        // Debit User.mlpts_balance
+        // Debit User.mlpts_balance — same earned-only guard on the profile copy.
         const user = await User.findOne({ walletAddress_blind: blindIndex(address) }).session(session)
         if (user) {
           convertedUserId = user._id.toString()
           await User.updateOne(
-            { _id: user._id, mlpts_balance: { $gte: pointsToConvert } },
+            {
+              _id: user._id,
+              $expr: {
+                $gte: [
+                  { $subtract: [{ $ifNull: ['$mlpts_balance', 0] }, { $ifNull: ['$mlpts_purchased_balance', 0] }] },
+                  pointsToConvert,
+                ],
+              },
+            },
             { $inc: { mlpts_balance: -pointsToConvert } },
             { session }
           )

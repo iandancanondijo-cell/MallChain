@@ -12,7 +12,7 @@ import { store } from '../../store/store';
 import { governanceApi, type GovRules } from '../../services/governanceApi';
 import { validatorsApi, type ChainValidator } from '../../services/validatorsApi';
 import { delegate } from '../../services/stakingDelegateTx';
-import { castVote, submitProposal } from '../../services/governanceTx';
+import { castVote, castWeightedVote, submitProposal } from '../../services/governanceTx';
 import { requestMnemonic } from '../../services/mnemonicAccess';
 
 vi.mock('../../services/governanceApi', () => ({
@@ -28,6 +28,10 @@ vi.mock('../../services/governanceApi', () => ({
 
 vi.mock('../../services/validatorsApi', () => ({
   validatorsApi: { list: vi.fn() },
+  isBondedValidator: (status: string) => {
+    const s = String(status ?? '').toUpperCase();
+    return s.includes('BONDED') && !s.includes('NOT_BONDED') && !s.includes('UNBOND');
+  },
 }));
 
 vi.mock('../../services/stakingDelegateTx', () => ({
@@ -38,6 +42,7 @@ vi.mock('../../services/stakingDelegateTx', () => ({
 
 vi.mock('../../services/governanceTx', () => ({
   castVote: vi.fn(),
+  castWeightedVote: vi.fn(),
   submitProposal: vi.fn(),
   GovernanceTxError: class GovernanceTxError extends Error {},
 }));
@@ -152,6 +157,7 @@ describe('Governance', () => {
     vi.mocked(delegate).mockReset().mockResolvedValue({ txHash: 'DELEGATETXHASH' } as never);
     vi.mocked(submitProposal).mockReset().mockResolvedValue({ txHash: 'PROPOSETXHASH' } as never);
     vi.mocked(castVote).mockReset().mockResolvedValue({ txHash: 'VOTETXHASH' } as never);
+    vi.mocked(castWeightedVote).mockReset().mockResolvedValue({ txHash: 'WEIGHTEDTXHASH' } as never);
     vi.mocked(requestMnemonic).mockReset().mockResolvedValue(MNEMONIC);
 
     store.state.wallet.address = ADDRESS;
@@ -222,6 +228,26 @@ describe('Governance', () => {
     );
   });
 
+  test('lets the user pick which bonded validator receives the delegation', async () => {
+    const second = 'mallvaloper1secondbondedvalidatorxxxxxxxxxxxx';
+    vi.mocked(validatorsApi.list).mockResolvedValue({
+      ok: true,
+      data: { validators: [validator(), validator({ operatorAddress: second, name: 'validator2' })] },
+    } as never);
+
+    render(<Governance />);
+    await waitFor(() => expect(validatorsApi.list).toHaveBeenCalled());
+
+    fireEvent.click(screen.getByText('Delegate stake'));
+    fireEvent.change(screen.getByLabelText('Choose validator'), { target: { value: second } });
+    fireEvent.change(screen.getByPlaceholderText('0.00'), { target: { value: '5' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Delegate' }));
+
+    await waitFor(() =>
+      expect(delegate).toHaveBeenCalledWith(expect.objectContaining({ validatorAddress: second }))
+    );
+  });
+
   test('refuses a delegation above the spendable balance before signing anything', async () => {
     render(<Governance />);
     await waitFor(() => expect(governanceApi.getVotingPower).toHaveBeenCalledWith(ADDRESS));
@@ -281,6 +307,7 @@ describe('Governance', () => {
         summary: 'Allocate 2% of emissions.',
         initialDepositAmount: '10000000',
         denom: 'stake',
+        module: 'cosmos',
       })
     );
   });
@@ -333,7 +360,115 @@ describe('Governance', () => {
         fromAddress: ADDRESS,
         proposalId: '3',
         option: 'VOTE_OPTION_YES',
+        module: 'cosmos',
       })
     );
+  });
+
+  test('votes through the in-house x/governance module when the chain reports it', async () => {
+    vi.mocked(governanceApi.listProposals).mockResolvedValue({
+      ok: true,
+      data: {
+        proposals: [{
+          id: '0',
+          module: 'custom',
+          status: 'active',
+          statusRaw: 'PROPOSAL_STATUS_VOTING_PERIOD',
+          title: 'Set badge_issuer and points_issuer',
+          summary: 'Rotated issuer addresses.',
+          messages: ['/marketplace.badge.v1.MsgUpdateParams'],
+          totalDeposit: [{ denom: 'stake', amount: '2000' }],
+          tally: { yes: '1000', no: '0', abstain: '0', veto: '0', total: '1000', yesPct: 100, noPct: 0, abstainPct: 0, vetoPct: 0 },
+        }],
+        stats: { total: 1, active: 1 },
+        source: 'custom',
+      },
+    } as never);
+
+    render(<Governance />);
+    expect(await screen.findByText('x/governance')).toBeInTheDocument();
+    fireEvent.click(await screen.findByText('Set badge_issuer and points_issuer'));
+
+    expect(await screen.findByText(/Executable messages: \/marketplace.badge.v1.MsgUpdateParams/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Yes' }));
+
+    await waitFor(() =>
+      expect(castVote).toHaveBeenCalledWith({
+        mnemonic: MNEMONIC,
+        fromAddress: ADDRESS,
+        proposalId: '0',
+        option: 'VOTE_OPTION_YES',
+        module: 'custom',
+      })
+    );
+  });
+
+  test('casts a weighted split vote with exact decimal weights', async () => {
+    vi.mocked(governanceApi.listProposals).mockResolvedValue({
+      ok: true,
+      data: {
+        proposals: [{
+          id: '0',
+          module: 'custom',
+          status: 'active',
+          statusRaw: 'PROPOSAL_STATUS_VOTING_PERIOD',
+          title: 'Weighted vote proposal',
+          summary: 'Split test.',
+          totalDeposit: [],
+          tally: { yes: '0', no: '0', abstain: '0', veto: '0', total: '0', yesPct: 0, noPct: 0, abstainPct: 0, vetoPct: 0 },
+        }],
+        stats: { total: 1, active: 1 },
+        source: 'custom',
+      },
+    } as never);
+
+    render(<Governance />);
+    fireEvent.click(await screen.findByText('Weighted vote proposal'));
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Split vote' }));
+    fireEvent.change(screen.getByLabelText('Yes percent'), { target: { value: '60' } });
+    fireEvent.change(screen.getByLabelText('No percent'), { target: { value: '40' } });
+    fireEvent.click(screen.getByRole('button', { name: /Cast split vote/ }));
+
+    await waitFor(() =>
+      expect(castWeightedVote).toHaveBeenCalledWith({
+        mnemonic: MNEMONIC,
+        fromAddress: ADDRESS,
+        proposalId: '0',
+        module: 'custom',
+        options: [
+          { option: 'VOTE_OPTION_YES', weight: '0.600000000000000000' },
+          { option: 'VOTE_OPTION_NO', weight: '0.400000000000000000' },
+        ],
+      })
+    );
+  });
+
+  test('refuses to cast a weighted vote whose percentages do not add up to 100', async () => {
+    vi.mocked(governanceApi.listProposals).mockResolvedValue({
+      ok: true,
+      data: {
+        proposals: [{
+          id: '4',
+          module: 'custom',
+          status: 'active',
+          statusRaw: 'PROPOSAL_STATUS_VOTING_PERIOD',
+          title: 'Split validation',
+          summary: 'x',
+          totalDeposit: [],
+          tally: { yes: '0', no: '0', abstain: '0', veto: '0', total: '0', yesPct: 0, noPct: 0, abstainPct: 0, vetoPct: 0 },
+        }],
+        stats: { total: 1, active: 1 },
+        source: 'custom',
+      },
+    } as never);
+
+    render(<Governance />);
+    fireEvent.click(await screen.findByText('Split validation'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Split vote' }));
+    fireEvent.change(screen.getByLabelText('Yes percent'), { target: { value: '60' } });
+
+    expect(screen.getByRole('button', { name: /Cast split vote/ })).toBeDisabled();
+    expect(castWeightedVote).not.toHaveBeenCalled();
   });
 });

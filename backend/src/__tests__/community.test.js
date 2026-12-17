@@ -909,7 +909,7 @@ describe('GET /api/community/suggested — people, not placeholders', () => {
     expect(res.body.users.some((user) => user.name === 'Member')).toBe(false);
   });
 
-  test('falls back to the newest named accounts when the graph is empty', async () => {
+  test('falls back to the newest accounts with a username when the graph is empty', async () => {
     CommunityFollow.aggregate.mockResolvedValueOnce([]);
     User.find.mockReturnValueOnce(namedChain([
       { _id: 'userB', username: 'grace', name: 'Grace Hopper' },
@@ -920,7 +920,7 @@ describe('GET /api/community/suggested — people, not placeholders', () => {
     const res = await request(app()).get('/api/community/suggested').set('x-test-user', 'viewer');
 
     expect(res.status).toBe(200);
-    expect(res.body.users.map((user) => user.name)).toEqual(['grace', 'Regan Omondi']);
+    expect(res.body.users.map((user) => user.name)).toEqual(['grace']);
   });
 });
 

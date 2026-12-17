@@ -23,6 +23,7 @@ export type CommandIntent =
   | { kind: 'unstake'; stakeId: string }
   | { kind: 'delegate'; validatorAddress: string; amount: string; denom: string }
   | { kind: 'undelegate'; validatorAddress: string; amount: string; denom: string }
+  | { kind: 'redelegate'; validatorSrcAddress: string; validatorDstAddress: string; amount: string; denom: string }
   | { kind: 'vote'; proposalId: string; option: VoteOption }
   | { kind: 'propose'; title: string; summary: string; initialDepositAmount: string; denom: string }
   | { kind: 'swap'; poolId: number; tokenIn: CoinValue; tokenOutDenom: string; minTokenOut: CoinValue }
@@ -83,6 +84,7 @@ export const COMMAND_EXAMPLES: Array<{ text: string; note: string }> = [
   { text: 'send 10 MALL to mall1examplereceiveraddressxxxxxxxxxxx memo invoice 42', note: 'The memo is written into the transaction.' },
   { text: 'stake 100 MALL', note: 'Stakes to the protocol staking module.' },
   { text: 'delegate 50 stake to mallvaloper1examplevalidatoraddressxxxxxxxxx', note: 'Delegates to one validator.' },
+  { text: 'redelegate 50 stake from mallvaloper1examplevalidatoraddressxxxxxxxxx to mallvaloper1examplesecondvalidatorxxxxxxxx', note: 'Moves stake between validators without unbonding.' },
   { text: 'vote yes on proposal 12', note: 'Casts a governance vote.' },
   { text: 'swap 100 stake for umall in pool 1 min 90 umall', note: 'A DEX swap with a minimum output.' },
   { text: 'escrow 20 stake with mall1examplereceiveraddressxxxxxxxxxxx for "design work"', note: 'Opens a marketplace escrow.' },
@@ -152,6 +154,7 @@ function describe(intent: CommandIntent, from: string): string {
     case 'unstake': return `Unstake position ${intent.stakeId} owned by ${from || yourWallet()}.`;
     case 'delegate': return `Delegate ${intent.amount} ${intent.denom} from ${from || yourWallet()} to validator ${intent.validatorAddress}.`;
     case 'undelegate': return `Undelegate ${intent.amount} ${intent.denom} from validator ${intent.validatorAddress} back to ${from || yourWallet()}.`;
+    case 'redelegate': return `Redelegate ${intent.amount} ${intent.denom} from validator ${intent.validatorSrcAddress} to validator ${intent.validatorDstAddress}.`;
     case 'vote': return `Vote ${intent.option.replace('VOTE_OPTION_', '').toLowerCase().replace(/_/g, ' ')} on proposal ${intent.proposalId} as ${from || yourWallet()}.`;
     case 'propose': return `Submit the governance proposal “${intent.title}” with a deposit of ${intent.initialDepositAmount} ${intent.denom}.`;
     case 'swap': return `Swap ${intent.tokenIn.amount} ${intent.tokenIn.denom} for at least ${intent.minTokenOut.amount} ${intent.minTokenOut.denom} in pool ${intent.poolId}. The swap fails on-chain if the minimum cannot be met.`;
@@ -170,6 +173,7 @@ const yourWallet = () => 'your connected wallet';
 const RISK: Record<CommandKind, CommandRisk> = {
   balance: 'read',
   send: 'funds', stake: 'funds', unstake: 'funds', delegate: 'funds', undelegate: 'funds',
+  redelegate: 'funds',
   escrow: 'funds', release: 'funds', swap: 'funds',
   vote: 'write', propose: 'funds', dispute: 'write',
   storeCode: 'write', instantiate: 'write', deploy: 'write', execute: 'write',
@@ -182,6 +186,7 @@ const BUILDER: Record<CommandKind, string> = {
   unstake: 'stakingTx.unstake',
   delegate: 'stakingDelegateTx.delegate',
   undelegate: 'stakingDelegateTx.undelegate',
+  redelegate: 'stakingDelegateTx.redelegate',
   vote: 'governanceTx.castVote',
   propose: 'governanceTx.submitProposal',
   swap: 'dexTx.swap',
@@ -261,6 +266,22 @@ export function parseCommand(input: string, from = ''): ParseResult {
     return wrap({ kind: 'unstake', stakeId: id }, from);
   }
   if (/^unstake\b/i.test(text)) return fail('Unstaking needs the stake ID you want to close.', 'unstake stake-17');
+
+  if ((m = /^redelegate\s+([\d.]+)\s+(\S+)\s+from\s+(\S+)\s+to\s+(\S+)$/i.exec(text))) {
+    const amt = unitAmount(m[1], 'a redelegation');
+    if ('error' in amt) return fail(amt.error);
+    const d = denom(m[2]);
+    if ('error' in d) return fail(d.error);
+    const src = m[3].toLowerCase().replace(/[.,;]$/, '');
+    const dst = m[4].toLowerCase().replace(/[.,;]$/, '');
+    if (!VALOPER_RE.test(src)) return fail(`"${m[3]}" is not a validator address (it should start mallvaloper1).`);
+    if (!VALOPER_RE.test(dst)) return fail(`"${m[4]}" is not a validator address (it should start mallvaloper1).`);
+    if (src === dst) return fail('The source and destination validators must be different.');
+    return wrap({ kind: 'redelegate', validatorSrcAddress: src, validatorDstAddress: dst, amount: amt.value, denom: d.value }, from);
+  }
+  if (/^redelegate\b/i.test(text)) {
+    return fail('Redelegation needs an amount, a denom and both validators.', 'redelegate 50 stake from mallvaloper1… to mallvaloper1…');
+  }
 
   if ((m = /^(delegate|undelegate|unbond)\s+([\d.]+)\s+(\S+)\s+(?:to|from)\s+(\S+)$/i.exec(text))) {
     const verb = m[1].toLowerCase();
@@ -365,5 +386,5 @@ export function parseCommand(input: string, from = ''): ParseResult {
     return fail(WASM_TX_UNAVAILABLE_REASON, 'The WASM lab can inspect a module locally; it does not sign or upload it.');
   }
 
-  return fail(`I could not map “${text.slice(0, 80)}” onto a transaction.`, 'This console understands: balance, send, stake, unstake, delegate, undelegate, vote, propose, swap, escrow, release and dispute.');
+  return fail(`I could not map “${text.slice(0, 80)}” onto a transaction.`, 'This console understands: balance, send, stake, unstake, delegate, undelegate, redelegate, vote, propose, swap, escrow, release and dispute.');
 }

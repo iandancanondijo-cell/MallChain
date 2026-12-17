@@ -265,6 +265,28 @@ export default function BlockchainExplorer() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Deep-link support: Search results link blocks here as #/explorer?height=<n>.
+  // Open the Blocks tab and load the referenced block on mount.
+  useEffect(() => {
+    const match = window.location.hash.match(/[?&]height=(\d+)/);
+    if (!match) return;
+    const height = Number(match[1]);
+    if (!Number.isInteger(height) || height <= 0) return;
+    setBlockSearch(String(height));
+    setActiveTab('blocks');
+    getBlock(height)
+      .then((block) => {
+        setSelectedBlock(block);
+        toast(`Block ${height} loaded`, true);
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : 'Failed to load block';
+        setError(msg);
+        toast(msg, false);
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // A block card that prints a transaction count but lists nothing leaves the
   // count unverifiable. Fetch the block's rows from the explorer index whenever
   // a block is opened, including blocks with zero transactions — an empty list

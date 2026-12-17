@@ -4,12 +4,20 @@
 // mocked), matching the CHAIN_REST default of http://127.0.0.1:1317.
 
 jest.mock('axios');
+jest.mock('../services/customGovernanceService', () => ({
+  listProposals: jest.fn(),
+  getProposal: jest.fn(),
+  getTally: jest.fn(),
+  getVote: jest.fn(),
+  getParams: jest.fn(),
+}));
 
 const axios = require('axios');
 const express = require('express');
 const request = require('supertest');
 
 const governanceCtrl = require('../controllers/governanceController');
+const customGov = require('../services/customGovernanceService');
 
 function buildApp() {
   const app = express();
@@ -141,6 +149,70 @@ describe('governanceController', () => {
       expect(res.body.source).toBe('v1');
       expect(res.body.proposals).toEqual([]);
     });
+
+    test('serves live custom x/governance proposals instead of the empty cosmos.gov list', async () => {
+      customGov.listProposals.mockResolvedValue({
+        proposals: [{
+          id: '0',
+          status: 'PROPOSAL_STATUS_VOTING_PERIOD',
+          title: 'Set badge_issuer and points_issuer',
+          summary: 'Enable issuance',
+          total_deposit: [{ denom: 'stake', amount: '2000' }],
+          final_tally_result: { yes_count: '0', abstain_count: '0', no_count: '0', no_with_veto_count: '0' },
+          messages: [{ type_url: '/marketplace.badge.v1.MsgUpdateParams', value: 'AA==' }],
+        }],
+        pagination: { total: '1' },
+      });
+      customGov.getTally.mockResolvedValue({
+        yes_count: '10', abstain_count: '0', no_count: '0', no_with_veto_count: '0',
+      });
+
+      const app = buildApp();
+      const res = await request(app).get('/proposals');
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.source).toBe('custom');
+      expect(res.body.stats).toEqual({ total: 1, active: 1 });
+      expect(res.body.proposals[0]).toMatchObject({
+        id: '0',
+        module: 'custom',
+        status: 'active',
+        title: 'Set badge_issuer and points_issuer',
+        messages: ['/marketplace.badge.v1.MsgUpdateParams'],
+      });
+      expect(res.body.proposals[0].tally.yes).toBe('10');
+      expect(axios.get).not.toHaveBeenCalled();
+    });
+
+    test('reads custom module tallies and votes for custom proposals', async () => {
+      customGov.listProposals.mockResolvedValue({
+        proposals: [{ id: '0', status: 'PROPOSAL_STATUS_VOTING_PERIOD', title: 'P', summary: '' }],
+      });
+      customGov.getTally.mockResolvedValue({
+        yes_count: '7', abstain_count: '1', no_count: '0', no_with_veto_count: '0',
+      });
+      customGov.getVote.mockResolvedValue({
+        proposal_id: '0',
+        voter: 'mall1voter',
+        options: [
+          { option: 'VOTE_OPTION_YES', weight: '0.600000000000000000' },
+          { option: 'VOTE_OPTION_NO', weight: '0.400000000000000000' },
+        ],
+      });
+
+      const app = buildApp();
+      const res = await request(app).get('/proposals').query({ voter: 'mall1voter' });
+
+      expect(res.status).toBe(200);
+      expect(res.body.source).toBe('custom');
+      expect(res.body.proposals[0].tally.total).toBe('8');
+      expect(res.body.proposals[0].userVote).toMatchObject({
+        voted: true,
+        option: 'VOTE_OPTION_YES',
+      });
+      expect(res.body.proposals[0].userVote.weightedOptions).toHaveLength(2);
+    });
   });
 
   describe('getProposal', () => {
@@ -174,8 +246,51 @@ describe('governanceController', () => {
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
       expect(res.body.proposal.id).toBe('42');
+      expect(res.body.proposal.module).toBe('cosmos');
       expect(res.body.proposal.tally.yes).toBe('3');
       expect(res.body.params).toEqual({ voting_period: '172800s' });
+    });
+
+    test('returns a custom x/governance proposal with its tally, voter state and params', async () => {
+      customGov.getProposal.mockResolvedValue({
+        id: '0',
+        status: 'PROPOSAL_STATUS_VOTING_PERIOD',
+        title: 'Set badge_issuer and points_issuer',
+        summary: 'Enable issuance',
+        final_tally_result: { yes_count: '0', abstain_count: '0', no_count: '0', no_with_veto_count: '0' },
+        messages: [{ type_url: '/marketplace.mallpoints.v1.MsgUpdateParams', value: 'AA==' }],
+      });
+      customGov.getTally.mockResolvedValue({
+        yes_count: '5', abstain_count: '0', no_count: '0', no_with_veto_count: '0',
+      });
+      customGov.getVote.mockResolvedValue({
+        proposal_id: '0',
+        voter: 'mall1voter',
+        options: [{ option: 'VOTE_OPTION_YES', weight: '1.000000000000000000' }],
+      });
+      customGov.getParams.mockResolvedValue({
+        min_deposit: [{ denom: 'stake', amount: '1000' }],
+        voting_period: '604800s',
+        threshold: '0.500000000000000000',
+        veto_threshold: '0.334000000000000000',
+        quorum: '0.334000000000000000',
+      });
+      axios.get.mockRejectedValue(new Error('501 Not Implemented'));
+
+      const app = buildApp();
+      const res = await request(app).get('/proposal/0').query({ voter: 'mall1voter' });
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.proposal).toMatchObject({
+        id: '0',
+        module: 'custom',
+        status: 'active',
+        title: 'Set badge_issuer and points_issuer',
+      });
+      expect(res.body.proposal.tally.yes).toBe('5');
+      expect(res.body.proposal.userVote).toEqual({ option: 'VOTE_OPTION_YES', voted: true });
+      expect(res.body.params.voting_period).toBe('604800s');
     });
   });
 
@@ -188,6 +303,49 @@ describe('governanceController', () => {
 
       expect(res.status).toBe(200);
       expect(res.body).toEqual({ success: true, params: { min_deposit: [{ denom: 'stake', amount: '10000000' }] } });
+    });
+
+    test('falls back to custom x/governance params when cosmos.gov answers 501', async () => {
+      customGov.getParams.mockResolvedValue({
+        min_deposit: [{ denom: 'stake', amount: '1000' }],
+        voting_period: '604800s',
+        threshold: '0.500000000000000000',
+        veto_threshold: '0.334000000000000000',
+        quorum: '0.334000000000000000',
+      });
+      axios.get.mockRejectedValue(new Error('501 Not Implemented'));
+
+      const app = buildApp();
+      const res = await request(app).get('/deposit-params');
+
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({
+        success: true,
+        params: {
+          min_deposit: [{ denom: 'stake', amount: '1000' }],
+          max_deposit_period: null,
+        },
+      });
+    });
+  });
+
+  describe('getUserVote', () => {
+    test('returns a custom module vote without asking cosmos.gov', async () => {
+      customGov.getVote.mockResolvedValue({
+        proposal_id: '0',
+        voter: 'mall1voter',
+        options: [{ option: 'VOTE_OPTION_NO', weight: '1.000000000000000000' }],
+      });
+
+      const app = buildApp();
+      const res = await request(app).get('/proposal/0/vote/mall1voter');
+
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({
+        success: true,
+        userVote: { option: 'VOTE_OPTION_NO', voted: true },
+      });
+      expect(axios.get).not.toHaveBeenCalled();
     });
   });
 
@@ -280,6 +438,47 @@ describe('governanceController', () => {
       expect(res.body.rules.available).toBe(false);
       expect(res.body.rules.quorum).toBeNull();
       expect(res.body.rules.minDeposit).toBeNull();
+    });
+
+    test('reads live rules from the custom x/governance params when cosmos.gov answers 501', async () => {
+      customGov.getParams.mockResolvedValue({
+        min_deposit: [{ denom: 'stake', amount: '1000' }],
+        voting_period: '604800s',
+        threshold: '0.500000000000000000',
+        veto_threshold: '0.334000000000000000',
+        quorum: '0.334000000000000000',
+      });
+      axios.get.mockImplementation((url) => {
+        if (url.includes('/cosmos/gov/v1/params/deposit')) {
+          return Promise.reject(new Error('501 Not Implemented'));
+        }
+        if (url.includes('/cosmos/staking/v1beta1/pool')) {
+          return Promise.resolve({ data: { pool: { bonded_tokens: '1000000000', not_bonded_tokens: '0' } } });
+        }
+        if (url.includes('/cosmos/staking/v1beta1/params')) {
+          return Promise.resolve({ data: { params: { bond_denom: 'stake', unbonding_time: '1814400s' } } });
+        }
+        return Promise.reject(new Error('unexpected url ' + url));
+      });
+
+      const app = buildApp();
+      const res = await request(app).get('/params');
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.rules).toMatchObject({
+        available: true,
+        module: 'custom',
+        denom: 'stake',
+        minDeposit: '1000',
+        votingPeriod: '604800s',
+        quorum: '0.334000000000000000',
+        threshold: '0.500000000000000000',
+        vetoThreshold: '0.334000000000000000',
+        bondedStake: '1000000000',
+        quorumStake: '334000000',
+        unbondingPeriod: '1814400s',
+      });
     });
 
     test('reports an unreadable spendable balance as null, not zero', async () => {

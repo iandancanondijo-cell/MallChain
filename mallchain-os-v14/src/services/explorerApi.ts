@@ -98,6 +98,55 @@ interface RawIndexedTx {
   timestamp: string | null;
 }
 
+export interface IbcConnection {
+  id: string;
+  clientId: string;
+  state: string;
+  versions: string[];
+  delayPeriod: string;
+  counterparty: {
+    clientId: string;
+    connectionId: string;
+  };
+}
+
+export interface IbcChannel {
+  portId: string;
+  channelId: string;
+  state: string;
+  ordering: string;
+  version: string;
+  connectionHops: string[];
+  counterparty: {
+    portId: string;
+    channelId: string;
+  };
+}
+
+export interface IbcOverview {
+  chainId: string;
+  height: number | null;
+  fetchedAt: string;
+  connections: IbcConnection[];
+  channels: IbcChannel[];
+  counts: {
+    connections: number;
+    openConnections: number;
+    channels: number;
+    openChannels: number;
+  };
+  errors: {
+    connections: string | null;
+    channels: string | null;
+  };
+}
+
+export async function getIbcOverview(): Promise<IbcOverview> {
+  const res = await api.get<IbcOverview>('/api/explorer/ibc');
+  if (!res.ok || !res.data) throw new Error(res.error || 'Failed to fetch IBC state');
+  return res.data;
+}
+
 /**
  * Get latest block information
  */

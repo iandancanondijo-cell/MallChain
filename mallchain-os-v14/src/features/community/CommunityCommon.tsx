@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { toast } from '../../components/ui';
 import { store } from '../../store/store';
+import { resolveAssetUrl } from '../../services/assets';
 import { communityApi, type CommunityTrend, type SuggestedUser } from '../../services/communityApi';
 
 /** "12s", "5m", "3h", "6d", then a short date — X's scale. */
@@ -51,6 +52,14 @@ function hueOf(id: string): number {
 export function Avatar({
   name, avatarUrl, id, size = 44,
 }: { name: string; avatarUrl?: string | null; id: string; size?: number }) {
+  const asset = resolveAssetUrl(avatarUrl);
+  const [broken, setBroken] = useState(false);
+  const [seenUrl, setSeenUrl] = useState(avatarUrl);
+  if (seenUrl !== avatarUrl) {
+    setSeenUrl(avatarUrl);
+    setBroken(false);
+  }
+  const showImage = Boolean(asset && !broken);
   const initial = (name || '?').trim().charAt(0).toUpperCase() || '?';
   const hue = hueOf(id || name || '?');
   return (
@@ -59,12 +68,14 @@ export function Avatar({
       style={{
         width: size,
         height: size,
-        background: avatarUrl ? 'transparent' : `linear-gradient(135deg, hsl(${hue} 60% 52%), hsl(${(hue + 46) % 360} 58% 36%))`,
+        background: showImage ? 'transparent' : `linear-gradient(135deg, hsl(${hue} 60% 52%), hsl(${(hue + 46) % 360} 58% 36%))`,
         fontSize: Math.round(size * 0.42),
       }}
       aria-hidden="true"
     >
-      {avatarUrl ? <img src={avatarUrl} alt="" loading="lazy" /> : initial}
+      {showImage && asset
+        ? <img src={asset.url} alt="" loading="lazy" onError={() => setBroken(true)} />
+        : initial}
     </span>
   );
 }
@@ -250,7 +261,7 @@ export function CommunityRail({ navigate }: { navigate: (p: string) => void }) {
               <Avatar name={person.name} avatarUrl={person.avatarUrl} id={person.id} size={40} />
               <span>
                 <strong>{person.name}</strong>
-                {person.username && <small>@{person.username}</small>}
+                {person.username && person.username !== person.name && <small>@{person.username}</small>}
               </span>
             </a>
             <button
@@ -286,8 +297,8 @@ export function viewer() {
   const user = store.state.user;
   return {
     id: user.id,
-    name: user.name || 'You',
-    username: null as string | null,
+    name: user.username || 'You',
+    username: user.username || null,
     avatarUrl: user.avatarUrl,
     role: user.role,
   };

@@ -381,10 +381,10 @@ router.post('/credit', requireAuth(), async (req, res) => {
     const session = await mongoose.startSession()
     try {
       await session.withTransaction(async () => {
-        // Update MallPointAccount
+        // Update MallPointAccount — bought points land in the purchased bucket.
         const result = await MallPointAccount.findOneAndUpdate(
           { address: purchase.address },
-          { $inc: { balance: purchase.mallpointsAmount } },
+          { $inc: { balance: purchase.mallpointsAmount, purchasedBalance: purchase.mallpointsAmount } },
           { new: true, upsert: true, setDefaultsOnInsert: true, session }
         )
         account = result
@@ -396,7 +396,7 @@ router.post('/credit', requireAuth(), async (req, res) => {
           creditedUserId = user._id.toString()
           await User.updateOne(
             { _id: user._id },
-            { $inc: { mlpts_balance: purchase.mallpointsAmount } },
+            { $inc: { mlpts_balance: purchase.mallpointsAmount, mlpts_purchased_balance: purchase.mallpointsAmount } },
             { session }
           )
         }

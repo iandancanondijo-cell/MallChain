@@ -48,7 +48,7 @@ function cleanMemo(raw) {
 function displayName(user) {
   if (!user) return 'Mallchain user';
   if (user.erasedAt) return 'Deleted account';
-  return user.username || user.name || 'Mallchain user';
+  return String(user.username || '').trim() || 'Mallchain user';
 }
 
 /** The status a reader sees, with an overdue open request reading `expired`. */

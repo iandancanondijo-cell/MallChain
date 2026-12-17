@@ -1,5 +1,6 @@
 const axios = require('axios');
 const { config } = require('../config');
+const customGov = require('../services/customGovernanceService');
 const {
   normalizeProposal,
   fetchTally,
@@ -8,9 +9,37 @@ const {
   fetchDepositParams,
   fetchGovRules,
   fetchVotingPower,
+  tallyToNumbers,
 } = require('../services/governanceService');
 
 const CHAIN_REST = config.chain.rest.replace(/\/$/, '');
+
+async function fetchCustomProposals(status) {
+  try {
+    const result = await customGov.listProposals({ status });
+    if (!result || !Array.isArray(result.proposals)) return null;
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+async function normalizeCustomProposalList(customResult, voter) {
+  const normalized = await Promise.all(
+    customResult.proposals.map(async (p) => {
+      const n = normalizeProposal(p);
+      if (!n) return null;
+      n.module = 'custom';
+      const liveTally = await customGov.getTally(p.id).catch(() => null);
+      if (liveTally) n.tally = tallyToNumbers(liveTally);
+      if (voter) {
+        n.userVote = await fetchUserVote(p.id, voter);
+      }
+      return n;
+    })
+  );
+  return normalized.filter(Boolean);
+}
 
 async function fetchProposalsAnyVersion(status) {
   const statusQuery = status ? `?proposal_status=${status}` : '';
@@ -46,12 +75,37 @@ async function fetchProposalsAnyVersion(status) {
 exports.listProposals = async (req, res) => {
   try {
     const { status, voter } = req.query;
+    const customResult = await fetchCustomProposals(status);
+
+    if (customResult && customResult.proposals.length > 0) {
+      const normalized = await normalizeCustomProposalList(customResult, voter);
+      const active = normalized.filter((p) => p?.status === 'active').length;
+      return res.json({
+        success: true,
+        proposals: normalized,
+        pagination: customResult.pagination || {},
+        source: 'custom',
+        stats: { total: normalized.length, active },
+      });
+    }
+
     const { proposals, pagination, source } = await fetchProposalsAnyVersion(status);
+
+    if (source === 'unavailable' && customResult) {
+      return res.json({
+        success: true,
+        proposals: [],
+        pagination: customResult.pagination || {},
+        source: 'custom',
+        stats: { total: 0, active: 0 },
+      });
+    }
 
     const normalized = await Promise.all(
       proposals.map(async (p) => {
         const n = normalizeProposal(p);
         if (!n) return null;
+        n.module = 'cosmos';
         const liveTally = await fetchTally(p.id);
         if (liveTally) n.tally = liveTally;
         if (voter) {
@@ -83,6 +137,27 @@ exports.listProposals = async (req, res) => {
 
 exports.getProposal = async (req, res) => {
   try {
+    let customProposal = null;
+    try {
+      customProposal = await customGov.getProposal(req.params.id);
+    } catch {
+      /* fall through to cosmos REST */
+    }
+    if (customProposal) {
+      const proposal = normalizeProposal(customProposal);
+      if (proposal) {
+        proposal.module = 'custom';
+        const tally = await customGov.getTally(req.params.id).catch(() => null);
+        if (tally) proposal.tally = tallyToNumbers(tally);
+        const voter = req.query.voter;
+        if (voter) {
+          proposal.userVote = await fetchUserVote(req.params.id, voter);
+        }
+        const params = await fetchParams();
+        return res.json({ success: true, proposal, params });
+      }
+    }
+
     const urls = [
       `${CHAIN_REST}/cosmos/gov/v1/proposals/${req.params.id}`,
       `${CHAIN_REST}/cosmos/gov/v1beta1/proposals/${req.params.id}`,
@@ -95,6 +170,7 @@ exports.getProposal = async (req, res) => {
     if (!resp) return res.status(404).json({ success: false, error: 'proposal_not_found' });
 
     const proposal = normalizeProposal(resp.data?.proposal || resp.data);
+    if (proposal) proposal.module = 'cosmos';
     const tally = await fetchTally(req.params.id);
     if (proposal && tally) proposal.tally = tally;
 

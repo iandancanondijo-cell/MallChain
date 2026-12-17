@@ -633,6 +633,23 @@ describe('running an instance', () => {
     expect(await screen.findByText(/"balance": 7/)).toBeTruthy();
   });
 
+  test('balance reads reach the engine query instead of the module entry point', async () => {
+    await mount();
+    const card = await cardFor('Escrow vault');
+    fireEvent.click(inCard(card, 'Read') as HTMLElement);
+    fireEvent.change(screen.getByPlaceholderText('get'), { target: { value: 'balance' } });
+    fireEvent.change(screen.getByPlaceholderText('{"to":"mall1…","amount":5}'), {
+      target: { value: '{"address":"mall1xyz"}' },
+    });
+    fireEvent.click(button('Run read') as HTMLElement);
+    await waitFor(() =>
+      expect(queryContract).toHaveBeenCalledWith('mall1b453f626eb6a3bd6ab61ba04', {
+        address: 'mall1xyz',
+        query: 'balance',
+      })
+    );
+  });
+
   test('a contract that answers nothing says it answered nothing', async () => {
     vi.mocked(queryContract).mockResolvedValue({ data: null, raw: null });
     await mount();

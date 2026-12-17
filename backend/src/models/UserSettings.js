@@ -66,6 +66,10 @@ const UserSettingsSchema = new Schema({
     // Email verification status (email itself is on User model)
     emailVerified: { type: Boolean, default: false },
     emailVerifiedAt: { type: Date },
+    // Opt-in: lets other signed-in users resolve this verified phone number to
+    // this account's wallet address for payments (GET /api/contacts/resolve).
+    // Off by default; cleared whenever the phone number changes or is removed.
+    phonePaymentsEnabled: { type: Boolean, default: false },
     // Recovery backup address, set only after a code sent TO IT was verified
     // (routes/emailManagement.js). recovery-options and the account-recovery
     // flows read this; it used to answer from a User.backupEmail path that the
@@ -123,6 +127,12 @@ const UserSettingsSchema = new Schema({
     itemsPerPage: { type: Number, default: 20 },
   },
 
+  // Academy lesson progress, synced per account so it follows the user across
+  // devices instead of living only in the local store.
+  learning: {
+    completed: { type: [Number], default: [] },
+  },
+
   // Connected social accounts (Profile & Settings → Social Accounts section).
   // One entry per platform; platform is validated against the frontend's enum
   // in routes/settings.js before writing.
@@ -136,5 +146,8 @@ const UserSettingsSchema = new Schema({
 }, {
   timestamps: { createdAt: false, updatedAt: 'updatedAt' },
 });
+
+// Exact-match lookup for pay-by-phone resolution.
+UserSettingsSchema.index({ 'contactInfo.phoneNumber': 1 }, { sparse: true });
 
 module.exports = mongoose.models.UserSettings || mongoose.model('UserSettings', UserSettingsSchema);

@@ -5,7 +5,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { api } from './api';
-import { sendMallcoinTransfer, MallcoinTxError } from './mallcoinTx';
+import { sendMallcoinTransfer, sendMallcoinBatch, MallcoinTxError } from './mallcoinTx';
 
 vi.mock('./api', async (importOriginal) => {
   // Only the `api` singleton's methods are stubbed; RateLimitError must stay
@@ -41,6 +41,44 @@ describe('mallcoinTx.sendMallcoinTransfer', () => {
         amountMlcns: 10,
       })
     ).rejects.toBeInstanceOf(MallcoinTxError);
+
+    expect(api.get).not.toHaveBeenCalled();
+    expect(api.post).not.toHaveBeenCalled();
+  });
+
+  it('rejects a self-send before fetching account info or broadcasting', async () => {
+    const { DirectSecp256k1HdWallet } = await import('@cosmjs/proto-signing');
+    const wallet = await DirectSecp256k1HdWallet.fromMnemonic(TEST_MNEMONIC, { prefix: 'mall' });
+    const [account] = await wallet.getAccounts();
+
+    await expect(
+      sendMallcoinTransfer({
+        mnemonic: TEST_MNEMONIC,
+        fromAddress: account.address,
+        toAddress: account.address,
+        amountMlcns: 10,
+      })
+    ).rejects.toThrow(/cannot send to your own wallet address/i);
+
+    expect(api.get).not.toHaveBeenCalled();
+    expect(api.post).not.toHaveBeenCalled();
+  });
+
+  it('rejects a batch containing the sender\'s own address before broadcasting', async () => {
+    const { DirectSecp256k1HdWallet } = await import('@cosmjs/proto-signing');
+    const wallet = await DirectSecp256k1HdWallet.fromMnemonic(TEST_MNEMONIC, { prefix: 'mall' });
+    const [account] = await wallet.getAccounts();
+
+    await expect(
+      sendMallcoinBatch({
+        mnemonic: TEST_MNEMONIC,
+        fromAddress: account.address,
+        recipients: [
+          { toAddress: 'mall1x9vewxjw4k748lc5sd4vgy273tka3thdyvvxm6', amountMlcns: 10 },
+          { toAddress: account.address, amountMlcns: 5 },
+        ],
+      })
+    ).rejects.toThrow(/cannot send to your own wallet address/i);
 
     expect(api.get).not.toHaveBeenCalled();
     expect(api.post).not.toHaveBeenCalled();
@@ -108,6 +146,88 @@ describe('mallcoinTx.sendMallcoinTransfer', () => {
     // txBytes must be non-empty base64 — the actual signed TxRaw bytes.
     expect(typeof body.txBytes).toBe('string');
     expect(body.txBytes.length).toBeGreaterThan(0);
+  });
+
+  it('signs and broadcasts one batch transaction with a recipients payload', async () => {
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path.startsWith('/api/send/account/')) {
+        return Promise.resolve({ ok: true, data: { success: true, notFound: false, accountNumber: 3, sequence: 7 } });
+      }
+      if (path.startsWith('/api/send/status/')) {
+        return Promise.resolve({ ok: true, data: { success: true, status: 'confirmed', code: 0, events: [] } });
+      }
+      return Promise.resolve({ ok: false, error: 'unexpected path: ' + path });
+    });
+    vi.mocked(api.post).mockResolvedValue({ ok: true, data: { success: true, txHash: 'BATCHTX1' } });
+
+    const { DirectSecp256k1HdWallet } = await import('@cosmjs/proto-signing');
+    const wallet = await DirectSecp256k1HdWallet.fromMnemonic(TEST_MNEMONIC, { prefix: 'mall' });
+    const [account] = await wallet.getAccounts();
+    const recipients = [
+      { toAddress: 'mall1x9vewxjw4k748lc5sd4vgy273tka3thdyvvxm6', amountMlcns: 10 },
+      { toAddress: 'mall1jdyn489vs8mff54plehasy25vl4xxw2tkvn5ts', amountMlcns: 20 },
+    ];
+
+    const result = await sendMallcoinBatch({
+      mnemonic: TEST_MNEMONIC,
+      fromAddress: account.address,
+      recipients,
+    });
+
+    expect(result.txHash).toBe('BATCHTX1');
+    expect(result.amount).toBe(30);
+    expect(result.recipients).toEqual([
+      { to: recipients[0].toAddress, amount: 10 },
+      { to: recipients[1].toAddress, amount: 20 },
+    ]);
+    expect(api.post).toHaveBeenCalledTimes(2);
+    const [path, body] = vi.mocked(api.post).mock.calls[1] as [string, {
+      from: string;
+      recipients: { to: string; amount: number }[];
+      txBytes: string;
+    }];
+    expect(path).toBe('/api/send/mallcoins');
+    expect(body.from).toBe(account.address);
+    expect(body.recipients).toEqual([
+      { to: recipients[0].toAddress, amount: 10 },
+      { to: recipients[1].toAddress, amount: 20 },
+    ]);
+    expect(typeof body.txBytes).toBe('string');
+    expect(body.txBytes.length).toBeGreaterThan(0);
+  });
+
+  it('sets the feegrant sponsor as the AuthInfo fee granter when feeGranter is passed', async () => {
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path.startsWith('/api/send/account/')) {
+        return Promise.resolve({ ok: true, data: { success: true, notFound: false, accountNumber: 3, sequence: 7 } });
+      }
+      if (path.startsWith('/api/send/status/')) {
+        return Promise.resolve({ ok: true, data: { success: true, status: 'confirmed', code: 0, events: [] } });
+      }
+      return Promise.resolve({ ok: false, error: 'unexpected path: ' + path });
+    });
+    vi.mocked(api.post).mockResolvedValue({ ok: true, data: { success: true, txHash: 'GRANTFEE1' } });
+
+    const { DirectSecp256k1HdWallet } = await import('@cosmjs/proto-signing');
+    const wallet = await DirectSecp256k1HdWallet.fromMnemonic(TEST_MNEMONIC, { prefix: 'mall' });
+    const [account] = await wallet.getAccounts();
+    const sponsor = 'mall1dqd2t5avk0hfu5mmaq2dgmgydvlv8qhxffymaw';
+
+    await sendMallcoinTransfer({
+      mnemonic: TEST_MNEMONIC,
+      fromAddress: account.address,
+      toAddress: 'mall1x9vewxjw4k748lc5sd4vgy273tka3thdyvvxm6',
+      amountMlcns: 1,
+      feeGranter: sponsor,
+    });
+
+    const [, body] = vi.mocked(api.post).mock.calls[1] as [string, { txBytes: string }];
+    const { fromBase64 } = await import('@cosmjs/encoding');
+    const { TxRaw, AuthInfo } = await import('cosmjs-types/cosmos/tx/v1beta1/tx');
+    const txRaw = TxRaw.decode(fromBase64(body.txBytes));
+    const authInfo = AuthInfo.decode(txRaw.authInfoBytes);
+    expect(authInfo.fee?.granter).toBe(sponsor);
+    expect(authInfo.fee?.payer).toBe('');
   });
 
   it('surfaces the backend error when broadcast fails', async () => {

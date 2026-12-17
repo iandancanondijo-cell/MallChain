@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { useStoreVersion, fmtNum, StatusChip } from '../../components/ui';
+import { useStoreVersion, fmtNum, StatusChip, toast } from '../../components/ui';
 import { minesApi, type MinesSubmission } from '../../services/minesApi';
 import { resolveProofLink } from '../../services/proofLink';
 import { submissionChipToken, submissionState } from './submissionStatus';
@@ -22,6 +22,10 @@ export default function MinesHistory() {
   const [subs, setSubs] = useState<MinesSubmission[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [appealFor, setAppealFor] = useState<string | null>(null);
+  const [appealReason, setAppealReason] = useState('');
+  const [appealBusy, setAppealBusy] = useState(false);
+  const [appealError, setAppealError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -38,6 +42,22 @@ export default function MinesHistory() {
   useEffect(() => {
     load();
   }, [load]);
+
+  const submitAppeal = async (id: string) => {
+    if (appealBusy) return;
+    setAppealBusy(true);
+    setAppealError(null);
+    const result = await minesApi.appealSubmission(id, appealReason.trim());
+    setAppealBusy(false);
+    if (!result.ok) {
+      setAppealError(result.error || 'Could not submit the appeal');
+      return;
+    }
+    setAppealFor(null);
+    setAppealReason('');
+    toast('Appeal submitted for admin review');
+    void load();
+  };
 
   const groups: Array<{ day: string; items: MinesSubmission[] }> = [];
   for (const s of subs || []) {
@@ -71,30 +91,82 @@ export default function MinesHistory() {
             const state = submissionState(s);
             const paid = state === 'paid';
             const proof = resolveProofLink(s.proof_url);
+            const appeal = s.appeal || null;
             return (
               <div key={s._id} className="list-row" style={{ flexWrap: 'wrap' }}>
                 <span style={{ fontSize: 18 }}>{paid ? '💰' : state === 'rejected' ? '🚫' : '⏳'}</span>
                 <div className="grow">
                   <div className="t">{s.title || `Submission ${s._id}`}</div>
                   <div className="m">
-                    {paid
-                      ? `Approved${s.completed_at ? ` · ${new Date(s.completed_at).toLocaleTimeString()}` : ''}`
-                      : state === 'rejected'
-                        ? (s.rejection_note || 'Rejected by reviewers')
-                        : state === 'reviewing' ? 'Waiting on reviewer votes' : 'Waiting to be reviewed'}
+                    {appeal?.status === 'open'
+                      ? 'Appeal under review by an admin'
+                      : appeal?.status === 'upheld'
+                        ? `Appeal upheld${appeal.decisionNote ? ` — ${appeal.decisionNote}` : ''}`
+                        : paid
+                          ? `Approved${s.completed_at ? ` · ${new Date(s.completed_at).toLocaleTimeString()}` : ''}`
+                          : state === 'rejected'
+                            ? (s.rejection_note || 'Rejected by reviewers')
+                            : state === 'reviewing' ? 'Waiting on reviewer votes' : 'Waiting to be reviewed'}
                   </div>
+                  {appeal?.status === 'overturned' && (
+                    <div className="m tiny">Appeal overturned — {appeal.decisionNote || 'approved on appeal'}</div>
+                  )}
                   {proof.kind !== 'none' && (
                     <a className="mc-link-open" style={{ marginTop: 5 }} href={proof.href} target="_blank" rel="noopener noreferrer nofollow">
                       {proof.kind === 'upload' ? '🖼 Proof screenshot' : `🔗 ${proof.label}`} <span aria-hidden>↗</span>
                     </a>
                   )}
+                  {state === 'rejected' && !appeal && s.can_appeal !== false && appealFor !== s._id && (
+                    <div style={{ marginTop: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => { setAppealFor(s._id); setAppealReason(''); setAppealError(null); }}
+                      >
+                        Appeal rejection
+                      </button>
+                    </div>
+                  )}
+                  {appealFor === s._id && (
+                    <div style={{ marginTop: 8, width: '100%' }}>
+                      <textarea
+                        aria-label="Appeal reason"
+                        placeholder="Why should this rejection be reconsidered?"
+                        maxLength={500}
+                        rows={3}
+                        value={appealReason}
+                        onChange={(e) => { setAppealReason(e.target.value); setAppealError(null); }}
+                        style={{ width: '100%', padding: 8 }}
+                      />
+                      {appealError && <div role="alert" style={{ color: 'var(--red)', fontSize: 12, marginTop: 4 }}>{appealError}</div>}
+                      <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={appealBusy}
+                          onClick={() => void submitAppeal(s._id)}
+                        >
+                          {appealBusy ? 'Submitting…' : 'Submit appeal'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => { setAppealFor(null); setAppealError(null); }}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
                 <StatusChip status={submissionChipToken(s)} />
-                {paid
-                  ? <b className="green">+{fmtNum(s.reward_amount)} {s.reward_currency || 'MLPTS'}</b>
-                  : state === 'rejected'
-                    ? <b className="red">0 MLPTS</b>
-                    : <span className="muted" style={{ fontSize: 12 }}>unpaid</span>}
+                {appeal?.status === 'open'
+                  ? <span className="muted" style={{ fontSize: 12 }}>under appeal</span>
+                  : paid
+                    ? <b className="green">+{fmtNum(s.reward_amount)} {s.reward_currency || 'MLPTS'}</b>
+                    : state === 'rejected'
+                      ? <b className="red">0 MLPTS</b>
+                      : <span className="muted" style={{ fontSize: 12 }}>unpaid</span>}
               </div>
             );
           })}

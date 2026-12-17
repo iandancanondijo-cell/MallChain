@@ -127,6 +127,10 @@ const config = {
       process.env.CHAIN_REST_URL ||
       process.env.CHAIN_REST ||
       'http://127.0.0.1:1317',
+    grpc:
+      process.env.CHAIN_GRPC ||
+      process.env.COSMOS_GRPC_URL ||
+      'http://127.0.0.1:9099',
     broadcastMode: process.env.BROADCAST_MODE || 'BROADCAST_MODE_SYNC',
     txConfirmTimeoutMs: Number(process.env.TX_CONFIRM_TIMEOUT_MS || 120000),
     txPollIntervalMs: Number(process.env.TX_POLL_INTERVAL_MS || 2000),

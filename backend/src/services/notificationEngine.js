@@ -64,7 +64,7 @@ async function resolveRecipient(userId) {
     userId: user._id.toString(),
     email: decryptField(user.email) || null,
     phone: decryptField(user.phone) || null,
-    name: user.name || user.username || null,
+    name: user.username || null,
     username: user.username || null,
     walletAddress: decryptField(user.walletAddress) || null,
     userDoc: user,

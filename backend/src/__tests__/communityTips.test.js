@@ -141,6 +141,12 @@ jest.mock('../models/user', () => ({
   findOneAndUpdate: jest.fn(async (filter, update) => {
     const user = mockUsers.get(String(filter._id));
     if (!user) return null;
+    // Earned-only guard: $expr.$gte[1] is the required earned balance
+    // (mlpts_balance minus the purchased bucket).
+    if (filter.$expr?.$gte) {
+      const earned = Math.max(0, Number(user.mlpts_balance || 0) - Number(user.mlpts_purchased_balance || 0));
+      if (earned < Number(filter.$expr.$gte[1])) return null;
+    }
     if (filter.mlpts_balance?.$gte !== undefined && user.mlpts_balance < filter.mlpts_balance.$gte) return null;
     user.mlpts_balance += update.$inc.mlpts_balance;
     return { ...user };
@@ -373,6 +379,18 @@ describe('POST /api/community/posts/:id/tip', () => {
     expect(mockTips).toHaveLength(0);
   });
 
+  test('purchased MLPTS cannot be tipped — only earned points spend here', async () => {
+    // The tipper's 5 points are all purchased, so the earned-only guard leaves
+    // them untouchable even though the total balance covers the tip.
+    mockUsers.get(TIPPER).mlpts_purchased_balance = 5;
+    const res = await tip({ amount: 2 });
+    expect(res.status).toBe(409);
+    expect(res.body.error).toBe('insufficient_mlpts');
+    expect(mockUsers.get(TIPPER).mlpts_balance).toBe(5);
+    expect(mockUsers.get(AUTHOR).mlpts_balance).toBe(0);
+    expect(mockTips).toHaveLength(0);
+  });
+
   test('a failure after the debit restores the balances (one transaction)', async () => {
     const User = require('../models/user');
     User.findByIdAndUpdate.mockImplementationOnce(async () => { throw new Error('mongo went away'); });
@@ -421,10 +439,10 @@ describe('the feed carries the tip totals', () => {
 
     const mine = await request(app()).get('/api/community/posts').set('x-test-user', TIPPER);
     expect(mine.status).toBe(200);
-    expect(mine.body.posts[0].tips).toEqual({ total: 2, myTotal: 2 });
+    expect(mine.body.posts[0].tips).toEqual({ total: 2, myTotal: 2, onchainTotal: 0 });
 
     const theirs = await request(app()).get('/api/community/posts').set('x-test-user', AUTHOR);
     expect(theirs.status).toBe(200);
-    expect(theirs.body.posts[0].tips).toEqual({ total: 2, myTotal: 0 });
+    expect(theirs.body.posts[0].tips).toEqual({ total: 2, myTotal: 0, onchainTotal: 0 });
   });
 });

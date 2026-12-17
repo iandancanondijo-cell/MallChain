@@ -19,12 +19,14 @@ hard-delete everything — direct PII must go, but the compliance record of
 *that a decision was made* has to survive.
 
 **The exact retention period is a legal/policy decision, not a code
-decision** — this implementation redacts identity fields immediately but
-does not auto-purge the resulting redacted records after N days, because N
-hasn't been decided. `KYC.erasedAt` and the redacted-in-place records are
-there for a future scheduled purge job once that number exists; building the
-purge mechanism without knowing the real target risks encoding a wrong
-number as if it were authoritative.
+decision** — this implementation redacts identity fields immediately. KYC
+records carry `retentionExpiresAt` (7 years from submission by default, see
+`models/kyc.js`) and the nightly `jobs/kycRetentionCleanup.js` sweep (02:30,
+`KYC_RETENTION_CRON`, dry-run via `KYC_RETENTION_DRY_RUN=1`) deletes a record
+only once its retention has lapsed **and** it was already erased (`erasedAt`
+set); non-erased compliance records are never deleted by the job. Retained
+financial/audit records on other models stay until a per-model retention
+decision says otherwise rather than encoding an unagreed number.
 
 ## Per-model treatment
 
@@ -37,6 +39,8 @@ number as if it were authoritative.
 | BadgePurchase, MallcoinPurchase, WithdrawalRequest, LiquidityPoolActivity | `phone` redacted; everything else (walletAddress, amounts, status, txHash) kept for reconciliation/audit |
 | MallcoinSale | Same, keyed by `sellerAddress`/`phone` |
 | B2CPayout | `sellerPhone` redacted; `sellerAddress` kept |
+| TaskSubmission | User-authored `title`, `description`, `proof_url`, `rejection_note` redacted (`proof_url` cleared to `''`); `reward_amount`/status/tallies and `miner_id` kept as the earnings record tied to the anonymized User. Matched across Mixed id shapes: string user id, ObjectId, and the linked wallet address |
+| MinesReviewer | Denormalized `email` and `moniker` redacted; stake, term, reputation and earnings fields kept. Matched by `validator_id` (string id / ObjectId / wallet) or `validator_address` |
 | WalletTransaction, Transaction, ValidatorApplication, BadgeIssuance, LiquidityReconciliation, IdempotencyKey, MallPointAccount, PendingPayment, Invite | Untouched — no direct PII beyond a `userId`/wallet-address reference, which is either pseudonymous (a chain address) or now points at an anonymized User doc |
 | AuditLog | Untouched — including the entry the erasure itself writes (`action: 'gdpr_erasure'`), since a compliance record of *having erased* something is not itself the data that needed erasing |
 
@@ -46,19 +50,17 @@ publicly visible on-chain, unlike a phone number, and reconciliation
 (`services/reconciliationService.js`) depends on it to match records across
 models.
 
-## Known gap: `TaskSubmission` / `MinesReviewer`
+## Mining records (`TaskSubmission` / `MinesReviewer`)
 
 `TaskSubmission.miner_id`, `MinesReviewer.validator_id`, and
-`TaskSubmission.assigned_validators` use a `Mixed` type that holds either a
-Mongo `_id` or a wallet address depending on the call site, inconsistently.
-Automated erasure deliberately does not touch these two models — matching on
-a `Mixed` field correctly needs more certainty about which representation is
-in use at each record than the schema itself guarantees, and getting it
-wrong risks either missing PII or corrupting unrelated mining/review state.
-`MinesReviewer.email` (a denormalized copy) is part of this same gap. This
-needs a manual, model-specific migration before it can be folded into
-`gdprService.js` — tracked here rather than silently handled or silently
-skipped.
+`TaskSubmission.assigned_validators` use a `Mixed` type. Current writers always
+store the account id as a string, but legacy rows may hold an ObjectId or the
+linked wallet address, so `gdprService.js` matches all three shapes (plus
+`MinesReviewer.validator_address` against the decrypted wallet). Both models are
+included in the Article 15 export and handled on Article 17 erasure as
+described in the table above. `MinesReviewer.email` is a plaintext denormalized
+copy of the account email, taken at stake time, and is redacted — not deleted —
+along with the reviewer's chosen moniker.
 
 ## KYC document access
 

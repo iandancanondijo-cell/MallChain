@@ -18,6 +18,9 @@ node_modules/
 # per environment with: openssl rand -base64 756 > mongo-keyfile && chmod 400 mongo-keyfile
 mongo-keyfile
 
+# Local IBC test-chain relayer mnemonic (test-only key, still never commit)
+.ibc-relayer.mnemonic
+
 # Logs and outputs
 *.log
 *.out
@@ -128,3 +131,6 @@ mallchain-app/
 
 # Lighthouse CI local run artifacts (mallchain-os-v14/lighthouserc.cjs)
 .lighthouseci/
+
+# Rust build output for the wasm SDK/contracts workspace
+wasm/target/

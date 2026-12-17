@@ -35,6 +35,9 @@ const { rejectNonExecutableTx } = require('../services/chainCapability');
 const auth = requireAuth();
 const requireVerifiedTx = requireVerifiedKyc({ transactions: true });
 
+// Listing reviews live under the catalog resource; mount them first so
+// /catalog/:listingId/reviews never reaches the catalog router's /:id fallback.
+router.use('/catalog/:listingId/reviews', require('./marketplaceReviews'));
 router.use('/catalog', require('./marketplaceCatalog'));
 router.use('/orders', require('./marketplaceOrders'));
 

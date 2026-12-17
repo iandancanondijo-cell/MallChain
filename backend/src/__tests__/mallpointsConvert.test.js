@@ -107,7 +107,7 @@ jest.mock('../mallwallet/security/verifyAdr036', () => ({
 
 const MallPointAccount = require('../models/MallPointAccount');
 const User = require('../models/user');
-const { buildConversionStatus } = require('../services/mallpointsService');
+const { buildConversionStatus, getChainUserPoints, getConversionWindow, mergePoints } = require('../services/mallpointsService');
 const { getUserBadgeInfo } = require('../services/badgeService');
 const { creditMlcns, preflightMlcnsPayout, payoutMaxMlcns } = require('../services/faucetService');
 const { getMarketPrice } = require('../services/mallcoinService');
@@ -171,8 +171,8 @@ describe('POST /api/mallpoints/convert', () => {
     preflightMlcnsPayout.mockResolvedValue(null);
   });
 
-  function mockAccount(balance) {
-    const acc = { balance, lastConversionAt: null, save: jest.fn().mockResolvedValue(undefined) };
+  function mockAccount(balance, purchasedBalance = 0) {
+    const acc = { balance, purchasedBalance, lastConversionAt: null, save: jest.fn().mockResolvedValue(undefined) };
     MallPointAccount.findOne.mockResolvedValue(acc);
     // The transactional debit must find a matching row or the route 400s.
     MallPointAccount.findOneAndUpdate.mockResolvedValue({ address: 'mall1x', balance: balance - 1 });
@@ -563,6 +563,74 @@ describe('POST /api/mallpoints/convert', () => {
 
       expect(res.status).toBe(200);
       expect(creditMlcns).toHaveBeenCalled();
+    });
+  });
+
+  describe('purchased vs earned buckets', () => {
+    // Rule: Mallpoints bought with money can fund campaigns only; points earned
+    // from tasks/rewards are the only ones convertible to Mallcoin.
+    test('refuses to convert purchased Mallpoints', async () => {
+      mockAccount(100, 100); // all purchased
+      getMarketPrice.mockResolvedValue({ buyPriceKes: 0.625, sellPriceKes: 0.625 });
+
+      const res = await request(app).post('/api/mallpoints/convert').send(validBody);
+
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('purchased_points_not_convertible');
+      expect(res.body.pointsDeducted).toBe(false);
+      expect(res.body.purchasedPoints).toBe(100);
+      expect(res.body.earnedPoints).toBe(0);
+      expect(MallPointAccount.findOneAndUpdate).not.toHaveBeenCalled();
+      expect(creditMlcns).not.toHaveBeenCalled();
+    });
+
+    test('converts only the earned slice of a mixed balance and leaves purchased untouched', async () => {
+      mockAccount(150, 100); // 100 purchased + 50 earned
+      getMarketPrice.mockResolvedValue({ buyPriceKes: 0.625, sellPriceKes: 0.625 });
+      creditMlcns.mockResolvedValue({ txHash: '0xmixed' });
+
+      const res = await request(app).post('/api/mallpoints/convert').send(validBody);
+
+      expect(res.status).toBe(200);
+      expect(res.body.convertedPoints).toBe(50);
+      expect(res.body.remainingPoints).toBe(0);
+      const [debitFilter, debitUpdate] = MallPointAccount.findOneAndUpdate.mock.calls[0];
+      // Only total balance moves; purchasedBalance is not debited, so the
+      // purchased slice stays intact and the earned remainder hits zero.
+      expect(debitUpdate.$inc).toEqual({ balance: -50 });
+      expect(JSON.stringify(debitFilter)).toContain('$purchasedBalance');
+      expect(creditMlcns).toHaveBeenCalledWith(address, res.body.mallcoins);
+    });
+
+    test('refuses an explicit amount that would spill into purchased points', async () => {
+      mockAccount(150, 100); // earned = 50
+      getMarketPrice.mockResolvedValue({ buyPriceKes: 0.625, sellPriceKes: 0.625 });
+
+      const res = await request(app).post('/api/mallpoints/convert')
+        .send({ ...validBody, points: 60 });
+
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('insufficient_points');
+      expect(res.body.balancePoints).toBe(50);
+      expect(MallPointAccount.findOneAndUpdate).not.toHaveBeenCalled();
+      expect(creditMlcns).not.toHaveBeenCalled();
+    });
+
+    test('GET /:address reports earned, purchased and convertible amounts separately', async () => {
+      mockAccount(150, 100);
+      getChainUserPoints.mockResolvedValue({ exists: false, points: 0, tasksCompleted: 0, lastEarned: 0 });
+      mergePoints.mockImplementation(({ dbBalance }) => ({
+        balance: dbBalance, chainPoints: 0, dbPoints: dbBalance, sources: { database: dbBalance },
+      }));
+      getConversionWindow.mockResolvedValue(null);
+
+      const res = await request(app).get(`/api/mallpoints/${address}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.balance).toBe(150);
+      expect(res.body.purchasedPoints).toBe(100);
+      expect(res.body.earnedPoints).toBe(50);
+      expect(res.body.convertiblePoints).toBe(50);
     });
   });
 });

@@ -205,7 +205,7 @@ export default function TopBar({ navigate, isAdminRoute, onToggleMobileNav }: { 
       {!isAdminRoute && (
         <div className="tb-search">
           <Search size={15} aria-hidden="true" />
-          <input aria-label={t('Search campaigns, blocks, txs, validators')} placeholder={t('Search campaigns, blocks, txs, validators…  (Ctrl+K)')} value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={search} />
+          <input aria-label={t('Search listings, posts, EDU, campaigns, blocks, txs, validators')} placeholder={t('Search listings, posts, EDU, campaigns, blocks, txs, validators…  (Ctrl+K)')} value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={search} />
         </div>
       )}
       {!isAdminRoute && (
@@ -479,7 +479,7 @@ export default function TopBar({ navigate, isAdminRoute, onToggleMobileNav }: { 
       {isAdminRoute ? (
         <div className="tb-user" style={{ cursor: 'default' }}>
           <UserAvatar />
-          <div style={{ lineHeight: 1.2 }}>
+          <div className="tb-user-meta" style={{ lineHeight: 1.2 }}>
             <div style={{ fontSize: 12.5, fontWeight: 800 }}>{st.user.name || st.user.email?.split('@')[0] || t('Guest')}{st.user.hasBadge && <BadgeCheckmark />}</div>
             <div style={{ fontSize: 10.5, color: 'var(--txt-3)' }}>{st.user.frozen ? `❄ ${t('Frozen')}` : networkLabel(netSnap)}</div>
           </div>
@@ -487,7 +487,7 @@ export default function TopBar({ navigate, isAdminRoute, onToggleMobileNav }: { 
       ) : (
         <a className="tb-user" href="#/settings">
           <UserAvatar />
-          <div style={{ lineHeight: 1.2 }}>
+          <div className="tb-user-meta" style={{ lineHeight: 1.2 }}>
             <div style={{ fontSize: 12.5, fontWeight: 800 }}>{st.user.name || st.user.email?.split('@')[0] || t('Guest')}{st.user.hasBadge && <BadgeCheckmark />}</div>
             <div style={{ fontSize: 10.5, color: 'var(--txt-3)' }}>{st.user.frozen ? `❄ ${t('Frozen')}` : networkLabel(netSnap)}</div>
           </div>

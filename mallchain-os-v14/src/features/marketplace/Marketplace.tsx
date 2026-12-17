@@ -61,12 +61,12 @@ export interface Product {
   sellerAddress: string;
   price: number;
   /**
-   * Only ever present when a real review source produced it. There is no
-   * ratings model in the platform (backend has no review entity, route or
-   * on-chain record), so live listings leave this undefined and the UI shows
-   * the seller instead of a star.
+   * Computed from the listing's real reviews; absent until at least one buyer
+   * has reviewed it. The UI omits the star line when it is undefined.
    */
   rating?: number;
+  /** Number of reviews behind `rating`; absent when there are none. */
+  reviewCount?: number;
   img: string;
   cat: string;
   description?: string;
@@ -1473,49 +1473,63 @@ export default function Marketplace({ navigate, products: productsOverride }: { 
         tabIndex={guest ? -1 : undefined}
       >
       <div className="view-head">
-        <h1 className="text-gradient">Marketplace</h1>
-        <span className="sub">Products and services from real sellers · paid in MALL into on-chain escrow — the seller is paid when the order is fulfilled, not when you pay</span>
-        <button className="btn btn-ghost btn-sm" onClick={() => requireAccount('open your orders') && setOrdersOpen(true)}>📦 Orders ({st.marketplace.orders.length})</button>
-        <button className="btn btn-ghost btn-sm" onClick={loadMine}>🏷 My listings</button>
-        {/* A seller's money is not in their listings, it is in the escrows a node
-            holds for their address — and on Mallchain one of those is only
-            payable after the seller records the delivery. */}
-        <button className="btn btn-ghost btn-sm" onClick={loadSales}>💼 My sales</button>
-        {/* The shop belongs to an account, so the way into its form is only
-            offered where an account exists to own it. */}
-        {st.user.authed && (
-          <button className="btn btn-ghost btn-sm" onClick={openShop}>🏪 My shop</button>
-        )}
-        <button className="btn btn-ghost btn-sm" onClick={startNewListing}>＋ Sell a product or service</button>
-        <button className="btn btn-primary btn-sm" onClick={() => setCartOpen(true)}>🛒 Cart ({st.marketplace.cart.reduce((a, c) => a + c.qty, 0)})</button>
+        <div className="view-head-main">
+          <h1 className="text-gradient">Marketplace</h1>
+          <span className="sub">Products and services from real sellers · paid in MALL into on-chain escrow — the seller is paid when the order is fulfilled, not when you pay</span>
+        </div>
+        <div className="view-head-actions">
+          <button className="btn btn-ghost btn-sm" onClick={() => requireAccount('open your orders') && setOrdersOpen(true)}>📦 Orders ({st.marketplace.orders.length})</button>
+          <button className="btn btn-ghost btn-sm" onClick={loadMine}>🏷 My listings</button>
+          {/* A seller's money is not in their listings, it is in the escrows a node
+              holds for their address — and on Mallchain one of those is only
+              payable after the seller records the delivery. */}
+          <button className="btn btn-ghost btn-sm" onClick={loadSales}>💼 My sales</button>
+          {/* The shop belongs to an account, so the way into its form is only
+              offered where an account exists to own it. */}
+          {st.user.authed && (
+            <button className="btn btn-ghost btn-sm" onClick={openShop}>🏪 My shop</button>
+          )}
+          <button className="btn btn-ghost btn-sm" onClick={startNewListing}>＋ Sell a product or service</button>
+          <button className="btn btn-primary btn-sm" onClick={() => setCartOpen(true)}>🛒 Cart ({st.marketplace.cart.reduce((a, c) => a + c.qty, 0)})</button>
+        </div>
       </div>
 
-      <div className="filter-row">
-        <input className="input search" placeholder="Search products or services…" value={q} onChange={(e) => setQ(e.target.value)} />
-        <div className="row" role="group" aria-label="Kind of listing" style={{ gap: 6 }}>
-          {([
-            ['all', kindCounts ? String(kindCounts.product + kindCounts.service) : ''],
-            ['product', kindCounts ? String(kindCounts.product) : ''],
-            ['service', kindCounts ? String(kindCounts.service) : ''],
-          ] as [ 'all' | ListingKind, string ][]).map(([value, count]) => (
-            <button
-              key={value}
-              type="button"
-              className={'btn btn-ghost btn-sm' + (kindTab === value ? ' gold' : '')}
-              aria-pressed={kindTab === value}
-              onClick={() => { setKindTab(value); setServiceTab(''); if (value === 'service') void loadTaxonomy(false); }}
-            >
-              {value === 'all' ? 'Everything' : value === 'service' ? '🔧 Services' : '📦 Products'}
-              {count && ` (${count})`}
-            </button>
-          ))}
+      <div className="mp-filters">
+        <div className="mp-filter-row" role="search" aria-label="Search marketplace">
+          <input className="input search" placeholder="Search products or services…" value={q} onChange={(e) => setQ(e.target.value)} />
+          <div className="row" role="group" aria-label="Kind of listing" style={{ gap: 6 }}>
+            {([
+              ['all', kindCounts ? String(kindCounts.product + kindCounts.service) : ''],
+              ['product', kindCounts ? String(kindCounts.product) : ''],
+              ['service', kindCounts ? String(kindCounts.service) : ''],
+            ] as [ 'all' | ListingKind, string ][]).map(([value, count]) => (
+              <button
+                key={value}
+                type="button"
+                className={'btn btn-ghost btn-sm' + (kindTab === value ? ' gold' : '')}
+                aria-pressed={kindTab === value}
+                onClick={() => { setKindTab(value); setServiceTab(''); if (value === 'service') void loadTaxonomy(false); }}
+              >
+                {value === 'all' ? 'Everything' : value === 'service' ? '🔧 Services' : '📦 Products'}
+                {count && ` (${count})`}
+              </button>
+            ))}
+          </div>
+          <select className="input" value={sort} onChange={(e) => setSort(e.target.value as CatalogSort)} aria-label="Sort listings">
+            <option value="new">Newest first</option>
+            <option value="oldest">Oldest first</option>
+            <option value="price_asc">Price: low to high</option>
+            <option value="price_desc">Price: high to low</option>
+          </select>
         </div>
+
         {/* Jobs that actually have a listing, most listed first. The counts come
             from the same census the taxonomy endpoint answers with, so a chip
             that reads "Cleaning (3)" is the server saying three listings carry
             that slug — not this page's slice of them. */}
         {kindTab === 'service' && (taxonomy?.types?.length ?? 0) > 0 && (
-          <div className="row" role="group" aria-label="Kind of service" style={{ gap: 6 }}>
+          <div className="mp-filter-row" role="group" aria-label="Kind of service">
+            <span className="mp-filter-label">Service</span>
             <button
               type="button"
               className={'btn btn-ghost btn-sm' + (serviceTab === '' ? ' gold' : '')}
@@ -1541,45 +1555,43 @@ export default function Marketplace({ navigate, products: productsOverride }: { 
               ))}
           </div>
         )}
-        <button
-          type="button"
-          className={'btn btn-ghost btn-sm' + (anchoredOnly ? ' gold' : '')}
-          aria-pressed={anchoredOnly}
-          title="Only listings whose code the chain minted and a node confirmed"
-          onClick={() => setAnchoredOnly((v) => !v)}
-        >
-          ⛓ Chain code only
-        </button>
-        {['All', ...categories.map((c) => CATEGORY_LABELS[c] ?? c)].map((c) => (
-          <button key={c} className={'btn btn-ghost btn-sm' + (cat === c ? ' gold' : '')} onClick={() => setCat(c)}>{c}</button>
-        ))}
-        <select className="input" style={{ width: 'auto' }} value={sort} onChange={(e) => setSort(e.target.value as CatalogSort)} aria-label="Sort listings">
-          <option value="new">Newest first</option>
-          <option value="oldest">Oldest first</option>
-          <option value="price_asc">Price: low to high</option>
-          <option value="price_desc">Price: high to low</option>
-        </select>
-      </div>
 
-      <div className="filter-row" role="search" aria-label="Look up a Mallchain listing code">
-        <input
-          className="input"
-          style={{ maxWidth: 280 }}
-          placeholder="Paste a chain code (MLCL-, MLCP-, MLCS-)"
-          aria-label="Mallchain listing code"
-          value={codeInput}
-          maxLength={40}
-          onChange={(e) => { setCodeInput(e.target.value); setCodeState('idle'); setRegistryMessage(''); }}
-          onKeyDown={(e) => { if (e.key === 'Enter') void lookupCode(); }}
-        />
-        <button className="btn btn-ghost btn-sm" onClick={lookupCode} disabled={!codeInput.trim() || codeState === 'searching'}>
-          {codeState === 'searching' ? 'Asking the chain…' : 'Check code'}
-        </button>
-        {/* Whether the registry answers at all: without this, "no listing has a
-            chain code" and "the node is down" look the same to a buyer. */}
-        {registry && (registry.reachable
-          ? <span className="tiny muted">{registry.codesMinted} code{registry.codesMinted === 1 ? '' : 's'} minted by the chain</span>
-          : <span className="chip">Chain registry not answering — codes shown are what the catalog stored</span>)}
+        <div className="mp-filter-row" role="group" aria-label="Filter listings">
+          <span className="mp-filter-label">Category</span>
+          {['All', ...categories.map((c) => CATEGORY_LABELS[c] ?? c)].map((c) => (
+            <button key={c} className={'btn btn-ghost btn-sm' + (cat === c ? ' gold' : '')} aria-pressed={cat === c} onClick={() => setCat(c)}>{c}</button>
+          ))}
+          <button
+            type="button"
+            className={'btn btn-ghost btn-sm' + (anchoredOnly ? ' gold' : '')}
+            aria-pressed={anchoredOnly}
+            title="Only listings whose code the chain minted and a node confirmed"
+            onClick={() => setAnchoredOnly((v) => !v)}
+          >
+            ⛓ Chain code only
+          </button>
+        </div>
+
+        <div className="mp-filter-row mp-lookup" role="search" aria-label="Look up a Mallchain listing code">
+          <span className="mp-filter-label">Chain code</span>
+          <input
+            className="input"
+            placeholder="Paste a chain code (MLCL-, MLCP-, MLCS-)"
+            aria-label="Mallchain listing code"
+            value={codeInput}
+            maxLength={40}
+            onChange={(e) => { setCodeInput(e.target.value); setCodeState('idle'); setRegistryMessage(''); }}
+            onKeyDown={(e) => { if (e.key === 'Enter') void lookupCode(); }}
+          />
+          <button className="btn btn-ghost btn-sm" onClick={lookupCode} disabled={!codeInput.trim() || codeState === 'searching'}>
+            {codeState === 'searching' ? 'Asking the chain…' : 'Check code'}
+          </button>
+          {/* Whether the registry answers at all: without this, "no listing has a
+              chain code" and "the node is down" look the same to a buyer. */}
+          {registry && (registry.reachable
+            ? <span className="tiny muted">{registry.codesMinted} code{registry.codesMinted === 1 ? '' : 's'} minted by the chain</span>
+            : <span className="chip">Chain registry not answering — codes shown are what the catalog stored</span>)}
+        </div>
       </div>
 
       {registryMessage && (
@@ -1690,7 +1702,9 @@ export default function Marketplace({ navigate, products: productsOverride }: { 
                 <div className="nm">{p.name}</div>
                 <div className="cr">
                   {sellerLine(p)}
-                  {typeof p.rating === 'number' ? ` · ★ ${p.rating}` : ''}
+                  {typeof p.rating === 'number'
+                    ? ` · ★ ${p.rating}${typeof p.reviewCount === 'number' ? ` (${p.reviewCount})` : ''}`
+                    : ''}
                 </div>
                 <CardFacts product={p} />
               </div>

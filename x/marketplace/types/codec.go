@@ -13,6 +13,7 @@ func RegisterCodec(cdc *codec.LegacyAmino) {
 	cdc.RegisterConcrete(&MsgReleaseFunds{}, "marketplace/ReleaseFunds", nil)
 	cdc.RegisterConcrete(&MsgRefundBuyer{}, "marketplace/RefundBuyer", nil)
 	cdc.RegisterConcrete(&MsgOpenDispute{}, "marketplace/OpenDispute", nil)
+	cdc.RegisterConcrete(&MsgResolveDispute{}, "marketplace/ResolveDispute", nil)
 }
 
 // RegisterInterfaces registers interfaces and implementations of the marketplace module.
@@ -22,8 +23,10 @@ func RegisterInterfaces(registry codectypes.InterfaceRegistry) {
 		&MsgReleaseFunds{},
 		&MsgRefundBuyer{},
 		&MsgOpenDispute{},
+		&MsgResolveDispute{},
 	)
 	// Response types must be registered or the REST gateway's AnyResolver
 	// fails marshaling simulate/tx JSON ("unable to resolve type URL ...Response").
 	msgservice.RegisterMsgServiceDesc(registry, &_Msg_serviceDesc)
+	msgservice.RegisterMsgServiceDesc(registry, &_Arbitration_serviceDesc)
 }

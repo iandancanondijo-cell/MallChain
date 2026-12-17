@@ -1,6 +1,6 @@
 [package]
 name = "mallchain"
-version = "14.0.1"
+version = "14.0.2"
 description = "Mallchain Network desktop shell"
 authors = ["Mallchain"]
 edition = "2021"

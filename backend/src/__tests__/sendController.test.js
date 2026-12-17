@@ -66,6 +66,21 @@ jest.mock('../models/receiveIntent', () => ({
 jest.mock('../models/kyc', () => ({
   findOne: jest.fn(() => ({ select: () => ({ sort: () => ({ lean: async () => null }) }) })),
 }));
+jest.mock('../services/gasSponsorService', () => {
+  class GasSponsorError extends Error {
+    constructor(code, message, status = 400, details = {}) {
+      super(message);
+      this.code = code;
+      this.status = status;
+      this.details = details;
+    }
+  }
+  return {
+    GasSponsorError,
+    getSponsorStatus: jest.fn(),
+    grantFeeAllowance: jest.fn(),
+  };
+});
 
 const axios = require('axios');
 const mallcoinService = require('../services/mallcoinService');
@@ -75,6 +90,7 @@ const sendRoutes = require('../routes/send');
 const User = require('../models/user');
 const ReceiveIntent = require('../models/receiveIntent');
 const KYC = require('../models/kyc');
+const gasSponsorService = require('../services/gasSponsorService');
 
 // Real, checksum-valid mall1... bech32 addresses — addressSchema
 // (utils/validationSchemas.js) now does a real bech32 decode, not a regex,
@@ -87,6 +103,7 @@ const KYC = require('../models/kyc');
 // independently-generated address.
 const ADDR_A = 'mall1p9f39uylkjv956xeltkdtsel5y6xu36xh2m6qg';
 const ADDR_B = 'mall1dqd2t5avk0hfu5mmaq2dgmgydvlv8qhxffymaw';
+const ADDR_C = 'mall1jdyn489vs8mff54plehasy25vl4xxw2tkvn5ts';
 const VALID_TX_BYTES = Buffer.from('signed-tx-payload').toString('base64');
 const TEST_USER_ID = 'test-user-id-123';
 
@@ -376,6 +393,125 @@ describe('sendController — real mall1... address flow (regression for a81288e)
       expect(res.status).toBe(503);
       expect(res.body.error.code).toBe('BLOCKCHAIN_UNAVAILABLE');
     });
+
+    test('batch multi-send broadcasts one tx and records one ledger row per recipient', async () => {
+      setupAuthAndWallet();
+      axios.post.mockResolvedValue({
+        data: { tx_response: { txhash: 'BATCH1', code: 0 } },
+      });
+
+      const res = await request(app).post('/api/send/mallcoins')
+        .set(authHeader())
+        .send({
+          from: ADDR_A,
+          recipients: [
+            { to: ADDR_B, amount: 25 },
+            { to: ADDR_C, amount: 75 },
+          ],
+          txBytes: VALID_TX_BYTES,
+        });
+
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({
+        success: true,
+        txHash: 'BATCH1',
+        from: ADDR_A,
+        amount: 100,
+        recipients: [
+          { to: ADDR_B, amount: 25 },
+          { to: ADDR_C, amount: 75 },
+        ],
+      });
+      expect(axios.post).toHaveBeenCalledTimes(1);
+      expect(recordTransferActivity).toHaveBeenCalledTimes(2);
+      expect(recordTransferActivity).toHaveBeenCalledWith(expect.objectContaining({
+        from: ADDR_A, to: ADDR_B, amountMlcns: 25, txHash: 'BATCH1', stage: 'p2p_transfer_broadcasted',
+      }));
+      expect(recordTransferActivity).toHaveBeenCalledWith(expect.objectContaining({
+        from: ADDR_A, to: ADDR_C, amountMlcns: 75, txHash: 'BATCH1', stage: 'p2p_transfer_broadcasted',
+      }));
+    });
+
+    test('batch rejects mixing single to/amount with recipients', async () => {
+      setupAuthAndWallet();
+      const res = await request(app).post('/api/send/mallcoins')
+        .set(authHeader())
+        .send({
+          from: ADDR_A,
+          to: ADDR_B,
+          amount: 10,
+          recipients: [{ to: ADDR_C, amount: 5 }],
+          txBytes: VALID_TX_BYTES,
+        });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('validation_failed');
+      expect(axios.post).not.toHaveBeenCalled();
+    });
+
+    test('batch rejects an invalid recipient address', async () => {
+      setupAuthAndWallet();
+      const res = await request(app).post('/api/send/mallcoins')
+        .set(authHeader())
+        .send({
+          from: ADDR_A,
+          recipients: [{ to: ADDR_B, amount: 25 }, { to: 'mall1nope', amount: 5 }],
+          txBytes: VALID_TX_BYTES,
+        });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('validation_failed');
+      expect(axios.post).not.toHaveBeenCalled();
+    });
+
+    test('rejects a send to the sender\'s own wallet address', async () => {
+      setupAuthAndWallet();
+      const res = await request(app).post('/api/send/mallcoins')
+        .set(authHeader())
+        .send({
+          from: ADDR_A,
+          to: ADDR_A,
+          amount: 100,
+          txBytes: VALID_TX_BYTES,
+        });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error.details.code).toBe('cannot_send_to_self');
+      expect(axios.post).not.toHaveBeenCalled();
+    });
+
+    test('batch rejects a recipient equal to the sender address', async () => {
+      setupAuthAndWallet();
+      const res = await request(app).post('/api/send/mallcoins')
+        .set(authHeader())
+        .send({
+          from: ADDR_A,
+          recipients: [
+            { to: ADDR_B, amount: 25 },
+            { to: ADDR_A, amount: 5 },
+          ],
+          txBytes: VALID_TX_BYTES,
+        });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error.details.code).toBe('cannot_send_to_self');
+      expect(axios.post).not.toHaveBeenCalled();
+    });
+
+    test('batch rejects a non-positive recipient amount', async () => {
+      setupAuthAndWallet();
+      const res = await request(app).post('/api/send/mallcoins')
+        .set(authHeader())
+        .send({
+          from: ADDR_A,
+          recipients: [{ to: ADDR_B, amount: 0 }],
+          txBytes: VALID_TX_BYTES,
+        });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('validation_failed');
+      expect(axios.post).not.toHaveBeenCalled();
+    });
   });
 
   describe('GET /api/send/account/:address (account_number/sequence for client-side signing)', () => {
@@ -447,6 +583,22 @@ describe('sendController — real mall1... address flow (regression for a81288e)
       });
 
       expect(res.status).toBe(401);
+      expect(axios.post).not.toHaveBeenCalled();
+    });
+
+    test('rejects a payment where the buyer and seller are the same wallet', async () => {
+      setupAuthAndWallet();
+      const res = await request(app).post('/api/send/payment')
+        .set(authHeader())
+        .send({
+          buyerAddress: ADDR_A,
+          sellerAddress: ADDR_A,
+          amountKES: 500,
+          txBytes: VALID_TX_BYTES,
+        });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error.details.code).toBe('cannot_send_to_self');
       expect(axios.post).not.toHaveBeenCalled();
     });
 
@@ -707,6 +859,123 @@ describe('sendController — real mall1... address flow (regression for a81288e)
 
       expect(res.status).toBe(400);
       expect(res.body.error).toBe('txBytes_required');
+    });
+  });
+
+  describe('GET /api/send/stable-quote (stable-value transfers)', () => {
+    test('converts an exact KES amount at the verified oracle midpoint', async () => {
+      const res = await request(app).get('/api/send/stable-quote?amountKes=500');
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({
+        success: true,
+        amountKes: 500,
+        rateKesPerMlcns: 0.6,
+        market: { buyPriceKes: 0.62, sellPriceKes: 0.58, midPriceKes: 0.6 },
+      });
+      // 500 / 0.60 = 833.333333 MLCNS (6-decimal units)
+      expect(res.body.amountMlcns).toBeCloseTo(833.333333, 6);
+      expect(new Date(res.body.expiresAt).getTime()).toBeGreaterThan(new Date(res.body.quotedAt).getTime());
+    });
+
+    test('rejects a missing or non-positive amountKes', async () => {
+      expect((await request(app).get('/api/send/stable-quote')).status).toBe(400);
+      expect((await request(app).get('/api/send/stable-quote?amountKes=0')).status).toBe(400);
+      expect((await request(app).get('/api/send/stable-quote?amountKes=abc')).status).toBe(400);
+    });
+
+    test('refuses to quote from an unverified fallback price', async () => {
+      mallcoinService.getMarketPrice.mockResolvedValue({
+        buyPriceKes: 0.62, sellPriceKes: 0.58, fallback: true, source: 'fallback',
+      });
+      const res = await request(app).get('/api/send/stable-quote?amountKes=500');
+      expect(res.status).toBe(503);
+      expect(res.body.error).toBe('price_unavailable');
+    });
+  });
+
+  describe('sponsored gas (paymaster)', () => {
+    test('GET /api/send/gas/sponsor/:address returns the sponsor status', async () => {
+      gasSponsorService.getSponsorStatus.mockResolvedValue({
+        configured: true,
+        sponsorAddress: ADDR_B,
+        costMlpts: 1,
+        spendLimit: { denom: 'stake', amount: '50000' },
+        reason: null,
+        allowance: null,
+      });
+
+      const res = await request(app).get(`/api/send/gas/sponsor/${ADDR_A}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({
+        success: true,
+        configured: true,
+        sponsorAddress: ADDR_B,
+        costMlpts: 1,
+      });
+      expect(gasSponsorService.getSponsorStatus).toHaveBeenCalledWith(ADDR_A);
+    });
+
+    test('GET /api/send/gas/sponsor/:address rejects a malformed address', async () => {
+      const res = await request(app).get('/api/send/gas/sponsor/not-an-address');
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('invalid_address');
+      expect(gasSponsorService.getSponsorStatus).not.toHaveBeenCalled();
+    });
+
+    test('POST /api/send/gas/sponsor grants an allowance for the authenticated owner and returns the granter', async () => {
+      setupAuthAndWallet();
+      gasSponsorService.grantFeeAllowance.mockResolvedValue({
+        sponsored: true,
+        reused: false,
+        granter: ADDR_B,
+        txHash: 'GRANT1',
+        height: 12,
+        costMlpts: 1,
+        spendLimit: { denom: 'stake', amount: '50000' },
+        expiration: new Date(Date.now() + 3600_000).toISOString(),
+      });
+
+      const res = await request(app).post('/api/send/gas/sponsor')
+        .set(authHeader())
+        .send({ address: ADDR_A });
+
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({
+        success: true,
+        sponsored: true,
+        granter: ADDR_B,
+        txHash: 'GRANT1',
+        costMlpts: 1,
+      });
+      expect(gasSponsorService.grantFeeAllowance).toHaveBeenCalledWith({
+        userId: TEST_USER_ID,
+        walletAddress: ADDR_A,
+      });
+    });
+
+    test('POST /api/send/gas/sponsor surfaces insufficient MLPTS as 402 without leaking internals', async () => {
+      setupAuthAndWallet();
+      gasSponsorService.grantFeeAllowance.mockRejectedValue(
+        new gasSponsorService.GasSponsorError('insufficient_mlpts', 'You need 1 MLPTS to sponsor this send\'s network fee.', 402)
+      );
+
+      const res = await request(app).post('/api/send/gas/sponsor')
+        .set(authHeader())
+        .send({ address: ADDR_A });
+
+      expect(res.status).toBe(402);
+      expect(res.body).toMatchObject({
+        success: false,
+        error: 'insufficient_mlpts',
+        message: expect.stringContaining('1 MLPTS'),
+      });
+    });
+
+    test('POST /api/send/gas/sponsor requires authentication', async () => {
+      const res = await request(app).post('/api/send/gas/sponsor').send({ address: ADDR_A });
+      expect(res.status).toBe(401);
+      expect(gasSponsorService.grantFeeAllowance).not.toHaveBeenCalled();
     });
   });
 });

@@ -595,7 +595,7 @@ export const TOKENOMICS_DOCUMENT: PublicDocument = {
       title: '10. Marketplace rewards, referrals and badges',
       blocks: [
         paragraph(
-          'Referral codes and signup or wallet-linkage rewards are implemented. Referral history is not yet populated. Marketplace purchases do not currently generate automatic shopping rewards, cashback, merchant commissions or fee discounts.'
+          'Referral codes, KYC-gated referral rewards and a per-account referral history are implemented. Marketplace purchases do not currently generate automatic shopping rewards, cashback, merchant commissions or fee discounts.'
         ),
         paragraph(
           'A paid gold badge is a membership feature, not seller identity verification. Public seller pages do not currently display a KYC verdict or verified-seller filter. No merchant checkout plugin, USSD flow or dedicated low-bandwidth checkout is currently offered.'
@@ -760,7 +760,7 @@ export const DOCS_DOCUMENT: PublicDocument = {
       title: '10. Referrals and merchant tools',
       blocks: [
         paragraph(
-          'Referral codes and signup or wallet-linkage rewards are implemented. Referral history is not yet populated, and marketplace purchases do not currently earn automatic purchase rewards or fee discounts. Do not treat a signup incentive as a purchase cashback programme.'
+          'Referral codes, KYC-gated referral rewards and per-account referral history are implemented, and marketplace purchases do not currently earn automatic purchase rewards or fee discounts. Do not treat a signup incentive as a purchase cashback programme.'
         ),
         paragraph(
           'Merchant shop and listing creation requires an account, verified wallet linkage and the applicable identity checks. Public seller pages do not currently show a KYC verdict or offer a verified-seller filter. A paid gold badge is not proof of seller identity. No merchant-specific fee benefit, checkout plugin, USSD flow or dedicated low-bandwidth checkout is currently advertised.'

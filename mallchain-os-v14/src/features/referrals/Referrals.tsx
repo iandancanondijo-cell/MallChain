@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import QRCode from 'qrcode';
 import { useStoreVersion, fmtNum, toast } from '../../components/ui';
-import { referralsApi, type ReferralStats } from '../../services/referralsApi';
+import { referralsApi, type ReferralHistoryItem, type ReferralStats } from '../../services/referralsApi';
 import { appLink } from '../../services/appLinks';
 import { useWalletGate } from '../wallet/walletGate';
 import WalletGateNotice from '../wallet/WalletGateNotice';
@@ -12,6 +12,7 @@ export default function Referrals() {
   useStoreVersion();
 
   const [stats, setStats] = useState<ReferralStats | null>(null);
+  const [history, setHistory] = useState<ReferralHistoryItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [claiming, setClaiming] = useState(false);
@@ -25,9 +26,10 @@ export default function Referrals() {
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
-    const res = await referralsApi.get();
+    const [res, historyRes] = await Promise.all([referralsApi.get(), referralsApi.getHistory()]);
     if (res.ok && res.data) setStats(res.data);
     else setError(res.error || 'Failed to load referral stats');
+    if (historyRes.ok && historyRes.data) setHistory(historyRes.data);
     setLoading(false);
   }, []);
 
@@ -245,6 +247,44 @@ export default function Referrals() {
           identity — and once that verification passes, 10 MLPTS is credited to you, exactly once per person. Claim moves
           it into your Mallpoints balance; a connected wallet is required to claim.
         </div>
+      </div>
+
+      <div className="card card-glow bg-gradient-card" style={{ marginTop: 16 }}>
+        <div className="card-label" style={{ marginBottom: 10 }}>Referral history</div>
+        {loading ? (
+          <div className="tiny" style={{ color: 'var(--txt-3)' }}>Loading…</div>
+        ) : history.length === 0 ? (
+          <div className="tiny" style={{ color: 'var(--txt-3)' }}>
+            No one has signed up with your code yet. Once a referred account verifies, it will appear here.
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {history.map((item) => (
+              <div
+                key={item.id}
+                style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '8px 0', borderBottom: '1px solid var(--border)' }}
+              >
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--txt-1)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {item.username || 'Mallchain user'}
+                  </div>
+                  <div className="tiny" style={{ color: 'var(--txt-3)' }}>
+                    {item.joinedAt ? new Date(item.joinedAt).toLocaleDateString() : '—'}
+                  </div>
+                </div>
+                <span
+                  className="chip"
+                  style={{
+                    color: item.status === 'rewarded' ? 'var(--green-2)' : 'var(--txt-3)',
+                    flexShrink: 0,
+                  }}
+                >
+                  {item.status === 'rewarded' ? `+${fmtNum(item.reward)} ${item.currency}` : 'Pending KYC'}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

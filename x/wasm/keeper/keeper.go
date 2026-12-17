@@ -29,9 +29,11 @@ type Keeper struct {
 	Contracts      collections.Map[string, []byte]
 	ContractSeq    collections.Sequence
 	ContractState  collections.Map[collections.Pair[string, string], []byte]
+	Params         collections.Item[[]byte]
 
 	wasmbridgeKeeper types.WasmBridgeKeeper
 	wasmVM           *WasmVM
+	authority        string
 }
 
 type ContractMetadata struct {
@@ -51,6 +53,7 @@ func NewKeeper(
 	storeService corestore.KVStoreService,
 	cdc codec.Codec,
 	wasmbridgeKeeper types.WasmBridgeKeeper,
+	authority string,
 ) (Keeper, error) {
 	sb := collections.NewSchemaBuilder(storeService)
 
@@ -63,7 +66,9 @@ func NewKeeper(
 		Contracts:        collections.NewMap(sb, []byte("contract/"), "contracts", collections.StringKey, collections.BytesValue),
 		ContractSeq:      collections.NewSequence(sb, []byte("contractSeq/"), "contractSeq"),
 		ContractState:    collections.NewMap(sb, []byte("contractState/"), "contractState", collections.PairKeyCodec(collections.StringKey, collections.StringKey), collections.BytesValue),
+		Params:           collections.NewItem(sb, []byte("params/"), "params", collections.BytesValue),
 		wasmbridgeKeeper: wasmbridgeKeeper,
+		authority:        authority,
 	}
 
 	schema, err := sb.Build()
@@ -89,8 +94,12 @@ func (k Keeper) StoreCode(ctx context.Context, wasmCode []byte) (uint64, error) 
 		return 0, types.ErrInvalidRequest.Wrap("contract code is empty")
 	}
 
-	if len(wasmCode) > MaxWasmCodeSize {
-		return 0, types.ErrInvalidRequest.Wrapf("contract code exceeds maximum size (%d > %d bytes)", len(wasmCode), MaxWasmCodeSize)
+	params, err := k.GetParams(ctx)
+	if err != nil {
+		return 0, types.ErrInvalidRequest.Wrap(err.Error())
+	}
+	if err := types.ValidateWasmBinary(wasmCode, params.MaxCodeSizeBytes); err != nil {
+		return 0, types.ErrInvalidRequest.Wrap(err.Error())
 	}
 
 	hash := sha256.Sum256(wasmCode)
@@ -252,7 +261,12 @@ func (k Keeper) isContractAdmin(ctx context.Context, contractAddr, sender string
 	return string(admin) == sender
 }
 
-// AuthorizeAction checks if sender is authorized to execute action on contract
+// AuthorizeAction decides which actions on a contract may be attempted at all.
+// The admin and the creator may do anything; the three actions the module
+// implements — transfer, approve and wasm_execute — are open to any account,
+// because the authority for those lives in x/wasmbridge and in the contract
+// rather than here. Anything else is refused, so a new action added to
+// ExecuteContract starts out owner-only until it is deliberately opened up.
 func (k Keeper) AuthorizeAction(ctx context.Context, contractAddr, sender string, action string) error {
 	contract, err := k.GetContract(ctx, contractAddr)
 	if err != nil {
@@ -269,8 +283,24 @@ func (k Keeper) AuthorizeAction(ctx context.Context, contractAddr, sender string
 		return nil
 	}
 
-	// For mgp20 actions, sender only needs to be valid (token-level auth)
-	if action == "transfer" || action == "approve" {
+	// For mgp20 actions, sender only needs to be valid (token-level auth).
+	//
+	// wasm_execute belongs with them, and its absence here was the reason the
+	// advertised contract surface could not be used: only a contract's creator
+	// could call it, so nobody could tip a jar they did not deploy, a jar whose
+	// owner is a different account could never be managed by that owner, and
+	// every "anyone may call this contract" flow was unreachable regardless of
+	// what the contract allowed.
+	//
+	// Keeping this closed does not protect funds — x/wasmbridge does. A host
+	// call can only ever move value for the contract: mgp20_transfer and
+	// mgp20_approve draw on the contract's own balance and allowance, and
+	// mgp20_transfer_from runs with the contract as the spender, so it needs an
+	// allowance the owner granted to that contract. The caller's identity reaches
+	// the contract through get_sender, which is what a contract's own checks are
+	// built on. A stranger can spend gas; a stranger cannot spend somebody
+	// else's MLCNS.
+	if action == "transfer" || action == "approve" || action == "wasm_execute" {
 		return nil
 	}
 

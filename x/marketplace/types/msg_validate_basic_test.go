@@ -88,3 +88,35 @@ func TestMsgOpenDispute_ValidateBasic(t *testing.T) {
 	require.Error(t, (&types.MsgOpenDispute{EscrowId: "", Opener: buyerAddr}).ValidateBasic())
 	require.Error(t, (&types.MsgOpenDispute{EscrowId: "e1", Opener: "not-bech32"}).ValidateBasic())
 }
+
+func TestMsgResolveDispute_ValidateBasic(t *testing.T) {
+	validSeller := &types.MsgResolveDispute{
+		EscrowId: "e1", Arbiter: buyerAddr,
+		Resolution: types.DISPUTE_RESOLUTION_RELEASE_SELLER,
+	}
+	validBuyer := &types.MsgResolveDispute{
+		EscrowId: "e1", Arbiter: buyerAddr,
+		Resolution: types.DISPUTE_RESOLUTION_REFUND_BUYER,
+		Note:       "buyer never received the item",
+	}
+	require.NoError(t, validSeller.ValidateBasic())
+	require.NoError(t, validBuyer.ValidateBasic())
+
+	require.Error(t, (&types.MsgResolveDispute{
+		EscrowId: "", Arbiter: buyerAddr, Resolution: types.DISPUTE_RESOLUTION_RELEASE_SELLER,
+	}).ValidateBasic())
+	require.Error(t, (&types.MsgResolveDispute{
+		EscrowId: "e1", Arbiter: "not-bech32", Resolution: types.DISPUTE_RESOLUTION_RELEASE_SELLER,
+	}).ValidateBasic())
+	require.Error(t, (&types.MsgResolveDispute{
+		EscrowId: "e1", Arbiter: buyerAddr, Resolution: types.DISPUTE_RESOLUTION_UNSPECIFIED,
+	}).ValidateBasic())
+	require.Error(t, (&types.MsgResolveDispute{
+		EscrowId: "e1", Arbiter: buyerAddr, Resolution: types.DisputeResolution(99),
+	}).ValidateBasic())
+	require.Error(t, (&types.MsgResolveDispute{
+		EscrowId: "e1", Arbiter: buyerAddr,
+		Resolution: types.DISPUTE_RESOLUTION_RELEASE_SELLER,
+		Note:       strings.Repeat("x", 2001),
+	}).ValidateBasic())
+}

@@ -150,7 +150,7 @@ describe('POST /api/mines/campaigns/create', () => {
   });
 
   test('computes rate_per_task as Base x clamped Multiplier and escrows the budget', async () => {
-    User.findOneAndUpdate.mockResolvedValue({ _id: 'user-1', mlpts_balance: 90, walletAddress: 'mall1creator' });
+    User.findOneAndUpdate.mockResolvedValue({ _id: 'user-1', mlpts_balance: 90, mlpts_purchased_balance: 90, walletAddress: 'mall1creator' });
     Campaign.create.mockResolvedValue([{ _id: 'camp-1', rate_per_task: 15, budget_remaining: 100 }]);
 
     const res = await request(app)
@@ -167,10 +167,18 @@ describe('POST /api/mines/campaigns/create', () => {
       });
 
     expect(res.status).toBe(200);
+    // Campaign creation spends the purchased bucket only, atomically.
     expect(User.findOneAndUpdate).toHaveBeenCalledWith(
-      { _id: 'user-1', mlpts_balance: { $gte: 100 } },
-      { $inc: { mlpts_balance: -100 } },
+      { _id: 'user-1', mlpts_purchased_balance: { $gte: 100 } },
+      { $inc: { mlpts_balance: -100, mlpts_purchased_balance: -100 } },
       expect.objectContaining({ new: true })
+    );
+    const { syncMallPointAccount } = require('../services/mallpointsService');
+    expect(syncMallPointAccount).toHaveBeenCalledWith(
+      'mall1creator',
+      -100,
+      expect.anything(),
+      expect.objectContaining({ flow: 'mines_campaign_create', bucket: 'purchased' })
     );
     const createArg = Campaign.create.mock.calls[0][0][0];
     expect(createArg.rate_per_task).toBe(15);
@@ -179,7 +187,7 @@ describe('POST /api/mines/campaigns/create', () => {
     expect(createArg.directive).toBe('Follow and turn on notifications');
   });
 
-  test('rejects with a specific message when the creator has insufficient Mallpoints', async () => {
+  test('rejects with a specific message when the creator has insufficient purchased Mallpoints', async () => {
     User.findOneAndUpdate.mockResolvedValue(null); // atomic balance check failed
 
     const res = await request(app)
@@ -188,7 +196,30 @@ describe('POST /api/mines/campaigns/create', () => {
       .send({ platform: 'instagram', activity_type: 'follow', content_link: 'https://instagram.com/x', budget_mlpts: 100 });
 
     expect(res.status).toBe(400);
-    expect(res.body.error).toMatch(/insufficient Mallpoints balance/);
+    expect(res.body.error).toMatch(/insufficient purchased Mallpoints/);
+    expect(Campaign.create).not.toHaveBeenCalled();
+  });
+
+  test('refuses to fund a campaign with earned (unpurchased) Mallpoints', async () => {
+    // In-memory balances: lots of earned points, nothing purchased. The route
+    // must not touch either balance — earned points are for converting.
+    const balances = { mlpts_balance: 500, mlpts_purchased_balance: 0 };
+    User.findOneAndUpdate.mockImplementationOnce(async (filter, update) => {
+      const required = filter.mlpts_purchased_balance?.$gte;
+      if (required !== undefined && (balances.mlpts_purchased_balance || 0) < required) return null;
+      balances.mlpts_balance += update.$inc.mlpts_balance;
+      balances.mlpts_purchased_balance += update.$inc.mlpts_purchased_balance;
+      return { _id: 'user-1', ...balances, walletAddress: 'mall1creator' };
+    });
+
+    const res = await request(app)
+      .post('/api/mines/campaigns/create')
+      .set(authHeader())
+      .send({ platform: 'instagram', activity_type: 'follow', content_link: 'https://instagram.com/x', budget_mlpts: 100 });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/purchased Mallpoints/);
+    expect(balances).toEqual({ mlpts_balance: 500, mlpts_purchased_balance: 0 });
     expect(Campaign.create).not.toHaveBeenCalled();
   });
 

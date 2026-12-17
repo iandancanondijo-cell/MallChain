@@ -135,12 +135,16 @@ router.get('/validators/active', requireAdmin, async (_req, res) => {
   } catch (e) { return respondFailure(res, e, fail); }
 });
 
-// ADMIN: Assign 6 validators to a task
+// ADMIN: Assign 1..ceiling validators to a task
 router.post('/tasks/:id/assign', requireAdmin, async (req, res) => {
   try {
     const { validator_ids } = req.body;
-    if (!Array.isArray(validator_ids) || validator_ids.length !== 6) {
-      return res.status(400).json(fail('Exactly 6 validators must be assigned'));
+    const uniqueIds = Array.isArray(validator_ids)
+      ? [...new Set(validator_ids.map((id) => String(id)).filter(Boolean))]
+      : [];
+    const maxReviewers = Number(minesReviewService.REVIEWERS_PER_TASK_CEILING) || 12;
+    if (uniqueIds.length < 1 || uniqueIds.length > maxReviewers) {
+      return res.status(400).json(fail(`between 1 and ${maxReviewers} validators must be assigned`));
     }
 
     const task = await TaskSubmission.findById(req.params.id);
@@ -154,7 +158,7 @@ router.post('/tasks/:id/assign', requireAdmin, async (req, res) => {
     // handed out rather than only in whatever UI listed the candidates:
     // /validators/active can show an approved moniker that has not bonded yet,
     // and a stale browser tab can post ids that were never eligible.
-    const assignedIds = validator_ids.map(String);
+    const assignedIds = uniqueIds;
     const [{ byKey }, bondRows] = await Promise.all([
       validatorEligibility.allowedValidatorMap(),
       MinesReviewer.find({ validator_id: { $in: assignedIds } }).lean(),
@@ -173,17 +177,17 @@ router.post('/tasks/:id/assign', requireAdmin, async (req, res) => {
     const votingDeadline = new Date();
     votingDeadline.setHours(votingDeadline.getHours() + 48);
 
-    task.assigned_validators = validator_ids;
+    task.assigned_validators = assignedIds;
     task.assigned_at = new Date();
     task.assignment_status = 'assigned';
-    task.votes_required = 6;
+    task.votes_required = assignedIds.length;
     task.voting_deadline = votingDeadline;
     task.validator_votes = {};
 
     await task.save();
 
     // Update validator activity - increment assigned count
-    for (const vid of validator_ids) {
+    for (const vid of assignedIds) {
       await MinesReviewer.findOneAndUpdate(
         { validator_id: vid },
         {
@@ -197,7 +201,7 @@ router.post('/tasks/:id/assign', requireAdmin, async (req, res) => {
     await AuditLog.create({
       action: 'task_assign_validators',
       actor: (req.user ? User.decryptUserPii(req.user).email : null) || 'admin',
-      details: { taskId: req.params.id, validatorCount: validator_ids.length },
+      details: { taskId: req.params.id, validatorCount: assignedIds.length },
       outcome: 'success'
     });
 
@@ -526,11 +530,19 @@ router.post('/reviewer/stake', verifyToken, async (req, res) => {
     try {
       await session.withTransaction(async () => {
         const user = await User.findOneAndUpdate(
-          { _id: req.userId, mlpts_balance: { $gte: amount } },
+          {
+            _id: req.userId,
+            $expr: {
+              $gte: [
+                { $subtract: [{ $ifNull: ['$mlpts_balance', 0] }, { $ifNull: ['$mlpts_purchased_balance', 0] }] },
+                amount,
+              ],
+            },
+          },
           { $inc: { mlpts_balance: -amount } },
           { session, new: true }
         );
-        if (!user) throw new Error('insufficient MLPTS balance');
+        if (!user) throw new Error('insufficient earned MLPTS balance (purchased MLPTS are reserved for campaign funding)');
         const plain = User.decryptUserPii(user);
 
         reviewer = await MinesReviewer.findOneAndUpdate(

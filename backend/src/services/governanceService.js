@@ -1,5 +1,6 @@
 const axios = require('axios');
 const { config } = require('../config');
+const customGov = require('./customGovernanceService');
 
 const CHAIN_REST = config.chain.rest.replace(/\/$/, '');
 
@@ -62,8 +63,25 @@ function normalizeProposal(p) {
     votingEndTime: p.voting_end_time || p.votingEndTime,
     depositEndTime: p.deposit_end_time || p.depositEndTime,
     totalDeposit: p.total_deposit || p.totalDeposit || [],
+    messages: messages
+      .map((m) => m?.type_url || m?.typeUrl || '')
+      .filter(Boolean),
+    proposer: p.proposer || null,
+    metadata: p.metadata || '',
     tally,
   };
+}
+
+function normalizeCustomVote(vote) {
+  if (!vote) return null;
+  const options = vote.options || [];
+  const first = options[0];
+  const result = {
+    option: first?.option || vote.option || 'VOTE_OPTION_UNSPECIFIED',
+    voted: true,
+  };
+  if (options.length > 1) result.weightedOptions = options;
+  return result;
 }
 
 async function fetchTally(id) {
@@ -77,10 +95,22 @@ async function fetchTally(id) {
       /* try next */
     }
   }
+  try {
+    const tally = await customGov.getTally(id);
+    if (tally) return tallyToNumbers(tally);
+  } catch {
+    /* custom module unavailable */
+  }
   return null;
 }
 
 async function fetchUserVote(proposalId, voter) {
+  try {
+    const customVote = await customGov.getVote(proposalId, voter);
+    if (customVote) return normalizeCustomVote(customVote);
+  } catch {
+    /* floor to cosmos REST */
+  }
   for (const path of [`v1`, `v1beta1`]) {
     try {
       const url = `${CHAIN_REST}/cosmos/gov/${path}/proposals/${proposalId}/votes/${voter}`;
@@ -100,19 +130,48 @@ async function fetchUserVote(proposalId, voter) {
 async function fetchParams() {
   try {
     const { data } = await axios.get(`${CHAIN_REST}/cosmos/gov/v1/params/voting`, { timeout: 5000 });
-    return data.voting_params || data.params || null;
+    const params = data.voting_params || data.params || null;
+    if (params) return params;
   } catch {
-    return null;
+    /* try custom x/governance */
   }
+  try {
+    const params = await customGov.getParams();
+    if (params) {
+      return {
+        voting_period: params.voting_period,
+        quorum: params.quorum,
+        threshold: params.threshold,
+        veto_threshold: params.veto_threshold,
+        min_deposit: params.min_deposit,
+      };
+    }
+  } catch {
+    /* unavailable */
+  }
+  return null;
 }
 
 async function fetchDepositParams() {
   try {
     const { data } = await axios.get(`${CHAIN_REST}/cosmos/gov/v1/params/deposit`, { timeout: 5000 });
-    return data.deposit_params || data.params || null;
+    const params = data.deposit_params || data.params || null;
+    if (params) return params;
   } catch {
-    return null;
+    /* try custom x/governance */
   }
+  try {
+    const params = await customGov.getParams();
+    if (params) {
+      return {
+        min_deposit: params.min_deposit,
+        max_deposit_period: null,
+      };
+    }
+  } catch {
+    /* unavailable */
+  }
+  return null;
 }
 
 /**
@@ -174,6 +233,7 @@ async function fetchVotingPower(address) {
 async function fetchGovRules() {
   const base = {
     available: false,
+    module: null,
     denom: 'stake',
     minDeposit: null,
     maxDepositPeriod: null,
@@ -191,11 +251,24 @@ async function fetchGovRules() {
   };
 
   let params = null;
+  let paramsSource = null;
   try {
     const { data } = await axios.get(`${CHAIN_REST}/cosmos/gov/v1/params/deposit`, { timeout: 5000 });
     params = data.params || data.deposit_params || null;
+    if (params) paramsSource = 'cosmos';
   } catch {
     /* leave null */
+  }
+  if (!params) {
+    try {
+      const customParams = await customGov.getParams();
+      if (customParams) {
+        params = customParams;
+        paramsSource = 'custom';
+      }
+    } catch {
+      /* leave null */
+    }
   }
   let bondedStake = null;
   try {
@@ -228,6 +301,7 @@ async function fetchGovRules() {
 
   return {
     available: true,
+    module: paramsSource,
     denom: bondDenom || params?.min_deposit?.[0]?.denom || 'stake',
     minDeposit: toDisplay ? String(toDisplay) : null,
     maxDepositPeriod: params?.max_deposit_period || null,

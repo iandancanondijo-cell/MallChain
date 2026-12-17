@@ -297,10 +297,11 @@ describe('settleSwapToPoints', () => {
     expect(MallcoinSwap._rows.get(quote.swapId)).toMatchObject({
       status: 'credited', txHash: HASH_A, transferAmountBase: 10000000,
     });
-    // Both stores move together, mirroring the forward conversion's debit.
+    // Both stores move together, mirroring the forward conversion's debit, and
+    // the credited points land in the purchased bucket (bought with MLCNS).
     expect(MallPointAccount.findOneAndUpdate).toHaveBeenCalledWith(
       { address },
-      expect.objectContaining({ $inc: { balance: 2 } }),
+      expect.objectContaining({ $inc: { balance: 2, purchasedBalance: 2 } }),
       expect.objectContaining({ upsert: true })
     );
     expect(recordLiquidityActivity).toHaveBeenCalledWith(

@@ -19,6 +19,11 @@ type Keeper struct {
 	storeService corestore.KVStoreService
 	cdc          codec.Codec
 	bankKeeper   types.BankKeeper
+	// authority is the only address allowed to arbitrate a disputed escrow
+	// (MsgResolveDispute). It is wired to the governance module account in
+	// app/custom_modules.go, so a dispute can only be decided by a passed
+	// governance proposal, not by an operator key.
+	authority []byte
 
 	Schema    collections.Schema
 	Escrows   collections.Map[string, types.Escrow]
@@ -29,6 +34,7 @@ func NewKeeper(
 	storeService corestore.KVStoreService,
 	cdc codec.Codec,
 	bankKeeper types.BankKeeper,
+	authority []byte,
 ) Keeper {
 	sb := collections.NewSchemaBuilder(storeService)
 
@@ -36,6 +42,7 @@ func NewKeeper(
 		storeService: storeService,
 		cdc:          cdc,
 		bankKeeper:   bankKeeper,
+		authority:    authority,
 		Escrows:      collections.NewMap(sb, []byte(types.EscrowStateKey), "escrows", collections.StringKey, codec.CollValue[types.Escrow](cdc)),
 		EscrowSeq:    collections.NewSequence(sb, collections.NewPrefix(types.EscrowSeqKey), "escrow_seq"),
 	}
@@ -235,6 +242,90 @@ func (k Keeper) RefundBuyer(sdkCtx sdk.Context, escrowID string, requestedBy str
 			sdk.NewAttribute("buyer", escrow.Buyer),
 			sdk.NewAttribute("amount", escrow.Amount),
 		),
+	})
+
+	return nil
+}
+
+// GetAuthority returns the configured arbitration authority address.
+func (k Keeper) GetAuthority() []byte {
+	return k.authority
+}
+
+// ResolveDispute settles a disputed escrow in the arbiter's chosen direction.
+//
+// Only the module's configured arbitration authority (governance in app
+// wiring) may call this — it is the third path for a dispute that neither
+// party resolves through the buyer-release or seller-refund paths. The escrow
+// must be in StatusDisputed so an arbiter cannot short-circuit an ordinary
+// held escrow, and the status transition + bank transfer are rolled back
+// together if the transfer fails.
+func (k Keeper) ResolveDispute(sdkCtx sdk.Context, escrowID, arbiter string, resolution types.DisputeResolution, note string) error {
+	escrow, err := k.Escrows.Get(sdkCtx, escrowID)
+	if err != nil {
+		return cosmossdkerrors.Wrap(types.ErrEscrowNotFound, fmt.Sprintf("escrow %s not found", escrowID))
+	}
+
+	arbiterAddr, err := sdk.AccAddressFromBech32(arbiter)
+	if err != nil {
+		return cosmossdkerrors.Wrap(types.ErrInvalidRequest, "invalid arbiter address")
+	}
+	if len(k.authority) == 0 || !arbiterAddr.Equals(sdk.AccAddress(k.authority)) {
+		return cosmossdkerrors.Wrap(types.ErrUnauthorized, "only the marketplace arbiter can resolve a dispute")
+	}
+
+	if escrow.Status != types.StatusDisputed {
+		return cosmossdkerrors.Wrap(types.ErrInvalidStatus, "escrow is not in dispute")
+	}
+
+	var recipient, newStatus string
+	switch resolution {
+	case types.DISPUTE_RESOLUTION_RELEASE_SELLER:
+		recipient, newStatus = escrow.Seller, types.StatusReleased
+	case types.DISPUTE_RESOLUTION_REFUND_BUYER:
+		recipient, newStatus = escrow.Buyer, types.StatusRefunded
+	default:
+		return cosmossdkerrors.Wrap(types.ErrInvalidRequest, "unsupported dispute resolution")
+	}
+
+	amountInt, ok := math.NewIntFromString(escrow.Amount)
+	if !ok || !amountInt.IsPositive() {
+		return cosmossdkerrors.Wrap(types.ErrInvalidAmount, "stored escrow amount is not a positive integer")
+	}
+
+	recipientAddr, err := sdk.AccAddressFromBech32(recipient)
+	if err != nil {
+		return err
+	}
+
+	previous := escrow
+	escrow.Status = newStatus
+	escrow.LockedFunds = "0"
+	escrow.ReleaseTime = sdkCtx.BlockTime().Unix()
+	if err := k.Escrows.Set(sdkCtx, escrowID, escrow); err != nil {
+		return err
+	}
+
+	coins := sdk.NewCoins(sdk.NewCoin(escrow.Denom, amountInt))
+	if err := k.bankKeeper.SendCoinsFromModuleToAccount(sdkCtx, types.ModuleName, recipientAddr, coins); err != nil {
+		// Roll back the whole record, not just the status.
+		_ = k.Escrows.Set(sdkCtx, escrowID, previous)
+		return err
+	}
+
+	attrs := []sdk.Attribute{
+		sdk.NewAttribute("escrow_id", escrowID),
+		sdk.NewAttribute("arbiter", arbiter),
+		sdk.NewAttribute("resolution", resolution.String()),
+		sdk.NewAttribute("recipient", recipient),
+		sdk.NewAttribute("amount", escrow.Amount),
+		sdk.NewAttribute("denom", escrow.Denom),
+	}
+	if note != "" {
+		attrs = append(attrs, sdk.NewAttribute("note", note))
+	}
+	sdkCtx.EventManager().EmitEvents(sdk.Events{
+		sdk.NewEvent("escrow_resolved", attrs...),
 	})
 
 	return nil

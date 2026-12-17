@@ -606,7 +606,7 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
           </div>
         </div>
         <div className="card card-hover card-glow dash-stat-card">
-          <div className="dash-stat-icon" style={{ background: 'rgba(167, 139, 250, 0.12)', color: 'var(--purple)' }}>
+          <div className="dash-stat-icon" style={{ background: 'rgba(var(--accent-rgb), 0.10)', color: 'var(--accent)' }}>
             <Zap size={16} />
           </div>
           <div className="dash-stat-body">
@@ -616,7 +616,7 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
           </div>
         </div>
         <div className="card card-hover card-glow dash-stat-card">
-          <div className="dash-stat-icon" style={{ background: 'rgba(34, 197, 94, 0.12)', color: 'var(--green-2)' }}>
+          <div className="dash-stat-icon" style={{ background: 'rgba(var(--accent-rgb), 0.10)', color: 'var(--accent)' }}>
             <Shield size={16} />
           </div>
           <div className="dash-stat-body">
@@ -626,7 +626,7 @@ export default function Dashboard({ navigate }: { navigate: (p: string) => void 
           </div>
         </div>
         <div className="card card-hover card-glow dash-stat-card">
-          <div className="dash-stat-icon" style={{ background: 'rgba(34, 211, 238, 0.12)', color: 'var(--cyan)' }}>
+          <div className="dash-stat-icon" style={{ background: 'rgba(var(--accent-rgb), 0.10)', color: 'var(--accent)' }}>
             <Sparkles size={16} />
           </div>
           <div className="dash-stat-body">

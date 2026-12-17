@@ -43,6 +43,7 @@ beforeEach(() => {
   store.state.user.authed = true;
   store.state.user.id = 'u-owner';
   store.state.user.name = 'Ada Lovelace';
+  store.state.user.username = 'adalovelace';
   store.state.user.avatarUrl = '/uploads/avatars/ada.png';
   store.state.wallet.address = MINE;
 });
@@ -53,6 +54,7 @@ afterEach(() => {
   store.state.user.authed = false;
   store.state.user.id = '';
   store.state.user.name = '';
+  store.state.user.username = null;
   store.state.user.avatarUrl = null;
   store.state.wallet.address = '';
 });
@@ -101,7 +103,7 @@ describe('AddressIdentity', () => {
   it('names the signed-in account from the store without waiting', () => {
     const { container } = render(<AddressIdentity address={MINE} label="From" />);
 
-    expect(screen.getByText('Ada Lovelace')).toBeInTheDocument();
+    expect(screen.getByText('adalovelace')).toBeInTheDocument();
     expect((container.querySelector('img.avatar') as HTMLImageElement).src).toContain('/api/uploads/avatars/ada.png');
   });
 

@@ -88,6 +88,24 @@ function storeData(codeId) {
   return Buffer.from(bytes).toString('base64');
 }
 
+/** The TxMsgData.msg_responses wrapper cosmos-sdk v0.53 actually emits. */
+function wrappedStoreData(codeId, typeUrl = '/marketplace.wasm.types.v1.MsgStoreCodeResponse') {
+  const varint = (n) => {
+    const out = [];
+    let v = BigInt(n);
+    for (;;) {
+      const low = Number(v & 0x7fn);
+      v >>= 7n;
+      out.push(v > 0n ? low | 0x80 : low);
+      if (v === 0n) return out;
+    }
+  };
+  const lenField = (field, payload) => [(field << 3) | 2, ...varint(payload.length), ...payload];
+  const response = [...Buffer.from(storeData(codeId), 'base64')];
+  const any = [...lenField(1, [...Buffer.from(typeUrl, 'utf8')]), ...lenField(2, response)];
+  return Buffer.from(lenField(2, any)).toString('base64');
+}
+
 /**
  * What the chain really emits for MsgInstantiateContract: a `wasm_instantiate`
  * event carrying `contract_address`, `code_id` and `label`
@@ -612,6 +630,40 @@ describe('GET /chain/code-id/:txHash', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.data).toEqual({ codeId: '9', height: '332512' });
+  });
+
+  test('the id is read out of the TxMsgData Any wrapper the chain emits', async () => {
+    axios.get.mockResolvedValue(lcdTx({ hash: STORE_HASH, data: wrappedStoreData(41) }));
+
+    const res = await request(app).get(`/api/contracts/chain/code-id/${STORE_HASH}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.codeId).toBe('41');
+    // Captured from a real store on the local test chain (code_id = 1).
+    axios.get.mockResolvedValue(
+      lcdTx({
+        hash: STORE_HASH,
+        data: 'EjUKLy9tYXJrZXRwbGFjZS53YXNtLnR5cGVzLnYxLk1zZ1N0b3JlQ29kZVJlc3BvbnNlEgIIAQ==',
+      })
+    );
+
+    const captured = await request(app).get(`/api/contracts/chain/code-id/${STORE_HASH}`);
+
+    expect(captured.body.data.codeId).toBe('1');
+  });
+
+  test('a wrapped response for a different message has no id to report', async () => {
+    axios.get.mockResolvedValue(
+      lcdTx({
+        hash: STORE_HASH,
+        data: wrappedStoreData(41, '/marketplace.wasm.types.v1.MsgExecuteContractResponse'),
+      })
+    );
+
+    const res = await request(app).get(`/api/contracts/chain/code-id/${STORE_HASH}`);
+
+    expect(res.status).toBe(404);
+    expect(res.body.error).toBe('code_id_unreadable');
   });
 
   test('a response that is not a MsgStoreCodeResponse has no id to report', async () => {

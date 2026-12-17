@@ -13,13 +13,29 @@ import { governanceApi } from '../../services/governanceApi';
 import { getBlockchainStats } from '../../services/explorerApi';
 import { stakeMlcns, unstake } from '../../services/stakingTx';
 import { requestMnemonic } from '../../services/mnemonicAccess';
+import { validatorsApi } from '../../services/validatorsApi';
 
 vi.mock('../../services/stakingApi', () => ({
   stakingApi: { getSummary: vi.fn() },
 }));
 
 vi.mock('../../services/governanceApi', () => ({
-  governanceApi: { getVotingPower: vi.fn(), listProposals: vi.fn() },
+  governanceApi: { getVotingPower: vi.fn(), listProposals: vi.fn(), getRules: vi.fn() },
+}));
+
+vi.mock('../../services/validatorsApi', () => ({
+  validatorsApi: { list: vi.fn() },
+  isBondedValidator: (status: string) => {
+    const s = String(status ?? '').toUpperCase();
+    return s.includes('BONDED') && !s.includes('NOT_BONDED') && !s.includes('UNBOND');
+  },
+}));
+
+vi.mock('../../services/stakingDelegateTx', () => ({
+  delegate: vi.fn(),
+  undelegate: vi.fn(),
+  redelegate: vi.fn(),
+  DelegateTxError: class DelegateTxError extends Error {},
 }));
 
 // The page reads the chain height to turn unlock heights into time left. Letting
@@ -71,6 +87,14 @@ describe('Staking', () => {
     vi.mocked(governanceApi.listProposals).mockReset().mockResolvedValue({
       ok: true,
       data: { proposals: [], stats: { total: 0, active: 0 } },
+    });
+    vi.mocked(governanceApi.getRules).mockReset().mockResolvedValue({
+      ok: true,
+      data: { rules: { available: true, denom: 'stake', minDeposit: null, maxDepositPeriod: null, votingPeriod: null, expeditedVotingPeriod: null, expeditedMinDeposit: null, quorum: null, threshold: null, vetoThreshold: null, burnVoteVeto: null, unbondingPeriod: '1814400s', bondedStake: null, quorumStake: null } },
+    });
+    vi.mocked(validatorsApi.list).mockReset().mockResolvedValue({
+      ok: true,
+      data: { validators: [] },
     });
     vi.mocked(getBlockchainStats).mockReset().mockResolvedValue({ height: 1_700_000_050, averageBlockTime: 6 } as never);
 

@@ -2,9 +2,9 @@ import { useCallback, useEffect, useState } from 'react';
 import { store } from '../../store/store';
 import { useStoreVersion, StatusChip, Modal, toast } from '../../components/ui';
 import { governanceApi, type Proposal, type GovRules } from '../../services/governanceApi';
-import { castVote, submitProposal, GovernanceTxError, type VoteOption } from '../../services/governanceTx';
+import { castVote, castWeightedVote, submitProposal, GovernanceTxError, type VoteOption, type GovModule } from '../../services/governanceTx';
 import { delegate, DelegateTxError } from '../../services/stakingDelegateTx';
-import { validatorsApi, type ChainValidator } from '../../services/validatorsApi';
+import { validatorsApi, isBondedValidator as isBonded, type ChainValidator } from '../../services/validatorsApi';
 import { requestMnemonic } from '../../services/mnemonicAccess';
 import ReviewerCapacity from './ReviewerCapacity';
 import { Scale, Vote, FileText, Shield, AlertTriangle, Users, ChevronRight, Gavel } from 'lucide-react';
@@ -15,6 +15,46 @@ const VOTE_OPTIONS: { label: string; value: VoteOption; color: string }[] = [
   { label: 'Abstain', value: 'VOTE_OPTION_ABSTAIN', color: 'var(--txt-3)' },
   { label: 'No with veto', value: 'VOTE_OPTION_NO_WITH_VETO', color: 'var(--red)' },
 ];
+
+function moduleFromSource(source?: string): GovModule | null {
+  if (source === 'custom') return 'custom';
+  if (source === 'v1' || source === 'v1beta1') return 'cosmos';
+  return null;
+}
+
+const DEFAULT_SPLIT: Record<VoteOption, string> = {
+  VOTE_OPTION_YES: '50',
+  VOTE_OPTION_NO: '50',
+  VOTE_OPTION_ABSTAIN: '',
+  VOTE_OPTION_NO_WITH_VETO: '',
+};
+
+/** Integer percent → 18-decimal fraction string ("50" → "0.500000000000000000"). */
+function percentToWeight(pct: number): string {
+  const atomics = BigInt(pct) * 10n ** 16n;
+  const whole = atomics / 10n ** 18n;
+  const frac = (atomics % 10n ** 18n).toString().padStart(18, '0');
+  return `${whole}.${frac}`;
+}
+
+function parseSplit(
+  pcts: Record<VoteOption, string>
+): Array<{ option: VoteOption; weight: string }> | null {
+  const entries: Array<{ option: VoteOption; pct: number }> = [];
+  let total = 0;
+  for (const o of VOTE_OPTIONS) {
+    const raw = pcts[o.value].trim();
+    if (!raw) continue;
+    if (!/^\d+$/.test(raw)) return null;
+    const pct = Number(raw);
+    if (pct < 0 || pct > 100) return null;
+    if (pct === 0) continue;
+    entries.push({ option: o.value, pct });
+    total += pct;
+  }
+  if (!entries.length || total !== 100) return null;
+  return entries.map((e) => ({ option: e.option, weight: percentToWeight(e.pct) }));
+}
 
 const STAKE_DECIMALS = 6;
 const toBaseUnits = (display: number) => Math.floor(display * 10 ** STAKE_DECIMALS).toString();
@@ -37,16 +77,6 @@ function pct(fraction: string | null): string | null {
   return `${(n * 100).toFixed(1)}%`;
 }
 
-/**
- * The chain reports validators as BOND_STATUS_BONDED / BOND_STATUS_NOT_BONDED /
- * BOND_STATUS_UNBONDED…, so a substring test on "BONDED" also matches
- * NOT_BONDED and would send a delegation to a validator that cannot bond it.
- */
-function isBonded(status: string): boolean {
-  const s = String(status ?? '').toUpperCase();
-  return s.includes('BONDED') && !s.includes('NOT_BONDED') && !s.includes('UNBOND');
-}
-
 /** Governance — civic glassmorphism layout with real on-chain proposals + MsgVote. */
 export default function Governance() {
   useStoreVersion();
@@ -60,10 +90,15 @@ export default function Governance() {
   const [error, setError] = useState<string | null>(null);
   const [sel, setSel] = useState<Proposal | null>(null);
   const [voting, setVoting] = useState<VoteOption | null>(null);
+  const [castingWeighted, setCastingWeighted] = useState(false);
+  const [splitMode, setSplitMode] = useState(false);
+  const [splitPct, setSplitPct] = useState<Record<VoteOption, string>>(DEFAULT_SPLIT);
+  const [sourceModule, setSourceModule] = useState<GovModule | null>(null);
 
   const [votingPower, setVotingPower] = useState<number | null>(null);
   const [liquidStake, setLiquidStake] = useState<number | null>(null);
   const [validator, setValidator] = useState<ChainValidator | null>(null);
+  const [bondedValidators, setBondedValidators] = useState<ChainValidator[]>([]);
   const [rules, setRules] = useState<GovRules | null>(null);
 
   const [delegateOpen, setDelegateOpen] = useState(false);
@@ -87,6 +122,8 @@ export default function Governance() {
       // not be reached at all. Without that, an outage read as "no proposals
       // yet" — the one state a user has no reason to question.
       setChainReached(res.data.source !== 'unavailable');
+      const source = moduleFromSource(res.data.source);
+      if (source) setSourceModule(source);
     } else {
       setError(res.error || 'Failed to load proposals');
       setChainReached(false);
@@ -114,14 +151,19 @@ export default function Governance() {
     const vres = await validatorsApi.list();
     // Delegate to a validator that is actually bonded: an unbonding or jailed
     // operator rejects (or silently fails to attract) a new delegation.
-    const bonded = (vres.ok ? vres.data?.validators : [])?.find((v) => isBonded(v.status)) ?? null;
-    if (bonded) setValidator(bonded);
+    const bonded = ((vres.ok ? vres.data?.validators : []) ?? []).filter((v) => isBonded(v.status));
+    setBondedValidators(bonded);
+    setValidator((cur) =>
+      bonded.find((v) => v.operatorAddress === cur?.operatorAddress) ?? bonded[0] ?? null
+    );
   }, [address]);
 
   useEffect(() => { load(); loadPowerAndParams(); }, [load, loadPowerAndParams]);
 
   const openProposal = async (p: Proposal) => {
     setSel(p);
+    setSplitMode(false);
+    setSplitPct(DEFAULT_SPLIT);
     if (!address) return;
     const res = await governanceApi.getUserVote(p.id, address);
     if (res.ok && res.data) {
@@ -136,7 +178,9 @@ export default function Governance() {
     if (!mnemonic) return;
     setVoting(option);
     try {
-      const result = await castVote({ mnemonic, fromAddress: address, proposalId: sel.id, option });
+      const result = await castVote({
+        mnemonic, fromAddress: address, proposalId: sel.id, option, module: moduleFor(sel),
+      });
       toast(`Vote cast — tx ${result.txHash.slice(0, 10)}…`);
       setSel((cur) => (cur ? { ...cur, userVote: { voted: true, option } } : cur));
       
@@ -152,6 +196,36 @@ export default function Governance() {
     } catch (e) {
       toast(e instanceof GovernanceTxError || e instanceof Error ? e.message : 'Vote failed', false);
     } finally { setVoting(null); }
+  };
+
+  const voteWeighted = async () => {
+    if (!sel) return;
+    if (!st.wallet.pinEncryptedMnemonic || !address) return toast('Wallet not connected', false);
+    const options = parseSplit(splitPct);
+    if (!options) return toast('Split percentages must be whole numbers adding up to 100%', false);
+    const mnemonic = await requestMnemonic();
+    if (!mnemonic) return;
+    setCastingWeighted(true);
+    try {
+      const result = await castWeightedVote({
+        mnemonic, fromAddress: address, proposalId: sel.id, options, module: moduleFor(sel),
+      });
+      toast(`Weighted vote cast — tx ${result.txHash.slice(0, 10)}…`);
+      setSel((cur) => (cur ? {
+        ...cur,
+        userVote: { voted: true, option: options[0].option, weightedOptions: options },
+      } : cur));
+      store.pushNotification(
+        'Weighted Vote Cast',
+        `You cast a split vote on proposal #${sel.id}`,
+        'transaction',
+        'governance'
+      );
+      setSplitMode(false);
+      load();
+    } catch (e) {
+      toast(e instanceof GovernanceTxError || e instanceof Error ? e.message : 'Vote failed', false);
+    } finally { setCastingWeighted(false); }
   };
 
   const doDelegate = async () => {
@@ -198,6 +272,7 @@ export default function Governance() {
         mnemonic, fromAddress: address,
         title: npTitle.trim(), summary: npSummary.trim(),
         initialDepositAmount: toBaseUnits(amt), denom: rules?.denom ?? 'stake',
+        module: activeModule,
       });
       toast(`Proposal submitted — tx ${result.txHash.slice(0, 10)}…`);
       
@@ -216,6 +291,17 @@ export default function Governance() {
       toast(e instanceof GovernanceTxError || e instanceof Error ? e.message : 'Proposal submission failed', false);
     } finally { setSubmitting(false); }
   };
+
+  const rulesModule: GovModule | null =
+    rules?.module === 'custom' || rules?.module === 'cosmos' ? rules.module : null;
+  const activeModule: GovModule = rulesModule ?? sourceModule ?? 'custom';
+  const moduleFor = (p: Proposal): GovModule =>
+    p.module === 'custom' || p.module === 'cosmos' ? p.module : activeModule;
+  const splitOptions = parseSplit(splitPct);
+  const splitTotal = VOTE_OPTIONS.reduce((sum, o) => {
+    const raw = splitPct[o.value].trim();
+    return sum + (/^\d+$/.test(raw) ? Number(raw) : 0);
+  }, 0);
 
   const bondDenomLabel = (rules?.denom ?? 'stake').toUpperCase();
   const minDepositDisplay = rules?.minDeposit ? toDisplay(rules.minDeposit) : null;
@@ -261,7 +347,9 @@ export default function Governance() {
           <div style={{ textAlign: 'center', padding: '12px 0' }}>
             <Scale size={36} style={{ color: 'rgb(var(--section-accent-rgb))', marginBottom: 8 }} />
             <div style={{ fontSize: 12, color: 'var(--txt-3)' }}>On-chain governance</div>
-            <div style={{ fontSize: 11, color: 'var(--txt-3)', marginTop: 2 }}>cosmos.gov.v1</div>
+            <div style={{ fontSize: 11, color: 'var(--txt-3)', marginTop: 2 }}>
+              {activeModule === 'custom' ? 'x/governance' : 'cosmos.gov.v1'}
+            </div>
           </div>
         </div>
       </div>
@@ -374,7 +462,9 @@ export default function Governance() {
       {rules?.available && (
         <div className="sec-title mt">
           <h2>How this chain decides</h2>
-          <span className="sub">read from cosmos.gov.v1 params, not defaults</span>
+          <span className="sub">
+            read from {activeModule === 'custom' ? 'x/governance' : 'cosmos.gov.v1'} params, not defaults
+          </span>
         </div>
       )}
       {rules?.available && (
@@ -423,6 +513,11 @@ export default function Governance() {
           <h2 style={{ marginBottom: 4 }}>{sel.title}</h2>
           <div className="muted mb" style={{ fontSize: 13 }}>{sel.summary}</div>
           <StatusChip status={sel.status} />
+          {sel.messages && sel.messages.length > 0 && (
+            <div className="tiny muted" style={{ marginTop: 8 }}>
+              Executable messages: {sel.messages.join(', ')}
+            </div>
+          )}
 
           <div className="sec-title mt"><h3>Tally</h3></div>
           <table className="tbl mb">
@@ -430,6 +525,7 @@ export default function Governance() {
               <tr><td className="muted">Yes</td><td className="num">{sel.tally.yes} ({sel.tally.yesPct.toFixed(1)}%)</td></tr>
               <tr><td className="muted">No</td><td className="num">{sel.tally.no} ({sel.tally.noPct.toFixed(1)}%)</td></tr>
               <tr><td className="muted">Abstain</td><td className="num">{sel.tally.abstain} ({sel.tally.abstainPct.toFixed(1)}%)</td></tr>
+              <tr><td className="muted">No with veto</td><td className="num">{sel.tally.veto ?? '0'} ({sel.tally.vetoPct.toFixed(1)}%)</td></tr>
             </tbody>
           </table>
 
@@ -442,15 +538,66 @@ export default function Governance() {
             </div>
           )}
           {sel.userVote?.voted ? (
-            <span className="chip green mb">You voted: {sel.userVote.option}</span>
+            <span className="chip green mb">
+              You voted: {sel.userVote.option}
+              {sel.userVote.weightedOptions?.length
+                ? ` (${sel.userVote.weightedOptions
+                    .map((w) => `${w.option.replace('VOTE_OPTION_', '')} ${Math.round(Number(w.weight) * 100)}%`)
+                    .join(' / ')})`
+                : ''}
+            </span>
           ) : (
-            <div className="row mb" style={{ gap: 8 }}>
-              {VOTE_OPTIONS.map((o) => (
-                <button key={o.value} className="btn btn-ghost" disabled={!address || voting !== null} onClick={() => vote(o.value)} style={{ borderColor: `rgba(${o.color === 'var(--green-2)' ? '34,197,94' : o.color === 'var(--red-2)' ? '220,38,38' : o.color === 'var(--red)' ? '239,68,68' : '148,163,184'},0.3)` }}>
-                  {voting === o.value && <span className="spin" />} {o.label}
+            <>
+              <div className="row mb" style={{ gap: 8 }}>
+                {VOTE_OPTIONS.map((o) => (
+                  <button key={o.value} className="btn btn-ghost" disabled={!address || voting !== null || castingWeighted} onClick={() => vote(o.value)} style={{ borderColor: `rgba(${o.color === 'var(--green-2)' ? '34,197,94' : o.color === 'var(--red-2)' ? '220,38,38' : o.color === 'var(--red)' ? '239,68,68' : '148,163,184'},0.3)` }}>
+                    {voting === o.value && <span className="spin" />} {o.label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  disabled={!address || voting !== null || castingWeighted}
+                  onClick={() => setSplitMode((v) => !v)}
+                >
+                  {splitMode ? 'Cancel split' : 'Split vote'}
                 </button>
-              ))}
-            </div>
+              </div>
+              {splitMode && (
+                <div className="card" style={{ padding: 12, marginBottom: 10 }}>
+                  <div className="tiny muted mb">
+                    Split your voting power across options — whole percentages must add up to 100%.
+                  </div>
+                  {VOTE_OPTIONS.map((o) => (
+                    <div className="row" key={o.value} style={{ gap: 8, alignItems: 'center', marginBottom: 6 }}>
+                      <span style={{ width: 110, fontSize: 12 }}>{o.label}</span>
+                      <input
+                        className="input"
+                        type="number"
+                        min="0"
+                        max="100"
+                        step="1"
+                        aria-label={`${o.label} percent`}
+                        value={splitPct[o.value]}
+                        onChange={(e) => setSplitPct((cur) => ({ ...cur, [o.value]: e.target.value }))}
+                        style={{ width: 90 }}
+                      />
+                      <span className="tiny muted">%</span>
+                    </div>
+                  ))}
+                  <div className="row" style={{ alignItems: 'center', gap: 10, marginTop: 8 }}>
+                    <span className="tiny muted">Total: <b>{splitTotal}%</b></span>
+                    <button
+                      className="btn btn-primary"
+                      disabled={!address || voting !== null || castingWeighted || !splitOptions}
+                      onClick={voteWeighted}
+                    >
+                      {castingWeighted && <span className="spin" />} Cast split vote
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>
           )}
         </Modal>
       )}
@@ -469,6 +616,27 @@ export default function Governance() {
               No {bondDenomLabel} to delegate. Delegate the faucet grant or swap for it first; Mallcoin cannot be delegated.
             </div>
           )}
+          {bondedValidators.length > 1 && (
+            <div className="field mb">
+              <label htmlFor="gov-validator-select">Validator</label>
+              <select
+                id="gov-validator-select"
+                aria-label="Choose validator"
+                className="input"
+                value={validator?.operatorAddress ?? ''}
+                onChange={(e) => {
+                  const next = bondedValidators.find((v) => v.operatorAddress === e.target.value) ?? null;
+                  setValidator(next);
+                }}
+              >
+                {bondedValidators.map((v) => (
+                  <option key={v.operatorAddress} value={v.operatorAddress}>
+                    {v.name} · {v.operatorAddress.slice(0, 18)}…
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           <div className="field mb">
             <label>Amount ({bondDenomLabel})</label>
             <input className="input" type="number" min="0" step="0.000001" value={delegateAmount} onChange={(e) => setDelegateAmount(e.target.value)} placeholder="0.00" />
@@ -482,7 +650,7 @@ export default function Governance() {
       {newProposalOpen && (
         <Modal title="Submit a new proposal" onClose={() => setNewProposalOpen(false)} wide>
           <div className="tiny muted mb">
-            Real on-chain proposal (cosmos.gov.v1.MsgSubmitProposal) — a signal/text proposal with no executable messages. Requires an initial deposit
+            Real on-chain proposal ({activeModule === 'custom' ? 'marketplace.governance.v1.MsgSubmitProposal' : 'cosmos.gov.v1.MsgSubmitProposal'}) — a signal/text proposal with no executable messages. Requires an initial deposit
             {minDepositDisplay !== null && <> (minimum {minDepositDisplay.toLocaleString()} {bondDenomLabel} to enter the voting period; a smaller deposit is accepted but stays in the deposit period{humanDuration(rules?.maxDepositPeriod ?? null) ? ` for ${humanDuration(rules?.maxDepositPeriod ?? null)}` : ''})</>}.
           </div>
           <div className="tiny muted mb">

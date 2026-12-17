@@ -14,7 +14,7 @@ import { networkLabel, useNetworkSnapshot } from '../../hooks/useNetworkIdentity
 import {
   ArrowUpRight, ArrowDownLeft, CreditCard, Building2, Sparkles,
   Repeat, Clock, BarChart3, Wallet, Copy, ExternalLink, Settings, Lock, Banknote,
-  ContactRound, HandCoins
+  ContactRound, HandCoins, ShieldCheck
 } from 'lucide-react';
 
 /**
@@ -120,8 +120,9 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
   const mallLocked = balance?.MALL_LOCKED ?? 0;
   const mallUnlockTime = balance?.MALL_UNLOCK_TIME ?? null;
 
-  interface Asset { sym: string; name: string; val: number; fiat: number | null; fiatFrom: FiatUnit; gradient: string; accentColor: string; iconBg: string; note: string | null }
+  interface Asset { sym: string; name: string; val: number; fiat: number | null; fiatFrom: FiatUnit; accentColor: string; iconBg: string; note: string | null }
 
+  const accentTint = 'rgba(var(--accent-rgb), 0.10)';
   const assets: Asset[] = [
     {
       sym: 'MALL',
@@ -129,9 +130,8 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
       val: realBalance.MALL,
       fiat: midKes !== null ? realBalance.MALL * midKes : null,
       fiatFrom: 'KES',
-      gradient: 'linear-gradient(135deg, rgba(243, 186, 47, 0.15), rgba(243, 186, 47, 0.05))',
-      accentColor: 'var(--gold)',
-      iconBg: 'rgba(243, 186, 47, 0.12)',
+      accentColor: 'var(--accent)',
+      iconBg: accentTint,
       note: mallLocked > 0
         ? `${fmtNum(mallLocked)} locked${mallUnlockTime ? ` until ${new Date(mallUnlockTime).toLocaleDateString()}` : ''}`
         : null,
@@ -142,9 +142,8 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
       val: realBalance.MLPTS,
       fiat: pointPriceKes !== null ? realBalance.MLPTS * pointPriceKes : null,
       fiatFrom: 'KES',
-      gradient: 'linear-gradient(135deg, rgba(34, 211, 238, 0.12), rgba(34, 211, 238, 0.04))',
-      accentColor: 'var(--cyan)',
-      iconBg: 'rgba(34, 211, 238, 0.12)',
+      accentColor: 'var(--accent)',
+      iconBg: accentTint,
       note: null,
     },
     {
@@ -153,9 +152,8 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
       val: realBalance.USD_M,
       fiat: realBalance.USD_M,
       fiatFrom: 'USD',
-      gradient: 'linear-gradient(135deg, rgba(34, 197, 94, 0.12), rgba(34, 197, 94, 0.04))',
-      accentColor: 'var(--green-2)',
-      iconBg: 'rgba(34, 197, 94, 0.12)',
+      accentColor: 'var(--accent)',
+      iconBg: accentTint,
       note: null,
     },
   ];
@@ -173,16 +171,17 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
   })();
 
   const actions = [
-    { label: 'Send', icon: ArrowUpRight, p: '/wallet/send', color: 'var(--green-2)' },
-    { label: 'Receive', icon: ArrowDownLeft, p: '/wallet/receive', color: 'var(--cyan)' },
-    { label: 'Request', icon: HandCoins, p: '/wallet/request', color: 'var(--gold)' },
-    { label: 'Buy', icon: CreditCard, p: '/wallet/buy', color: 'var(--gold)' },
-    { label: 'Withdraw', icon: Building2, p: '/wallet/withdraw', color: 'var(--purple)' },
-    { label: 'Swap', icon: Repeat, p: '/wallet/swap', color: 'var(--emerald)' },
-    { label: 'Points', icon: Sparkles, p: '/wallet/points', color: 'var(--cyan)' },
-    { label: 'History', icon: Clock, p: '/wallet/history', color: 'var(--txt-2)' },
-    { label: 'Contacts', icon: ContactRound, p: '/wallet/address-book', color: 'var(--cyan)' },
-    { label: 'Performance', icon: BarChart3, p: '/wallet/performance', color: 'var(--green-2)' },
+    { label: 'Send', icon: ArrowUpRight, p: '/wallet/send' },
+    { label: 'Receive', icon: ArrowDownLeft, p: '/wallet/receive' },
+    { label: 'Request', icon: HandCoins, p: '/wallet/request' },
+    { label: 'Buy', icon: CreditCard, p: '/wallet/buy' },
+    { label: 'Withdraw', icon: Building2, p: '/wallet/withdraw' },
+    { label: 'Swap', icon: Repeat, p: '/wallet/swap' },
+    { label: 'Points', icon: Sparkles, p: '/wallet/points' },
+    { label: 'History', icon: Clock, p: '/wallet/history' },
+    { label: 'Contacts', icon: ContactRound, p: '/wallet/address-book' },
+    { label: 'Performance', icon: BarChart3, p: '/wallet/performance' },
+    { label: 'Money Guard', icon: ShieldCheck, p: '/wallet/guard' },
   ];
 
   const copyAddress = async () => {
@@ -328,7 +327,7 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
           <LoadingState fill style={{ gridColumn: '1 / -1' }} />
         ) : (
           assets.map((a) => (
-            <div key={a.sym} className="wallet-asset-card card-hover" style={{ background: a.gradient }}>
+            <div key={a.sym} className="wallet-asset-card card-hover">
               <div className="wallet-asset-icon" style={{ background: a.iconBg, color: a.accentColor }}>
                 {a.sym === 'MALL' && <span style={{ fontWeight: 900, fontSize: 13 }}>M</span>}
                 {a.sym === 'MLPTS' && <Sparkles size={15} />}
@@ -338,7 +337,7 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
               </div>
               <div className="wallet-asset-body">
                 <div className="card-label">{a.name}</div>
-                <div className="card-value" style={{ color: a.accentColor }}>{fmtNum(a.val)} <span className="unit">{a.sym}</span></div>
+                <div className="card-value">{fmtNum(a.val)} <span className="unit">{a.sym}</span></div>
                 <div className="card-sub">
                   {a.fiat !== null ? (() => { const dv = toDisplay(a.fiat, a.fiatFrom); return dv !== null ? `~ ${fmtMoney(dv, cur)}` : '…'; })() : 'no market price'}
                 </div>
@@ -361,7 +360,7 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
             // Requesting money names the account's server-linked address, not
             // this device's key — it stays usable on a read-only device, and
             // the page answers honestly when no wallet is linked yet.
-            const readOnlyAction = ['/wallet/history', '/wallet/receive', '/wallet/performance', '/wallet/address-book', '/wallet/request'].includes(a.p);
+            const readOnlyAction = ['/wallet/history', '/wallet/receive', '/wallet/performance', '/wallet/address-book', '/wallet/request', '/wallet/guard'].includes(a.p);
             const isLocked = !hasDisplayWallet || (!canSign && !readOnlyAction);
             return (
               <button
@@ -371,7 +370,7 @@ export default function WalletHub({ navigate }: { navigate: (p: string) => void 
                 disabled={isLocked}
                 title={isLocked ? 'Connect this device to use this signing feature' : a.label}
               >
-                <div className="wallet-action-icon" style={{ color: a.color }}>
+                <div className="wallet-action-icon">
                   <a.icon size={18} />
                 </div>
                 <span>{a.label}</span>

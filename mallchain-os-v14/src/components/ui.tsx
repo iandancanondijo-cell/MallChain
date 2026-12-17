@@ -262,14 +262,45 @@ function axisTicks(max: number, steps = 4): number[] {
   return Array.from({ length: steps + 1 }, (_, i) => Math.round((m * (steps - i)) / steps * 100) / 100);
 }
 
+function niceStep(raw: number): number {
+  if (!(raw > 0) || !Number.isFinite(raw)) return 1;
+  const pow = 10 ** Math.floor(Math.log10(raw));
+  const norm = raw / pow;
+  const mult = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10;
+  return mult * pow;
+}
+
+/**
+ * A scale that keeps zero inside the plot for signed data. Unsigned charts put
+ * the baseline at the bottom; cumulative net can be negative, and dividing by
+ * a zero-to-max scale put negative points below the SVG where overflow visible
+ * let the stroke run over the next card. Ticks descend from hi to lo, zero
+ * included, and an all-zero series still gets a usable ruler.
+ */
+function signedScale(values: number[], steps = 4): { lo: number; hi: number; ticks: number[]; zeroIndex: number } {
+  const finite = values.filter(Number.isFinite);
+  let lo = Math.min(0, ...finite);
+  let hi = Math.max(0, ...finite);
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) { lo = 0; hi = 1; }
+  if (hi === lo) { if (hi === 0) hi = 1; else if (hi > 0) lo = 0; else hi = 0; }
+  const step = niceStep((hi - lo) / steps);
+  const niceLo = Math.floor(lo / step) * step;
+  const niceHi = Math.ceil(hi / step) * step;
+  const count = Math.max(1, Math.round((niceHi - niceLo) / step));
+  const ticks = Array.from({ length: count + 1 }, (_, i) => Number((niceHi - i * step).toFixed(10)));
+  const zeroIndex = ticks.findIndex((t) => Math.abs(t) < step / 1e6);
+  return { lo: niceLo, hi: niceHi, ticks, zeroIndex: zeroIndex >= 0 ? zeroIndex : count };
+}
+
 /**
  * Gridlines, their labels and the x-axis labels are positioned against one
  * box, so a bar drawn at 40% of the plot height sits exactly on the 40%
  * gridline. The x row is a grid child of the plot rather than of the plot
  * column, which keeps the labels under the bars instead of under the ruler.
  */
-function AxisFrame({ ticks, labels, wide, children }: { ticks: number[]; labels?: string[]; wide?: boolean; children: ReactNode }) {
+function AxisFrame({ ticks, labels, wide, baseIndex, children }: { ticks: number[]; labels?: string[]; wide?: boolean; baseIndex?: number; children: ReactNode }) {
   const last = ticks.length - 1;
+  const base = baseIndex ?? last;
   const at = (i: number) => `${(1 - i / last) * 100}%`;
   return (
     <div className="chart-plot">
@@ -280,7 +311,7 @@ function AxisFrame({ ticks, labels, wide, children }: { ticks: number[]; labels?
       </div>
       <div className="chart-body">
         <div className="chart-grid" aria-hidden="true">
-          {ticks.map((_, i) => <i key={i} className={i === last ? 'base' : undefined} style={{ bottom: at(i) }} />)}
+          {ticks.map((_, i) => <i key={i} className={i === base ? 'base' : undefined} style={{ bottom: at(i) }} />)}
         </div>
         {children}
       </div>
@@ -322,17 +353,20 @@ export function BarChart({ data, labels, height = 150, color, unit }: { data: nu
 export function LineChart({ data, height = 150, color = 'var(--gold)', labels, formatValue }: { data: number[]; height?: number; color?: string; labels?: string[]; formatValue?: (v: number) => string }) {
   const w = 300;
   const h = height;
-  const ticks = axisTicks(Math.max(...data, 0));
-  const top = ticks[0];
-  const yFor = (v: number) => h - (v / top) * h;
-  const pts = data.map((v, i) => `${(i / Math.max(data.length - 1, 1)) * w},${yFor(v)}`).join(' ');
+  const values = data.map((v) => (Number.isFinite(v) ? v : 0));
+  const { lo, hi, ticks, zeroIndex } = signedScale(values);
+  const pad = 4;
+  const plotH = Math.max(h - pad * 2, 1);
+  const yFor = (v: number) => pad + ((hi - Math.min(hi, Math.max(lo, v))) / (hi - lo)) * plotH;
+  const pts = values.map((v, i) => `${(i / Math.max(values.length - 1, 1)) * w},${yFor(v)}`).join(' ');
+  const baseY = yFor(0);
   const showTip = (v: number, i: number) => `${labels?.[i] ?? ''} — ${(formatValue ?? String)(v)}`;
   return (
     <div className="chart-wrap">
-      <AxisFrame ticks={ticks} labels={labels}>
-        <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height, overflow: 'visible' }} preserveAspectRatio="none" role="img" aria-label={labels?.length ? `Line chart, ${data.length} points: ${data.map(showTip).join(', ')}` : 'Line chart'}>
+      <AxisFrame ticks={ticks} labels={labels} baseIndex={zeroIndex}>
+        <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height, display: 'block', overflow: 'hidden' }} preserveAspectRatio="none" role="img" aria-label={labels?.length ? `Line chart, ${data.length} points: ${data.map(showTip).join(', ')}` : 'Line chart'}>
           <polyline points={pts} fill="none" stroke={color} strokeWidth={2.5} strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
-          <polygon points={`0,${h} ${pts} ${w},${h}`} fill={color} opacity={0.08} />
+          {values.length > 0 && <polygon points={`0,${baseY} ${pts} ${w},${baseY}`} fill={color} opacity={0.08} />}
         </svg>
         {/* Vertices and tooltips are HTML, not SVG: the viewBox is stretched to
             the container width, so in-SVG circles render as ellipses and an
@@ -340,8 +374,8 @@ export function LineChart({ data, height = 150, color = 'var(--gold)', labels, f
             pixels depending on the panel. */}
         {labels && labels.length > 0 && (
           <div className="chart-hit-layer" style={{ ['--_lc' as string]: color }}>
-            {data.map((v, i) => (
-              <span key={i} className="chart-hit" style={{ left: `${(i / Math.max(data.length - 1, 1)) * 100}%`, top: `${(yFor(v) / h) * 100}%` }}>
+            {values.map((v, i) => (
+              <span key={i} className="chart-hit" style={{ left: `${(i / Math.max(values.length - 1, 1)) * 100}%`, top: `${(yFor(v) / h) * 100}%` }}>
                 <span className="tip">{showTip(v, i)}</span>
               </span>
             ))}
@@ -443,15 +477,17 @@ export function StackedBarChart({ series, labels, height = 180, formatValue }: {
 export function MultiLineChart({ series, labels, height = 170, formatValue }: { series: ChartSeries[]; labels: string[]; height?: number; formatValue?: (v: number) => string }) {
   const w = 300;
   const h = height;
-  const ticks = axisTicks(Math.max(...series.flatMap((s) => s.data), 0));
-  const top = ticks[0];
-  const yFor = (v: number) => h - (v / top) * h;
+  const values = series.flatMap((s) => s.data.map((v) => (Number.isFinite(v) ? v : 0)));
+  const { lo, hi, ticks, zeroIndex } = signedScale(values);
+  const pad = 4;
+  const plotH = Math.max(h - pad * 2, 1);
+  const yFor = (v: number) => pad + ((hi - Math.min(hi, Math.max(lo, v))) / (hi - lo)) * plotH;
   const show = formatValue ?? ((v: number) => String(v));
   return (
     <div className="chart-wrap">
       <ChartLegend series={series} />
-      <AxisFrame ticks={ticks} labels={labels}>
-        <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height, overflow: 'visible' }} preserveAspectRatio="none" role="img"
+      <AxisFrame ticks={ticks} labels={labels} baseIndex={zeroIndex}>
+        <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height, display: 'block', overflow: 'hidden' }} preserveAspectRatio="none" role="img"
           aria-label={`Line chart, ${labels.length} days: ${series.map((s) => `${s.name} ${s.data.map(show).join(', ')}`).join('; ')}`}>
           {series.map((s) => (
             <polyline key={s.name}

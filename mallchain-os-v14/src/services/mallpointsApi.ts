@@ -29,7 +29,11 @@ export interface MallpointsBalance {
   conversionWindow: unknown;
   badge: { exists: boolean; [key: string]: unknown };
   conversionStatus: ConversionStatus;
+  /** Earned points — the only bucket convertible to Mallcoin. */
   convertiblePoints: number;
+  earnedPoints?: number;
+  /** Bought points (M-Pesa or MLCNS swap) — usable only to fund campaigns. */
+  purchasedPoints?: number;
 }
 
 export interface ConvertResult {

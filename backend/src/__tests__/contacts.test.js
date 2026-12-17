@@ -61,9 +61,29 @@ jest.mock('../middleware/auth', () => (req, _res, next) => {
   next();
 });
 
+jest.mock('../models/UserSettings', () => ({
+  find: jest.fn(),
+}));
+
+jest.mock('../models/user', () => ({
+  findById: jest.fn(),
+}));
+
 const Contact = require('../models/Contact');
+const UserSettings = require('../models/UserSettings');
+const User = require('../models/user');
 const routes = require('../routes/contacts');
 const { decryptField } = require('../utils/fieldEncryption');
+
+function settingsLookup(rows) {
+  return {
+    select: () => ({
+      limit: () => ({
+        lean: () => Promise.resolve(rows),
+      }),
+    }),
+  };
+}
 
 function address(byte) {
   return bech32.encode('mall', bech32.toWords(Buffer.alloc(20, byte)));
@@ -159,5 +179,47 @@ describe('private contacts API', () => {
   test('rejects non-object ids without a database write', async () => {
     expect((await request(app()).put('/api/contacts/nope').send({ label: 'A', address: ALICE })).status).toBe(404);
     expect(Contact.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+
+  test('resolve maps a verified opt-in phone number to its wallet address', async () => {
+    UserSettings.find.mockReturnValue(settingsLookup([{ userId: 'u1' }]));
+    User.findById.mockResolvedValue({ _id: 'u1', walletAddress: ALICE });
+
+    const res = await request(app()).get('/api/contacts/resolve?phone=%2B254712345678');
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ok: true, data: { address: ALICE } });
+    expect(UserSettings.find).toHaveBeenCalledWith({
+      'contactInfo.phoneNumber': '+254712345678',
+      'contactInfo.phoneVerified': true,
+      'contactInfo.phonePaymentsEnabled': true,
+    });
+  });
+
+  test('resolve returns 404 when no account opted in for that phone', async () => {
+    UserSettings.find.mockReturnValue(settingsLookup([]));
+    const res = await request(app()).get('/api/contacts/resolve?phone=%2B254712345678');
+    expect(res.status).toBe(404);
+    expect(User.findById).not.toHaveBeenCalled();
+  });
+
+  test('resolve refuses ambiguous numbers and invalid formats', async () => {
+    const server = app();
+    expect((await request(server).get('/api/contacts/resolve?phone=0712345678')).status).toBe(400);
+
+    UserSettings.find.mockReturnValue(settingsLookup([{ userId: 'u1' }, { userId: 'u2' }]));
+    const ambiguous = await request(server).get('/api/contacts/resolve?phone=%2B254712345678');
+    expect(ambiguous.status).toBe(409);
+    expect(User.findById).not.toHaveBeenCalled();
+  });
+
+  test('resolve hides banned accounts and accounts without a wallet', async () => {
+    const server = app();
+    UserSettings.find.mockReturnValue(settingsLookup([{ userId: 'u1' }]));
+    User.findById.mockResolvedValue({ _id: 'u1', banned: true, walletAddress: ALICE });
+    expect((await request(server).get('/api/contacts/resolve?phone=%2B254712345678')).status).toBe(404);
+
+    User.findById.mockResolvedValue({ _id: 'u1', walletAddress: null });
+    expect((await request(server).get('/api/contacts/resolve?phone=%2B254712345678')).status).toBe(404);
   });
 });

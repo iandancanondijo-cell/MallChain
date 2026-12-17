@@ -75,3 +75,21 @@ func (msg *MsgOpenDispute) ValidateBasic() error {
 	}
 	return nil
 }
+
+func (msg *MsgResolveDispute) ValidateBasic() error {
+	if msg.EscrowId == "" {
+		return errors.Wrap(ErrInvalidRequest, "escrow_id cannot be empty")
+	}
+	if _, err := sdk.AccAddressFromBech32(msg.Arbiter); err != nil {
+		return errors.Wrap(ErrInvalidRequest, "invalid arbiter address")
+	}
+	switch msg.Resolution {
+	case DISPUTE_RESOLUTION_RELEASE_SELLER, DISPUTE_RESOLUTION_REFUND_BUYER:
+	default:
+		return errors.Wrap(ErrInvalidRequest, "resolution must be RELEASE_SELLER or REFUND_BUYER")
+	}
+	if len(msg.Note) > maxEscrowDescriptionLen {
+		return errors.Wrapf(ErrInvalidRequest, "note exceeds %d characters", maxEscrowDescriptionLen)
+	}
+	return nil
+}

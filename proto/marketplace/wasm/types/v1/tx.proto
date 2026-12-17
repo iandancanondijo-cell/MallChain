@@ -21,6 +21,11 @@ service Msg {
 
   // ExecuteContract invokes a contract instance.
   rpc ExecuteContract(MsgExecuteContract) returns (MsgExecuteContractResponse);
+
+  // UpdateParams updates the wasm module's limits and gas parameters. Only
+  // executable by a passed governance proposal: authority must be the
+  // governance module account.
+  rpc UpdateParams(MsgUpdateParams) returns (MsgUpdateParamsResponse);
 }
 
 // MsgStoreCode stores wasm contract code.
@@ -62,3 +67,21 @@ message MsgExecuteContract {
 message MsgExecuteContractResponse {
   string data = 1 [(gogoproto.jsontag) = "data"];
 }
+
+// MsgUpdateParams updates the wasm module's governance-controlled parameters:
+// code size ceiling, wall-clock execution timeout and gas costs.
+message MsgUpdateParams {
+  option (cosmos.msg.v1.signer) = "authority";
+
+  string authority = 1 [(gogoproto.jsontag) = "authority"];
+  uint64 max_code_size_bytes = 2 [(gogoproto.jsontag) = "max_code_size_bytes"];
+  uint64 execution_timeout_ms = 3 [(gogoproto.jsontag) = "execution_timeout_ms"];
+  uint64 default_gas_limit = 4 [(gogoproto.jsontag) = "default_gas_limit"];
+  uint64 instantiate_cost = 5 [(gogoproto.jsontag) = "instantiate_cost"];
+  uint64 execute_base_cost = 6 [(gogoproto.jsontag) = "execute_base_cost"];
+  uint64 execute_export_cost = 7 [(gogoproto.jsontag) = "execute_export_cost"];
+  uint64 query_cost = 8 [(gogoproto.jsontag) = "query_cost"];
+  uint64 per_call_gas_cost = 9 [(gogoproto.jsontag) = "per_call_gas_cost"];
+}
+
+message MsgUpdateParamsResponse {}

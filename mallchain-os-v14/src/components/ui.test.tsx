@@ -9,7 +9,7 @@
 import { describe, test, expect, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { act } from 'react';
-import { StatusChip, ToastHost, toastKind, BarChart } from './ui';
+import { StatusChip, ToastHost, toastKind, BarChart, LineChart } from './ui';
 
 describe('StatusChip', () => {
   test('renders a known status', () => {
@@ -110,5 +110,45 @@ describe('BarChart axis scale', () => {
   test('names every bar in the accessible description with real digits', () => {
     render(<BarChart data={[10, NaN as number, 40]} labels={['a', 'b', 'c']} />);
     expect(screen.getByRole('img').getAttribute('aria-label')).toBe('Bar chart: a 10, b 0, c 40');
+  });
+});
+
+/**
+ * Cumulative net can cross below zero. The chart used to scale from zero to
+ * the maximum, which mapped negative points below the SVG (overflow visible)
+ * so the line painted over the Daily breakdown card underneath. Every vertex
+ * must stay inside the viewBox and the plot must clip at its own bounds.
+ */
+describe('LineChart signed scale', () => {
+  const points = () => {
+    const svg = document.querySelector('svg[role="img"]') as SVGSVGElement;
+    const raw = svg.querySelector('polyline')!.getAttribute('points')!;
+    return { svg, coords: raw.split(' ').map((p) => p.split(',').map(Number)) };
+  };
+
+  test('keeps negative cumulative values inside the plot', () => {
+    const { height = 180 } = {};
+    render(<LineChart data={[5, -12, 3, -8, 0]} height={height} labels={['1', '2', '3', '4', '5']} formatValue={(v) => String(v)} />);
+    const svg = document.querySelector('svg[role="img"]') as SVGSVGElement;
+    expect(svg.style.overflow).toBe('hidden');
+    const raw = svg.querySelector('polyline')!.getAttribute('points')!;
+    const coords = raw.split(' ').map((p) => p.split(',').map(Number));
+    for (const [, y] of coords) {
+      expect(Number.isFinite(y)).toBe(true);
+      expect(y).toBeGreaterThanOrEqual(0);
+      expect(y).toBeLessThanOrEqual(height);
+    }
+    // The zero gridline sits somewhere in the middle, not at the top edge.
+    expect(document.querySelectorAll('.chart-grid i.base').length).toBe(1);
+    const plot = document.querySelector('.chart-plot') as HTMLElement;
+    expect(plot.textContent).not.toMatch(/NaN/);
+  });
+
+  test('draws an all-zero series on a usable ruler', () => {
+    render(<LineChart data={[0, 0, 0]} height={150} labels={['a', 'b', 'c']} />);
+    const plot = document.querySelector('.chart-plot') as HTMLElement;
+    expect(plot.textContent).not.toMatch(/NaN/);
+    const { coords } = points();
+    expect(coords.every(([, y]) => Number.isFinite(y) && y >= 0 && y <= 150)).toBe(true);
   });
 });

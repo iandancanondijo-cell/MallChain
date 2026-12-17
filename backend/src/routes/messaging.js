@@ -44,7 +44,7 @@ async function requireParticipant(req, res, next) {
 function displayName(user) {
   if (!user) return 'Member';
   if (user.erasedAt) return 'Deleted account';
-  return user.username || user.name || 'Member';
+  return String(user.username || '').trim() || 'Member';
 }
 
 /**
@@ -249,7 +249,7 @@ router.delete('/conversations/:id/messages/:messageId', auth, requireParticipant
     }
 
     if (!message.deletedAt) {
-      const deleter = req.user.username || req.user.name || 'user';
+      const deleter = String(req.user.username || '').trim() || 'user';
       message.text = `[deleted by ${deleter}]`;
       message.attachment = null;
       message.deletedAt = new Date();

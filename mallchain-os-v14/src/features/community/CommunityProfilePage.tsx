@@ -40,7 +40,6 @@ export default function CommunityProfilePage({ navigate, userId }: { navigate: (
   const [busy, setBusy] = useState<string | null>(null);
   const [editBio, setEditBio] = useState(false);
   const [bioDraft, setBioDraft] = useState('');
-  const [nameDraft, setNameDraft] = useState('');
   const [usernameDraft, setUsernameDraft] = useState('');
   const [savingBio, setSavingBio] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -114,13 +113,20 @@ export default function CommunityProfilePage({ navigate, userId }: { navigate: (
         return row;
       }));
     });
-    const offTip = socketManager.on<{ id: string; tips: { total: number } }>('community:tip', ({ id, tips }) => {
-      const total = Number(tips?.total) || 0;
+    const offTip = socketManager.on<{ id: string; tips: { total?: number; onchainTotal?: number } }>('community:tip', ({ id, tips }) => {
+      const withTip = (post: CommunityPost): CommunityPost => (post.id !== id
+        ? post
+        : {
+          ...post,
+          tips: {
+            ...post.tips,
+            ...(typeof tips?.total === 'number' ? { total: tips.total } : {}),
+            ...(typeof tips?.onchainTotal === 'number' ? { onchainTotal: tips.onchainTotal } : {}),
+          },
+        });
       setPosts((current) => current.map((row) => {
-        if (row.id === id) return { ...row, tips: { total, myTotal: row.tips?.myTotal ?? 0 } };
-        if (row.repostOf?.id === id) {
-          return { ...row, repostOf: { ...row.repostOf, tips: { total, myTotal: row.repostOf.tips?.myTotal ?? 0 } } };
-        }
+        if (row.id === id) return withTip(row);
+        if (row.repostOf?.id === id) return { ...row, repostOf: withTip(row.repostOf) };
         return row;
       }));
     });
@@ -198,7 +204,6 @@ export default function CommunityProfilePage({ navigate, userId }: { navigate: (
     setSavingBio(true);
     const result = await communityApi.updateProfile({
       bio: bioDraft.trim(),
-      name: nameDraft.trim(),
       username: usernameDraft.trim(),
     });
     setSavingBio(false);
@@ -206,16 +211,15 @@ export default function CommunityProfilePage({ navigate, userId }: { navigate: (
       toast(result.error || 'Could not save your profile', false);
       return;
     }
-    const name = result.data?.name || '';
     const username = result.data?.username || '';
     const bio = result.data?.bio || '';
     setProfile((current) => (current ? {
       ...current,
-      name: name || current.name,
+      name: username || 'Member',
       username: username || null,
       bio: bio || null,
     } : current));
-    store.state.user.name = name || store.state.user.name;
+    store.state.user.username = username || null;
     store.state.user.bio = bio;
     store.commit();
     setEditBio(false);
@@ -233,7 +237,6 @@ export default function CommunityProfilePage({ navigate, userId }: { navigate: (
       return;
     }
     const account = result.data.account;
-    setNameDraft(account.name || '');
     setUsernameDraft(account.username || '');
     if (account.bio) setBioDraft(account.bio);
     toast('Registration details loaded — review and save');
@@ -321,7 +324,6 @@ export default function CommunityProfilePage({ navigate, userId }: { navigate: (
                     className="cm-pill cm-pill--ghost"
                     onClick={() => {
                       setBioDraft(profile.bio || '');
-                      setNameDraft(profile.name);
                       setUsernameDraft(profile.username || '');
                       setEditBio(true);
                     }}
@@ -378,7 +380,7 @@ export default function CommunityProfilePage({ navigate, userId }: { navigate: (
 
           <div className="cm-profile-meta">
             <h2>{profile.name}</h2>
-            {profile.username && <p className="cm-profile-handle">@{profile.username}</p>}
+            {profile.username && profile.username !== profile.name && <p className="cm-profile-handle">@{profile.username}</p>}
             {profile.bio && <p className="cm-profile-bio">{profile.bio}</p>}
             <p className="cm-profile-joined">
               <CalendarDays size={14} aria-hidden="true" /> Joined {new Date(profile.joinedAt).toLocaleDateString(undefined, { month: 'long', year: 'numeric' })}
@@ -479,14 +481,6 @@ export default function CommunityProfilePage({ navigate, userId }: { navigate: (
               {importing ? <Loader2 size={14} className="cm-spin" aria-hidden="true" /> : <Download size={14} aria-hidden="true" />}
               Import from my account
             </button>
-            <label htmlFor="cm-name">Display name</label>
-            <input
-              id="cm-name"
-              value={nameDraft}
-              maxLength={50}
-              onChange={(e) => setNameDraft(e.target.value.slice(0, 50))}
-              placeholder="Your name"
-            />
             <label htmlFor="cm-username">Username</label>
             <input
               id="cm-username"
@@ -551,7 +545,7 @@ export default function CommunityProfilePage({ navigate, userId }: { navigate: (
                       <Avatar name={entry.name} avatarUrl={entry.avatarUrl} id={entry.id} size={32} />
                       <span className="cm-sharing-id">
                         <strong>{entry.name}</strong>
-                        {entry.username && <small>@{entry.username}</small>}
+                        {entry.username && entry.username !== entry.name && <small>@{entry.username}</small>}
                       </span>
                       <label className="cm-sharing-check">
                         <input

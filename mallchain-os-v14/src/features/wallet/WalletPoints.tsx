@@ -46,6 +46,8 @@ export default function WalletPoints({ navigate }: { navigate: (p: string) => vo
   // the server's decision, not the holder's. Below the ceiling the whole
   // balance still converts, so most screens never see the field.
   const convertiblePoints = data?.convertiblePoints ?? 0;
+  const earnedPoints = data?.earnedPoints ?? convertiblePoints;
+  const purchasedPoints = data?.purchasedPoints ?? 0;
   const pointsCap = quote?.conversion?.maxPointsPerConversion ?? null;
   const mustChoose = pointsCap != null && convertiblePoints > pointsCap;
   const cap = pointsCap ?? convertiblePoints;
@@ -194,7 +196,7 @@ export default function WalletPoints({ navigate }: { navigate: (p: string) => vo
         </div>
         <div className="wo-hero-body">
           <div className="wo-hero-title text-gradient">Mallpoints</div>
-          <div className="wo-hero-sub">Earned from marketplace interactions · convert to Mallcoin on the eligible window</div>
+          <div className="wo-hero-sub">Earned points convert to Mallcoin on the eligible window · purchased points fund campaigns</div>
         </div>
       </div>
 
@@ -250,6 +252,54 @@ export default function WalletPoints({ navigate }: { navigate: (p: string) => vo
             <div style={{ fontSize: 11.5, color: 'var(--txt-3)' }}>Exchange your Mallpoints for MALL</div>
           </div>
         </div>
+
+        {/* ── bucket split ── */}
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 16 }}>
+          <div
+            style={{
+              padding: '10px 12px', borderRadius: 'var(--radius-sm, 10px)',
+              border: '1px solid rgba(34, 211, 238, 0.25)', background: 'rgba(34, 211, 238, 0.05)',
+            }}
+          >
+            <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--txt-3)', textTransform: 'uppercase', letterSpacing: 0.3 }}>
+              Earned · convertible
+            </div>
+            <div style={{ fontSize: 18, fontWeight: 800, color: 'var(--cyan)', marginTop: 2 }}>
+              {loading ? '—' : fmtNum(earnedPoints)}
+            </div>
+            <div style={{ fontSize: 11, color: 'var(--txt-3)', marginTop: 2 }}>from tasks &amp; rewards · converts to Mallcoin</div>
+          </div>
+          <div
+            style={{
+              padding: '10px 12px', borderRadius: 'var(--radius-sm, 10px)',
+              border: '1px solid rgba(234, 179, 8, 0.25)', background: 'rgba(234, 179, 8, 0.05)',
+            }}
+          >
+            <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--txt-3)', textTransform: 'uppercase', letterSpacing: 0.3 }}>
+              Purchased · campaigns only
+            </div>
+            <div style={{ fontSize: 18, fontWeight: 800, color: 'var(--gold)', marginTop: 2 }}>
+              {loading ? '—' : fmtNum(purchasedPoints)}
+            </div>
+            <div style={{ fontSize: 11, color: 'var(--txt-3)', marginTop: 2 }}>bought with M-Pesa or MLCNS · funds campaigns</div>
+          </div>
+        </div>
+
+        {!loading && purchasedPoints > 0 && earnedPoints <= 0 && (
+          <div
+            style={{
+              marginBottom: 14, display: 'flex', gap: 10, alignItems: 'flex-start',
+              padding: '12px 14px', borderRadius: 'var(--radius-sm, 10px)',
+              background: 'rgba(234, 179, 8, 0.08)', border: '1px solid rgba(234, 179, 8, 0.25)',
+            }}
+          >
+            <Lock size={16} style={{ color: 'var(--gold)', flexShrink: 0, marginTop: 2 }} />
+            <div style={{ fontSize: 12.5, color: 'var(--txt-2)', minWidth: 0 }}>
+              Your {fmtNum(purchasedPoints)} Mallpoints were purchased and cannot be converted to Mallcoin.
+              Use them to fund campaigns on Mines or Creator Space; earned Mallpoints are the ones that convert.
+            </div>
+          </div>
+        )}
 
         {/* ── Conversion window status ── */}
         {status && (

@@ -98,6 +98,15 @@ router.put('/', auth, async (req, res) => {
     if (req.body.security) Object.assign(settings.security, req.body.security);
     if (req.body.privacy) Object.assign(settings.privacy, req.body.privacy);
     if (req.body.display) Object.assign(settings.display, req.body.display);
+    if (req.body.learning && Array.isArray(req.body.learning.completed)) {
+      const completed = [...new Set(
+        req.body.learning.completed
+          .map(Number)
+          .filter((n) => Number.isInteger(n) && n >= 0 && n < 100)
+      )].sort((a, b) => a - b);
+      if (!settings.learning) settings.learning = { completed: [] };
+      settings.learning.completed = completed;
+    }
 
     if (req.body.security || req.body.privacy) {
       chainSecurityAudit(req, 'settings_bulk_update', { sections: [req.body.security && 'security', req.body.privacy && 'privacy'].filter(Boolean) });
@@ -141,7 +150,7 @@ router.get('/contact', auth, async (req, res) => {
 router.put('/contact', auth, async (req, res) => {
   try {
     const settings = await getOrCreateSettings(req.user._id);
-    const { phoneNumber, whatsappOptIn } = req.body;
+    const { phoneNumber, whatsappOptIn, phonePaymentsEnabled } = req.body;
 
     // Validate phone format (E.164: +<countrycode><number>)
     if (phoneNumber !== undefined) {
@@ -151,6 +160,7 @@ router.put('/contact', auth, async (req, res) => {
         settings.contactInfo.phoneVerifiedAt = null;
         settings.contactInfo.whatsappOptIn = false;
         settings.contactInfo.whatsappOptInAt = null;
+        settings.contactInfo.phonePaymentsEnabled = false;
       } else {
         const e164Pattern = /^\+[1-9]\d{1,14}$/;
         if (!e164Pattern.test(phoneNumber)) {
@@ -161,6 +171,7 @@ router.put('/contact', auth, async (req, res) => {
           settings.contactInfo.phoneNumber = phoneNumber;
           settings.contactInfo.phoneVerified = false;
           settings.contactInfo.phoneVerifiedAt = null;
+          settings.contactInfo.phonePaymentsEnabled = false;
         }
       }
     }
@@ -171,6 +182,13 @@ router.put('/contact', auth, async (req, res) => {
       }
       settings.contactInfo.whatsappOptIn = whatsappOptIn;
       settings.contactInfo.whatsappOptInAt = whatsappOptIn ? new Date() : null;
+    }
+
+    if (phonePaymentsEnabled !== undefined) {
+      if (phonePaymentsEnabled && !settings.contactInfo.phoneVerified) {
+        return res.status(400).json(fail('Phone number must be verified before enabling pay-by-phone'));
+      }
+      settings.contactInfo.phonePaymentsEnabled = Boolean(phonePaymentsEnabled);
     }
 
     await settings.save();

@@ -144,6 +144,10 @@ function buildConversionStatus({ hasBadge, lastConversionAt, now = new Date(), a
  * @param {object} [opts] - Optional context for logging
  * @param {string} [opts.userId] - User ID for log context
  * @param {string} [opts.flow] - Flow name for log context (e.g. 'mining_reward')
+ * @param {'earned'|'purchased'} [opts.bucket] - Which bucket this movement
+ *   touches. Purchased credits/debits also move purchasedBalance; earned
+ *   movements touch only `balance`, so the earned remainder always tracks
+ *   balance - purchasedBalance. Defaults to 'earned'.
  * @returns {Promise<boolean>} true if synced, false if skipped (no walletAddress)
  */
 async function syncMallPointAccount(walletAddress, amount, session, opts = {}) {
@@ -162,9 +166,12 @@ async function syncMallPointAccount(walletAddress, amount, session, opts = {}) {
   }
 
   const MallPointAccount = getMallPointAccount();
+  const inc = opts.bucket === 'purchased'
+    ? { balance: amount, purchasedBalance: amount }
+    : { balance: amount };
   await MallPointAccount.findOneAndUpdate(
     { address: walletAddress },
-    { $inc: { balance: amount } },
+    { $inc: inc },
     { upsert: true, session, new: true }
   );
 

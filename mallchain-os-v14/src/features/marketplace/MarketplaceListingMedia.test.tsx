@@ -34,6 +34,7 @@ vi.mock('../../services/marketplaceCatalog', async (importActual) => {
       list: vi.fn(), get: vi.fn(), mine: vi.fn(), create: vi.fn(), update: vi.fn(), remove: vi.fn(),
       shop: vi.fn(), saveShop: vi.fn(), shopPage: vi.fn(),
       serviceTaxonomy: vi.fn(), chainStatus: vi.fn(), resolveCode: vi.fn(), attachChainCode: vi.fn(),
+      listReviews: vi.fn(), submitReview: vi.fn(), updateReview: vi.fn(), deleteReview: vi.fn(),
     },
   };
 });
@@ -271,6 +272,17 @@ function defaults() {
   } as never);
   vi.mocked(marketplaceCatalog.resolveCode).mockResolvedValue({ ok: false, error: 'no lookup in this suite' } as never);
   vi.mocked(marketplaceCatalog.attachChainCode).mockResolvedValue({ ok: false, error: 'no attach in this suite' } as never);
+  vi.mocked(marketplaceCatalog.listReviews).mockResolvedValue({
+    ok: true,
+    data: {
+      ok: true,
+      listingId: richListing().id,
+      reviews: [],
+      summary: { average: null, count: 0, distribution: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 } },
+      pagination: { page: 1, limit: 20, total: 0, pages: 0 },
+      viewer: { signedIn: false, hasPurchased: false, canReview: false, myReview: null },
+    },
+  } as never);
   // `marketplaceOrders.list` resolves the api envelope itself, so the body is
   // NO_ORDERS.data — wrapping it again leaves `data.orders` undefined and
   // mergeOrders throws inside the component's own effect.
@@ -297,6 +309,8 @@ describe('Marketplace product record', () => {
       marketplaceCatalog.shop, marketplaceCatalog.saveShop, marketplaceCatalog.shopPage,
       marketplaceCatalog.serviceTaxonomy, marketplaceCatalog.chainStatus,
       marketplaceCatalog.resolveCode, marketplaceCatalog.attachChainCode,
+      marketplaceCatalog.listReviews, marketplaceCatalog.submitReview,
+      marketplaceCatalog.updateReview, marketplaceCatalog.deleteReview,
       marketplaceOrders.list, marketplaceOrders.create, marketplaceOrders.update] as const) {
       vi.mocked(fn as never).mockReset();
     }

@@ -47,6 +47,12 @@ vi.mock('../../services/marketplaceCatalog', async (importActual) => {
       chainStatus: vi.fn(),
       resolveCode: vi.fn(),
       attachChainCode: vi.fn(),
+      // Reviews are read when the detail modal opens; writing them is gated on
+      // the viewer state the list call returns.
+      listReviews: vi.fn(),
+      submitReview: vi.fn(),
+      updateReview: vi.fn(),
+      deleteReview: vi.fn(),
     },
   };
 });
@@ -186,9 +192,22 @@ describe('Marketplace checkout', () => {
       marketplaceCatalog.create, marketplaceCatalog.update, marketplaceCatalog.remove,
       marketplaceCatalog.shop, marketplaceCatalog.saveShop, marketplaceCatalog.shopPage,
       marketplaceCatalog.serviceTaxonomy, marketplaceCatalog.chainStatus,
-      marketplaceCatalog.resolveCode, marketplaceCatalog.attachChainCode] as const) {
+      marketplaceCatalog.resolveCode, marketplaceCatalog.attachChainCode,
+      marketplaceCatalog.listReviews, marketplaceCatalog.submitReview,
+      marketplaceCatalog.updateReview, marketplaceCatalog.deleteReview] as const) {
       vi.mocked(fn as never).mockReset();
     }
+    vi.mocked(marketplaceCatalog.listReviews).mockResolvedValue({
+      ok: true,
+      data: {
+        ok: true,
+        listingId: 'prod-1',
+        reviews: [],
+        summary: { average: null, count: 0, distribution: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 } },
+        pagination: { page: 1, limit: 20, total: 0, pages: 0 },
+        viewer: { signedIn: false, hasPurchased: false, canReview: false, myReview: null },
+      },
+    } as never);
     // Registry health and the job vocabulary are read on mount / on the sell
     // form. Answering them with the least the routes ever return keeps these
     // shelf tests about the shelf.
@@ -728,9 +747,22 @@ describe('Marketplace guest access', () => {
     for (const fn of [marketplaceCatalog.list, marketplaceCatalog.get, marketplaceCatalog.mine,
       marketplaceCatalog.create, marketplaceCatalog.update, marketplaceCatalog.remove,
       marketplaceCatalog.shop, marketplaceCatalog.saveShop, marketplaceCatalog.shopPage,
+      marketplaceCatalog.listReviews, marketplaceCatalog.submitReview,
+      marketplaceCatalog.updateReview, marketplaceCatalog.deleteReview,
       marketplaceOrders.list, marketplaceOrders.create, marketplaceOrders.update] as const) {
       vi.mocked(fn as never).mockReset();
     }
+    vi.mocked(marketplaceCatalog.listReviews).mockResolvedValue({
+      ok: true,
+      data: {
+        ok: true,
+        listingId: 'prod-1',
+        reviews: [],
+        summary: { average: null, count: 0, distribution: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 } },
+        pagination: { page: 1, limit: 20, total: 0, pages: 0 },
+        viewer: { signedIn: false, hasPurchased: false, canReview: false, myReview: null },
+      },
+    } as never);
     vi.mocked(marketplaceCatalog.list).mockResolvedValue({
       ok: true,
       data: { ...EMPTY_CATALOG, listings: CATALOG, pagination: { ...EMPTY_CATALOG.pagination, total: CATALOG.length, pages: 1 } },
